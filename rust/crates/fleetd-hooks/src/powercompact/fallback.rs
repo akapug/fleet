@@ -229,6 +229,10 @@ pub fn publish(
                 match write_whole(&whole, &all) {
                     Ok(Some(wrote)) => {
                         out.wrote |= wrote;
+                        // An agent whose project is walled off sees its own part of the store alone.
+                        if let Some(part) = seat.map(|s| fleetd_seats::carry::boxed_dir(global_dir, s)).filter(|dir| dir.is_dir()) {
+                            let _ = write_whole(&part.join(whole.file_name().unwrap_or_default()), &all);
+                        }
                         super::lineage::note_heard(global_dir, session, seat, &heard);
                     }
                     // A staler cut than the one on disk, or one short of what it holds: nothing of it is written. A short

@@ -5,7 +5,7 @@ use crate::names::names_match;
 use crate::needs_act::{self, owner_message, RING};
 use crate::render::{py_str, truthy, Row};
 use crate::settings::Settings;
-use crate::store::{dm_room, is_machine, slug};
+use crate::store::{is_machine, slug};
 
 /// A pair's standing room is a conversation: every row one of the pair posts there is addressed to the other.
 /// Whether a pair's standing room is a conversation: every row one of the pair posts there is addressed to the
@@ -260,7 +260,7 @@ pub fn deliverable(
         // Private routing precedes BOTH outcomes of the sealed form: RING may not widen a DM, LEAVE may not drop carried
         // rename history in the recipient's own lane.
         let exact = names_match(&py_str(dm), names.iter());
-        return exact || (!seat.is_empty() && room == dm_room(seat));
+        return exact || crate::store::is_lane_of(room, seat);
     }
     match needs_act::sealed_form(settings, m, &names) {
         Some(needs_act::LEAVE) => return false,
@@ -389,7 +389,7 @@ pub fn parent_addressed(m: &Row, names: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::seat_key;
+    use crate::store::{dm_room, seat_key};
     use serde_json::json;
     use std::path::Path;
 

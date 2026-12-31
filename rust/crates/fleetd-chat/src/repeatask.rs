@@ -1370,8 +1370,8 @@ mod tests {
         append(
             &path,
             &[
-                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demomc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
-                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demomc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
+                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demonc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
+                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demonc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
                 line("r-3", "stale-bot", "2026-12-24T21:10:00Z", "fleet stale sweep: 2 row(s) untouched past 3d (no owner recorded)\n  alpha/16 139d \"stale title one\"\n  beta/3 133d \"stale title two\""),
                 line("r-4", "stale-bot", "2026-12-24T21:15:00Z", "fleet stale sweep: 1 row(s) untouched past 3d (no owner recorded)\n  hub/7 140d \"another stale title\""),
                 line("r-5", "stale-bot", "2026-12-24T21:20:00Z", "fleet stale sweep: 0 row(s) untouched past 3d\n  1 row(s) whose number stands in a commit on the trunk"),

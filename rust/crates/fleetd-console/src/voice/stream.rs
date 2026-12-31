@@ -1,7 +1,7 @@
 //! The way to the model: who may ask when, the streaming client, and answers tried while he is silent.
 
 use super::heard::SaidNear;
-use super::parser::{Directive, StreamEvent, TalkStreamParser};
+use super::parser::{Directive, LookCmd, StreamEvent, TalkStreamParser};
 use super::settings::FrontConfig;
 use fleetd_infra::time::Deadline;
 use serde_json::Value;
@@ -232,9 +232,30 @@ pub(crate) fn stream_chat_completion(
     total_timeout: Duration,
     mut on_delta: impl FnMut(&str) -> bool,
 ) -> StreamOutcome {
+    stream_with_calls(gate, endpoint, body, headers, first_timeout, total_timeout, || true, |piece| matches!(piece, Piece::Words(delta) if on_delta(delta)))
+}
+
+/// What the model streams: words to speak, or a part of its calls of a tool (`delta.tool_calls`, as the server sent it).
+pub(crate) enum Piece<'a> {
+    Words(&'a str),
+    Calls(&'a Value),
+}
+
+/// The same with the calls the model writes beside its words, given up as soon as `wanted` says no.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_with_calls(
+    gate: &LlmGate,
+    endpoint: &str,
+    body: &Value,
+    headers: &[(String, String)],
+    first_timeout: Duration,
+    total_timeout: Duration,
+    wanted: impl Fn() -> bool,
+    mut on_piece: impl FnMut(Piece<'_>) -> bool,
+) -> StreamOutcome {
     let mut writes = gate.writes();
-    stream_while(endpoint, body, headers, first_timeout, total_timeout, || true, |delta| {
-        let first = on_delta(delta);
+    stream_while(endpoint, body, headers, first_timeout, total_timeout, wanted, |piece| {
+        let first = on_piece(piece);
         if first {
             writes.first_stands();
         }
@@ -250,7 +271,7 @@ fn stream_while(
     first_timeout: Duration,
     total_timeout: Duration,
     wanted: impl Fn() -> bool,
-    mut on_delta: impl FnMut(&str) -> bool,
+    mut on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> StreamOutcome {
     let Some(first_deadline) = Deadline::after(first_timeout) else {
         return StreamOutcome::FailedBeforeFirstSentence("invalid timeout".into());
@@ -323,11 +344,7 @@ fn stream_while(
             return StreamOutcome::FailedBeforeFirstSentence(e.to_string());
         }
         if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
-            if let Some(text) = parsed
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-            {
-                let _ = on_delta(text);
+            if give_pieces(&parsed, &mut on_piece).is_some() {
                 return StreamOutcome::Complete;
             }
         }
@@ -335,9 +352,8 @@ fn stream_while(
         let text = String::from_utf8_lossy(&raw);
         let mut any = false;
         for line in text.lines() {
-            if let Some(delta) = parse_sse_line(line) {
-                any = true;
-                let _ = on_delta(&delta);
+            if let Some(data) = parse_sse_line(line) {
+                any |= give_pieces(&data, &mut on_piece).is_some();
             }
         }
         return if any {
@@ -361,10 +377,8 @@ fn stream_while(
                     *saw_done = true;
                     return true;
                 }
-                if let Some(delta) = parse_sse_data(trimmed) {
-                    if !delta.is_empty() && on_delta(&delta) {
-                        *had_first = true;
-                    }
+                if let Ok(data) = serde_json::from_str(trimmed) {
+                    *had_first |= give_pieces(&data, &mut on_piece) == Some(true);
                 }
             }
         }
@@ -461,15 +475,11 @@ fn stream_while(
 
     // Flush any final non-newline-terminated line (e.g. non-SSE JSON without Content-Length).
     if !sse_buf.trim().is_empty() {
-        if let Some(delta) = parse_sse_line(sse_buf.trim()) {
-            if on_delta(&delta) {
-                had_first = true;
-            }
+        if let Some(data) = parse_sse_line(sse_buf.trim()) {
+            had_first |= give_pieces(&data, &mut on_piece) == Some(true);
         } else if let Ok(parsed) = serde_json::from_str::<Value>(sse_buf.trim()) {
-            if let Some(text) = parsed.pointer("/choices/0/message/content").and_then(Value::as_str) {
-                if on_delta(text) {
-                    had_first = true;
-                }
+            if let Some(first) = give_pieces(&parsed, &mut on_piece) {
+                had_first |= first;
                 saw_done = true;
             }
         }
@@ -570,21 +580,42 @@ impl Try {
     }
 
     /// Ask the model and keep what it writes, until it is done or the try is overtaken.
-    pub(crate) fn run(&self, gate: &LlmGate, target: (String, Vec<(String, String)>), body: &Value, first: Duration, total: Duration) {
+    /// `on_looks`: her look-ups so far, each time one more line of them stands.
+    pub(crate) fn run(
+        &self, gate: &LlmGate, target: (String, Vec<(String, String)>), body: &Value, first: Duration, total: Duration, mut on_looks: impl FnMut(&[LookCmd]),
+    ) {
         // His own turns go first: a try takes a free place or none.
         let outcome = match gate.try_acquire() {
             None => StreamOutcome::FailedBeforeFirstSentence("voice line busy".into()),
             Some(_permit) => {
                 let (mut writes, mut parser, mut events) = (gate.writes(), TalkStreamParser::new(), Vec::new());
-                stream_while(&target.0, body, &target.1, first, total, || !self.text().overtaken, |delta| {
+                let (mut looks, mut read) = (Vec::new(), 0);
+                let mut stands = |events: &[StreamEvent]| {
+                    let had = looks.len();
+                    looks.extend(events[read..].iter().filter_map(|event| match event {
+                        StreamEvent::Directive(Directive::Look(cmd)) => Some(cmd.clone()),
+                        _ => None,
+                    }));
+                    read = events.len();
+                    if looks.len() > had {
+                        on_looks(&looks);
+                    }
+                };
+                let outcome = stream_while(&target.0, body, &target.1, first, total, || !self.text().overtaken, |piece| {
+                    let Piece::Words(delta) = piece else { return false };
                     self.text().deltas.push(delta.to_owned());
                     self.grew.notify_all();
                     parser.push(delta, &mut events);
                     if !events.is_empty() || parser.opening().is_some() {
                         writes.first_stands();
                     }
+                    stands(&events);
                     true
-                })
+                });
+                // Her last line has no end of its own.
+                parser.finish(&mut events);
+                stands(&events);
+                outcome
             }
         };
         self.text().ended = Some(outcome);
@@ -663,22 +694,25 @@ impl Try {
     }
 }
 
-fn parse_sse_line(line: &str) -> Option<String> {
-    let data = line.strip_prefix("data:")?.trim();
-    if data == "[DONE]" {
-        return None;
-    }
-    parse_sse_data(data)
+fn parse_sse_line(line: &str) -> Option<Value> {
+    serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()
 }
 
-fn parse_sse_data(data: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(data).ok()?;
-    let choice = val.get("choices")?.as_array()?.first()?;
-    choice
-        .pointer("/delta/content")
-        .or_else(|| choice.pointer("/message/content"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+/// The words and the calls of one event, or of a whole answer, given on. None: it holds neither.
+/// -> whether a first sentence stands, or a call has begun.
+fn give_pieces(data: &Value, on_piece: &mut impl FnMut(Piece<'_>) -> bool) -> Option<bool> {
+    let choice = data.pointer("/choices/0")?;
+    let part = |name: &str| ["delta", "message"].iter().find_map(|of| choice.get(of)?.get(name)).filter(|v| !v.is_null());
+    let words = part("content").and_then(Value::as_str);
+    let calls = part("tool_calls").filter(|calls| calls.as_array().is_some_and(|calls| !calls.is_empty()));
+    let mut first = false;
+    if let Some(words) = words.filter(|words| !words.is_empty()) {
+        first |= on_piece(Piece::Words(words));
+    }
+    if let Some(calls) = calls {
+        first |= on_piece(Piece::Calls(calls));
+    }
+    (words.is_some() || calls.is_some()).then_some(first)
 }
 
 fn open_http_post(

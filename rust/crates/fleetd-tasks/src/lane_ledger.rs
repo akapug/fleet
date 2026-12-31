@@ -4,6 +4,7 @@
 //! not read is `shells UNKNOWN (<why>)`, never a confident zero.
 
 use crate::record::Row;
+use fleetd_infra::plural::plural;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -78,10 +79,6 @@ pub fn running_total(rows: &[Row], shells: Option<&SessionShells>) -> i64 {
     let held = shells.filter(|s| s.why.is_none()).map_or(0, |_| holding(rows).len());
     let running = rows.iter().filter(|r| running_of(r) == Some(true)).count();
     (running + held) as i64
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }
 
 pub fn counts(rows: &[Row], shells: Option<&SessionShells>) -> String {

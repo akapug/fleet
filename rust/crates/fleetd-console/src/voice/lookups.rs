@@ -2,6 +2,7 @@
 //! prefers in-process console readers, and never invokes a shell or passes user words as CLI flags.
 //! Failed or empty look-ups return an explicit anti-hallucination ready sentence (Contract §0e #1).
 
+use crate::backing::whole_tail_lines;
 use crate::pages_people_trace::Seen;
 use super::asked_time::{asked_time, now_epoch_s, row_time, status_time, AskedTime, TIME_WORDS};
 use super::landed::look_landed;
@@ -200,10 +201,9 @@ pub(crate) fn recent_rows(store: &ChatStore, room: &str, keep: usize) -> Vec<Row
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
         file.take(tail).read_to_end(&mut bytes)?;
-        if from > 0 {
-            let whole = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| at + 1);
-            bytes.drain(..whole);
-        }
+        // A mid-file tail's torn first line goes by the one shared rule.
+        let torn = bytes.len() - whole_tail_lines(&bytes, from > 0).len();
+        bytes.drain(..torn);
         Ok((bytes, from > 0))
     };
     // fail-open-allow: a room that does not read is not searched; the others are
@@ -380,12 +380,12 @@ pub(crate) fn match_active_agent_name(
 fn look_lead(
     store: &ChatStore,
     lookups: &VoiceLookups,
-    default_fleet_demolc: &str,
+    default_fleet_demomc: &str,
     raw_project: &str,
     time: &AskedTime,
 ) -> (bool, String, String) {
     // First hold the spoken name against active agents' own names, only then against projects.
-    let projects = discover_projects(store, default_fleet_demolc);
+    let projects = discover_projects(store, default_fleet_demomc);
     if let Some(agent_seat) = match_active_agent_name(store, raw_project, None).filter(|_| !is_project_name(&projects, raw_project)) {
         let mut lines = Vec::new();
         if let Some(statuses_fn) = &lookups.statuses {

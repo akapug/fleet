@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::release_same::same_release;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -432,22 +433,6 @@ fn keeps_candidate_for(walked: Option<&str>, live: &str, site: &SiteSettings) ->
 pub fn keeps_candidate(path: &Path, live: &str, site: &SiteSettings) -> Option<String> {
     let walked = walked_release(path);
     keeps_candidate_for(walked.as_deref(), live, site)
-}
-
-fn same_release(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    let is_hex_sha = |s: &str| s.len() >= 7 && s.bytes().all(|c| c.is_ascii_hexdigit());
-    if is_hex_sha(a) && is_hex_sha(b) {
-        let (al, bl) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-        return al.starts_with(&bl) || bl.starts_with(&al);
-    }
-    false
 }
 
 fn doc_has_browser(doc: &Value) -> bool {

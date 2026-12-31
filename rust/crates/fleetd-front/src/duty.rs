@@ -114,7 +114,7 @@ pub struct FrontDuty {
 }
 
 impl FrontDuty {
-    pub(crate) fn new(
+    pub fn new(
         meter: Arc<Meter>,
         heap: Arc<HeapCensus>,
         global: &Path,
@@ -275,7 +275,7 @@ impl Duty for FrontDuty {
                     return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by, call.caller, call.stdin());
                 }
                 if words.first().map(String::as_str) == Some("who") {
-                    return Ok(self.seats.who(&words[1..]).to_value());
+                    return Ok(self.seats.who(Some(call), &words[1..]).to_value());
                 }
                 if words.first().map(String::as_str) == Some("fleet") {
                     return Ok(self.seats.fleet(Some(call), &words[1..]).to_value());
@@ -739,12 +739,7 @@ mod tests {
         let seats = Arc::new(fleetd_seats::SeatsDuty::new(&global, &state, None).with_runtime(
             root.join("inert-proc"), Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new())),
         ));
-        let refusal_notice = Arc::new(crate::refusal_notice::RefusalNotice::new(global.clone(), state.clone(), root.join("chat")));
-        let front = FrontDuty {
-            meter: Arc::new(Meter::default()), heap: Arc::new(HeapCensus::new()), global, state_root: state, chat_dir: root.join("chat"), loops: Arc::default(), release_root: None,
-            sharedff: Arc::new(crate::sharedff::SharedFfPass::new(root.join("_global"), None)),
-            proxy_ticker: None, trim_ticker: None, fleet_settings: OnceLock::new(), seats, refusal_notice,
-        };
+        let front = test_front(&root, global, state, seats);
         let caller = json!({"name": "plugins", "capabilities": ["seats.manage"]});
         let peer = json!({
             "CLAUDE_CODE_PLUGIN_DIRS": format!("{}:/synthetic/orca/view", carry.display()),
@@ -869,6 +864,73 @@ mod tests {
         }
         std::fs::remove_dir_all(&root).unwrap();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn test_front(root: &std::path::Path, global: PathBuf, state: PathBuf, seats: Arc<fleetd_seats::SeatsDuty>) -> FrontDuty {
+        let refusal_notice = Arc::new(crate::refusal_notice::RefusalNotice::new(global.clone(), state.clone(), root.join("chat")));
+        FrontDuty {
+            meter: Arc::new(Meter::default()), heap: Arc::new(HeapCensus::new()), global, state_root: state, chat_dir: root.join("chat"), loops: Arc::default(), release_root: None,
+            sharedff: Arc::new(crate::sharedff::SharedFfPass::new(root.join("_global"), None)),
+            proxy_ticker: None, trim_ticker: None, fleet_settings: OnceLock::new(), seats, refusal_notice,
+        }
+    }
+
+    // Danger: secret. Neither view can prove process ownership from a process's own environment.
+    #[test]
+    fn project_who_refuses_both_views_before_the_host_census() {
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active;
+        impl Roster for Active {
+            fn known(&self, _: &str) -> Option<bool> { Some(true) }
+            fn current_seat(&self, caller: &Value) -> bool { caller["name"] != "stale" }
+        }
+        let root = std::env::temp_dir().join(format!("project-who-{}", std::process::id()));
+        let global = root.join("_global");
+        let state = global.join("fleetd-front");
+        fs::create_dir_all(state.join("seats")).unwrap();
+        for dir in ["shop", "other"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        fs::write(global.join("registry.json"), json!({"projects": {
+            "shop": {"path": root.join("shop")}, "other": {"path": root.join("other")}
+        }}).to_string()).unwrap();
+        for (seat, project) in [("inside", "shop"), ("outside", "other"), ("stale", "other"), ("unknown", "")] {
+            fs::write(state.join(format!("seats/{seat}.json")), json!({"seat":seat,"project":project,"harness":"claude-native"}).to_string()).unwrap();
+        }
+        let scans = Arc::new(AtomicUsize::new(0));
+        let count = scans.clone();
+        let seats = fleetd_seats::SeatsDuty::new(&global, &state, None).with_runtime(
+            root.join("inert-proc"), Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                fleetd_seats::census::Census::default()
+            }), Arc::new(|| Ok(Vec::new())),
+        );
+        let front = test_front(&root, global.clone(), state, Arc::new(seats));
+        let ask = |name: &str, words: &[&str]| {
+            let request = json!({"words":words, "cwd":root.join("other"), "env":{"FLEET_CHAT_NAME":"outside"}});
+            let caller = json!({"name":name,"seat_id":(name != "admin").then_some(name),"principal_id":"p"});
+            let call = Call { op: WORDS_OP, request: request.as_object().unwrap(), caller: Some(&caller), roster: &Active,
+                deadline: Instant::now() + std::time::Duration::from_secs(5) };
+            if words[0] == "who" { front.call(&call) } else { front.seats.call(&call) }.unwrap()
+        };
+        let settings = global.join("settings.json");
+        fs::write(&settings, json!({"seats.sandbox_projects":["SHOP=bwrap"]}).to_string()).unwrap();
+        let now = &["who", "--json", "--now"];
+        for name in ["inside", "missing", "unknown", "stale"] {
+            for words in [&now[..], &["who"], &["who", "--json", "--census-metadata"], &["seat", "who", "outside", "--json"]] {
+                let answer = ask(name, words);
+                assert!(answer["rc"] != 0 && answer["lines"] == json!([]) && answer["notes"].to_string().contains("project"), "{name} {words:?}: {answer}");
+            }
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 0);
+        for name in ["outside", "admin"] {
+            let answer = ask(name, now);
+            assert_eq!(answer["rc"], 0, "{name}: {answer}");
+            assert!(answer["lines"].to_string().contains("inside"));
+        }
+        fs::write(&settings, json!({"seats.sandbox_projects":[]}).to_string()).unwrap();
+        assert_eq!(ask("inside", now)["rc"], 0);
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

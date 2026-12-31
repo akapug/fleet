@@ -1067,6 +1067,20 @@ const (
 	probeNotFound
 )
 
+// IndexedRoot is the binding the job-roots index records for job, with nothing asked of any fabd. False where the
+// record is missing or old, its root holds no client, or the caller names another project: RootHolding then asks.
+func (s *RouteState) IndexedRoot(job, named string) (string, map[string]string, bool) {
+	rec, ok, fresh := lookupJobRootFreshAt(jobIndexAt(s.FabHome), job)
+	if !ok || !fresh || named != "" && named != rec.Project || !HoldsClient(rec.Root) {
+		return "", nil, false
+	}
+	bound := map[string]string{}
+	if rec.Project != "" {
+		bound = map[string]string{"FABD_PROJECT": rec.Project, "FABD_REPO": firstNonEmpty(rec.Repo, rec.Project)}
+	}
+	return rec.Root, bound, true
+}
+
 // RootHolding finds the enrolled client root (and optional box-root project binding) holding job.
 // Asks named's own root first under its own name (the call's --project; "" asks the calling checkout's project), then
 // the job-roots index's root and project, then bounded parallel probes over remaining distinct roots (retrying silent

@@ -1,7 +1,9 @@
 //! When a harness `/goal` is cleared by an API auth error (`goal_status` `met:true` followed by
 //! `"Goal cleared after an unrecoverable error..."`), and the seat is idle past `seats.goal_rearm_idle_s`,
-//! types `/goal <condition>` back into the seat's pane once per `(seat, session, clear_at)` latch in
-//! `<global>/.state/goal-rearm.json` and posts one keyed DM row (`goal-rearm`) to the seat's lead.
+//! types `/goal <condition>` back into the seat's pane for each `(seat, session, clear_at)` latch in
+//! `<global>/.state/goal-rearm.json`. A send is no goal: it is done only when the transcript shows a `goal_status` newer
+//! than the send, looked for on a later run. Without one it is typed once more, then the seat's lead is told that it did
+//! not take. One keyed DM row (`goal-rearm`) to the lead says how it ended.
 
 use crate::foldresume::Stamp;
 use serde_json::{json, Map, Value};
@@ -16,6 +18,10 @@ const RACY_WINDOW_NS: i64 = 2_000_000_000;
 const MAX_SEEN_ENTRIES: usize = 2048;
 const MAX_DONE_ENTRIES: usize = 4096;
 const MAX_TRANSCRIPT_ENTRIES: usize = 2048;
+/// Sends of one goal before the lead is told it did not take.
+const MAX_SENDS: u64 = 2;
+/// The most transcript bytes read for the goal a send should have set.
+const MAX_SINCE_BYTES: u64 = 32 << 20;
 
 /// Bounded, racy-clean cache of positive `(config_home, session) -> transcript path` lookups.
 ///
@@ -208,7 +214,7 @@ pub fn row_text(seat: &str, cleared: &ClearedGoal, typed: bool, why: &str, helpe
         format!(
             "[fleet goal-rearm] {seat}'s harness /goal was cleared at {} by an API auth error \
              (\"Goal cleared after an unrecoverable error (authentication failed)\"); its turn ended \
-             and it was idle, so fleet typed the goal back into its pane: {cond}",
+             and it was idle, so fleet typed the goal back into its pane and its session shows it set: {cond}",
             cleared.at
         )
     } else {
@@ -234,6 +240,19 @@ fn read_tail_lines(path: &Path, tail_bytes: usize) -> Result<Vec<String>, String
         lines.remove(0);
     }
     Ok(lines)
+}
+
+/// Whether the transcript shows a goal set at `sent_at` or later, reading at least what was written past `from` bytes.
+fn goal_set_since(path: &Path, from: u64, sent_at: f64, tail_bytes: usize) -> Result<bool, String> {
+    let written = std::fs::metadata(path).map_err(|e| e.to_string())?.len().saturating_sub(from);
+    let lines = read_tail_lines(path, written.clamp(tail_bytes as u64, MAX_SINCE_BYTES.max(tail_bytes as u64)) as usize)?;
+    Ok(lines.iter().filter(|line| line.contains("\"goal_status\"")).any(|line| {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { return false };
+        rec.get("isSidechain").and_then(Value::as_bool) != Some(true)
+            && rec.pointer("/attachment/type").and_then(Value::as_str) == Some("goal_status")
+            // The send's own clock is read just before it; a second of slack for the two clocks' rounding.
+            && rec.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339).is_some_and(|t| t.as_unix_f64() >= sent_at - 1.0)
+    }))
 }
 
 const MAX_LATCH_BYTES: u64 = 1 << 20;
@@ -316,6 +335,81 @@ impl Watch {
         Ok(got)
     }
 
+    /// The sends of `seat`'s latch that no look has seen take yet: seen now, sent once more, or told as not taken.
+    #[allow(clippy::too_many_arguments)]
+    fn verify(&mut self, cfg: &Config, now: f64, seams: &dyn Seams, seat: &str, record: &Value, bound: &Binding, latch: &mut Map<String, Value>, report: &mut RunReport) {
+        let pending: Vec<(String, Value)> = latch.get("typed").and_then(Value::as_object).into_iter().flatten()
+            .filter(|(_, sent)| sent.get("pending").and_then(Value::as_bool) == Some(true))
+            .map(|(key, sent)| (key.clone(), sent.clone()))
+            .collect();
+        for (key, mut sent) in pending {
+            let Ok((of_seat, session, clear_at)) = serde_json::from_str::<(String, String, String)>(&key) else { continue };
+            if of_seat != seat {
+                continue;
+            }
+            let at = sent.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+            let line = sent.get("line").and_then(Value::as_str).unwrap_or("").to_owned();
+            let cleared = ClearedGoal { at: clear_at.clone(), condition: line.strip_prefix("/goal ").unwrap_or(&line).to_owned(), ordinary: false };
+            let sends = sent.get("sends").and_then(Value::as_u64).unwrap_or(1);
+            // The row to post, and the key that says it once.
+            let mut told: Option<(String, &str)> = None;
+            let Some(path) = bound.transcript.as_deref() else { continue };
+            let seen = if session == bound.session {
+                match goal_set_since(path, sent.get("from").and_then(Value::as_u64).unwrap_or(0), at, cfg.tail_bytes) {
+                    Ok(seen) => seen,
+                    Err(why) => {
+                        report.failed.push(format!("{seat}: {why}"));
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+            if seen {
+                sent["pending"] = json!(false);
+                sent["seen"] = json!(now);
+                told = Some((row_text(seat, &cleared, true, "", Some(0)), ""));
+                report.rearmed.push(seat.to_owned());
+            } else if now - at > cfg.max_age_h.max(0.0) * 3600.0 || session != bound.session {
+                sent["pending"] = json!(false);
+            } else {
+                // A busy pane may hold the line queued: no verdict and no second send before it rests.
+                let (state, ended) = seams.idle(seat, &bound.session, now);
+                if state.as_deref() != Some("IDLE") || now - at < cfg.idle_s || ended.is_some_and(|e| !e.is_finite() || now - e < cfg.idle_s) {
+                    continue;
+                }
+                let why = if sends < MAX_SENDS {
+                    let from = std::fs::metadata(path).map_or(0, |m| m.len());
+                    match seams.type_goal(seat, record, &line) {
+                        Ok(()) => {
+                            (sent["at"], sent["from"], sent["sends"]) = (json!(now), json!(from), json!(sends + 1));
+                            None
+                        }
+                        Err(why) => Some(format!("it did NOT take: typed once, the session showed no new goal, and the second try failed ({why})")),
+                    }
+                } else {
+                    Some(format!("it did NOT take: typed {sends} times, and the session shows no new goal"))
+                };
+                if let Some(why) = why {
+                    sent["pending"] = json!(false);
+                    report.failed.push(format!("{seat}: goal {why}"));
+                    told = Some((row_text(seat, &cleared, false, &why, seams.helpers(seat, record)), "|failed"));
+                }
+            }
+            if let Some(m) = latch.get_mut("typed").and_then(Value::as_object_mut) {
+                m.insert(key, sent);
+            }
+            if let Err(why) = write_latch(&self.state_dir, latch) {
+                report.failed.push(format!("{seat}: latch write failed: {why}"));
+            }
+            if let Some((text, suffix)) = told {
+                if let Err(why) = seams.post(&text, &seams.lead(seat, record), &format!("goal-rearm|{seat}|{clear_at}{suffix}")) {
+                    report.failed.push(format!("{seat}: post {why}"));
+                }
+            }
+        }
+    }
+
     pub fn run(&mut self, cfg: &Config, now: f64, seams: &dyn Seams) -> RunReport {
         let mut report = RunReport::default();
         if !now.is_finite() || !cfg.max_age_h.is_finite() || !cfg.idle_s.is_finite() {
@@ -344,6 +438,7 @@ impl Watch {
             }
             active_seats.insert(seat.clone());
             let Ok(bound) = seams.binding_cached(&seat, &record, &mut self.transcripts) else { continue };
+            self.verify(cfg, now, seams, &seat, &record, &bound, &mut latch, &mut report);
             // A goal cleared within the age bound is a row written within it, so an older file holds none to read. Most are
             // packed: each new front decoded them all to find nothing.
             let written = bound.transcript.as_deref().and_then(|p| std::fs::symlink_metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
@@ -385,6 +480,7 @@ impl Watch {
                 continue;
             };
             let line = format!("/goal {clean}");
+            let from = bound.transcript.as_deref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
             if let Err(why) = seams.type_goal(&seat, &record, &line) {
                 report.failed.push(format!("{seat}: {why}"));
                 let already_told = latch.get("told").and_then(Value::as_object).is_some_and(|m| m.contains_key(&key_json));
@@ -403,7 +499,7 @@ impl Watch {
                 continue;
             }
             if let Some(m) = latch.entry("typed").or_insert_with(|| json!({})).as_object_mut() {
-                m.insert(key_json, json!({"at": now, "line": line}));
+                m.insert(key_json, json!({"at": now, "line": line, "from": from, "sends": 1, "pending": true}));
             }
             if let Err(why) = write_latch(&self.state_dir, &latch) {
                 report.failed.push(format!("{seat}: latch write failed: {why}"));
@@ -412,12 +508,6 @@ impl Watch {
                 self.done.clear();
             }
             self.done.insert(key_tuple);
-            let lead = seams.lead(&seat, &record);
-            let row_key = format!("goal-rearm|{seat}|{}", cleared.at);
-            if let Err(why) = seams.post(&row_text(&seat, &cleared, true, "", Some(0)), &lead, &row_key) {
-                report.failed.push(format!("{seat}: post {why}"));
-            }
-            report.rearmed.push(seat);
         }
         self.seen.retain(|seat, _| active_seats.contains(seat));
         self.transcripts.end_pass();

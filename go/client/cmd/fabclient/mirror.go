@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"errors"

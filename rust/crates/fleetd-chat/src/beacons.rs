@@ -978,7 +978,7 @@ pub const MID_TURN: &str = "mid-turn: hears it at its next hook";
 pub fn busy_hook(store: &crate::store::ChatStore, seat: &str, now: f64) -> bool {
     let window = crate::doorbell::BUSY_HOOK_S;
     crate::wake::seat_sessions(store, seat, None).into_iter().flatten().any(|session| {
-        fleetd_seats::gather::hook_edges(&store.global_dir, &session, now).is_some_and(|edges| crate::look::edges_running(edges, now, window))
+        fleetd_seats::gather::hook_edges(store.fleet_global(), &session, now).is_some_and(|edges| crate::look::edges_running(edges, now, window))
     })
 }
 
@@ -1412,10 +1412,10 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let readings = Readings::default();
         let _ = fs::create_dir_all(store.chat_dir.join(".roster.json"));
-        let unreadable = wake_path("demold-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
+        let unreadable = wake_path("demomd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
         assert_ne!(unreadable, NOT_BEGUN, "an unreadable roster claims nothing: {unreadable}");
         let _ = fs::remove_dir_all(store.chat_dir.join(".roster.json"));
-        let (verdict, why) = wake_path("demold-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
+        let (verdict, why) = wake_path("demomd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF, "a roster that reads empty knows no seat yet: {why}");
         let mut rows = serde_json::Map::new();
         rows.insert("alice".to_string(), serde_json::json!({}));

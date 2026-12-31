@@ -267,6 +267,46 @@ pub(crate) fn write_box(seat: &str, hand: Hand<'_>) -> String {
     )
 }
 
+/// "Its window", folded (crate::window_view): only an opened part reads. One that runs elsewhere or not at all has none,
+/// and says so.
+fn window_part(seat: &str, state: &str) -> String {
+    use fleetd_seats::state as s;
+    let none = |why: &str| format!(r#"<p class="sub window">Its window: {why}</p>"#);
+    if state == s::ELSEWHERE { return none("it runs on another computer, so it cannot be shown here."); }
+    if [s::ASLEEP, s::SAVED_ONLY, s::CRASHED, s::GONE, s::NOT_STARTED, s::PARKED, s::ARCHIVED, s::RETIRED].iter().any(|w| state.eq_ignore_ascii_case(w)) {
+        return none("it is not running, so there is none.");
+    }
+    format!(
+        r#"<details class="setup window" data-window="{}" ontoggle="import('/console_window.js').then(m=>m.open(this))"><summary>Its window</summary><p id="window" class="sub" role="status">Reading…</p><pre tabindex="0" hidden></pre>{WINDOW_PRESS}</details>"#,
+        esc(seat),
+    )
+}
+
+/// Where the keys and the line of [`window_press`] go, under the screen.
+pub(crate) const WINDOW_PRESS: &str = "<!--window-press-->";
+
+/// The line and the keys under an agent's window (crate::decisions::PANE_PRESS; assets/console_window.js sends them). The
+/// keys are those of `fleet seat key`, from its own list. Nothing is pressed before a screen with its mark stands.
+pub(crate) fn window_press(seat: &str) -> String {
+    const FIRST: [&str; 5] = ["enter", "up", "down", "esc", "esc-esc"];
+    let mut names: Vec<&str> = fleetd_seats::host::keys::KEYS.iter().map(|(name, _)| *name).collect();
+    names.sort_by_key(|name| FIRST.iter().position(|first| first == name).unwrap_or(FIRST.len()));
+    let keys: String = names.iter().map(|name| {
+        let word = fleetd_seats::host::keys::word(name);
+        let note = if *name == "esc" { " <small>stops what it does</small>" } else { "" };
+        format!(r#"<button type="button" data-key="{name}" disabled>{word}{note}</button>"#)
+    }).collect();
+    format!(
+        r#"<form class="press" data-write="window:{0}"><label>Type into this window<input name="line" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send"></label><button data-busy="Sending…" disabled>Send</button><div class="keys">{keys}</div><output role="status"></output><p class="sub">This goes into the window itself, as if typed at it. To give it a message, use “Write to {0}” below.</p></form>"#,
+        esc(seat),
+    )
+}
+
+fn web_part(seat: &str, state: &str) -> String {
+    if state == fleetd_seats::state::ELSEWHERE { return r#"<p class="sub webpage">Its web page: it runs on another computer, so it cannot be shown here.</p>"#.into(); }
+    format!(r#"<details class="setup webpage" style="grid-column:1/-1;min-width:0;margin:0 0 6px" data-agent="{}" ontoggle="import('/console_agent_page.js').then(m=>m.open(this))"><summary>Show the page</summary><p id="page" class="sub" role="status">Looking…</p></details>"#, esc(seat))
+}
+
 /// One agent's page: `about`, which its opened row shows too, its last words whole, its work, his lane with it and the box to
 /// answer in; "setup" stays folded.
 pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &str, now: f64, hand: Hand<'_>) -> String {
@@ -281,8 +321,9 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
     // Stop stands under Rest and Resume, on its own page alone: an opened row takes "about". As those two, it is not offered
     // for one that was never started or is on another computer.
     let stops = hand.press && !crate::pages_people_trace::is_left_out(l.state) && ![fleetd_seats::state::ELSEWHERE, fleetd_seats::state::NOT_STARTED].contains(&l.state);
+    let window = if hand.signed_in { window_part(l.seat, l.state) + &web_part(l.seat, l.state) } else { String::new() };
     let mut out = format!(
-        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div>{}<h3>{}{}</h3>"#,
+        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg">{window}<div>{}<h3>{}{}</h3>"#,
         esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
         if stops { crate::stop_press::HERE } else { "" },
         if posts.is_empty() { "Last words" } else { "What it last posted" }, if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },

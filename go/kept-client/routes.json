@@ -1676,10 +1676,12 @@
         "fleet room admit",
         "fleet room dismiss",
         "fleet room join",
+        "fleet room agents",
         "fleet room leave",
-        "fleet room knows"
+        "fleet room knows",
+        "fleet room forgets"
       ],
-      "doc": "Which other Fleets speak in this home's shared rooms (fleetd-chat fleets.rs through cli.run): admit writes a token's hash and the Fleet's agents, dismiss takes both away, fleets lists them without secrets. Which rooms are shared stands in chat.shared_rooms. join and leave are the other side: a project of this Fleet goes into a room that another Fleet keeps, with the key on stdin and who there may call its agents as callers=ID (fleetd-front projects/room.rs writes vault and chat.join_rooms). knows, and join with an invitation file, write a computer's public key into chat.room_machines. New in fleet 0.1."
+      "doc": "Which other Fleets speak in this home's shared rooms (fleetd-chat fleets.rs through cli.run): admit writes a token's hash and the Fleet's agents, dismiss takes both away, fleets lists them without secrets. Which rooms are shared stands in chat.shared_rooms. join and leave are the other side: a project of this Fleet goes into a room that another Fleet keeps, with the key on stdin and who there may call its agents as callers=ID (fleetd-front projects/room.rs writes vault and chat.join_rooms). agents adds an agent of another project to such a line, or drops it. knows, and join with an invitation file, write a computer's public key into chat.room_machines; forgets takes one out. New in fleet 0.1."
     },
     "beacons": {
       "prefix": "fleet beacons",
@@ -1762,6 +1764,7 @@
         "fab work stash",
         "fab work gc",
         "fab work reap",
+        "fab work repair-remote",
         "fab work clone"
       ],
       "doc": "Native lane leases in fabd/workverb.py (LeaseVerbs), served by the resident's work.claim|release|stash: one call each, under the claims flock every older writer took, on the chat dir's .claims.json that `fab work list` reads, so a lease the old code wrote releases with its token and no migration runs. Rooms are <root>-wt/<lane> on lane/<lane>, locked lease:<8 hex>. A release refuses another seat's lease, a wrong token, an occupied room and a dirty one (--park WIP-commits); a landed or unstarted room retires through fabd/workretire.py's preservation path and every branch stays. --stale frees an ended lease, or a holder whose recorded session is measured dead on this host, never from an occupied room. `fab work gc` is the resident's work.gc: dry by default; --apply moves a finished room and its registry record to work.gc_trash_dir, never a dirty, unpushed, occupied, pane-bound or leased room, a seat home or the shared checkout, and no branch. `fab work clone` (the kept client's native verb, cmd/fleet/current_workclone.go, in the caller's process) is a git clone born under the leak guard when its source is guarded (armed by the installer the source's own guard names), origin the source's own; --view REV a room with no bytes past the root, borrowing the retained mirror. Bare `fab work` prints the supported work verbs; unsupported legacy verbs have no route."
@@ -2639,6 +2642,7 @@
     "fab work stash": "new",
     "fab work gc": "new",
     "fab work reap": "new",
+    "fab work repair-remote": "new",
     "fab work clone": "new",
     "fab work": "new",
     "fab work install-guard": "new",
@@ -2749,8 +2753,10 @@
     "fleet room dismiss": "new",
     "fleet room fleets": "new",
     "fleet room join": "new",
+    "fleet room agents": "new",
     "fleet room leave": "new",
     "fleet room knows": "new",
+    "fleet room forgets": "new",
     "fleet projects": "new",
     "fleet projects account": "new",
     "fleet projects list": "new",

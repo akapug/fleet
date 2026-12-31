@@ -92,8 +92,8 @@ func pictureWords(b []byte) (words []byte, whole bool) {
 				read = text.Bytes()
 			}
 		}
-		// The line ends before the checksum, whose bytes can be letters too.
-		words = append(append(append(append(words, rest[:8]...), read...), '\n'), rest[8+n:12+n]...)
+		// Its length and checksum are proven above: reckoned from the data, nobody's word, and letters by chance too.
+		words = append(append(append(words, kind...), read...), '\n')
 		rest = rest[12+n:]
 	}
 	// Each row unpacks to one byte for the filter, and the row's bits.

@@ -33,6 +33,7 @@ pub struct Shown {
     pub n: u64,
     pub kind: Kind,
     pub actor: Actor,
+    #[serde(default, deserialize_with = "way_in")]
     pub origin: OriginView,
     pub at: u64,
     /// Words, or what a row about the project says ([`Fact`]).
@@ -94,6 +95,12 @@ pub struct Shown {
     /// An owner or a member of the project wrote it ([`Adds::member`]).
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
     pub member: bool,
+    /// What a person or a guest is in the project at the moment the row is handed over: owner, admin, member, viewer or guest;
+    /// and what its members may ask its agents for: work or talk. A home that does not say it leaves it out, as ours does.
+    #[serde(default, deserialize_with = "any_word", skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, deserialize_with = "any_word", skip_serializing_if = "Option::is_none")]
+    pub may_ask: Option<String>,
     pub decided_by: DecidedBy,
     /// Where a reader goes on after this row. Nobody reads it or compares two.
     pub cursor: String,
@@ -105,10 +112,35 @@ pub struct Shown {
 /// "api" or "fleet" as it is in the row ("channel:page").
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct OriginView {
+    #[serde(default = "by_key", deserialize_with = "typed_or_key")]
     pub by: By,
     pub via: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+}
+/// Where a home does not say how the words came, or in a word that does not read: as a program's, so that they are taken for
+/// nobody's typing, and the row is not lost.
+impl Default for OriginView {
+    fn default() -> OriginView {
+        OriginView { by: By::Key, via: Via::Api.into(), caller: None }
+    }
+}
+fn by_key() -> By {
+    By::Key
+}
+fn typed_or_key<'de, D: serde::Deserializer<'de>>(from: D) -> Result<By, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).unwrap_or(By::Key))
+}
+fn way_in<'de, D: serde::Deserializer<'de>>(from: D) -> Result<OriginView, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).unwrap_or_default())
+}
+/// What is no word stays as it is written, so that it is none of those a reader knows; null says nothing.
+fn any_word<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(from)? {
+        Value::Null => None,
+        Value::String(word) => Some(word),
+        other => Some(other.to_string()),
+    })
 }
 fn bare(via: &Via) -> String {
     match via {
@@ -138,6 +170,10 @@ pub struct HomeView {
     /// Where people read a room of this home: a path with `{project}` and `{room}` in it; [`PAGE_OF_A_ROOM`] when it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// Of what a row's `mark` may say, the words this home acts on: "rung" is that it rings nobody whose own Fleet wrote the row,
+    /// for that Fleet rings him itself. What is not in it is passed over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_marks: Vec<String>,
 }
 pub const PAGE_OF_A_ROOM: &str = "/chat/{project}/{room}";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -147,15 +183,18 @@ pub struct Me {
     pub sort: Sort,
     pub by: By,
     pub via: String,
-    /// To a Fleet: the id of the person of this home whose Fleet it is; none when the home does not know. For drawing his own
-    /// words as his on his Chat page and nothing else: it gives no right, and no row of an agent, no press and no answer
-    /// reads it.
+    /// To a Fleet: the id of the person of this home whose Fleet it is; none when the home does not know. It says for whom
+    /// a page is and is a right to nothing: his own words are drawn as his on his Chat page, and his open cards go into a room
+    /// that he alone reads there, where a press counts that the home says is his (fleetd-line cards.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ProjectView {
     pub id: String,
+    /// A number (including zero) means the home itself ends old questions. Older homes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ends_after_hours: Option<u32>,
     pub team_id: String,
     pub name: String,
     pub rooms: Vec<RoomView>,
@@ -163,6 +202,31 @@ pub struct ProjectView {
     /// Whom an @word calls, by its id; null is a person's word.
     #[serde(default, skip_serializing_if = "Calls::is_empty")]
     pub calls: Calls,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<VoteView>,
+    /// To a Fleet: the computers of the others here, as they named themselves. A home that says none, as one from before this
+    /// field, is like one where nobody did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "those_that_read")]
+    pub machines: Vec<MachineView>,
+}
+/// A computer behind the room, as the home passes it on. An OFFER and no more: the key is the home's word until a person has
+/// compared it with that computer's owner, and nothing may use it before.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MachineView {
+    /// As `origin.caller` stands in that Fleet's rows.
+    pub fleet: String,
+    pub name: String,
+    /// Its public key, 64 hex letters.
+    pub key: String,
+}
+/// One that does not read is left out: it takes neither the others nor the rooms along.
+fn those_that_read<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<MachineView>, D::Error> {
+    let all = Value::deserialize(from)?;
+    Ok(all.as_array().into_iter().flatten().filter_map(|one| serde_json::from_value(one.clone()).ok()).collect())
+}
+/// A machine's public key as it may be kept: 64 hex letters, small ones.
+pub fn machine_key(said: &str) -> Option<String> {
+    (said.len() == 64 && said.bytes().all(|b| b.is_ascii_hexdigit())).then(|| said.to_ascii_lowercase())
 }
 impl ProjectView {
     /// Whom an @word calls, also at a home from before it said so.
@@ -181,6 +245,12 @@ pub struct RoomView {
     pub after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meld: Option<Meld>,
+    /// Since when (ms) its home has put it away; none for a room in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<u64>,
+    /// Who alone reads it, as [`Room::only`]; none for the whole project, and to every caller but a Fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentView {
@@ -190,6 +260,9 @@ pub struct AgentView {
     pub runs_on: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_by: Option<String>,
+    /// Its Fleet is a visitor, until then (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit_until: Option<u64>,
 }
 
 /// One page of a room, of a thread, or of a Fleet's feed: oldest first. `older` is the `before` of the next page, `after`
@@ -209,6 +282,13 @@ pub struct PageView {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentsBody {
     pub agents: Vec<AgentName>,
+    /// The public key of the computer they run on, for the others in the room to compare ([`MachineView`]).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "a_word")]
+    pub machine: Option<String>,
+}
+/// What is no word is none: the list stands without it.
+fn a_word<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(from)?.as_str().map(str::to_owned))
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentName {
@@ -314,8 +394,8 @@ pub enum Asked {
     Project { project: String, op: Op },
     /// An open line: over a room, or over all the caller's projects.
     Line(Place),
-    /// These are the Fleet's agents now; the door sets them and answers [`AgentsView`].
-    Agents(Vec<AgentName>),
+    /// These are the Fleet's agents now, and its computer's key; the door sets them and answers [`AgentsView`].
+    Agents { agents: Vec<AgentName>, machine: Option<String> },
 }
 
 /// `core` is the `Fleet-Core` header, `target` the path with its query.
@@ -370,7 +450,7 @@ pub fn read(method: &str, target: &str, core: Option<&str>, body: &str, caller: 
         }
         ("POST", ["v1", "fleet", "agents"]) if fleet => {
             let sent: AgentsBody = serde_json::from_str(body).map_err(|_| bad("agents is a list of {id, name}"))?;
-            Ok(Asked::Agents(sent.agents))
+            Ok(Asked::Agents { agents: sent.agents, machine: sent.machine })
         }
         ("GET", ["v1", "stream"]) => match place(ask("after").unwrap_or("")) {
             Some(Place::Feed(_)) if caller.sort == Sort::Guest => Err(Refusal::NotFound),
@@ -445,7 +525,27 @@ fn post(room: &str, sent: PostBody) -> Result<Op, Refusal> {
         Kind::Delete => Post::Delete { target: target()?, from },
         Kind::React => Post::React { target: target()?, sign: owed(said.sign, "sign: which one")?, on: on?, from },
         Kind::Pin => Post::Pin { target: target()?, on: on?, from },
-        _ => return Err(bad("kind is message, card, answer, work, edit, delete, react or pin")),
+        Kind::Vote | Kind::Ballot if said.mentions.is_some() || !said.attachments.is_empty()
+            || from.agent_id.is_some() || from.work_id.is_some() || said.reply_to.is_some() || said.thread => {
+            return Err(bad("a vote is a person’s own post without calls or attachments"))
+        }
+        Kind::Vote => Post::Vote {
+            body: said.body.unwrap_or_default(),
+            choices: said.choices.unwrap_or_default(),
+            until: said.rest.get("until").and_then(Value::as_u64).ok_or(bad("until: a time in ms"))?,
+        },
+        Kind::Ballot => Post::Ballot {
+            vote_id: said.rest.get("vote_id").and_then(Value::as_str).ok_or(bad("vote_id: which vote"))?.to_owned(),
+            choice: owed(said.choice, "choice: which one")?,
+        },
+        Kind::Quiet if said.body.is_some() || said.mentions.is_some() || !said.attachments.is_empty() => {
+            return Err(bad("a mute has no words"))
+        }
+        Kind::Quiet => Post::Quiet {
+            agent_id: from.agent_id.ok_or(bad("agent_id: which agent"))?,
+            until: said.rest.get("until").and_then(Value::as_u64).ok_or(bad("until: a time in ms, or 0"))?,
+        },
+        _ => return Err(bad("kind is message, card, answer, work, edit, delete, react, pin, quiet, vote or ballot")),
     };
     Ok(Op::Post { room: room.to_owned(), request_id, post, mark })
 }
@@ -460,7 +560,7 @@ impl Asked {
                 Some(Op::Page { room: None, feed: false, page: Page { limit: *limit, from } })
             }
             Asked::Room { op, .. } | Asked::Project { op, .. } => Some(op.clone()),
-            Asked::Line(_) | Asked::Agents(_) => None,
+            Asked::Line(_) | Asked::Agents { .. } => None,
         }
     }
 }
@@ -472,19 +572,23 @@ pub fn reply(asked: &Asked, caller: &Caller, answers: &[(String, Reply)]) -> Htt
     match asked {
         Asked::Home => home(caller, answers),
         Asked::Feed { limit, before, .. } => feed(limit.unwrap_or(PAGE), before, answers),
-        Asked::Room { .. } | Asked::Project { .. } | Asked::Line(_) | Asked::Agents(_) => {
+        Asked::Room { .. } | Asked::Project { .. } | Asked::Line(_) | Asked::Agents { .. } => {
             answers.first().map_or_else(|| refuse(&Refusal::NotFound), |(project, said)| one(asked, project, said))
         }
     }
 }
 
-/// The same answer to a post, and beside it whom it called and a rule refused, in words. `when` writes a time (ms).
+/// The same answer to a post, and beside it whom it called and a rule refused, in words, or why a quiet agent may not
+/// say it. `when` writes a time (ms).
 pub fn with_not_called(mut said: Http, answers: &[(String, Reply)], when: &dyn Fn(u64) -> String) -> Http {
     if let [(_, Reply::New(entry) | Reply::Said(Answer::Repeat(entry)))] = answers {
         let why: Vec<String> = entry.adds.work.iter().filter_map(|item| item.not_called(when)).collect();
         if !why.is_empty() {
             said.body["not_called"] = json!(why);
         }
+    }
+    if let [(_, Reply::Said(Answer::No(Refusal::Quiet { name, until })))] = answers {
+        said.body["why"] = json!(quiet_here(name, *until, when));
     }
     said
 }
@@ -583,25 +687,29 @@ fn home(caller: &Caller, answers: &[(String, Reply)]) -> Http {
     let homes: Vec<&Home> = answers
         .iter()
         .filter_map(|(_, said)| match said {
-            Reply::Said(Answer::Home(home)) => Some(home),
+            Reply::Said(Answer::Home(home)) => Some(home.as_ref()),
             _ => None,
         })
         .collect();
     let project = |home: &&Home| ProjectView {
+        call_ends_after_hours: home.call_ends_after_hours,
         id: home.id.clone(),
         team_id: home.team_id.clone(),
         name: home.name.clone(),
         rooms: home
             .rooms
             .iter()
-            .map(|r| RoomView { id: r.id.clone(), name: r.name.clone(), after: room_place(&r.id, home.head), meld: r.meld.clone() })
+            .map(|r| RoomView { id: r.id.clone(), name: r.name.clone(), after: room_place(&r.id, home.head), meld: r.meld.clone(), away: None, only: r.only.clone().filter(|_| caller.sort == Sort::Fleet) })
             .collect(),
         agents: home
             .agents
             .iter()
-            .map(|a| AgentView { id: a.id.clone(), name: a.name.clone(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone() })
+            .map(|a| AgentView { id: a.id.clone(), name: a.name.clone(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone(), visit_until: a.visit.as_ref().map(|visit| visit.until) })
             .collect(),
         calls: home.calls.clone(),
+        votes: home.votes.clone(),
+        // The door knows them, not the rows.
+        machines: vec![],
     };
     let starts = || homes.iter().map(|home| (home.id.clone(), home.start)).collect();
     let view = HomeView {
@@ -610,6 +718,7 @@ fn home(caller: &Caller, answers: &[(String, Reply)]) -> Http {
         cards: homes.iter().flat_map(|home| &home.cards).map(event).collect(),
         after: (caller.sort != Sort::Guest).then(|| feed_place(&starts())),
         page: None,
+        reads_marks: vec![],
     };
     Http { status: 200, body: value(view) }
 }
@@ -656,6 +765,7 @@ pub fn refuse(why: &Refusal) -> Http {
         Refusal::Closed(end) => (409, json!({ "error": "closed", "event": event(end) })),
         Refusal::Stale(revision) => (409, json!({ "error": "stale", "revision": revision })),
         Refusal::Taken(by) => (409, json!({ "error": "taken", "by": by })),
+        Refusal::Quiet { until, .. } => (409, json!({ "error": "quiet", "until": until })),
         Refusal::NewerRules => (503, json!({ "error": "newer_rules", "core": CORE })),
         Refusal::TooOld => (426, json!({ "error": "too_old", "oldest": OLDEST, "newest": CORE })),
         Refusal::SignIn => (401, json!({ "error": "sign_in" })),
@@ -674,6 +784,7 @@ fn looking(entry: &Entry, look: Option<&Look>) -> Shown {
     if let Some(look) = &mut look {
         // The rules put them into the row.
         look.body = None;
+        look.mentions = None;
     }
     Shown {
         id: entry.id.clone(),
@@ -710,6 +821,8 @@ fn looking(entry: &Entry, look: Option<&Look>) -> Shown {
         paid_by: adds.paid_by,
         carried: adds.carried,
         member: adds.member,
+        role: None,
+        may_ask: None,
         decided_by: entry.decided_by.clone(),
         cursor: room_place(entry.room_id.as_deref().unwrap_or(""), entry.n),
         rest: entry.rest.clone().into_iter().chain(said.rest).chain(adds.rest).collect(),

@@ -7,7 +7,7 @@ use crate::render::{
 };
 use crate::rows::{read_checked, read_checked_path, Checked};
 use crate::settings::Settings;
-use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
+use crate::store::{agent_lane, dm_room, slug, ChatStore, DM_PREFIX};
 use fleetd_infra::duty::Refusal;
 use serde_json::{json, Map, Value};
 
@@ -39,6 +39,58 @@ pub struct Reader<'a> {
     pub settings: &'a Settings,
     pub seat: &'a str,
     pub root: &'a Path,
+    /// The caller's key only reads ([`fleetd_seats::identity::READS_ONLY`]): the rooms its owner opened are shut to it, and
+    /// other agents' private lanes whatever `fleetd.identity_enforcement` says.
+    pub only_reads: bool,
+}
+
+/// The longest first row [`Reader::his_room`] reads: a longer one does not read, so its room counts as his.
+const FIRST_ROW_MOST: u64 = 1 << 20;
+
+impl Reader<'_> {
+    /// Whether it is the owner at his terminal who reads, under the administrator's key or a name of his that no agent can carry.
+    pub(crate) fn is_owner(&self) -> bool {
+        let his = fleetd_infra::owner_wait::owner_names(self.settings.lookup("chat.owner_names").as_ref());
+        self.seat.eq_ignore_ascii_case(fleetd_infra::outside::ADMIN_NAME) || fleetd_infra::owner_wait::is_owner_name(&his, self.seat)
+    }
+
+    pub(crate) fn verifier(&self) -> Verifier<'_> { Verifier::new(self.store).for_owner(self.is_owner().then_some(crate::render::OwnerAt::Terminal)) }
+
+    /// Whether `room`, whose file is `path`, is shut to this reader because the owner opened it: the first row it holds is
+    /// his. One that does not read counts as his; a room without a row, or whose rows name no writer (one shared with
+    /// another home), does not. Asked for a key that only reads alone.
+    pub(crate) fn his_room(&self, room: &str, path: &Path) -> bool {
+        use std::io::{BufRead, BufReader, Read};
+        if !self.only_reads || room.starts_with(DM_PREFIX) { return false; }
+        let mut line = String::new();
+        let read = crate::read::open_room(path).map(|file| file.map_or(Ok(0), |file| BufReader::new(file.take(FIRST_ROW_MOST)).read_line(&mut line)));
+        if !matches!(read, Ok(Ok(_))) { return true; }
+        let from = |row: Row| row.get("from").and_then(Value::as_str).map(|from| from.trim().to_lowercase());
+        !line.is_empty() && serde_json::from_str::<Row>(&line).map_or(true, |row| from(row).is_some_and(|from| crate::needs_act::owner_names(self.settings).contains(&from)))
+    }
+
+    /// [`Self::his_room`] of a room by its name alone, for a page that gathers rows out of many.
+    pub(crate) fn shut(&self, room: &str) -> bool {
+        self.only_reads && self.his_room(&slug(room), &crate::shared_rooms::effective_room_path(self.store, self.settings, &slug(room)))
+    }
+
+    /// The gate of one read: what a key that only reads is never shown, and then `fleetd.identity_enforcement`'s own.
+    fn gate(&self, allowed: bool, read_any_lane: bool) -> Result<(), Refusal> {
+        if self.only_reads && !allowed {
+            return Err(Refusal::with("reads_only", fleetd_seats::identity::reads_only_refusal("Reading another agent's private messages, or a room the owner opened,")));
+        }
+        enforce_lane_gate(self.settings, self.root, allowed, read_any_lane)
+    }
+
+    /// [`Self::gate`] with the lane the call tried to read, so a refusal that is not `reads_only` says what it is
+    /// and the way on. What a key that only reads is never shown is untouched: it returns before this reaches the
+    /// lane gate, exactly as [`Self::gate`] does.
+    fn gate_for(&self, allowed: bool, read_any_lane: bool, lane: Option<LaneAsk<'_>>) -> Result<(), Refusal> {
+        if self.only_reads && !allowed {
+            return Err(Refusal::with("reads_only", fleetd_seats::identity::reads_only_refusal("Reading another agent's private messages, or a room the owner opened,")));
+        }
+        enforce_lane_gate_for(self.settings, self.root, allowed, read_any_lane, lane)
+    }
 }
 
 /// ops.py _answer's data.
@@ -245,8 +297,8 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
             return answer(Vec::new(), vec![format!("fleet chat: the rooms could not be listed ({})", py_exc_name(&e))], 1)
         }
     };
-    let v = Verifier::new(r.store);
-    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
+    let v = r.verifier();
+    let for_later = crate::look::ForLater::of(r.store, r.settings, r.seat);
     let mut lines = Vec::new();
     let shared_home = crate::shared_rooms::SharedRooms::open_with_settings(r.store, r.settings);
     let shared_names: Vec<(String, String)> = match &shared_home {
@@ -266,12 +318,13 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return answer(Vec::new(), vec![format!("fleet chat: UNKNOWN \u{2014} room index warming ({idx}/{} rooms indexed; retry shortly)", names.len())], 1);
         }
+        if r.shut(name) { continue; }
         // The room's held summary, never its rows (crate::rows::summary): O(what was appended).
         let src = crate::rows::summary(r.store, name);
         let marker = r.store.chat_dir.join(format!("{}.owner-unread", slug(name)));
         let unread = if marker.exists() { " [owner-unread]" } else { "" };
         let tail = match &src.last {
-            Some(last) if show_last && for_move.as_ref().is_some_and(|kept| kept.keeps(last)) => "  last: a message that waits for your move".into(),
+            Some(last) if show_last && for_later.as_ref().is_some_and(|kept| kept.keeps(last)) => format!("  last: {}", for_later.as_ref().map_or("", |kept| kept.said_last())),
             Some(last) if show_last => format!("  last: {}", fmt(last, &v, None, None)),
             _ => String::new(),
         };
@@ -280,7 +333,7 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
         lines.push(format!("  {name}  {n} msg{}{unread}{tail}", if n == 1 { "" } else { "s" }));
     }
     if let Some(home) = &shared_home {
-        for (project, name) in &shared_names {
+        for (project, name) in shared_names.iter().filter(|(_, name)| !r.shut(name)) {
             if let Some(why) = home.shut(project) {
                 lines.push(format!("  {}  {why}", crate::roomname::shown(r.settings, name)));
                 continue;
@@ -288,6 +341,7 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
             let checked = home.read_checked_room(project, name);
             let n = checked.total();
             let tail = match checked.rows.last() {
+                Some(last) if show_last && for_later.as_ref().is_some_and(|kept| !kept.moves() && kept.keeps(last)) => format!("  last: {}", for_later.as_ref().map_or("", |kept| kept.said_last())),
                 Some(last) if show_last => format!("  last: {}", fmt(last, &v, None, None)),
                 _ => String::new(),
             };
@@ -586,7 +640,7 @@ fn lane_of(seat: &str, req: &Map<String, Value>) -> Option<(String, bool)> {
     if let Some(room) = text(req, "room") {
         let target = slug(room);
         if target.starts_with(DM_PREFIX) {
-            let own = target == dm_room(seat);
+            let own = crate::store::is_lane_of(&target, seat);
             return Some((target, own));
         }
     }
@@ -698,7 +752,8 @@ pub(crate) fn resolve_room_auth(
         return Ok(AuthorizedRoom { requested: requested.clone(), target: requested, path, own_lane: true });
     }
     let target = store.resolve_dm_target(&requested)?;
-    let own_lane = my_lanes.contains(&requested) && my_lanes.contains(&target);
+    // A lane an agent keeps with one person is its own as much as the one it has with the owner.
+    let own_lane = my_lanes.contains(agent_lane(&requested)) && my_lanes.contains(agent_lane(&target));
     let path = store.room_key_path(&target);
     Ok(AuthorizedRoom { requested, target, path, own_lane })
 }
@@ -764,6 +819,26 @@ pub(crate) fn enforce_lane_gate(
     allowed: bool,
     read_any_lane: bool,
 ) -> Result<(), Refusal> {
+    enforce_lane_gate_for(settings, root, allowed, read_any_lane, None)
+}
+
+/// Which `dm-` lane a refused call stood on, and whether the caller typed its name.
+pub(crate) enum LaneAsk<'a> {
+    /// The caller typed this `dm-` room name (`--room dm-…`, `--dm --seat …`): the sentence may name whose
+    /// messages they are, because the caller already knows the name.
+    Typed(&'a str),
+    /// The lane was found from an id the caller typed, not named by them (`--id`, `chat.redact`): the sentence
+    /// says what it is and the way on WITHOUT a name, so a refusal never discloses a seat the caller never named.
+    Found,
+}
+
+pub(crate) fn enforce_lane_gate_for(
+    settings: &Settings,
+    root: &Path,
+    allowed: bool,
+    read_any_lane: bool,
+    lane: Option<LaneAsk<'_>>,
+) -> Result<(), Refusal> {
     let mode = fleetd_seats::identity::enforcement_mode(&fleetd_seats::identity::SettingRead::Value(
         Value::String(settings.text("fleetd.identity_enforcement")),
     ));
@@ -772,8 +847,39 @@ pub(crate) fn enforce_lane_gate(
     }
     let why = (!allowed && !read_any_lane).then_some("not_your_lane");
     match fleetd_seats::identity::store::shared::record_gate_at(root, mode, why) {
-        Some(reason) => Err(Refusal::new(reason)),
+        Some(reason) => Err(match lane {
+            Some(LaneAsk::Typed(l)) if !l.starts_with(DM_PREFIX) => Refusal::new(reason),
+            Some(LaneAsk::Typed(l)) => Refusal::with(
+                reason,
+                format!(
+                    "these are the private messages of {}; ask {}, or read a room both stand in",
+                    dm_seat_name(l),
+                    dm_seat_name(l)
+                ),
+            ),
+            Some(LaneAsk::Found) => Refusal::with(
+                reason,
+                "these are somebody's private messages: ask them, or read a room both stand in",
+            ),
+            None => Refusal::new(reason),
+        }),
         None => Ok(()),
+    }
+}
+
+/// The seat name a `dm-<name>-<hash>` lane slug names, for the sentence a refused private read prints. The tail is
+/// cut only when it is the 8 hex digits [`crate::store::seat_key`] appends; a lane named by hand (`dm-fleet-demowb-claude`)
+/// keeps its whole name, so the sentence never calls it `fleet`.
+fn dm_seat_name(lane: &str) -> String {
+    let stem = lane.strip_prefix(DM_PREFIX).unwrap_or(lane);
+    let (name, tail) = match stem.rfind('-') {
+        Some(at) if at > 0 => (&stem[..at], &stem[at + 1..]),
+        _ => return stem.to_owned(),
+    };
+    if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+        name.to_owned()
+    } else {
+        stem.to_owned()
     }
 }
 
@@ -795,11 +901,14 @@ fn authorize_room_read_with(
 ) -> Result<AuthorizedRoom, Refusal> {
     match resolve_room_auth(r.store, my_lanes, room) {
         Ok(auth) => {
-            enforce_lane_gate(r.settings, r.root, auth.own_lane, read_any_lane)?;
+            // The room resolves, but a seat with no lane over it is still refused. The caller TYPED this room name,
+            // so the sentence may say whose messages it is.
+            r.gate_for(auth.own_lane && !r.his_room(&auth.target, &auth.path), read_any_lane, Some(LaneAsk::Typed(room)))?;
             Ok(auth)
         }
         Err(err) => {
-            enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+            // The room the call tried to read, and the one it named: the sentence says whose messages they are.
+            r.gate_for(false, read_any_lane, Some(LaneAsk::Typed(room)))?;
             Err(crate::duty::map_err(err))
         }
     }
@@ -809,6 +918,7 @@ fn authorize_room_read_with(
 pub(crate) fn authorize_search_rooms(
     r: &Reader,
     room: Option<&str>,
+    seat: Option<&str>,
     read_any_lane: bool,
 ) -> Result<Vec<AuthorizedRoom>, Refusal> {
     let my_lanes = own_dm_lanes(r.store, r.seat);
@@ -817,11 +927,20 @@ pub(crate) fn authorize_search_rooms(
         rooms.into_iter().filter(|a| seen.insert(a.path.clone())).collect()
     };
     let Some(raw) = room.filter(|s| !s.is_empty()) else {
-        enforce_lane_gate(r.settings, r.root, true, read_any_lane)?;
+        r.gate(true, read_any_lane)?;
         let mut allowed = Vec::new();
-        for cand in crate::search::search_rooms(r.store, None) {
+        let mut candidates = crate::search::search_rooms(r.store, None);
+        // A seat can also have spoken in shared rooms, whose logs aren't in the local namespace.
+        if seat.is_some() {
+            if let Some(home) = crate::shared_rooms::SharedRooms::open_with_settings(r.store, r.settings) {
+                for project in home.projects() {
+                    candidates.extend(home.rooms_of(&project));
+                }
+            }
+        }
+        for cand in candidates {
             if let Ok(auth) = resolve_room_auth(r.store, &my_lanes, &cand) {
-                if !auth.requested.starts_with(DM_PREFIX) || auth.own_lane {
+                if (!auth.requested.starts_with(DM_PREFIX) || auth.own_lane) && !r.his_room(&auth.target, &auth.path) {
                     allowed.push(auth);
                 }
             }
@@ -833,7 +952,7 @@ pub(crate) fn authorize_search_rooms(
         return Ok(vec![authorize_room_read_with(r, &my_lanes, &s, read_any_lane)?]);
     }
     let keyed = dm_room(&s[DM_PREFIX.len()..]);
-    let candidates = if keyed == s { vec![s] } else { vec![s, keyed] };
+    let candidates = if keyed == s { vec![s.clone()] } else { vec![s.clone(), keyed] };
     let (mut own_rooms, mut other_rooms, mut first_err) = (Vec::new(), Vec::new(), None);
     for cand in candidates {
         match resolve_room_auth(r.store, &my_lanes, &cand) {
@@ -847,10 +966,10 @@ pub(crate) fn authorize_search_rooms(
         }
     }
     if !own_rooms.is_empty() {
-        enforce_lane_gate(r.settings, r.root, true, read_any_lane)?;
+        r.gate(true, read_any_lane)?;
         return Ok(dedup(own_rooms));
     }
-    enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+    r.gate_for(false, read_any_lane, Some(LaneAsk::Typed(s.as_str())))?;
     if other_rooms.is_empty() {
         if let Some(err) = first_err {
             return Err(crate::duty::map_err(err));
@@ -875,7 +994,7 @@ pub(crate) fn authorize_pending_seat(
             read_any_lane,
         });
     }
-    enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+    r.gate_for(false, read_any_lane, Some(LaneAsk::Typed(&dm_room(target_seat))))?;
     Ok(AuthorizedSeat::for_seat(r.store, target_seat, read_any_lane))
 }
 
@@ -979,8 +1098,8 @@ struct Asked<'a> {
     offset: Option<i64>,
     /// The project whose shared room this is.
     shared_project: Option<String>,
-    /// The rows that wait for the reader's move into another folder; None when the seat moves nowhere.
-    for_move: Option<crate::look::ForAfterMove<'a>>,
+    /// The rows that are not for the reader's running turn; None when nothing waits.
+    for_later: Option<crate::look::ForLater<'a>>,
 }
 
 /// The rows a page read chose and what it left out: the third leg's answer to the fourth and the fifth.
@@ -1100,7 +1219,7 @@ fn what_was_asked<'a>(r: &Reader<'a>, req: &'a Map<String, Value>, read_any_lane
         let auth = resolve_room_auth(r.store, &my_lanes, lane_room);
         let allowed = auth.as_ref().is_ok_and(|a| a.own_lane);
         if !allowed {
-            enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+            r.gate_for(false, read_any_lane, Some(LaneAsk::Typed(lane_room)))?;
             already_gated = true;
         }
         room = auth.map(|a| a.target).unwrap_or_else(|_| lane_room.clone());
@@ -1166,16 +1285,19 @@ fn what_was_asked<'a>(r: &Reader<'a>, req: &'a Map<String, Value>, read_any_lane
     if let Some(why) = shared_project.as_deref().and_then(|project| crate::shared_rooms::SharedRooms::for_store(r.store).shut(project)) {
         return Ok(Leg::End(refused(format!("fleet chat: {why}"))));
     }
-    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
+    let for_later = crate::look::ForLater::of(r.store, r.settings, r.seat);
     let room_path = pinned_auth.as_ref().map(|a| a.path.clone()).unwrap_or_else(|| r.store.room_path(&room));
-    Ok(Leg::Next(Asked { room, room_path, label, own, session, ref_id, lane, pinned_auth, already_gated, after, recent, recent_spec, offset, shared_project, for_move }))
+    if text(req, "seq").is_some() && ref_id.is_some() {
+        return Ok(Leg::End(refused("fleet chat read: --seq prints one row by its printed number, so it takes no --id, --since, --limit, --last, --after, --recent, --follow or --short")));
+    }
+    Ok(Leg::Next(Asked { room, room_path, label, own, session, ref_id, lane, pinned_auth, already_gated, after, recent, recent_spec, offset, shared_project, for_later }))
 }
 
 fn one_row(r: &Reader, req: &Map<String, Value>, ask: &Asked, read_any_lane: bool) -> Result<Option<Map<String, Value>>, Refusal> {
     if let Some(id) = ask.ref_id {
         return read_row(r, id, flag(req, "full"), ask.own, ask.offset, present(req, "artifact").is_some(), read_any_lane, ask.already_gated, flag(req, "json")).map(Some);
     }
-    let Asked { room, label, own, pinned_auth, shared_project, for_move, .. } = ask;
+    let Asked { room, label, own, pinned_auth, shared_project, for_later, .. } = ask;
     let own = *own;
     let Some(spec) = text(req, "seq") else { return Ok(None) };
     if flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some() || present(req, "last").is_some() || present(req, "after").is_some() || present(req, "recent").is_some() {
@@ -1198,11 +1320,14 @@ fn one_row(r: &Reader, req: &Map<String, Value>, ask: &Asked, read_any_lane: boo
     }
     let i = n - 1;
     let here = &src.rows[i];
+    if let Some(said) = for_later.as_ref().filter(|kept| !kept.moves() && kept.keeps(here)).map(|kept| kept.said_first()) {
+        return Ok(Some(if flag(req, "json") { answer(Vec::new(), vec![said], 0) } else { answer(vec![said], Vec::new(), 0) }));
+    }
     let refs = src.refs();
     let idx = Index::of(&refs);
-    let use_idx = if own { idx.for_read(here, for_move.as_ref()) } else { None };
+    let use_idx = if own { idx.for_read(here, for_later.as_ref()) } else { None };
     let prefix = Prefix::of(&refs);
-    let v = Verifier::new(r.store);
+    let v = r.verifier();
     let run = [(i, here)];
     let line = cut_line(&run, &prefix, use_idx, run_line(&run, &prefix, use_idx, &v), flag(req, "full"), r.settings, &v);
     let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { crate::roomname::shown(r.settings, room.as_str()) };
@@ -1213,7 +1338,7 @@ fn one_row(r: &Reader, req: &Map<String, Value>, ask: &Asked, read_any_lane: boo
     }
     let printed = vec![(i, here, Some(Line { text: out.clone(), partial: line.partial }))];
     // Read by its number it is shown, but not handed over: after the move it comes as if never read.
-    let first = for_move.as_ref().filter(|kept| kept.keeps(here)).map(|kept| kept.said_first());
+    let first = for_later.as_ref().filter(|kept| kept.keeps(here)).map(|kept| kept.said_first());
     let receipts = if own && first.is_none() {
         vec![json!({"room": room, "receipt": receipt(&printed), "whole_ids": vec![here.get("id").cloned().unwrap_or(Value::Null)]})]
     } else {
@@ -1232,7 +1357,7 @@ fn one_row(r: &Reader, req: &Map<String, Value>, ask: &Asked, read_any_lane: boo
 /// Third leg: which rows a page prints and what it leaves out. The window asked, the cursor read, the one read of
 /// the room (the span index's window, else the whole file), and the notes on what is not printed.
 fn which_rows(r: &Reader, req: &Map<String, Value>, ask: &Asked) -> Result<Leg<Chosen>, Refusal> {
-    let Asked { room, own, session, lane, pinned_auth, after, recent, room_path, shared_project, for_move, .. } = ask;
+    let Asked { room, own, session, lane, pinned_auth, after, recent, room_path, shared_project, for_later, .. } = ask;
     let (own, session, after, recent) = (*own, *session, *after, *recent);
     let since = match integer(req, "since", "fleet chat: --since wants a nonnegative integer room-row offset, not minutes; use --recent 30m for time or catchup for unread delivery", 0) { Ok(v) => v, Err(a) => return Ok(Leg::End(a)) };
     let mut limit: Option<i64> = None;
@@ -1322,7 +1447,7 @@ fn which_rows(r: &Reader, req: &Map<String, Value>, ask: &Asked) -> Result<Leg<C
         Chosen { total, fault, tail_fit, omitted, selected_total: sel.len(), selected: sel, waiting: 0, asked, had_since, prefix: Prefix::of(&refs), notes: Vec::new(), source: Source::Read(src) }
     };
     chosen.waiting = chosen.selected.len();
-    if let Some(kept) = for_move {
+    if let Some(kept) = for_later {
         chosen.selected.retain(|&pos| !kept.keeps(chosen.source.row(pos).1));
     }
     chosen.waiting -= chosen.selected.len();
@@ -1346,7 +1471,7 @@ fn which_rows(r: &Reader, req: &Map<String, Value>, ask: &Asked) -> Result<Leg<C
 /// printed, which the cursor and the receipts are made of; and for an own read the delivery cursor moved past them
 /// ([`remember`]). Where the page stopped short, the read that continues it.
 fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a Chosen) -> Shown<'a> {
-    let Asked { room, room_path, label, own, session, recent_spec, for_move, .. } = ask;
+    let Asked { room, room_path, own, session, recent_spec, for_later, .. } = ask;
     let (own, session) = (*own, *session);
     let total = chosen.total;
     let mut notes: Vec<String> = Vec::new();
@@ -1356,7 +1481,7 @@ fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a
         Source::Read(src) => Index::of(&src.refs()),
     };
     let prefix = &chosen.prefix;
-    let v = Verifier::new(r.store);
+    let v = r.verifier();
     let mut page = Budget::new(r.settings);
     let mut lines: Vec<String> = Vec::new();
     let mut printed: Vec<(usize, &Row, Option<Line>)> = Vec::new();
@@ -1370,7 +1495,7 @@ fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a
     let owed = reads_short(r, req).then(|| Owed::of(r, room, room_path, session));
     let shortened = std::cell::RefCell::new(BTreeSet::new());
     let render = |run: &[(usize, &Row)]| {
-        let use_idx = idx.for_read(run[0].1, for_move.as_ref());
+        let use_idx = idx.for_read(run[0].1, for_later.as_ref());
         if let Some(mut line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, use_idx, &v)) {
             shortened.borrow_mut().insert(run[0].0);
             if let [(_, row)] = run { tell(r, &told, room, row, &mut line.text); }
@@ -1414,6 +1539,18 @@ fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a
             }
         }
     }
+    // After the page is chosen, for a tail is chosen from its end.
+    let mut said: HashMap<String, String> = HashMap::new();
+    for (line, (_, row, shown)) in lines.iter_mut().zip(printed.iter_mut().filter(|p| p.2.is_some())) {
+        let Some(shown) = shown.as_mut().filter(|l| !l.partial) else { continue };
+        let Some((paragraph, short)) = crate::render::said_above(r.settings, row) else { continue };
+        if let Some(first) = said.get(&paragraph) {
+            shown.text = shown.text.replacen(&crate::render::shown(r.settings, row), &short(first), 1);
+            line.clone_from(&shown.text);
+        } else if let Some(id) = Some(field(row, "id", "")).filter(|id| is_row_id(id)) {
+            said.insert(paragraph, id.chars().take(crate::render::ID_SHOWN).collect());
+        }
+    }
     if own {
         remember(r, room, prefix, &printed, session);
     }
@@ -1422,7 +1559,7 @@ fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a
         let continuation = match previous { Some(id) => vec!["--after".to_string(), id], None => vec!["--since".to_string(), stop.to_string()] };
         let dm_seat = text(req, "seat").or(text(req, "positional"));
         let mut spell: Vec<String> = vec!["fleet".into(), "chat".into(), "read".into()];
-        if label == "dm" {
+        if room.starts_with(DM_PREFIX) {
             spell.push("--dm".into());
             if let Some(s) = dm_seat {
                 spell.extend(["--seat".into(), s.to_string()]);
@@ -1471,11 +1608,11 @@ fn the_answer(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &Chosen
         }
         let shown: std::collections::BTreeMap<String, Line> = printed.iter().filter_map(|(_, m, line)| line.clone().map(|l| (field(m, "id", ""), l))).collect();
         let view = crate::pending::Pending { store: r.store, settings: r.settings };
-        let (mut lines, mut whole) = view.inbox_shown(r.seat, &shown, flag(req, "full"), chosen.asked, &spell, ask.for_move.as_ref());
+        let (mut lines, mut whole) = view.inbox_shown(r.seat, &shown, flag(req, "full"), chosen.asked, &spell, ask.for_later.as_ref(), &|room| r.shut(room));
         let as_json = flag(req, "json");
         if as_json {
             lines = printed.iter().map(|(_, m, _)| json_row(room, m).to_string()).collect();
-            notes.extend(ask.for_move.as_ref().and_then(|kept| kept.said(waiting)));
+            notes.extend(ask.for_later.as_ref().and_then(|kept| kept.said(waiting)));
         }
         // Keep the cursor receipt separate from what the inbox actually displayed.
         let mut lane = receipt(&printed);
@@ -1492,7 +1629,11 @@ fn the_answer(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &Chosen
         return with(answer(lines, notes, 0), &[("total", json!(total)), ("fault", json!(chosen.fault)), ("room", json!(room)), ("receipts", receipts)]);
     }
     if chosen.selected.is_empty() && waiting == 0 {
-        lines.push(empty_room_line(r.store, room, label, total > 0));
+        lines.push(if ask.shared_project.is_some() && chosen.fault.is_none() {
+            format!("fleet chat [{label}]: nobody has written here yet \u{2014} post one: fleet chat post --room {room} <text>")
+        } else {
+            empty_room_line(r.store, room, label, total > 0)
+        });
     }
     if flag(req, "json") {
         let mut rows: Vec<Value> = printed.iter().map(|(_, m, _)| json_row(room, m)).collect();
@@ -1502,7 +1643,7 @@ fn the_answer(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &Chosen
         }
         lines = rows.into_iter().map(|o| o.to_string()).collect();
     }
-    if let Some(said) = ask.for_move.as_ref().and_then(|kept| kept.said(waiting)) {
+    if let Some(said) = ask.for_later.as_ref().and_then(|kept| kept.said(waiting)) {
         if flag(req, "json") { notes.push(said) } else { lines.insert(0, said) }
     }
     let receipts = if own { json!([{"room": room, "receipt": receipt(&printed)}]) } else { json!([]) };
@@ -1630,10 +1771,12 @@ fn read_row(
     let may = |room: &str| read_any_lane || dm_lane_allowed_for(r.store, &my_lanes, room);
     let located = resolve_rows(r, &found, &aliases, &my_lanes);
     if !already_gated {
-        enforce_lane_gate(r.settings, r.root, !located.any_foreign, read_any_lane)?;
+        let his = located.items.iter().any(|(_, room, path, _)| r.his_room(room, path));
+        let foreign = located.items.iter().any(|item| !item.3);
+        r.gate_for(!located.any_foreign && !his, read_any_lane, if foreign { Some(LaneAsk::Found) } else { None })?;
     }
-    let v = Verifier::new(r.store);
-    let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
+    let v = r.verifier();
+    let for_later = crate::look::ForLater::of(r.store, r.settings, r.seat);
     let mut page = Budget::new(r.settings);
     let mut printed: Vec<(String, usize, Row, Line, bool)> = Vec::new();
     let mut left: Vec<String> = Vec::new();
@@ -1651,7 +1794,7 @@ fn read_row(
             if view.reply_count > 0 { reply_counts.insert(id.clone(), view.reply_count); }
             let idx = Index::sparse(parent_refs, reply_counts);
             let here = &view.row;
-            let use_idx = if *own_room { idx.for_read(here, for_move.as_ref()) } else { None };
+            let use_idx = if *own_room { idx.for_read(here, for_later.as_ref()) } else { None };
             let line = match row_line(r, &v, full, offset, view.index, id, here, &view.prefix, use_idx) { Ok(line) => line, Err(a) => return Ok(a) };
             (view.index, here.clone(), line)
         } else {
@@ -1664,12 +1807,17 @@ fn read_row(
             let idx = Index::of(&refs);
             let prefix = Prefix::of(&refs);
             let here = &src.rows[i];
-            let use_idx = if *own_room { idx.for_read(here, for_move.as_ref()) } else { None };
+            let use_idx = if *own_room { idx.for_read(here, for_later.as_ref()) } else { None };
             let line = match row_line(r, &v, full, offset, i, id, here, &prefix, use_idx) { Ok(line) => line, Err(a) => return Ok(a) };
             (i, here.clone(), line)
         };
         if artifact {
             return Ok(not_served());
+        }
+        let kept = for_later.as_ref().filter(|kept| kept.keeps(&here));
+        if let Some(kept) = kept.filter(|kept| !kept.moves()) {
+            if as_json { notes.push(kept.said_first()) } else { lines.push(kept.said_first()) }
+            continue;
         }
         let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { crate::roomname::shown(r.settings, room.as_str()) };
         let mut out = format!("fleet chat [{shown}] {}", line.text);
@@ -1682,8 +1830,6 @@ fn read_row(
             left = located.items[k..].iter().map(|(id, _, _, _)| id.clone()).collect();
             break;
         }
-        // Shown for the asking, but not handed over: after the move it comes as if never read.
-        let kept = for_move.as_ref().filter(|kept| kept.keeps(&here));
         if as_json {
             notes.extend(kept.map(|kept| kept.said_first()));
             lines.push(json_row(room, &here).to_string());
@@ -1691,7 +1837,8 @@ fn read_row(
             lines.extend(kept.map(|kept| kept.said_first()));
             lines.push(out.clone());
         }
-        if let Some(proof) = offset.is_none().then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
+        // The proof brings the owner's words from where he said them, which a key that only reads is not shown.
+        if let Some(proof) = (offset.is_none() && !r.only_reads).then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
             let proof = if full { crate::render::wrap(&proof, FULL_WRAP_COLS) } else { proof };
             // One row's proof is always printed; in a list it takes its place in the page as a row does.
             if located.items.len() == 1 || page.admit(&proof) {

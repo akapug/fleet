@@ -124,6 +124,7 @@ const COMMAND_WORDS: [&str; 4] = ["fleet", "fleetc", "curl", "python3"];
 const PROSE_AFTER_CMD: [&str; 4] = ["said", "answered", "printed", "came"];
 /// The act phrases that mark something typed or run without a command word.
 const ACT_PHRASES: [&str; 3] = ["i ran", "i pressed", "i opened"];
+const LAND_VERBS: [&str; 3] = ["where", "heads", "read"];
 /// The answer markers that say what came back after an act.
 const ANSWER_MARKERS: [&str; 4] = ["said", "answered", "printed", "came back"];
 /// The beginnings that are an answer of what lacks, never a whole look.
@@ -143,6 +144,7 @@ pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type 
 pub(crate) const SAME_OUTPUT_LACK: &str = "a SEEN that says its output would have been the same without the change is no look; exercise the change itself and say what came back";
 pub(crate) const CANNOT_BE_SEEN_LACK: &str = "a SEEN that says the thing cannot be seen is no look; leave out SEEN: to note it, or start with NOT SEEN: <why> to open the row again";
 pub(crate) const GIT_ONLY_LACK: &str = "missing: a command that reads the live version. no live command found: git shows that it is on main, not that it ran. Run it and say what came back; where the criterion is its tests: fab job log JOB and its result line";
+pub(crate) const LAND_ONLY_LACK: &str = "missing: a command that reads the live version. no live command found: `fleet land where|heads|read` says it is on main; run what the criterion is about and quote what it said";
 pub(crate) const NO_ANSWER_LACK: &str = "missing: its answer. no quoted answer found: write what came back in double quotes";
 pub(crate) const NO_COMMAND_LACK: &str = "missing: the command. no command found: say what you typed, as you typed it";
 pub(crate) const TASK_VERB_LACK: &str = "missing: a command that reads the live version. `fab task show|comment|close` reads or writes the row's own record, it is no run of the change: run what the change changed and say what came back";
@@ -226,13 +228,50 @@ pub(crate) fn row_names_fab_client(row: &Map<String, Value>) -> bool {
         || ["rust/crates/fleetd-fab", "go/client/internal/fabd", "go/fabclient"].iter().any(|place| low.contains(place))
 }
 
+fn is_land_act(words: &[&str]) -> bool {
+    matches!(words, ["fleet", "land", verb, ..] if LAND_VERBS.contains(&verb))
+}
+
+/// Whether the triple at `i` is a `fleet land where|heads|read` that says the commit is on main. A land verb
+/// carrying `--at` asks the live engine for one exact commit (docs/landing-at-scale.md:84), so it is a command,
+/// not those words: the `--at` is looked for before the answer that follows, not past it.
+fn land_act_at(words: &[&str], i: usize) -> bool {
+    let end = words.len().min(i + 3);
+    is_land_act(&words[i..end]) && !has_at_flag(&words[end..])
+}
+
+/// Whether a run carries the `--at` flag. `word_spans` keeps `-` out of a word, so `--at` arrives as `-`, `at`.
+fn has_at_flag(words: &[&str]) -> bool {
+    words.iter().any(|w| *w == "at" || *w == "--at")
+}
+
+/// Whether `words` hold such a triple anywhere.
+fn has_land_act(words: &[&str]) -> bool {
+    (0..words.len()).any(|i| land_act_at(words, i))
+}
+
 fn is_disallowed_act(words: &[&str], allow_test: bool, allow_fab_test: bool) -> bool {
     matches!(
         words,
         ["git", ..]
             | ["fab", "task", "close" | "comment" | "show", ..]
             | ["task", "close" | "comment" | "show", ..]
-    ) || (!allow_test && !allow_fab_test && is_test_act(words))
+    ) || is_land_act(words)
+        || (!allow_test && !allow_fab_test && is_test_act(words))
+}
+
+fn criterion_speaks_of_landing(row: &Map<String, Value>) -> bool {
+    const LANDING_WORDS: [&str; 3] = ["landed", "landing", "lands"];
+    let low = criterion_text(row).to_lowercase();
+    let words = word_runs(&low);
+    words.iter().any(|w| LANDING_WORDS.contains(w))
+        // "gone from main" asks for the tree; "landed on main" asks for the landing. What asks is what comes
+        // after "on main", never what comes before it.
+        || words.iter().enumerate().any(|(i, w)| {
+            *w == "main"
+                && words.get(i + 1).is_some_and(|t| matches!(*t, "landed" | "landing" | "live" | "lives" | "now" | "in"))
+        })
+        || words.windows(2).any(|w| w == ["live", "since"])
 }
 
 /// Whether the row's own criterion speaks of a test (excluding stand-in `test agent`/`test seat`, dead-code
@@ -260,9 +299,13 @@ fn criterion_names_a_test(row: &Map<String, Value>, seen: &str) -> bool {
         low[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
             && low[at + p.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
     }));
-    file || word_spans(&low).iter().any(|&(start, _, w)| {
+    if file {
+        return true;
+    }
+    let seen_words = word_spans(&seen_low);
+    word_spans(&low).iter().any(|&(start, _, w)| {
         let colon = low[..start].ends_with("::");
-        (colon || (w.contains('_') && w.chars().any(|c| c.is_ascii_alphabetic()))) && w.len() >= 4 && seen_low.contains(w)
+        (colon || (w.contains('_') && w.chars().any(|c| c.is_ascii_alphabetic()))) && w.len() >= 4 && seen_words.iter().any(|span| span.2 == w)
     })
 }
 
@@ -315,7 +358,9 @@ fn has_command_word(low: &str, allow_test: bool, allow_fab_test: bool) -> bool {
         if runs.get(i + 1).is_some_and(|w| PROSE_AFTER_CMD.contains(w)) {
             continue;
         }
-        if COMMAND_WORDS.contains(&run) || !is_disallowed_act(&runs[i..], allow_test, allow_fab_test) {
+        let tail = &runs[i..];
+        let land = is_land_act(tail) && !has_at_flag(tail);
+        if (COMMAND_WORDS.contains(&run) && !land) || !is_disallowed_act(&runs[i..], allow_test, allow_fab_test) {
             return true;
         }
     }
@@ -353,7 +398,7 @@ fn has_phrase(low: &str, phrases: &[&str]) -> bool {
 }
 
 /// Whether `text` holds a backtick span naming a live command or artifact (never a bare hex SHA, status word,
-/// `git ...` command, `fab task close|comment|show`, or a test run when `!allow_test`).
+/// `git ...` command, `fleet land where|heads|read`, `fab task close|comment|show`, or a test run when `!allow_test`).
 fn has_backtick_span(text: &str, allow_test: bool, allow_fab_test: bool) -> bool {
     let parts: Vec<&str> = text.split('`').collect();
     // Odd-indexed interior parts are the spans between matched backtick pairs.
@@ -367,7 +412,10 @@ fn has_backtick_span(text: &str, allow_test: bool, allow_fab_test: bool) -> bool
                 return false;
             }
             let low = t.to_lowercase();
-            !is_disallowed_act(&word_runs(&low), allow_test, allow_fab_test)
+            let words = word_runs(&low);
+            // A backticked `fleet land where SHA` is the land verb with an argument, and says only that it is on
+            // main. `fleet land heads --at SHA` asks the live engine and does count.
+            !is_disallowed_act(&words, allow_test, allow_fab_test) && !has_land_act(&words)
         })
 }
 
@@ -614,13 +662,87 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     if !allow_test && seen_with_proof_for(text, true, allow_fab_test) {
         return Some(TREE_TEST_LACK);
     }
+    let land = has_land_act(&word_runs(&low));
+    if land && answer && criterion_speaks_of_landing(row) {
+        return None;
+    }
+    if land && !answer {
+        return Some(NO_ANSWER_LACK);
+    }
+    if answer && crate::finished::trunk_commit(row).is_none() && names_file_line_and_what_stands(text) {
+        return None;
+    }
     Some(match (has_act(text, &low, allow_test, allow_fab_test), answer) {
         (true, false) => NO_ANSWER_LACK,
         (false, true) if has_word_run(&low, &["git"]) => GIT_ONLY_LACK,
+        (false, true) if land => LAND_ONLY_LACK,
         (false, true) if ["task show", "task comment", "task close"].iter().any(|v| low.contains(v)) => TASK_VERB_LACK,
         (false, true) => NO_COMMAND_LACK,
         _ => BARE_SEEN_LACK,
     })
+}
+
+fn names_file_line_and_what_stands(text: &str) -> bool {
+    let is_path_token = |tok: &str| -> bool {
+        if tok.contains('/') {
+            return tok.bytes().any(|b| b.is_ascii_alphabetic());
+        }
+        let Some((stem, ext)) = tok.rsplit_once('.') else { return false };
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'/' | b'-')) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let token = &text[start..i];
+        if i < bytes.len() && bytes[i] == b':' && is_path_token(token) {
+            let after_first_colon = i + 1;
+            let mut j = after_first_colon;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let line_ok = j > after_first_colon
+                && text[after_first_colon..j].parse::<u64>().is_ok_and(|n| n > 0);
+            if line_ok && j < bytes.len() && bytes[j] == b':' {
+                let after_second_colon = j + 1;
+                let line_end = bytes[after_second_colon..]
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                    .map_or(bytes.len(), |off| after_second_colon + off);
+                let rest = text[after_second_colon..line_end].trim();
+                let is_digits_only = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+                let is_col_diag = rest
+                    .split_once(':')
+                    .is_some_and(|(col, msg)| {
+                        !col.is_empty()
+                            && col.bytes().all(|b| b.is_ascii_digit())
+                            && {
+                                let m = msg.trim_start();
+                                m.starts_with("error") || m.starts_with("warning") || m.starts_with("note")
+                            }
+                    });
+                if !rest.is_empty() && !is_digits_only && !is_col_diag {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn proved_answer(row: &Map<String, Value>, text: &str) -> Option<Answer> {
@@ -1108,6 +1230,9 @@ pub fn live_rows(
         if !is_live {
             continue;
         }
+        if crate::commitproof::taken_out_at(Path::new(repo), sha, live) == Some(true) {
+            continue;
+        }
         if crate::fabd_follows(global, Path::new(repo), sha).is_some() {
             continue;
         }
@@ -1529,11 +1654,11 @@ mod tests {
         assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
     }
 
-    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demowd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demowd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
-    const NOT_MET: &str = "NOT MET: helper of fleet-demogd-expert, one restart of test agent demowd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demowd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demogd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demoxd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demoxd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demohd-expert, one restart of test agent demoxd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demoxd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demohd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
 
     const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
-    const NOT_MET_LINE: &str = "helper of fleet-demogd-expert, one restart of test agent demowd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+    const NOT_MET_LINE: &str = "helper of fleet-demohd-expert, one restart of test agent demoxd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
 
     #[test]
     fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
@@ -1705,6 +1830,71 @@ mod tests {
     }
 
     #[test]
+    fn a_land_where_seen_alone_is_no_look() {
+        let row = Map::from_iter([("criteria".into(), json!(["the watch names the slow call and its p95"]))]);
+        for only in [
+            "SEEN: fleet land where 829ae312f316: landed on main",
+            r#"SEEN: I ran "fleet land where 829ae312f316", it said "landed as 829ae312f316 on main""#,
+            "SEEN: `fleet land where 829ae312f316` -> landed on main",
+            "SEEN: fleet land heads 829ae312f316 -> on main, tests behind green",
+            "SEEN: I ran fleet land read 829ae312f316, it said \"on main\"",
+        ] {
+            assert!(!seen_with_proof(only), "must reject a land-where-only SEEN: {only}");
+        }
+        // The same, with an answer: what it lacks is named as the land words it is.
+        for answered in [
+            r#"SEEN: I ran "fleet land where 829ae312f316", it said "landed as 829ae312f316 on main""#,
+            "SEEN: fleet land heads 829ae312f316 -> on main, tests behind green",
+            "SEEN: I ran fleet land read 829ae312f316, it said \"on main\"",
+        ] {
+            assert_eq!(seen_lack(&row, answered), Some(LAND_ONLY_LACK), "{answered}");
+        }
+        // Keep: this act AND another one.
+        for both in [
+            r#"SEEN: I ran "fleet land where 829ae312f316", it said "landed on main". I ran fab job log job_abc, it said "1 passed""#,
+            "SEEN: fleet land where 829ae312f316 says on main; `fleet doctor` -> 0 faults",
+        ] {
+            assert_eq!(seen_lack(&row, both), None, "{both}");
+            assert!(seen_with_proof(both), "must accept a land act beside another act: {both}");
+        }
+        // Other `fleet` verbs are untouched: only `land where|heads|read` say nothing.
+        assert_eq!(seen_lack(&row, r#"SEEN: I ran "fleet land status 829ae312f316", it said "held""#), None);
+        assert_eq!(seen_lack(&row, r#"SEEN: I ran "fleet land enter lane/x", it said "entered""#), None);
+        // `fleet land heads --at SHA` reads the live engine for that commit: it is a live command, not the words
+        // that say it is on main.
+        let engine = r#"SEEN: I ran "fleet land heads 829ae312f316 --at 829ae312f316", it said "no test red""#;
+        assert_eq!(seen_lack(&row, engine), None, "{engine}");
+        // A row whose criterion is about the landing itself takes the land words as its look.
+        let landing = Map::from_iter([("criteria".into(), json!(["the lane landed on main and its tests are green"]))]);
+        for seen in [
+            r#"SEEN: I ran "fleet land heads 829ae312f316", it said "on main""#,
+            "SEEN: fleet land where 829ae312f316 -> landed on main",
+        ] {
+            assert_eq!(seen_lack(&landing, seen), None, "{seen}");
+        }
+        // What it owes is still its answer: a land SEEN on a landing row that says nothing of what came back
+        // owes that, and is refused, not passed.
+        for noanswer in ["SEEN: fleet land where 829ae312f316", "SEEN: fleet land where 829ae312f316: landed on main"] {
+            assert_eq!(seen_lack(&landing, noanswer), Some(NO_ANSWER_LACK), "{noanswer}");
+        }
+        // A row whose criterion is about something else is not answered by the land words, whatever word of the
+        // landing rides along in it: "live" there names the endpoint, not the landing.
+        for p95 in [
+            "the live endpoint's p95 stays under 200ms",
+            "the main endpoint's p95 stays under 200ms",
+            "the p95 on main stays under 200ms",
+        ] {
+            let row = Map::from_iter([("criteria".into(), json!([p95]))]);
+            for seen in [
+                "SEEN: fleet land where 829ae312f316: on main",
+                "SEEN: fleet land heads 829ae312f316 -> on main",
+            ] {
+                assert!(seen_lack(&row, seen).is_some(), "must refuse a land SEEN on {p95}: {seen}");
+            }
+        }
+    }
+
+    #[test]
     fn fab_client_row_accepts_a_fab_test_seen() {
         let tree_seen = "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-fab`, it said \"86 passed, 0 failed\"";
         let fab_ref = Map::from_iter([("refs".into(), json!(["rust/crates/fleetd-fab/src/lib.rs"]))]);
@@ -1775,7 +1965,7 @@ mod tests {
         let live = json!({"criterion": "fleet q shows no such row"});
         let live = live.as_object().unwrap();
         assert_eq!(seen_lack(live, seen), Some(GIT_ONLY_LACK), "{seen}");
-        // fleet-democc-devin's read on the first cut: a token carrying punctuation ("main,"), an adverb between the
+        // fleet-demodc-devin's read on the first cut: a token carrying punctuation ("main,"), an adverb between the
         // words ("are now gone from main") and "were" for the aux all missed a bare-token match.
         for cut in [
             "the listed files are gone from main, and nothing else is deleted",
@@ -1821,6 +2011,34 @@ mod tests {
         assert_eq!(seen_lack(&row, "SEEN: I ran fleet status on it"), Some(NO_ANSWER_LACK));
         assert_eq!(seen_lack(&row, r#"SEEN: the page read "seven rows""#), Some(NO_COMMAND_LACK));
         assert_eq!(seen_lack(&row, "SEEN: live, criterion met"), Some(BARE_SEEN_LACK));
+    }
+
+    #[test]
+    fn a_reading_row_closes_with_file_line_and_a_sha_row_is_refused() {
+        // A reading row: no observed trunk commit (trunk_commit returns None).
+        let reading_row = json!({"criteria": ["the file at src/main.rs:42 says hello"]});
+        let reading_row = reading_row.as_object().unwrap();
+        // grep's own output line: path:line:content. This is the tester's case (RUN 2).
+        let grep = r#"SEEN: I ran "git grep CHAT_QUIET_DAYS origin/main -- rust/crates/fleetd-console/src/chat.rs", it said "rust/crates/fleetd-console/src/chat.rs:2356:const CHAT_QUIET_DAYS: f64 = 1.0;""#;
+        assert_eq!(seen_lack(reading_row, grep), None, "grep's path:line:content line closes a reading row");
+
+        // A row that names a sha (has observed trunk commit): the guard does not fire, so the git read is refused.
+        let sha_row = json!({
+            "criteria": ["the file at src/main.rs:42 says hello"],
+            "observed": {"rank": "measured", "commit": {"repo": "/repo", "sha": "abcdef1234567890abcdef1234567890abcdef12"}}
+        });
+        let sha_row = sha_row.as_object().unwrap();
+        assert_eq!(seen_lack(sha_row, grep), Some(GIT_ONLY_LACK), "a sha row still owes the live command");
+
+        // A bare path:line is no citation of what stands there (tester RUN 3): a time and a grep arrow.
+        let bare = Map::new();
+        assert_eq!(seen_lack(&bare, r#"SEEN: `git grep 'fleet q queue' origin/main` -> queue.rs:32"#), Some(GIT_ONLY_LACK));
+        assert_eq!(seen_lack(&bare, r#"SEEN: the log said "12:30""#), Some(NO_COMMAND_LACK));
+        // Clock times, ISO timestamps, compiler col:error lines, and cross-line empty citations must NOT pass.
+        assert_eq!(seen_lack(reading_row, r#"SEEN: checked at 10:39:12, it said "ok""#), Some(NO_COMMAND_LACK));
+        assert_eq!(seen_lack(reading_row, r#"SEEN: checked at 2026-12-31T06:39:56, it said "ok""#), Some(NO_COMMAND_LACK));
+        assert_eq!(seen_lack(reading_row, r#"SEEN: build said "src/main.rs:42:5: error: mismatched types""#), Some(NO_COMMAND_LACK));
+        assert_eq!(seen_lack(reading_row, "SEEN: it said \"src/main.rs:42:\nnext line\""), Some(NO_COMMAND_LACK));
     }
 
     /// goal/12: the per-row commit-time read is the shared immutable `revlist_cache::commit_time_opt` — the same

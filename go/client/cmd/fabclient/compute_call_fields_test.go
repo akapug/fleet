@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"encoding/json"
@@ -339,6 +339,7 @@ func TestRow1FabTestServesParity(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git checkout --detach: %v %s", err, out)
 	}
+	fabd.ResetBranchCache()
 	code, _, stderr = captureRun([]string{
 		"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
 		"--detach", "--quiet", "--", "true",

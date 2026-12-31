@@ -15,6 +15,7 @@ import (
 
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/fabd"
+	"github.com/akapug/fleet/client/internal/procs"
 )
 
 // The words routewrap.py names (VERBS, READS, NODE_READS, SELF_READS), the files and keys it reads, exported from
@@ -151,6 +152,12 @@ func computeServe(release string, args []string) {
 	dispatch(s, line)
 }
 
+// nodeAddTakesNoBinding reports whether this call is `fab node add`, whose --project words are the machine's list of
+// whose jobs may run there and not this call's project: the binding is the folder one stands in's.
+func nodeAddTakesNoBinding(args []string) bool {
+	return args[0] == "node" && len(args) > 1 && args[1] == "add"
+}
+
 // computeBind is routewrap.py bind_workflow for an unbound workflow, node or identity verb (bindHops): the project the
 // call names (--project), else its checkout's (`fab land`'s --repo), bound through resolve; never returns. A trunk
 // declaration is the one form still written by Python, and says so.
@@ -167,6 +174,9 @@ func computeBind(release string, args []string) {
 		word = "fleet pr"
 	}
 	project := fabd.FlagValue(args, "project")
+	if nodeAddTakesNoBinding(args) {
+		project = ""
+	}
 	if project == "" {
 		var named []string
 		if args[0] == "land" {
@@ -187,6 +197,12 @@ func computeBind(release string, args []string) {
 			computeBoxBook(s, args)
 		}
 		cwd, _ := os.Getwd()
+		if nodeAddTakesNoBinding(args) {
+			// Its --project words are not a binding, so naming one here would only send the call on to be refused again.
+			routeRefuse(2, "%s: REFUSED: %s is no registered project's checkout, so no fabd binds this call: run it from "+
+				"the project's folder, or name --client-root. Its --project words say whose jobs may run on the machine, "+
+				"not who asks", word, cwd)
+		}
 		routeRefuse(2, "%s: REFUSED: %s is no registered project's checkout, so no fabd binds this call: run it from the "+
 			"project's checkout, or name --project or --client-root", word, cwd)
 	}
@@ -210,13 +226,8 @@ func computeBind(release string, args []string) {
 	for name, value := range bound {
 		set[name] = value
 	}
-	binary, label := fabClientBinary(s.Tree, args)
-	argv0 := "fabc"
-	if label != fabcBinary {
-		// The pure Go client takes its own name as argv[0]; the compiled one is "fabc".
-		argv0 = binary
-	}
-	err = syscall.Exec(binary, append([]string{argv0}, args...), routeEnv(set))
+	binary := filepath.Join(s.Tree, fabcBinary)
+	err = syscall.Exec(binary, append([]string{"fabc"}, args...), procs.ForChild(routeEnv(set)))
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
@@ -234,13 +245,8 @@ func computeBoxBook(s *fabd.RouteState, args []string) {
 		routeRefuse(2, "%s", fabd.BoxBookRefusal(root))
 	}
 	set := map[string]string{"FABD_CLIENT_ROOT": root}
-	binary, label := fabClientBinary(s.Tree, args)
-	argv0 := "fabc"
-	if label != fabcBinary {
-		// The pure Go client takes its own name as argv[0]; the compiled one is "fabc".
-		argv0 = binary
-	}
-	err = syscall.Exec(binary, append([]string{argv0}, args...), routeEnv(set))
+	binary := filepath.Join(s.Tree, fabcBinary)
+	err = syscall.Exec(binary, append([]string{"fabc"}, args...), procs.ForChild(routeEnv(set)))
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
@@ -389,18 +395,15 @@ func nodeRead(s *fabd.RouteState, args []string) {
 	runClient(s, args, map[string]string{"FABD_CLIENT_ROOT": root})
 }
 
-// runClient is routewrap.py run_client: the compiled client (or the Python client for what only it serves, said on
-// stderr) with the runner dialect and the setting's unknown exit; never returns.
+// runClient is routewrap.py run_client: the one client a release carries with the runner dialect and the setting's
+// unknown exit; never returns. (The Python client this used to name for "what only it serves" left the release:
+// cmd/fabclient serves that grammar, and scripts/stage-fleetd stages no second fab client.)
 func runClient(s *fabd.RouteState, line []string, set map[string]string) {
 	set["FABD_DIALECT"] = "runner"
 	set["FABD_EXIT_UNKNOWN"] = strconv.Itoa(fabd.RouteUnknownExitCode)
 	env := routeEnv(set)
-	binary, why := computeCompiled(s.Tree, line, func(name string) string { v, _ := envLookup(env)(name); return v })
-	if binary == "" {
-		binary = filepath.Join(s.Tree, "bin", "fabc")
-		fmt.Fprintf(os.Stderr, "fab: %s runs the Python client (bin/fabc): %s\n", line[0], why)
-	}
-	err := syscall.Exec(binary, append([]string{binary}, line...), env)
+	binary := filepath.Join(s.Tree, fabcBinary)
+	err := syscall.Exec(binary, append([]string{binary}, line...), procs.ForChild(env))
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
@@ -449,17 +452,18 @@ func readJob(s *fabd.RouteState, job string, args []string) {
 	if !fabd.IsValidProjectAtom(named) || slices.Contains(routeNotProjects, named) {
 		named = ""
 	}
-	held, bound := s.RootHolding(job, named)
+	// The index says where this job was sent or last found, and a job does not move: the client's own read is the ask.
+	// Asking first cost one more ssh, its bridge on the server and the threads for both, on every job verb.
+	held, bound, indexed := s.IndexedRoot(job, named)
+	if !indexed {
+		held, bound = s.RootHolding(job, named)
+	}
 	if held != "" {
 		set := map[string]string{"FABD_CLIENT_ROOT": held}
 		for name, value := range bound {
 			set[name] = value
 		}
 		runClient(s, args, set)
-	}
-	if current, ok := currentFabClientUsable(s.Tree); ok {
-		err := syscall.Exec(current, append([]string{current}, args...), os.Environ())
-		routeFail("cannot exec %s: %v", current, err)
 	}
 	fmt.Fprintf(os.Stderr, "fab: UNKNOWN: no enrolled fabd client root could read %s; nothing was sent\n", job)
 	os.Exit(fabd.RouteUnknownExitCode)

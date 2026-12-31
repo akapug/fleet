@@ -81,14 +81,11 @@ pub fn read(chat: Option<&crate::chat::ChatPage>, global: &Path, state_root: &Pa
     data
 }
 
-/// Overlay canonical `/seats` live state (`Working` or `Listening`) onto `/activity`'s per-seat rows so a
-/// seat actively working mid-turn (with no armed chat-wait beacon) is never mislabeled "not live".
-pub(crate) fn overlay_live_seats(data: &mut PageData, seats: &PageData) {
+/// Overlay canonical `/seats` live state onto `/activity`'s per-seat rows.
+pub(crate) fn overlay_live_seats(data: &mut PageData, seats: &PageData, fresh: bool) {
     if seats.state != "ok" { return; }
-    let live_now: std::collections::BTreeSet<&str> = seats
-        .facts
-        .get("records")
-        .and_then(Value::as_array)
+    let records = seats.facts.get("records").and_then(Value::as_array);
+    let live_now: std::collections::BTreeSet<&str> = records
         .into_iter()
         .flatten()
         .filter(|r| {
@@ -97,11 +94,30 @@ pub(crate) fn overlay_live_seats(data: &mut PageData, seats: &PageData) {
         })
         .filter_map(|r| r.get("seat").and_then(Value::as_str))
         .collect();
-    if live_now.is_empty() { return; }
+    // Only a fresh successful read says Crashed with enough weight to clear a live sample. Unknown, absence,
+    // `Cut off` and a held row are no confirmed crash.
+    let crashed: std::collections::BTreeSet<&str> = if fresh {
+        records
+            .into_iter()
+            .flatten()
+            .filter(|r| r.get("state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(fleetd_seats::state::CRASHED)))
+            .filter_map(|r| r.get("seat").and_then(Value::as_str))
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    if live_now.is_empty() && crashed.is_empty() { return; }
     if let Some(rows) = data.facts.get_mut("activity").and_then(|a| a.get_mut("doc")).and_then(|d| d.get_mut("seats")).and_then(Value::as_array_mut) {
         for row in rows {
-            if row.get("seat").and_then(Value::as_str).is_some_and(|s| live_now.contains(s)) {
-                row["live"] = Value::Bool(true);
+            if let Some(s) = row.get("seat").and_then(Value::as_str) {
+                if crashed.contains(s) {
+                    // The confirmed reading takes precedence for this one seat; the row keeps its own sample
+                    // history either way (the census warning still stands for every other row).
+                    row["live"] = Value::Bool(false);
+                    row["crash_confirmed"] = Value::Bool(true);
+                } else if live_now.contains(s) {
+                    row["live"] = Value::Bool(true);
+                }
             }
         }
     }
@@ -393,9 +409,10 @@ fn seats_table(doc: &Value, zone: &fleetd_infra::time::Zone) -> String {
     let hours_per_bucket = doc.get("bucket_s").and_then(Value::as_f64).unwrap_or(1800.0) / 3600.0;
     let window_h = doc.get("window_s").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map(|w| w / 3600.0);
     let row = |s: &Value| {
+        let crash_confirmed = s.get("crash_confirmed").and_then(Value::as_bool) == Some(true);
         let marker = match s.get("live").and_then(Value::as_bool) {
             Some(true) => "",
-            Some(false) if !census_warned => " <small>not live</small>",
+            Some(false) if !census_warned || crash_confirmed => " <small>not live</small>",
             _ => " <small>not known whether it runs</small>",
         };
         let hours = s.get("buckets_present").and_then(Value::as_f64).map_or_else(|| "unread".into(), |b| {
@@ -688,6 +705,67 @@ mod tests {
             assert!(body.len() < 27_000, "full live {key} body too heavy: {} B", body.len());
         }
         assert!(html.contains("<summary>4 more agents</summary>"), "seats share tail must report omitted rows: {html}");
+    }
+
+    #[test]
+    fn fresh_agents_crash_overrules_activitys_old_live_marker() {
+        let mut data = ready_activity();
+        data.facts.get_mut("activity").unwrap()["doc"]["seats"] = json!([
+            {"seat":"a","live":true}, {"seat":"b","live":false}, {"seat":"no-match","live":true}
+        ]);
+        let seats = PageData::ready(
+            vec![SourceReport::ready("seat records", Path::new("seats"), true, 0)],
+            Map::from_iter([("records".into(), json!([
+                {"seat":"a","state":"Crashed"}, {"seat":"b","state":"Working"}
+            ]))]),
+        );
+        overlay_live_seats(&mut data, &seats, true);
+        let rows = &data.facts["activity"]["doc"]["seats"];
+        assert_eq!(rows[0]["live"], false, "confirmed crash replaces a live sample");
+        assert_eq!(rows[0]["crash_confirmed"], true, "the row carries its confirmed reading");
+        assert_eq!(rows[1]["live"], true, "keep the positive overlay");
+        assert_eq!(rows[2]["live"], true, "an absent record does not say crashed");
+        assert!(rows[2].get("crash_confirmed").is_none(), "an unconfirmed row carries no confirmed marker");
+    }
+
+    /// The same roster as a held (stale) read: a held row is no confirmed crash, so nothing is cleared.
+    #[test]
+    fn a_held_agents_read_does_not_clear_the_live_marker() {
+        let mut data = ready_activity();
+        data.facts.get_mut("activity").unwrap()["doc"]["seats"] = json!([
+            {"seat":"a","live":true}, {"seat":"b","live":false}, {"seat":"no-match","live":true}
+        ]);
+        let seats = PageData::ready(
+            vec![SourceReport::ready("seat records", Path::new("seats"), true, 0)],
+            Map::from_iter([("records".into(), json!([
+                {"seat":"a","state":"Crashed"}, {"seat":"b","state":"Working"}
+            ]))]),
+        );
+        overlay_live_seats(&mut data, &seats, false);
+        let rows = &data.facts["activity"]["doc"]["seats"];
+        assert_eq!(rows[0]["live"], true, "a held read is no confirmed crash");
+        assert_eq!(rows[1]["live"], true, "the positive overlay still stands");
+        assert_eq!(rows[2]["live"], true, "an absent record does not say crashed");
+    }
+
+    /// A census warning masks the confirmed false for every row but the confirmed one: seat a still reads
+    /// "not live", the unconfirmed row still says its status is not known, and the warning stands.
+    #[test]
+    fn a_confirmed_crash_reads_not_live_beside_the_census_warning() {
+        let mut data = ready_activity();
+        data.facts.get_mut("activity").unwrap()["doc"]["seats"] = json!([
+            {"seat":"a","live":true}, {"seat":"c","live":false}
+        ]);
+        data.facts.get_mut("activity").unwrap()["doc"]["live_warning"] = json!("roster census unread");
+        let seats = PageData::ready(
+            vec![SourceReport::ready("seat records", Path::new("seats"), true, 0)],
+            Map::from_iter([("records".into(), json!([{"seat":"a","state":"Crashed"}]))]),
+        );
+        overlay_live_seats(&mut data, &seats, true);
+        let html = tab(&data, "seats");
+        assert!(html.contains("roster census unread"), "the census warning still stands: {html}");
+        assert!(html.contains("not live"), "the confirmed seat reads not live: {html}");
+        assert!(html.contains("not known whether it runs"), "the unconfirmed row is still unknown: {html}");
     }
 
     /// danger: false-green: without this check, 97 half-hour buckets report 48.5 hours inside "last 48 h".

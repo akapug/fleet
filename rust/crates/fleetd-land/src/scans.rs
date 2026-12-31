@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 const YOUNG_MS: u64 = 86_400_000;
 /// A red stands on the page for this long. The room has had its row, and nothing says when a key was changed.
 const RED_MS: u64 = 7 * 86_400_000;
+const NAMED_SINCE_MS: u64 = 1_798_696_800_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
@@ -32,7 +33,7 @@ pub struct Scans {
     /// The first landing of a log is the main that the engine began on, and nobody pushed that past it.
     begun: bool,
     /// By the row of its landing.
-    past: BTreeMap<u64, (u64, LandedRef, Said)>,
+    past: BTreeMap<u64, (u64, LandedRef, bool, Said)>,
 }
 
 impl Scans {
@@ -41,8 +42,13 @@ impl Scans {
         for e in entries.iter().filter(|e| e.seq > read_to) {
             match &e.event {
                 Event::Landed(l) => {
-                    if std::mem::replace(&mut self.begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str() {
-                        self.past.extend(LandedRef::from_entry(e).map(|l| (e.seq, (e.at_ms, l, Said::Nothing))));
+                    let came_past = std::mem::replace(&mut self.begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str();
+                    let swapped = e.at_ms >= NAMED_SINCE_MS
+                        && l.undoes.is_none()
+                        && l.looked_at.is_none()
+                        && l.waited.iter().any(|w| w.on == crate::kinds::WaitedOn::Swap);
+                    if came_past || swapped {
+                        self.past.extend(LandedRef::from_entry(e).map(|l| (e.seq, (e.at_ms, l, swapped, Said::Nothing))));
                     }
                 }
                 Event::Answered(p) if p.check == Check::Secrets => {
@@ -68,12 +74,12 @@ impl Scans {
     }
 
     fn said(&mut self, commit: &Oid) -> Option<&mut Said> {
-        self.past.values_mut().rev().find(|(_, l, _)| l.place.commit == *commit).map(|(.., said)| said)
+        self.past.values_mut().rev().find(|(_, l, _, _)| l.place.commit == *commit).map(|(.., said)| said)
     }
 
     /// Those without an answer, the newest first, and whether that was written already.
     pub fn owed(&self, now_ms: u64) -> impl Iterator<Item = (&LandedRef, bool)> {
-        self.past.values().rev().filter_map(move |(at_ms, l, said)| match said {
+        self.past.values().rev().filter_map(move |(at_ms, l, _, said)| match said {
             Said::Nothing if now_ms.saturating_sub(*at_ms) < YOUNG_MS => Some((l, false)),
             Said::Silent(_) => Some((l, true)),
             _ => None,
@@ -82,15 +88,15 @@ impl Scans {
 
     /// The red ones that nothing was written of yet: the process ended between the answer and its words.
     pub fn untold(&self) -> impl Iterator<Item = (&LandedRef, &Proof)> {
-        self.past.values().filter_map(|(_, l, said)| if let Said::Red(_, red, None) = said { Some((l, &**red)) } else { None })
+        self.past.values().filter_map(|(_, l, _, said)| if let Said::Red(_, red, None) = said { Some((l, &**red)) } else { None })
     }
 
     /// The lines of the page. `asks`: the project has such a look.
     pub fn say(&self, now_ms: u64, asks: bool) -> Vec<String> {
         let min = |at: u64| now_ms.saturating_sub(at) / 60_000;
-        let (mut out, mut old) = (Vec::new(), Vec::new());
-        for (at_ms, l, said) in self.past.values().rev() {
-            let who = format!("{} by {}, which came past the door", l.place.commit, l.author);
+        let (mut out, mut old, mut old_swapped) = (Vec::new(), Vec::new(), Vec::new());
+        for (at_ms, l, swapped, said) in self.past.values().rev() {
+            let who = format!("{} by {}, {}", l.place.commit, l.author, if *swapped { "put on a newer main after its scan" } else { "which came past the door" });
             match said {
                 Said::Red(at, _, scan) if now_ms.saturating_sub(*at) < RED_MS => {
                     out.push(format!("RED {}, since {} min", scan.as_ref().map_or_else(|| format!("{} of {who}", crate::kinds::SECRETS), PastScan::line), min(*at)));
@@ -99,12 +105,21 @@ impl Scans {
                 Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < YOUNG_MS => out.push(format!("{} is not answered yet for {who} {} min ago", crate::kinds::SECRETS, min(*at_ms))),
                 // One older than a red stands leaves the count too: its own tree has no such command yet, so asking it
                 // would only answer silence; by then the line ends by itself.
-                Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < RED_MS => old.push(&l.place.commit.as_str()[..12]),
+                Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < RED_MS => {
+                    if *swapped {
+                        old_swapped.push(&l.place.commit.as_str()[..12]);
+                    } else {
+                        old.push(&l.place.commit.as_str()[..12]);
+                    }
+                }
                 _ => {}
             }
         }
         if !old.is_empty() {
             out.push(format!("{} commits came past the door before anything looked for secrets in such, and nothing has: {}", old.len(), old.iter().take(6).copied().collect::<Vec<_>>().join(" ")));
+        }
+        if !old_swapped.is_empty() {
+            out.push(format!("{} commits were put on a newer main after their scan before anything looked for secrets in such, and nothing has: {}", old_swapped.len(), old_swapped.iter().take(6).copied().collect::<Vec<_>>().join(" ")));
         }
         out
     }
@@ -158,7 +173,7 @@ mod tests {
     #[test]
     fn a_push_past_the_door_stays_on_the_page_until_its_look_has_passed() {
 
-        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None, reader_ms: 0, lines: None });
+        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None });
         let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Secrets, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0 });
         let mut scans = Scans::default();
         let mut seq = 0;
@@ -192,6 +207,76 @@ mod tests {
         // At eight days, past a red's stand, the count line leaves out what it cannot answer and is gone.
         let older = late + RED_MS;
         assert!(scans.say(older, true).iter().all(|l| !l.contains("came past the door before")), "{:?}", scans.say(older, true));
+    }
+
+    #[test]
+    fn a_swap_landing_without_a_look_is_owed_and_said_in_its_own_words() {
+        use crate::kinds::{Waited, WaitedOn};
+        let swap = || Waited { on: WaitedOn::Swap, ms: 1, take_out_ms: 0 };
+        let types = || Waited { on: WaitedOn::Types, ms: 1, take_out_ms: 0 };
+        let secrets = || Waited { on: WaitedOn::Secrets, ms: 1, take_out_ms: 0 };
+        let landed = |c: char, id: &str, waited: Vec<Waited>, undoes: Option<&str>, looked_at: Option<char>| Event::Landed(Landed {
+            change: ChangeId(id.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0,
+            waited, undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: looked_at.map(place),
+        });
+        let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Secrets, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0, tests_ms: 0 });
+        let owed = |scans: &Scans, now: u64| scans.owed(now).map(|(l, _)| l.place.commit.as_str()[..1].to_owned()).collect::<String>();
+
+        let mut bad: Vec<String> = Vec::new();
+        let mut check = |name: &str, events: Vec<Event>, now: u64, asks: bool, want_owed: &str, want: &[&str], want_not: &[&str]| {
+            let mut scans = Scans::default();
+            let mut seq = 0;
+            for e in events {
+                seq += 1;
+                scans.read(&[Entry::new(seq, NAMED_SINCE_MS + 1_000, e)]);
+            }
+            let now = NAMED_SINCE_MS + now;
+            let got = owed(&scans, now);
+            if got != want_owed {
+                bad.push(format!("{name}: owed is {got:?}, want {want_owed:?}"));
+            }
+            let page = scans.say(now, asks);
+            for w in want {
+                if !page.iter().any(|l| l.contains(w)) {
+                    bad.push(format!("{name}: the page has no {w:?}: {page:?}"));
+                }
+            }
+            for w in want_not {
+                if page.iter().any(|l| l.contains(w)) {
+                    bad.push(format!("{name}: the page has {w:?}: {page:?}"));
+                }
+            }
+        };
+        let base = landed('a', oid('a').as_str(), vec![], None, Some('a'));
+        // A landing of its own change id that waited for nothing: it went through the door, and is not taken in.
+        check("a landing of its own change id, no wait", vec![base.clone(), landed('b', "lane/x", vec![], None, None)], 2_000, true, "", &[], &["put on a newer main", "came past the door"]);
+        // One that waited for the type check and the look, but was never put on a newer main: not taken in.
+        check("a landing that waited for types and secrets only", vec![base.clone(), landed('b', "lane/x", vec![types(), secrets()], None, None)], 2_000, true, "", &[], &["put on a newer main"]);
+        // A take-out is not asked, also where it was put on a newer main after its checks.
+        check("a take-out that waited for a swap", vec![base.clone(), landed('b', "lane/x", vec![swap()], Some("lane/x"), None)], 2_000, true, "", &[], &["put on a newer main"]);
+        // A swap with no look whose own answer is red: not owed, and said as a red.
+        check("a swap with no look, answered red at its own place", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None), said('b', Answer::Failed)], 2_000, true, "", &["RED"], &["came past the door"]);
+        // A swap with no look whose own answer gave nothing: asked again, and said as unknown.
+        check("a swap with no look, answered with nothing", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None), said('b', Answer::NotAnswered("box gone".into()))], 2_000, true, "b", &["UNKNOWN"], &["came past the door"]);
+        // A project without a scan: nothing is said of it, also of a swap with no look.
+        check("a swap with no look where the project has no scan", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None)], 2_000, false, "b", &[], &["put on a newer main"]);
+        // A swap with no look that is older than a day: no job, and counted.
+        check("a swap with no look older than a day", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None)], 2 * YOUNG_MS, true, "", &["were put on a newer main after their scan before"], &["put on a newer main after its scan"]);
+        // A swap with no look beside one that came past the door: both are owed, newest first.
+        check("a swap with no look beside a push past the door", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None), landed('c', oid('c').as_str(), vec![], None, None)], 2_000, true, "cb", &["put on a newer main after its scan"], &[]);
+        // A swap whose look ran at the place it names: not owed.
+        check("a swap that names where its look ran", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, Some('b'))], 2_000, true, "", &[], &["put on a newer main"]);
+        // A swap with no look at all: owed, and said in its own words.
+        check("a swap with no look", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None)], 2_000, true, "b", &["put on a newer main after its scan"], &["came past the door"]);
+        // A log in which no landing has named where its look ran: those from before the engines wrote that down are not owed, the first after it is.
+        let mut scans = Scans::default();
+        for (seq, at_ms, c) in [(1, NAMED_SINCE_MS - 2, 'a'), (2, NAMED_SINCE_MS - 1, 'b'), (3, NAMED_SINCE_MS, 'c')] {
+            scans.read(&[Entry::new(seq, at_ms, landed(c, "lane/x", vec![swap()], None, None))]);
+        }
+        if owed(&scans, NAMED_SINCE_MS + 2_000) != "c" {
+            bad.push(format!("a log that names no look yet: owed is {:?}, want \"c\"", owed(&scans, NAMED_SINCE_MS + 2_000)));
+        }
+        assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
     }
 
     /// danger: secret: a path that only looks like one the look named is told in its place, or the look's own words are

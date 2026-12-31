@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"net"
@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 // A submit says where its lane and main stood, so fabd can tell that a waiting job's commit was moved past; an older
@@ -108,6 +110,7 @@ func TestSubmitSaysWhereItsLaneAndMainStand(t *testing.T) {
 	}
 	git("checkout", "-q", "--detach")
 	older = false
+	fabd.ResetBranchCache()
 	if got := submit(); got != nil {
 		t.Fatalf("a detached checkout said %v", got)
 	}

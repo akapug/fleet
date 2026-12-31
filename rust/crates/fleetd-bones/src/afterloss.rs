@@ -121,6 +121,8 @@ pub struct AfterLoss {
     pub state_dir: PathBuf,
     pub pid: u32,
     pub memo: Map<String, Value>,
+    /// The counts, their process and the episode as they stand on the disk.
+    saved: Option<(Value, Value)>,
 }
 
 impl AfterLoss {
@@ -130,7 +132,7 @@ impl AfterLoss {
             .and_then(|(b, _)| fleetd_infra::json::decode::<Value>(&b).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        AfterLoss { state_dir: state_dir.to_path_buf(), pid, memo }
+        AfterLoss { state_dir: state_dir.to_path_buf(), pid, memo, saved: None }
     }
 
     pub fn step(&mut self, counts: BTreeMap<String, u64>, now: f64, s: &AfterLossSettings, deliver: &mut dyn FnMut(Option<&str>, &str, &str) -> bool) {
@@ -184,10 +186,14 @@ impl AfterLoss {
             self.memo.insert("episode".into(), episode.map_or(Value::Null, Value::Object));
         }
         self.memo.insert("at".into(), json!(now));
-        let _ = std::fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string()).and_then(|()| {
+        let says = (json!([counts, self.pid]), self.memo.get("episode").cloned().unwrap_or(Value::Null));
+        if self.saved.as_ref() == Some(&says) {
+            return;
+        }
+        self.saved = std::fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string()).and_then(|()| {
             replace_atomic(&self.state_dir.join(MEMO), dumps_value(&Value::Object(self.memo.clone()), None, true).as_bytes(), ReplaceOptions { mode: 0o644 })
                 .map_err(|e| e.to_string())
-        });
+        }).ok().map(|()| says);
     }
 }
 
@@ -251,6 +257,23 @@ mod hardening_w2_tests {
     use super::*;
 
     #[test]
+    fn a_quiet_pass_leaves_the_memo_and_a_loss_writes_it() {
+        let dir = std::env::temp_dir().join(format!("g5-afterloss-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut alarm = AfterLoss::open(&dir, 7);
+        let s = AfterLossSettings { enabled: true, sample_s: 60.0, clear_after_s: 1800.0, seat: None, why: None };
+        let mut pass = |now: f64, lost: u64| {
+            alarm.step(lost_counts(&json!({"after_failed": lost})), now, &s, &mut |_, _, _| false);
+            std::fs::read_to_string(dir.join(MEMO)).unwrap()
+        };
+        let first = pass(100.0, 0);
+        assert_eq!(pass(160.0, 0), first, "a quiet pass wrote the memo anew");
+        let lost = pass(220.0, 2);
+        assert!(lost != first && lost.contains("\"episode\""), "{lost}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clear_text_and_page_text_saturate_extreme_timestamps_and_counters() {
         let mut lost = BTreeMap::new();
         lost.insert("after_failed".to_string(), u64::MAX);
@@ -275,6 +298,7 @@ mod hardening_w2_tests {
         let mut alarm = AfterLoss {
             state_dir: dir.clone(),
             pid: 7,
+            saved: None,
             memo: Map::new(),
         };
         alarm.memo.insert(

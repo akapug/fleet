@@ -198,7 +198,7 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
         "off" => "choose the final response format appropriate to the task".to_string(),
         "marker" => {
             let m = turn_marker(settings);
-            format!("final text is exactly {m}, no prose in the turn (prose then {m} on its own line fails); what matters (including a directive [slug] whose state changed) goes to your lead or room as a row; a word of his in the turn is answered in full")
+            format!("whole text is {m} alone (prose then {m} fails); what matters (a changed [slug]) goes to your lead or room as a row; a word of the owner's in the turn is answered in full")
         }
         "count" => "final text exactly the integer count of turns since the owner's last message, no prose".to_string(),
         "custom" => format!(
@@ -1102,7 +1102,7 @@ mod tests {
     fn a_row_that_says_a_seat_has_no_part_in_it_asks_that_seat_nothing() {
         let dir = scratch("nopart");
         let settings = headline(&[]);
-        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demobc-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demomc the one change of code for it. @fleet-demobc-codex no part in it. @fleet-demotc-qwen-2 one line each.</event>\n</task-notification>";
+        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demobc-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demonc the one change of code for it. @fleet-demobc-codex no part in it. @fleet-demovc-qwen-2 one line each.</event>\n</task-notification>";
 
         // The seat the row tells it has no part in it owes nothing, and its turn ends.
         let p = payload(&dir, row, 0);
@@ -1117,8 +1117,8 @@ mod tests {
         );
 
         // A seat the row does put work on is still asked, and so is the reader of an [ACT] that names no one.
-        assert!(asks_an_act(row, &["fleet-demomc".to_string()]), "the seat the row gives the change to is asked");
-        assert!(asks_an_act(row, &["fleet-demotc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
+        assert!(asks_an_act(row, &["fleet-demonc".to_string()]), "the seat the row gives the change to is asked");
+        assert!(asks_an_act(row, &["fleet-demovc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
         let plain = row.replace("@fleet-demobc-codex no part in it. ", "");
         assert!(asks_an_act(&plain, &["fleet-demobc-codex".to_string()]), "an [ACT] that names no one still asks its reader");
 
@@ -1170,10 +1170,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         // A turn he opened is not asked; one he may have opened says to answer him before it names the marker, never a headline.
         let said = |arrival| ending_lane(Path::new("."), &headline(&[]), &BTreeMap::new(), None, Some(HIM), || arrival, || Ok(None), || true, 4096, false).block.unwrap();
-        assert!(!said(Arrival::Present).contains("no prose in the turn"));
+        assert!(!said(Arrival::Present).contains("whole text is . alone"));
         let pending = said(Arrival::Pending);
         let (his, otherwise) = pending.split_once("otherwise").unwrap();
-        assert!(his.contains("answer them and end normally") && otherwise.contains("exactly .") && !otherwise.contains("ACL"), "{pending}");
+        assert!(his.contains("answer them and end normally") && otherwise.contains("whole text is . alone") && !otherwise.contains("ACL"), "{pending}");
     }
 
     // danger: refusal: an enforced mode would refuse the very marker a quiet seat is told to end with.
@@ -1187,7 +1187,7 @@ mod tests {
             ending_lane(Path::new("."), &format, &BTreeMap::new(), None, Some(HIM), || Arrival::Passive, || Ok(None), || quiet, 4096, false).block.unwrap()
         };
         let said = lane(true);
-        assert!(said.contains("exactly ., no prose in the turn") && said.contains("as a row") && !said.contains("ACL"), "{said}");
+        assert!(said.contains("whole text is . alone") && said.contains("prose then . fails") && said.contains("as a row") && !said.contains("ACL"), "{said}");
         // An enforced journal line does not refuse the marker it asked for.
         let journal = headline(&[("away.ending_mode", json!("journal")), ("away.ending_enforced", json!(true))]);
         let dir = scratch("stop");
@@ -1381,11 +1381,11 @@ mod tests {
             hl_short.contains("[slug] only when its state changed since the last headline, else . alone stands"),
             "headline short reminder must align on changed-slug-or-dot: {hl_short}"
         );
-        // Quiet marker posture keeps exact `.` while explicitly routing changed directive [slug]s to a row.
+        // Quiet marker posture keeps the whole-text `.` while explicitly routing a changed [slug] to a row.
         assert!(
-            quiet_posture.contains("final text is exactly .")
-                && quiet_posture.contains("directive [slug] whose state changed")
-                && quiet_posture.contains("as a row"),
+            quiet_posture.contains("whole text is . alone")
+                && quiet_posture.contains("(a changed [slug])")
+                && quiet_posture.contains("goes to your lead or room as a row"),
             "quiet marker posture must route changed directive slugs to a row: {quiet_posture}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1404,5 +1404,54 @@ mod tests {
             short.contains("already-open owner card"),
             "short headline ending reminder must forbid repeating open owner cards: {short}"
         );
+    }
+
+    #[test]
+    fn the_marker_posture_line_fits_the_hooktext_budget_and_keeps_the_three_rules() {
+        const TAG: &str = "[fleet posture] passive ending: ";
+        let budget = crate::hooktext::posture_line_chars(&BTreeMap::new());
+        let marker = headline(&[("away.ending_mode", json!("marker"))]);
+        let directive = ending_directive(&marker, None);
+        let line = format!("{TAG}{directive}");
+        let chars = line.chars().count();
+        assert!(chars <= budget, "{chars} chars, {} past {budget}: {line}", chars - budget);
+        assert_eq!(crate::hooktext::over(&line, budget), 0, "{line}");
+        // (1) the whole text is the point alone, and a point after prose fails
+        assert!(line.contains("whole text is . alone") && line.contains("prose then . fails"), "{line}");
+        // (2) what matters goes to the lead or the room as a row
+        assert!(line.contains("what matters") && line.contains("goes to your lead or room as a row"), "{line}");
+        // (3) a word of the owner's in the turn is answered in full
+        assert!(line.contains("a word of the owner's in the turn is answered in full"), "{line}");
+
+        // The lane says exactly that line within budget: a seat configured to the marker, and a quiet seat whatever its mode.
+        for (settings, quiet) in [(headline(&[("away.ending_mode", json!("marker"))]), false), (headline(&[]), true)] {
+            let said = ending_lane(
+                Path::new("."), &settings, &BTreeMap::new(), None, Some(HIM),
+                || Arrival::Passive, || Ok(None), || quiet, 4096, false,
+            );
+            assert_eq!(said.block.as_deref(), Some(line.as_str()), "quiet={quiet}");
+            assert_eq!(said.over_budget, None, "quiet={quiet}: {chars} chars");
+        }
+        // The short form is as it was, and within budget.
+        let short = format!("[fleet posture] passive: {}", ending_short(&marker, None));
+        assert_eq!(short, "[fleet posture] passive: final text exactly ., no prose");
+        assert_eq!(crate::hooktext::over(&short, budget), 0, "{short}");
+
+        // Every other form the lane keeps is within budget too, measured as the lane says it: the headline fallback (no
+        // format or legend configured) and the count, time and custom directives (custom without a face says no line).
+        for mode in ["headline", "count", "time", "custom"] {
+            let settings = headline(&[("away.ending_mode", json!(mode))]);
+            let said = ending_lane(
+                Path::new("."), &settings, &BTreeMap::new(), None, Some(HIM),
+                || Arrival::Passive, || Ok(None), || false, 4096, false,
+            );
+            let text = said.block.clone().unwrap_or_default();
+            assert!(said.over_budget.is_none(), "{mode}: {text}");
+            assert!(text.chars().count() <= budget, "{mode}: {} chars: {text}", text.chars().count());
+            if mode != "headline" {
+                let whole = format!("{TAG}{}", ending_directive(&settings, None));
+                assert_eq!(crate::hooktext::over(&whole, budget), 0, "{mode}: {whole}");
+            }
+        }
     }
 }

@@ -384,16 +384,25 @@ pub struct WebMessage<'a> {
     pub kind: &'a str,
 }
 
-/// The bound Web Push leg of each fleet global: one for the resident's, so no caller of a push carries it.
-static WEB_LEGS: Mutex<BTreeMap<PathBuf, Arc<dyn WebLeg>>> = Mutex::new(BTreeMap::new());
+/// The legs bound to each fleet global by their names in the record: one set for the resident's, so no caller of a push
+/// carries them.
+static LEGS: Mutex<BTreeMap<(PathBuf, &str), Arc<dyn WebLeg>>> = Mutex::new(BTreeMap::new());
+const WEB: &str = "webpush";
+const HOME: &str = "home";
 
 /// Every later push over `global` takes `leg` beside ntfy.
 pub fn bind_web_leg(global: &Path, leg: Arc<dyn WebLeg>) {
-    WEB_LEGS.lock().unwrap_or_else(PoisonError::into_inner).insert(global.to_path_buf(), leg);
+    LEGS.lock().unwrap_or_else(PoisonError::into_inner).insert((global.to_path_buf(), WEB), leg);
 }
 
-fn bound_web_leg(global: &Path) -> Option<Arc<dyn WebLeg>> {
-    WEB_LEGS.lock().unwrap_or_else(PoisonError::into_inner).get(global).cloned()
+/// A card that no other leg took is rung by `leg`: the home of a room this Fleet joined, which has his devices too. It is
+/// asked last and never beside them, so one card rings once.
+pub fn bind_home_leg(global: &Path, leg: Arc<dyn WebLeg>) {
+    LEGS.lock().unwrap_or_else(PoisonError::into_inner).insert((global.to_path_buf(), HOME), leg);
+}
+
+fn bound(global: &Path, name: &'static str) -> Option<Arc<dyn WebLeg>> {
+    LEGS.lock().unwrap_or_else(PoisonError::into_inner).get(&(global.to_path_buf(), name)).cloned()
 }
 
 struct Notifier<'a> {
@@ -403,6 +412,8 @@ struct Notifier<'a> {
     global: &'a Path,
     now: Option<u64>,
     web: Option<&'a dyn WebLeg>,
+    /// Only for a card's push.
+    home: Option<&'a dyn WebLeg>,
     /// Whether the resident can pay the ntfy leg later: a proven kind goes by the web alone only then.
     later: bool,
 }
@@ -431,7 +442,7 @@ impl Notifier<'_> {
     }
 
     fn configured(&self) -> bool {
-        self.settings.switched_on() && (self.endpoint().is_some() || self.web_leg().is_some())
+        self.settings.switched_on() && (self.endpoint().is_some() || self.web_leg().is_some() || self.home_leg().is_some())
     }
 
     /// The Web Push leg when it has a device to reach; his opt-out word quiets it like ntfy.
@@ -439,10 +450,15 @@ impl Notifier<'_> {
         self.web.filter(|web| fleetd_infra::parts::phone_web(self.settings.phone()) && !self.opted_out() && web.ready())
     }
 
-    /// No leg to send by (`notify.phone`, no topic, no web device): no phone is set up, which is off and not a fault.
+    /// The home that may ring; a phone this Fleet does not have is no reason against it, his mute and his opt-out are.
+    fn home_leg(&self) -> Option<&dyn WebLeg> {
+        self.home.filter(|home| self.settings.switched_on() && !self.opted_out() && home.ready())
+    }
+
+    /// No leg to send by (`notify.phone`, no topic, no web device, no home): no phone is set up, which is off and not a fault.
     fn not_set_up(&self) -> bool {
         let no_topic = self.topic().is_empty() || !fleetd_infra::parts::phone_ntfy(self.settings.phone());
-        self.settings.switched_on() && no_topic && self.web_leg().is_none()
+        self.settings.switched_on() && no_topic && self.web_leg().is_none() && self.home_leg().is_none()
     }
 
     fn unreachable_note(&self) -> Option<String> {
@@ -504,7 +520,7 @@ impl Notifier<'_> {
             legs.push("ntfy");
         }
         if self.settings.switched_on() && self.web_leg().is_some() {
-            legs.push("webpush");
+            legs.push(WEB);
         }
         legs
     }
@@ -602,15 +618,22 @@ impl Notifier<'_> {
                 eprintln!("owner-push: {} was not put on record, so no \"shown\" will count for it: {e}", row.id);
             }
         }
+        let message = WebMessage {
+            card: (row.source == CARD_SOURCE).then(|| row.reference.as_deref().unwrap_or("")),
+            title,
+            body,
+            source: &row.source,
+            reference: row.reference.as_deref(),
+            id: &row.id,
+            kind: &row.kind,
+        };
         let mut out = Vec::new();
         if let Some(url) = url.as_deref().filter(|_| !alone) {
             out.push(self.ntfy(url, body, title, priority));
         }
         if let Some(web) = web {
-            let card = (row.source == CARD_SOURCE).then(|| row.reference.as_deref().unwrap_or(""));
-            let sent = web.send(&WebMessage { card, title, body, source: &row.source, reference: row.reference.as_deref(), id: &row.id, kind: &row.kind });
-            let failed = sent.is_err();
-            out.push(("webpush".to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default()));
+            out.push(said_by(WEB, web, &message));
+            let failed = !out.iter().any(|leg| leg.1);
             // The web failed: the other rail now, not in a minute.
             if let Some(url) = url.as_deref().filter(|_| alone && failed) {
                 let said = self.ntfy(url, body, title, priority);
@@ -619,6 +642,9 @@ impl Notifier<'_> {
                 }
                 out.push(said);
             }
+        }
+        if let Some(home) = self.home_leg().filter(|_| !out.iter().any(|leg| leg.1)) {
+            out.push(said_by(HOME, home, &message));
         }
         out
     }
@@ -659,6 +685,12 @@ impl Notifier<'_> {
     }
 }
 
+/// One bound leg's answer, as the record holds it.
+fn said_by(name: &str, leg: &dyn WebLeg, message: &WebMessage) -> (String, bool, String) {
+    let sent = leg.send(message);
+    (name.to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default())
+}
+
 fn resident_host_for(global: &Path) -> Host {
     let mut host = Host::resident();
     fleetd_infra::scoped_env::apply(global, &mut host.env);
@@ -666,7 +698,7 @@ fn resident_host_for(global: &Path) -> Host {
 }
 
 pub fn owner_push(global: &Path, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
-    push_through(global, &resident_host_for(global), bound_web_leg(global).as_deref(), body, title, kind, source, reference)
+    push_through(global, &resident_host_for(global), bound(global, WEB).as_deref(), body, title, kind, source, reference)
 }
 
 /// [`owner_push`] of a decision card: its web leg opens the card.
@@ -677,7 +709,8 @@ pub fn owner_push_card(global: &Path, body: &str, title: &str, reference: &str) 
 #[allow(clippy::too_many_arguments)]
 fn push_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
     let settings = Settings::read(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, later: true };
+    let home = bound(global, HOME).filter(|_| source == CARD_SOURCE);
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, home: home.as_deref(), later: true };
     notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
 }
 
@@ -705,7 +738,7 @@ fn unshown_at(global: &Path, state_root: &Path, host: &Host, now: f64) -> Option
     }
     let settings = Settings::read(global);
     let mut env = host.env.clone();
-    let mut notifier = Notifier { settings: &settings, env: env.clone(), host, global, now: Some(now as u64), web: None, later: false };
+    let mut notifier = Notifier { settings: &settings, env: env.clone(), host, global, now: Some(now as u64), web: None, home: None, later: false };
     // The sender's topic may have been the vault's, which the environment does not hold.
     if notifier.topic().is_empty() {
         if let Ok(topic) = crate::secrets_cli::read_secret(global, state_root, REFERENCE) {
@@ -784,13 +817,18 @@ fn each_kind(notifier: &Notifier, source: &str, dry_run: bool) -> CliAnswer {
 }
 
 pub fn owner_unreachable_note(global: &Path) -> Option<String> {
-    unreachable_through(global, &resident_host_for(global), bound_web_leg(global).as_deref())
+    unreachable_through(global, &resident_host_for(global), bound(global, WEB).as_deref(), None)
+}
+
+/// [`owner_unreachable_note`] for a decision card, which a joined room's home may ring too.
+pub fn card_unreachable_note(global: &Path) -> Option<String> {
+    unreachable_through(global, &resident_host_for(global), bound(global, WEB).as_deref(), bound(global, HOME).as_deref())
 }
 
 /// [`owner_unreachable_note`] over an explicit host environment.
-fn unreachable_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>) -> Option<String> {
+fn unreachable_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>, home: Option<&dyn WebLeg>) -> Option<String> {
     let settings = Settings::read(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, later: true };
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, home, later: true };
     notifier.unreachable_note()
 }
 
@@ -1004,7 +1042,7 @@ fn transport_env(
 fn where_from<'a>(legs: &[&'a str], source: &BTreeMap<&'a str, &'a str>) -> String {
     legs.iter()
         .map(|leg| {
-            if *leg == "webpush" {
+            if *leg == WEB {
                 return leg.to_string();
             }
             let said = match source.get(leg).copied() {
@@ -1068,8 +1106,8 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
     } else if !vault_why.is_empty() {
         vault_said = format!("the vault's {REFERENCE} {vault_why}");
     }
-    let web = bound_web_leg(&ctx.global);
-    let mut notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: web.as_deref(), later: false };
+    let web = bound(&ctx.global, WEB);
+    let mut notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: web.as_deref(), home: None, later: false };
     // A topic only the caller holds is one the resident cannot pay with a minute later.
     let mut resident = host.env.clone();
     fleetd_infra::scoped_env::apply(&ctx.global, &mut resident);
@@ -1157,12 +1195,12 @@ mod tests {
         host.env.clear();
         let push = |web: &Web| push_through(&global, &host, Some(web), "b", "t", "decision", "decision-cards", Some("card-1"));
         let (good, bad) = (Web(Ok(()), Default::default()), Web(Err("answered 403".into()), Default::default()));
-        assert!(unreachable_through(&global, &host, None).is_some());
-        assert_eq!(unreachable_through(&global, &host, Some(&good)), None);
+        assert!(unreachable_through(&global, &host, None, None).is_some());
+        assert_eq!(unreachable_through(&global, &host, Some(&good), None), None);
         assert!(push(&good) && !push(&bad));
         assert!(std::fs::read_to_string(ledger_path(&global)).unwrap().contains(r#"["webpush",false,"answered 403"]"#));
         std::fs::write(global.join("settings.json"), r#"{"alive.notifications": false}"#).unwrap();
-        assert!(!push(&good) && unreachable_through(&global, &host, Some(&good)).is_some());
+        assert!(!push(&good) && unreachable_through(&global, &host, Some(&good), None).is_some());
         let card = (Some("card-1".to_string()), "t".to_string());
         assert_eq!((good.1.lock().unwrap().clone(), bad.1.lock().unwrap().len()), (vec![card], 1), "a muted push sends nothing");
         // A resident alarm takes the leg bound for its global, as an alarm and not as a card.
@@ -1187,7 +1225,7 @@ mod tests {
         host.env.clear();
         host.env.insert("FLEET_NTFY_TOPIC".into(), "http://127.0.0.1:9/unused".into());
         assert!(!push_through(&global, &host, None, "b", "t", "decision", "decision-cards", None));
-        let note = unreachable_through(&global, &host, None).unwrap_or_default();
+        let note = unreachable_through(&global, &host, None, None).unwrap_or_default();
         assert!(note.starts_with("no phone is set (notify.phone is none), so no message was sent"), "{note}");
         let rows = std::fs::read_to_string(ledger_path(&global)).unwrap_or_default();
         assert!(rows.contains(r#""why":"no phone is set: notify.phone is none""#) && !rows.contains("ntfy\","), "{rows}");
@@ -1281,6 +1319,52 @@ mod tests {
         let before = std::fs::read(pushproof::path(&global)).unwrap();
         assert!(!pushproof::note_shown(&global, "000000000000", "o/phone", true, now()).unwrap());
         assert_eq!(std::fs::read(pushproof::path(&global)).unwrap(), before, "an unknown id writes nothing");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: lost-data: a card whose every road failed is taken for told, or one that rang here rings from the home too
+    #[test]
+    fn a_card_no_road_of_ours_took_is_rung_by_the_home_once_and_one_nobody_took_stays_owed() {
+        struct Leg(bool, Mutex<Vec<String>>);
+        impl WebLeg for Leg {
+            fn ready(&self) -> bool { true }
+            fn send(&self, m: &WebMessage) -> Result<(), String> {
+                self.1.lock().unwrap().push(m.card.unwrap_or("no card").to_string());
+                if self.0 { Ok(()) } else { Err("it reached no device of his".into()) }
+            }
+        }
+        let global = std::env::temp_dir().join(format!("home-leg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let mut host = Host::resident();
+        host.env.clear();
+        let push = |host: &Host, web: Option<&dyn WebLeg>, source: &str| push_through(&global, host, web, "b", "t", "decision", source, Some("c1,c2"));
+        let bind = |rings: bool| {
+            let home = Arc::new(Leg(rings, Default::default()));
+            bind_home_leg(&global, home.clone());
+            home
+        };
+        let asked = |home: &Leg| home.1.lock().unwrap().len();
+        let last = || std::fs::read_to_string(ledger_path(&global)).unwrap().lines().last().unwrap_or_default().to_string();
+
+        let (home, good, broken) = (bind(true), Leg(true, Default::default()), Leg(false, Default::default()));
+        assert!(push(&host, Some(&good), CARD_SOURCE));
+        assert_eq!(asked(&home), 0, "what rang here does not ring there");
+        assert!(push(&host, Some(&broken), CARD_SOURCE) && push(&host, None, CARD_SOURCE));
+        assert_eq!(*home.1.lock().unwrap(), ["c1,c2", "c1,c2"], "a failed road and no road at all, one ring each");
+        assert!(last().contains(r#""accepted":true,"legs":[["home",true,""]]"#), "{}", last());
+        assert_eq!(card_unreachable_note(&global), None);
+        assert!(!push(&host, Some(&broken), "land-still") && asked(&home) == 2, "only a card goes to the home");
+
+        let deaf = bind(false);
+        assert!(!push(&host, Some(&broken), CARD_SOURCE) && asked(&deaf) == 1, "nobody took it: the card stays owed");
+        assert!(last().contains(r#""accepted":false,"legs":[["webpush",false,"it reached no device of his"],["home",false,"it reached no device of his"]]"#), "{}", last());
+
+        host.env.insert("FLEET_NTFY_TOPIC".into(), "off".into());
+        assert!(!push(&host, None, CARD_SOURCE), "he asked for the quiet");
+        host.env.clear();
+        std::fs::write(global.join("settings.json"), r#"{"alive.notifications": false}"#).unwrap();
+        assert!(!push(&host, None, CARD_SOURCE) && asked(&deaf) == 1, "a mute asks no home");
         let _ = std::fs::remove_dir_all(&global);
     }
 

@@ -31,6 +31,7 @@ fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
         none_owed: None,
         reader_ms: 0,
         lines: None,
+        looked_at: None,
     }
 }
 
@@ -155,7 +156,7 @@ impl Run for Main {
 
 impl Shop for Main {
     fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> {
-        Ok(vec![Listed { test: tid(), reads: None, danger: false }])
+        Ok(vec![Listed { test: tid(), reads: None, danger: false, door: false }])
     }
 }
 

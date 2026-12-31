@@ -298,6 +298,10 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         Some(show) => map.insert(crate::seathooks::DEVIN_SHOW_OUTPUT_KEY.to_owned(), show),
         None => map.remove(crate::seathooks::DEVIN_SHOW_OUTPUT_KEY),
     };
+    match fleet_setting(&map, crate::seathooks::SMALL_CLIENT_KEY, global_dir).ok().filter(Value::is_boolean) {
+        Some(on) => map.insert(crate::seathooks::SMALL_CLIENT_KEY.to_owned(), on),
+        None => map.remove(crate::seathooks::SMALL_CLIENT_KEY),
+    };
     let statusline_dir = global_dir.join(fleetd_infra::STATUSLINE_DIR_REL);
     map.insert(crate::seathooks::STATUSLINE_DIR.to_owned(), json!(statusline_dir.to_string_lossy()));
     // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).
@@ -495,6 +499,28 @@ fn skills_tally(lines: &[String]) -> String {
         out.push_str(&format!(" ({})", named.join("; ")));
     }
     out
+}
+
+/// While `seats.orca_own_hooks_removed` is on, Orca's own hooks leave every home `door.hook_homes` names, never the person's own `~/.claude`.
+pub fn take_orca_hooks(global_dir: &Path) -> Option<String> {
+    let file = read_settings_map(global_dir).ok()?;
+    if file.get(crate::duty::start_env::ORCA_HOOKS_REMOVED_KEY).and_then(Value::as_bool) != Some(true) { return None; }
+    let patterns: Vec<String> = fleet_setting(&file, crate::seathooks::HOOK_HOMES_KEY, global_dir).ok()
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()))?;
+    let fleet_home = global_dir.parent().unwrap_or(global_dir);
+    let persons = fleet_home.parent().and_then(|user| std::fs::canonicalize(user.join(".claude")).ok());
+    let hooks = hook_settings(global_dir);
+    let backups = crate::seathooks::backups_dir(&hooks).ok()?;
+    let (mut taken, mut refused) = (0, Vec::new());
+    for home in crate::home::config_homes(&patterns, fleet_home) {
+        if persons.is_some() && std::fs::canonicalize(&home).ok() == persons { continue; }
+        match crate::seathooks::remove_orca_hooks(&home, backups) {
+            Ok(true) => taken += 1,
+            Ok(false) => {}
+            Err(why) => refused.push(format!("{}: {why}", home.display())),
+        }
+    }
+    (taken > 0 || !refused.is_empty()).then(|| format!("taken out of {taken} homes; left: {}", refused.join("; ")))
 }
 
 pub fn converge_hook_homes(global_dir: &Path) -> crate::seathooks::HomesApplied {

@@ -487,19 +487,7 @@ pub fn count_left_right<E: CachedFailure>(
 }
 
 fn read_bounded_regular(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let file = crate::fs::open_no_follow(path, OpenOptions::new().read(true), true).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if (buf.len() as u64) > max_bytes {
-        return None;
-    }
-    Some(buf)
+    crate::fs::read_no_follow(path, max_bytes, false).ok().map(|(bytes, _)| bytes)
 }
 
 /// Locate `(gitdir, commondir)` for a checkout or bare/common git directory without spawning git.
@@ -1557,13 +1545,18 @@ fn resolve_exact_ref(gitdir: &Path, common: &Path, name: &str, depth: usize) -> 
         [common.join(name), gitdir.join(name)]
     };
     for cand in &loose_candidates {
-        if let Some(raw) = read_bounded_regular(cand, SMALL_REF_MAX) {
-            let line = std::str::from_utf8(&raw).ok()?.lines().next()?.trim();
-            if let Some(target) = line.strip_prefix("ref:") {
-                return resolve_exact_ref(gitdir, common, target.trim(), depth + 1);
-            }
-            return normalize_sha(line);
+        // Only absence permits a packed answer. An unread loose ref may supersede it, and a
+        // linked worktree's HEAD must never fall through to the main checkout's HEAD.
+        let raw = match crate::fs::read_no_follow(cand, SMALL_REF_MAX, false) {
+            Ok((raw, _)) => raw,
+            Err(e) if name != "HEAD" && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let line = std::str::from_utf8(&raw).ok()?.lines().next()?.trim();
+        if let Some(target) = line.strip_prefix("ref:") {
+            return resolve_exact_ref(gitdir, common, target.trim(), depth + 1);
         }
+        return normalize_sha(line);
     }
     if name.starts_with("refs/") {
         return lookup_packed_ref(common, name);

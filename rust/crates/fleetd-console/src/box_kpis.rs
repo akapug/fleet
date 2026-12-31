@@ -3,11 +3,10 @@
 
 use crate::http::HttpResponse;
 use crate::settings::ConsoleSettings;
-use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -24,14 +23,6 @@ pub(crate) fn data_path(settings: &ConsoleSettings) -> PathBuf {
     crate::node_history::dir(settings).join(DATA_FILE)
 }
 
-fn read_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    match read_no_follow(path, cap, false) {
-        Ok((_, true)) => Err(format!("{}: over the {cap}-byte bound", path.display())),
-        Ok((bytes, false)) => Ok(bytes),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
 /// Serve `/node-history/box-kpis.json` as written (gated by `signed_in` in `crate::http`);
 /// `None` for any other path.
 pub(crate) fn serve(path: &str, settings: &ConsoleSettings, head_only: bool) -> Option<HttpResponse> {
@@ -46,7 +37,7 @@ pub(crate) fn serve(path: &str, settings: &ConsoleSettings, head_only: bool) -> 
         extra_headers: String::new(),
         head_only,
     };
-    Some(match read_bytes(&data_path(settings), cap) {
+    Some(match crate::node_history::read(&data_path(settings), cap) {
         Ok(b) => respond(200, b),
         Err(why) => respond(503, serde_json::json!({"state": "UNKNOWN", "why": why}).to_string().into_bytes()),
     })
@@ -545,7 +536,7 @@ pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<BoxKpis>, LoadErr> 
         }
     }
     let cap = (settings.node_history_max_bytes as u64).min(MAX_BYTES).max(65_536);
-    let doc = read_bytes(&path, cap)
+    let doc = crate::node_history::read(&path, cap)
         .and_then(|bytes| parse(&bytes))
         .map(Arc::new)
         .map_err(|_| LoadErr::Unreadable);
@@ -557,6 +548,7 @@ pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<BoxKpis>, LoadErr> 
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("fleet-box-kpis-{tag}-{}", std::process::id()));

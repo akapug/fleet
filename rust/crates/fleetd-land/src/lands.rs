@@ -379,8 +379,9 @@ impl Every {
     }
 }
 
-/// How often a shared folder tailer writes back its [`snapshot_path`].
-const SHARED_SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
+/// How often a shared folder tailer writes back its [`snapshot_path`]. The file is read only when a tailer is
+/// opened, and a restart reads what the logs gained since, so it is written whole no more often than this.
+const SHARED_SNAPSHOT_EVERY: Duration = Duration::from_secs(600);
 
 struct SharedState {
     folder: Option<PathBuf>,

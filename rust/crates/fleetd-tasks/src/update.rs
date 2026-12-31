@@ -606,6 +606,7 @@ pub(crate) fn update(
     scope: Option<&str>,
     roster: &dyn Roster,
     answered: bool,
+    helper: Option<&str>,
 ) -> Result<(Done, Option<(String, String)>), String> {
     let why = because(got);
     record.locked(|r| {
@@ -869,7 +870,11 @@ pub(crate) fn update(
             };
             (row, note, format!("updated {id}"))
         };
-        crate::fromoutside::taken_up(&mut row, r.root(), by);
+        if let Some(asker) = crate::fromoutside::asker(r.root(), by, helper) {
+            crate::fromoutside::mark(&mut row, &asker);
+        } else {
+            crate::fromoutside::taken_up(&mut row, r.root(), by, helper);
+        }
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
         // Work begins when the priority is set or the row enters the fleet's own projects; a label or another project name
@@ -1408,7 +1413,7 @@ mod criteria_replace_tests {
 
         // 1. `--criterion --because` ADDS: it owes a reason, and a reason withdraws NOTHING.
         let got = parse(&["task/1", "--criterion", "the added one", "--because", "done is stated now"]);
-        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false).expect("the add lands");
+        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None).expect("the add lands");
         assert!(matches!(done, Done::Wrote(_)), "an add writes");
         let row = record.full("task/1").unwrap().unwrap();
         assert_eq!(row.get("criteria").and_then(Value::as_array).map(Vec::len), Some(2), "with a reason it still adds");
@@ -1416,7 +1421,7 @@ mod criteria_replace_tests {
 
         // 2. `--replace-criterion` REPLACES: the row owes the new one only, and the two it withdrew are witnessed.
         let got = parse(&["task/1", "--replace-criterion", "the one now owed", "--because", "the other two are done"]);
-        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false).expect("the replace lands");
+        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None).expect("the replace lands");
         assert!(matches!(done, Done::Wrote(_)), "a replace writes");
         let row = record.full("task/1").unwrap().unwrap();
         let held = row.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1453,7 +1458,7 @@ mod criteria_replace_tests {
         let got = parse(&["task/1", "--replace-criterion", "a stranger's criterion", "--because", "no reason of mine"]);
         // The fence before the lock names WHAT is being corrected, so a stranger is told what they may not touch.
         assert_eq!(super::correction(&got), Some("criteria"), "a replace ask is a criteria ask, so the fence refuses it");
-        let err = update(&mut record, "task/1", "stranger", &got, None, &NoRoster, false)
+        let err = update(&mut record, "task/1", "stranger", &got, None, &NoRoster, false, None)
             .err()
             .expect("a stranger may not correct another seat's criteria");
         assert!(err.contains("only the row's owner"), "the refusal names who may: {err}");

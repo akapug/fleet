@@ -67,6 +67,16 @@ impl TurnSource {
     }
 }
 
+/// The page's exact playback boundary. Times describe the last piece, never how many words to count.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CutReceipt {
+    pub heard: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub piece_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CallTurn {
     pub role: String,
@@ -75,6 +85,9 @@ pub(crate) struct CallTurn {
     pub text: String,
     pub at_ms: u64,
     pub heard: HeardState,
+    /// A cut is still incomplete. None: no receipt. Empty prefix: nothing sounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<CutReceipt>,
     /// Unheard because he hung up before it was played to the end, and called again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hung_up: bool,
@@ -88,6 +101,18 @@ pub(crate) struct CallTurn {
 }
 
 impl CallTurn {
+    /// Leave pending rows as before, but never count the unsounded tail of an interrupted row.
+    pub(crate) fn spoken(&self) -> Option<&str> {
+        if self.role != "assistant" {
+            return None;
+        }
+        if self.heard == HeardState::Unheard {
+            let prefix = &self.cut.as_ref()?.heard;
+            return (!prefix.is_empty()).then_some(prefix);
+        }
+        Some(&self.text)
+    }
+
     /// Words he said to others while the line was open: of them the sheet keeps the time and the row, and no text.
     pub(crate) fn not_to_her(&self) -> bool {
         self.role == "user" && self.text.is_empty()
@@ -114,6 +139,8 @@ pub(crate) struct CallItem {
 /// A question that was out when the console stopped.
 pub(crate) struct OpenQuestion {
     pub item: usize,
+    /// The original addressee, even when a different line is open at restart.
+    pub line_seat: Option<String>,
     pub row_id: String,
     pub about: String,
     /// The Call window it was asked with.
@@ -169,9 +196,6 @@ pub(crate) struct CallRecord {
     pub quiet_turns: Vec<String>,
     #[serde(default)]
     pub recent_orders: Vec<SentOrder>,
-    /// What was withheld of the answers since his last words, for "go on". It was not said, so it is no turn.
-    #[serde(default)]
-    pub rest: String,
     /// His words that came by a phone call: the row of each, and the Call window it came with. Without that window nothing more
     /// is posted for them, also not by the server after this one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -193,7 +217,6 @@ impl CallRecord {
             items: Vec::new(),
             quiet_turns: Vec::new(),
             recent_orders: Vec::new(),
-            rest: String::new(),
             by_call: Default::default(),
             line: None,
         }

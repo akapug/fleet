@@ -5,6 +5,14 @@
 //! `main-red` (fleetd-housekeeping), `fleet q main` with `fleet q lands` (gate 5 of the console's board reads those), and
 //! `fleet q waits`. A part that stands still is also told to the seat of the landing by the look that finds it.
 
+use super::lints::{
+    blame_in_store, blamed_window_lanes, brought_by, finding_file_line, finding_named_path, job_log,
+    lead_finding_names, names_a_finding, parse_findings, path_matches, BlameOf, BlamedLines, BlameTarget,
+    FindingKind, JobLog, LintFinding, PREV_LOG_PROBE_MAX, ProjectLints, RedLints, TOLD_LINES,
+};
+#[cfg(test)]
+use super::lints::{finding_name, ls_tree_reads};
+pub(super) use super::lints::git_in_store;
 use super::{lane_reds, requests, Binds, Conf};
 use crate::land::ports::RoomPost;
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
@@ -37,28 +45,6 @@ const DAY_S: f64 = 86_400.0;
 const QUIET_S: f64 = 600.0;
 /// Nobody hunts a red for this long: it is told.
 const RED_LIES_MS: u64 = 600_000;
-/// So many lines of a red check's job go with the telling of it.
-const TOLD_LINES: usize = 12;
-/// Max source lines inspected from a finding's reported line (covers multi-line expressions).
-const BLAME_SPAN: usize = 16;
-/// Upper bound on one git blame or tree lookup in a project's land store.
-const BLAME_LIMIT: Duration = Duration::from_secs(15);
-/// Test seam (goal/12): `ls-tree` reads the blame path has spawned, keyed by (store, commit) so a
-/// parallel test's reads never count against this one, so a test can prove that the missed paths of
-/// one commit share a single tree read.
-#[cfg(test)]
-static LS_TREE_READS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-#[cfg(test)]
-fn ls_tree_reads(store: &Path, commit: &str) -> usize {
-    LS_TREE_READS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(s, c)| s == store && c == commit)
-        .count()
-}
-/// Max uncached prior lint job logs read in one cold-start backward walk to locate when a finding first appeared.
-const PREV_LOG_PROBE_MAX: usize = 16;
 /// What the way out owes is read from the whole log, and this often.
 const OWES_MS: u64 = 600_000;
 /// A landing-speed metric over this multiple of its own 7-day baseline for `SLOW_LOOKS` consecutive looks is told once.
@@ -179,6 +165,10 @@ struct KeptRed {
 pub struct Stands {
     looked: Option<f64>,
     projects: BTreeMap<String, Follow>,
+    /// Live `mainred-*` lane leases of the custody book, read at the last look: (repo-token, lane, seat, claim epoch seconds).
+    cures: Vec<(String, String, String, f64)>,
+    /// Project name → the repo token its checkouts claim lanes under (`worktree:<token>:<lane>`), read at the last look.
+    cure_tokens: HashMap<String, String>,
     /// By project: what its main's reds cost its other lanes (lane_reds.rs).
     lane_reds: BTreeMap<String, lane_reds::Of>,
     /// Settled `*.json` files in `_global/land` proven not to carry a `"project"` field, skipped without re-reading.
@@ -466,6 +456,43 @@ fn s(ms: u64) -> f64 {
 /// A reading of an incident: whether all is well, None when that is not known, and the words for it.
 pub type Reading = (Option<bool>, String);
 
+/// The live `mainred-*` lane leases of the custody book at `root`: (repo-token, lane, seat, claim epoch seconds), each a
+/// lease whose lane begins `mainred-` and is still live at `now`. A book that is absent, does not read, or holds no such
+/// lease says nothing — an empty list, never an error, so a red main's first line is as today. The claim time is the row's
+/// `ts`, the one `fab work claim` wrote; a row whose `ts` does not read is no cure (it says nothing of when it was claimed).
+fn read_cures(root: &Path, now: f64) -> Vec<(String, String, String, f64)> {
+    let book = match fleetd_infra::claimsbook::path(root) {
+        Ok(book) => book,
+        Err(_) => return Vec::new(),
+    };
+    let raw = match fleetd_infra::fs::read_regular(&book) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    let doc: serde_json::Map<String, Value> = match fleetd_infra::json::decode(&raw) {
+        Ok(doc) => doc,
+        Err(_) => return Vec::new(),
+    };
+    let mut cures = Vec::new();
+    for (key, row) in doc {
+        // `worktree:<repo-token>:<lane>`: the lane is the last segment, only a `mainred-` lane is a cure,
+        // and the key must begin `worktree:` (matching the established reader in estate_readers.rs).
+        let Some(rest) = key.strip_prefix("worktree:") else { continue };
+        let Some((repo, lane)) = rest.split_once(':') else { continue };
+        if !lane.starts_with("mainred-") {
+            continue;
+        }
+        if !fleetd_infra::claimsbook::live(&row, now) {
+            continue;
+        }
+        let seat = row.get("holder").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+        let Some(ts) = row.get("ts").and_then(Value::as_str).and_then(fleetd_infra::time::parse_ts_epoch) else { continue };
+        cures.push((repo.to_owned(), lane.to_owned(), seat, ts));
+    }
+    cures
+}
+
 impl Stands {
     /// Every project the landing system stands for has its settings beside its log.
     #[cfg(test)]
@@ -585,6 +612,13 @@ impl Stands {
                 self.projects.insert(name, follow);
             }
         }
+        self.cures = read_cures(&fleet_home.join("_global"), now);
+        self.cure_tokens = crate::projects::all(&fleet_home.join("_global"))
+            .map(|all| all.into_iter().filter_map(|p| {
+                let token = p.checkout.file_name().map(|n| n.to_string_lossy().into_owned())?;
+                Some((p.name, token))
+            }).collect())
+            .unwrap_or_default();
         self.looked = Some(now);
         self.kept = None;
     }
@@ -717,6 +751,18 @@ impl Stands {
                 (first.0, format!("{}; only told: {words}", first.1))
             }
             None => first,
+        };
+        let first = if let Some(at_ms) = since_ms {
+            let token = self.cure_tokens.get(name);
+            let cure = self.cures.iter()
+                .filter(|(repo, _, _, ts)| token.is_some_and(|t| repo == t) && *ts > s(at_ms))
+                .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+            match cure {
+                Some((_, lane, seat, _)) => (first.0, format!("{}; being cured on {lane} by {seat}", first.1)),
+                None => first,
+            }
+        } else {
+            first
         };
         let [red, unknown, covered] = f.day(now);
         // Spells, not episodes: overlapping red spans of the last day (each test's mended and open
@@ -980,6 +1026,45 @@ impl Stands {
         Ok(said.into_iter().flat_map(|((_, first), more, _)| std::iter::once(first).chain(more)).collect())
     }
 
+    pub fn main_lines_from(&self, args: &[String], now: f64, bar: NotTestedBar, bars: MainBars, asker: Option<&str>) -> Result<Vec<String>, String> {
+        let Some(asker) = asker.filter(|_| args.is_empty()).filter(|name| self.projects.contains_key(*name)) else {
+            return self.main_lines_with(args, now, bar, bars);
+        };
+        // A watch that has not looked answers as today (the pre-restart snapshot is not reordered).
+        if self.asleep(now).is_some() {
+            return self.main_lines_with(args, now, bar, bars);
+        }
+        let mut mine = None;
+        let mut others = Vec::new();
+        for (name, f) in self.projects.iter() {
+            let reading = self.project_reading(name, f, now, bar, bars);
+            if name == asker {
+                mine = Some(reading);
+            } else {
+                others.push((reading.rank, reading.first));
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(reading) = mine {
+            out.push(reading.first);
+            out.extend(reading.more);
+        }
+        // The others: the ones not green keep their line by name; the green ones fold into one count.
+        let mut greens = 0;
+        for (rank, first) in others {
+            if rank == 2 {
+                greens += 1;
+            } else {
+                out.push(first);
+            }
+        }
+        if greens > 0 {
+            let noun = if greens == 1 { "other project is green" } else { "other projects are green" };
+            out.push(format!("{greens} {noun}"));
+        }
+        Ok(out)
+    }
+
     /// The project a word names. One that is none here is told which ones are, never an empty list that reads as no lands.
     fn named_project<'a>(&self, word: Option<&'a String>) -> Result<&'a String, String> {
         let here = || self.projects.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -1005,8 +1090,9 @@ impl Stands {
         let from = now - hours * DAY_S / 24.0;
         let (mut took, mut mended) = (Vec::new(), Vec::new());
         let (mut open, mut judged, mut landed, mut pushed, mut out) = (0, 0, 0, 0, 0);
-        let mut rows = Vec::new();
+        let (mut rows, mut of_each) = (Vec::new(), Vec::new());
         for (name, f) in self.projects.iter().filter(|(name, _)| only.is_none_or(|p| p == *name)) {
+            let before = landed;
             for l in &f.watch.landed {
                 let (at, asked, reader_min) = (
                     s(l.at_ms),
@@ -1027,6 +1113,7 @@ impl Stands {
                 out += usize::from(out_in);
                 rows.push((l.at_ms, json!({"project": name, "at": at, "commit": l.commit, "change": l.change, "author": l.author, "took_min": asked, "reader_min": reader_min, "out": l.out})));
             }
+            of_each.push((landed - before, name));
             open += f.watch.reds.open.len();
             mended.extend(f.watch.reds.mended.iter().filter(|(_, to)| s(*to) >= from).map(|(since, to)| (s(*to) - s(*since)).max(0.0) / 60.0));
         }
@@ -1050,6 +1137,10 @@ impl Stands {
             format!("from ask to main: {}", say(&took)),
             format!("from a red test to its cure: {}; {open} red now", say(&mended)),
         ];
+        if of_each.len() > 1 {
+            of_each.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            lines.insert(1, format!("by project: {}", of_each.iter().map(|(n, name)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")));
+        }
         let blind = self.projects.iter().filter(|(name, f)| only.is_none_or(|p| p == *name) && !f.still(now).is_empty());
         lines.extend(blind.map(|(name, _)| format!("UNKNOWN whether anybody pushed past the landing system of {name}: it stands still, see fleet q main {name}")));
         let kept = |(_, r): &(u64, Value)| !r["out"].is_null();
@@ -1216,853 +1307,11 @@ fn round_work_ratio(rounds: &[(u64, f64, u64)], recent_n: usize, now_ms: u64) ->
 /// How far the middle of a round's test time may sit from the week's middle and still be read as the same.
 const WORK_TOLERANCE: f64 = 0.25;
 
-#[derive(Debug, Default)]
-struct ProjectLints {
-    first: String,
-    /// `(intro_commit, finding_key)` already notified during this red stretch.
-    told: HashSet<(String, String)>,
-    /// `(intro_commit, check_name)` -> max reported count notified for truncated `FAIL <check>` blocks.
-    told_truncated: HashMap<(String, String), usize>,
-    /// `(change_id, finding_key)` already asked during this red stretch, so no lane is asked twice for one finding.
-    asked_lanes: HashSet<(String, String)>,
-    /// Cached parsed findings per fab job id, so each job log is fetched at most once.
-    jobs: HashMap<String, Option<ParsedFindings>>,
-}
-
-impl ProjectLints {
-    fn for_stretch(first: String) -> Self {
-        Self { first, ..Self::default() }
-    }
-
-    fn already_told(&self, intro: &str, finding: &LintFinding) -> bool {
-        match &finding.kind {
-            FindingKind::Truncated { check, count } => self
-                .told_truncated
-                .get(&(intro.to_owned(), check.clone()))
-                .is_some_and(|prev| *prev >= *count),
-            FindingKind::Exact { check } => {
-                self.told.contains(&(intro.to_owned(), finding.key.clone()))
-                    || check
-                        .as_deref()
-                        .is_some_and(|c| self.told_truncated.contains_key(&(intro.to_owned(), c.to_owned())))
-            }
-        }
-    }
-
-    fn record_told(&mut self, intro: &str, finding: &LintFinding, lanes: &[(fleetd_land::kinds::ChangeId, String)]) {
-        match &finding.kind {
-            FindingKind::Truncated { check, count } => {
-                self.told_truncated
-                    .entry((intro.to_owned(), check.clone()))
-                    .and_modify(|prev| *prev = (*prev).max(*count))
-                    .or_insert(*count);
-            }
-            FindingKind::Exact { .. } => {
-                self.told.insert((intro.to_owned(), finding.key.clone()));
-            }
-        }
-        for (change, _) in lanes {
-            self.asked_lanes.insert((change.0.clone(), finding.key.clone()));
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FindingKind {
-    Exact { check: Option<String> },
-    Truncated { check: String, count: usize },
-}
-
-#[derive(Debug, Clone)]
-struct LintFinding {
-    key: String,
-    kind: FindingKind,
-    display: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ParsedFindings {
-    findings: Vec<LintFinding>,
-    exact_keys: HashSet<String>,
-    truncated_checks: HashMap<String, usize>,
-    /// Every finding is a `TOLD` line and no other piece of the check ended red.
-    told_only: bool,
-}
-
-impl ParsedFindings {
-    fn holds(&self, finding: &LintFinding) -> bool {
-        match &finding.kind {
-            FindingKind::Truncated { check, count } => {
-                self.truncated_checks.get(check).is_some_and(|prev| *prev >= *count)
-            }
-            FindingKind::Exact { check } => {
-                self.exact_keys.contains(&finding.key)
-                    || check.as_deref().is_some_and(|c| self.truncated_checks.contains_key(c))
-            }
-        }
-    }
-}
-
-const LEAD_FINDING_NAMES: usize = 3;
-const MAX_LEAD_CHARS: usize = 120;
-
-fn clip_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
-}
-
-/// Extracts a short finding token (`NAME`, `NAME file:line`, or `file:line`) from one diagnostic
-/// line, cutting before any brace/control char and raw message text, capped at `MAX_LEAD_CHARS`.
-fn trim_finding_name(raw: &str) -> String {
-    let head = raw.split(['{', '}', '\n', '\r', '\t']).next().unwrap_or("").trim();
-    let mut parts = head.split_whitespace();
-    let Some(first) = parts.next() else {
-        return String::new();
-    };
-    let first_clean = first.trim_end_matches([':', ',', ';']);
-    if first_clean.is_empty() {
-        return String::new();
-    }
-    if !first.contains([':', '/']) {
-        if let Some(raw_second) = parts.next() {
-            let second = raw_second.trim_end_matches([':', ',', ';']);
-            if !second.is_empty() && (first_clean == "FAIL" || second.contains([':', '/', '.'])) {
-                return clip_chars(&format!("{first_clean} {second}"), MAX_LEAD_CHARS);
-            }
-        }
-    }
-    clip_chars(first_clean, MAX_LEAD_CHARS)
-}
-
-fn finding_name(f: &LintFinding) -> String {
-    if f.key == "unreadable" {
-        return "unreadable".to_owned();
-    }
-    if let Some(name) = f.key.strip_prefix("part:") {
-        return name.to_owned();
-    }
-    if f.key == "nopiece" {
-        return String::new();
-    }
-    if let Some(line) = f.display.iter().find(|l| !l.starts_with("FAIL ")) {
-        let name = trim_finding_name(line);
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    if let Some(header) = f.display.first() {
-        let name = trim_finding_name(header);
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    let fallback = trim_finding_name(f.key.strip_prefix("line:").or_else(|| f.key.strip_prefix("fail:")).unwrap_or(&f.key));
-    if fallback.is_empty() { "lint-finding".to_owned() } else { fallback }
-}
-
-/// A rule name: an all-caps token with a letter, as fleet's lint codes stand (`STORE_UNDECLARED`, `CUSTOM_JSON`).
-fn rule_token(w: &str) -> bool {
-    let tok = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';' | ':'));
-    tok.len() > 1
-        && tok.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && tok.chars().any(|c| c.is_ascii_uppercase())
-}
-
-/// True when a finding's own lines name something: a source `FILE:LINE` (or the compiler's `-->`), a rule name (`STORE_UNDECLARED`, `CUSTOM_JSON`), or a test name (`m::it_holds`).
-fn names_a_finding(f: &LintFinding) -> bool {
-    if f.key == "unreadable" {
-        return true;
-    }
-    if f.key == "nopiece" || f.key.starts_with("part:") {
-        return true;
-    }
-    f.display.iter().filter(|l| !l.starts_with("FAIL ")).any(|l| {
-        let words: Vec<&str> = l.split_whitespace().collect();
-        words.first().is_some_and(|w| *w == "-->")
-            || words.iter().any(|w| {
-                fleetd_land::lints::named_file(w).is_some_and(|(_, line)| line.is_some()) || w.contains("::") || rule_token(w)
-            })
-    })
-}
-
-/// First distinct finding names for a one-line notice or `fleet q main` lead, bounded to at most
-/// `LEAD_FINDING_NAMES` items and strictly `<= MAX_LEAD_CHARS` characters overall.
-fn lead_finding_names(findings: &[LintFinding]) -> String {
-    let mut unique: Vec<String> = Vec::new();
-    for f in findings {
-        let name = finding_name(f);
-        if !name.is_empty() && !unique.contains(&name) {
-            unique.push(name);
-        }
-    }
-    if unique.is_empty() {
-        return String::new();
-    }
-    let total = unique.len();
-    for k in (1..=total.min(LEAD_FINDING_NAMES)).rev() {
-        let head = unique[..k].join("; ");
-        let extra = total - k;
-        let out = if extra > 0 { format!("{head} (+{extra} more)") } else { head };
-        if out.chars().count() <= MAX_LEAD_CHARS {
-            return out;
-        }
-    }
-    let extra = total - 1;
-    let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
-    let budget = MAX_LEAD_CHARS.saturating_sub(suffix.chars().count());
-    format!("{}{suffix}", clip_chars(&unique[0], budget))
-}
-
-/// Normalizes a single diagnostic line so line/column/row-number shifts or catalog-wording tweaks do not look like a new finding.
-fn normalize_finding_line(line: &str) -> String {
-    let trimmed = line.split(": no production source under ").next().unwrap_or(line);
-    let trimmed = trimmed.split(BROUGHT_BY).next().unwrap_or(trimmed);
-    // Nor is the commit it was read at, another one in every run: with it each check made every open red a new one.
-    let trimmed = trimmed.split(" [ran at ").next().unwrap_or(trimmed);
-    let no_pos = trimmed
-        .split(':')
-        .filter(|f| !f.chars().all(|c| c.is_ascii_digit()))
-        .collect::<Vec<_>>()
-        .join(":");
-    let mut words = Vec::new();
-    let mut prev_row = false;
-    for w in no_pos.split_whitespace() {
-        if prev_row && w.trim_end_matches(':').chars().all(|c| c.is_ascii_digit()) {
-            if w.ends_with(':') {
-                if let Some(last) = words.last_mut() {
-                    *last = format!("{last}:");
-                }
-            }
-            prev_row = false;
-            continue;
-        }
-        prev_row = w == "row";
-        if w.chars().any(|c| c.is_ascii_digit()) && !w.chars().any(|c| c.is_ascii_alphabetic()) {
-            continue;
-        }
-        words.push(w.to_owned());
-    }
-    words.join(" ")
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct LintSummary {
-    front_ok: bool,
-    clippy_ok: bool,
-    warnings: usize,
-    checks_ok: bool,
-    mac_ok: bool,
-}
-
-fn is_lint_summary(line: &str) -> bool {
-    line.starts_with("front-starts-once ") && line.contains(", checks/run ")
-}
-
-fn parse_lint_summary(line: &str) -> Option<LintSummary> {
-    if !is_lint_summary(line) {
-        return None;
-    }
-    let mut s = LintSummary { clippy_ok: true, mac_ok: true, ..LintSummary::default() };
-    for part in line.split(',').map(str::trim) {
-        if let Some(v) = part.strip_prefix("front-starts-once ") {
-            s.front_ok = v == "0";
-        } else if let Some(v) = part.strip_prefix("clippy ") {
-            s.clippy_ok = v == "0";
-        } else if let Some(v) = part.strip_suffix(" warnings") {
-            s.warnings = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = part.strip_prefix("checks/run ") {
-            s.checks_ok = v == "0";
-        } else if let Some(v) = part.strip_prefix("mac ") {
-            s.mac_ok = v == "0";
-        }
-    }
-    Some(s)
-}
-
-fn is_compiler_warning(line: &str) -> bool {
-    line.contains(": warning:") || line.trim_start().starts_with("warning:")
-}
-
-fn is_warning_sum(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("warning:") else { return false };
-    let mut words = rest.split_whitespace();
-    // The crate stands first (`fleetd-chat`, or `fleetd-chat (lib)`); the sum ends with the count it printed.
-    words.next().is_some_and(|head| !head.starts_with('(')) && words.any(|w| w.starts_with("generated"))
-}
-
-fn finding_place(line: &str) -> bool {
-    line.split_whitespace().any(|w| {
-        w == "-->" || fleetd_land::lints::named_file(w).is_some_and(|(_, n)| n.is_some())
-    })
-}
-
-fn warning_words(line: &str) -> Option<String> {
-    if let Some((_, msg)) = line.split_once(": warning:") {
-        Some(normalize_finding_line(msg))
-    } else {
-        line.trim_start().strip_prefix("warning:").map(normalize_finding_line)
-    }
-}
-
-fn is_lint_noise(line: &str) -> bool {
-    let t = line.trim();
-    t.is_empty()
-        || line.starts_with("fabd-node: ")
-        || line.starts_with("fab: ")
-        || t.strip_prefix("DEAD_PARTS").is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-        || (t.starts_with("{\"count\":") && t.contains("\"head\":"))
-        || line.starts_with("stage-fleetd: no ")
-        || line.starts_with("stage-fleetd: artifact-manifest.json names commit ")
-        || line.starts_with("front-starts-once: the front started and answered in ")
-        || line.starts_with("mac-check-gate: PASS")
-        || t.starts_with("Compiling ")
-        || t.starts_with("Checking ")
-        || t.starts_with("Finished ")
-        || t.starts_with("Blocking ")
-        || t.starts_with("Updating ")
-        || t.starts_with("Downloading ")
-}
-
-fn parse_reported_count(rest: &str) -> Option<usize> {
-    let mut parts = rest.split_whitespace();
-    let count = parts.next()?.parse::<usize>().ok()?;
-    parts.next().filter(|w| w.starts_with("finding(s)"))?;
-    Some(count)
-}
-
-/// Parses a lint job log into distinct normalized findings, filtering per-commit telemetry/progress noise.
-/// The status lines of a leg log, each as `(piece, ended_code, line)`: `LEG fmt ended 1 after 9 s`
-/// and `py-sync rc=0 start=... end=...`. A piece stands in this list only by its OWN line's code,
-/// so a `rc=0` line never reads as red. A log without such lines is not a leg log and keeps the
-/// old tail-of-log reading.
-fn leg_statuses(raw: &[&str]) -> Vec<(String, u32, String)> {
-    let mut out = Vec::new();
-    for line in raw {
-        if let Some(rest) = line.strip_prefix("LEG ") {
-            let mut it = rest.split_whitespace();
-            let Some(name) = it.next() else { continue };
-            if it.next() == Some("ended") {
-                if let Some(code) = it.next().and_then(|c| c.parse::<u32>().ok()) {
-                    out.push((name.to_owned(), code, (*line).to_owned()));
-                }
-            }
-            continue;
-        }
-        let mut it = line.split_whitespace();
-        let Some(name) = it.next() else { continue };
-        if let Some(code) = it.next().and_then(|w| w.strip_prefix("rc=")).and_then(|c| c.parse::<u32>().ok()) {
-            out.push((name.to_owned(), code, (*line).to_owned()));
-        }
-    }
-    out
-}
-
-fn parse_findings(log: &str) -> ParsedFindings {
-    let raw: Vec<&str> = log.lines().collect();
-    let mut out = ParsedFindings::default();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let summary = raw.iter().rev().find_map(|line| parse_lint_summary(line));
-
-    // 1) Structured `FAIL <check>:` blocks from `checks/run`.
-    let mut i = 0;
-    while i < raw.len() {
-        let line = raw[i];
-        let Some((check_raw, rest)) = line.strip_prefix("FAIL ").and_then(|s| s.split_once(':')) else {
-            i += 1;
-            continue;
-        };
-        let check = check_raw.trim();
-        let reported = parse_reported_count(rest);
-        let mut items = Vec::new();
-        i += 1;
-        while i < raw.len() && raw[i].starts_with("  ") {
-            let item = raw[i];
-            let body = item.trim_start();
-            if !body.is_empty() && !body.starts_with("remedy ") && !body.starts_with("WARN ") {
-                items.push(item);
-            }
-            i += 1;
-        }
-        if let Some(n) = reported.filter(|n| !items.is_empty() && items.len() < *n) {
-            let key = format!("fail:{check}:truncated");
-            out.truncated_checks.entry(check.to_owned()).and_modify(|prev| *prev = (*prev).max(n)).or_insert(n);
-            if seen_keys.insert(key.clone()) {
-                let mut display = vec![line.to_owned()];
-                display.extend(items.iter().take(TOLD_LINES.saturating_sub(1)).map(|s| (*s).to_owned()));
-                out.findings.push(LintFinding { key, kind: FindingKind::Truncated { check: check.to_owned(), count: n }, display });
-            }
-            continue;
-        }
-        if items.is_empty() {
-            let key = format!("fail:{check}:{}", normalize_finding_line(rest));
-            out.exact_keys.insert(key.clone());
-            if seen_keys.insert(key.clone()) {
-                out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: Some(check.to_owned()) }, display: vec![line.to_owned()] });
-            }
-            continue;
-        }
-        let mut need_header = true;
-        for item in items {
-            let key = format!("fail:{check}:{}", normalize_finding_line(item));
-            out.exact_keys.insert(key.clone());
-            if seen_keys.insert(key.clone()) {
-                let display = if std::mem::take(&mut need_header) { vec![line.to_owned(), item.to_owned()] } else { vec![item.to_owned()] };
-                out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: Some(check.to_owned()) }, display });
-            }
-        }
-    }
-    if !out.findings.is_empty() {
-        // Only the summary says that the pieces printing no `FAIL` block passed too.
-        out.told_only = summary.is_some_and(|s| s.front_ok && s.clippy_ok && s.checks_ok && s.mac_ok)
-            && out.findings.iter().all(|f| {
-                // A bare `FAIL` header with nothing under it says of no rule that it only tells.
-                let mut said = f.display.iter().filter(|l| !l.starts_with("FAIL ")).peekable();
-                said.peek().is_some() && said.all(|l| l.trim_start().starts_with("TOLD "))
-            });
-        return out;
-    }
-
-    // The leg log names its pieces by their own status lines. A piece is named only when its own line says it ended
-    // other than 0 (`LEG x ended 1`, `x rc=1`, `clippy 1`); a log whose every status line reads 0 names no piece, and
-    // the pieces that passed are never named.
-    let statuses = leg_statuses(&raw);
-    if !statuses.is_empty() {
-        let mut red: Vec<(String, String)> = statuses.into_iter().filter(|(_, code, _)| *code != 0).map(|(name, _, line)| (name, line)).collect();
-        // A leg log that also carries the lint summary names its red summary pieces too.
-        if let Some(s) = summary {
-            for (name, ok) in [
-                ("front-starts-once", s.front_ok),
-                ("clippy", s.clippy_ok),
-                ("checks/run", s.checks_ok),
-                ("mac", s.mac_ok),
-            ] {
-                if !ok {
-                    red.push((name.to_owned(), String::new()));
-                }
-            }
-        }
-        if red.is_empty() {
-            out.findings.push(LintFinding { key: "nopiece".into(), kind: FindingKind::Exact { check: None }, display: vec!["(every piece's own line says it ended 0)".into()] });
-        } else {
-            for (name, line) in red {
-                let key = format!("part:{name}");
-                out.exact_keys.insert(key.clone());
-                if seen_keys.insert(key.clone()) {
-                    out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![line] });
-                }
-            }
-        }
-        return out;
-    }
-
-    let diag: Vec<&str> = raw
-        .iter()
-        .copied()
-        .filter(|l| !is_lint_noise(l) && !is_lint_summary(l) && !l.starts_with("exit status ") && !is_warning_sum(l))
-        .collect();
-    let warnings_only = summary.is_some_and(|s| s.front_ok && s.clippy_ok && s.checks_ok && s.mac_ok && s.warnings > 0);
-    let warning_lines: Vec<&str> = diag.iter().copied().filter(|l| is_compiler_warning(l)).collect();
-    let (kept, from_front): (Vec<&str>, bool) = if warnings_only && !warning_lines.is_empty() {
-        (warning_lines, true)
-    } else if summary.is_some_and(|s| s.clippy_ok && !(s.checks_ok && s.warnings > 0))
-        && diag.iter().any(|l| !is_compiler_warning(l))
-    {
-        (diag.into_iter().filter(|l| !is_compiler_warning(l)).collect(), false)
-    } else if diag.is_empty() {
-        (raw.iter().copied().filter(|l| !is_lint_noise(l) && !is_warning_sum(l)).collect(), false)
-    } else {
-        let all_warnings = !diag.is_empty() && diag.iter().all(|l| is_compiler_warning(l));
-        (diag, all_warnings)
-    };
-    let chosen: &[&str] = if from_front {
-        &kept
-    } else {
-        &kept[kept.len().saturating_sub(TOLD_LINES)..]
-    };
-    let same_words_placed = |line: &str| {
-        let Some(words) = warning_words(line) else { return false };
-        chosen.iter().any(|l| !std::ptr::eq(*l, line) && finding_place(l) && warning_words(l).is_some_and(|w| w == words))
-    };
-    let chosen: Vec<&str> = chosen
-        .iter()
-        .copied()
-        .filter(|l| !is_compiler_warning(l) || finding_place(l) || !same_words_placed(l))
-        .collect();
-    for line in chosen {
-        let key = format!("line:{}", normalize_finding_line(line));
-        out.exact_keys.insert(key.clone());
-        if seen_keys.insert(key.clone()) {
-            out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![line.to_owned()] });
-        }
-    }
-    out
-}
-
-type JobLog = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-fn job_log(from: &Path) -> JobLog {
-    let from = from.to_path_buf();
-    Arc::new(move |job| super::fab_cli(&from, &["job", "log", job]))
-}
-
-type BlamedLines = Vec<(String, String)>;
-type BlameOf = Arc<dyn Fn(&str, &str, &str, usize) -> Option<BlamedLines> + Send + Sync>;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum BlameTarget {
-    /// Blame resolved the finding's `FILE:LINE` to specific landing(s) in the window.
-    Blamed(Vec<(fleetd_land::kinds::ChangeId, String)>),
-    Touched(String, Vec<(fleetd_land::kinds::ChangeId, String)>),
-    /// No `FILE:LINE`, unreadable store/blame, or the line did not change since the last clean check.
-    Window,
-}
-
-/// Extracts `(raw_path, line)` from a finding's diagnostic text when it names a source `FILE:LINE` (or `FILE:LINE:COL`).
-fn finding_file_line(finding: &LintFinding) -> Option<(String, usize)> {
-    if finding.key == "unreadable" || matches!(finding.kind, FindingKind::Truncated { .. }) {
-        return None;
-    }
-    for line in finding.display.iter().filter(|l| !l.starts_with("FAIL ")) {
-        if let Some((path, Some(line_no))) = line.split_whitespace().filter_map(fleetd_land::lints::named_file).find(|(_, n)| n.is_some()) {
-            return Some((path.to_owned(), line_no));
-        }
-    }
-    None
-}
-
-/// The source path a finding's diagnostic text names, whether it says a line or not (`FILE`, `FILE:LINE`, `FILE:LINE:COL`).
-fn finding_named_path(finding: &LintFinding) -> Option<String> {
-    if finding.key == "unreadable" || matches!(finding.kind, FindingKind::Truncated { .. }) {
-        return None;
-    }
-    for line in finding.display.iter().filter(|l| !l.starts_with("FAIL ")) {
-        let named: Vec<_> = line.split_whitespace().filter_map(fleetd_land::lints::named_file).collect();
-        if let Some((path, _)) = named.iter().find(|(_, n)| n.is_some()).or_else(|| named.first()) {
-            return Some((*path).to_owned());
-        }
-    }
-    None
-}
-
-/// Whether a landing's touched path `p` is the file a finding names: it IS that path, or it ends with `/` and that path (the finding may name `lanefill.rs` while the landing touched `rust/crates/x/src/lanefill.rs`).
-fn path_matches(p: &str, named: &str) -> bool {
-    p == named || p.ends_with(&format!("/{named}"))
-}
-
-/// How `scripts/land-tests` ends a `TOLD` line whose red it can lay to one landing: these words, 40 hex or `HEAD`, `)`.
-const BROUGHT_BY: &str = " (brought by ";
-
-/// The commit a finding's own `TOLD` line names as the one that brought it. `HEAD` is the commit the check was asked of: its job
-/// runs on a stand-in of that commit, whose id nobody else knows.
-fn brought_by<'a>(finding: &'a LintFinding, asked: &'a str) -> Option<&'a str> {
-    finding.display.iter().filter(|l| l.trim_start().starts_with("TOLD ")).find_map(|line| {
-        let commit = line.rsplit_once(BROUGHT_BY)?.1.strip_suffix(')')?;
-        match commit {
-            "HEAD" => Some(asked),
-            _ => (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit),
-        }
-    })
-}
-
-fn strip_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_str = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return line[..i].trim();
-        }
-        i += 1;
-    }
-    line.trim()
-}
-
-fn paren_bracket_depth(lines: &[(String, String)]) -> i32 {
-    let mut depth = 0i32;
-    for (_, raw) in lines {
-        let bytes = strip_line_comment(raw).as_bytes();
-        let mut in_str = false;
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    in_str = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' {
-                in_str = true;
-                i += 1;
-                continue;
-            }
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
-                    i += 4;
-                    continue;
-                }
-                if bytes.get(i + 2) == Some(&b'\'') {
-                    i += 3;
-                    continue;
-                }
-            }
-            if b == b'(' || b == b'[' {
-                depth += 1;
-            } else if b == b')' || b == b']' {
-                depth -= 1;
-            }
-            i += 1;
-        }
-    }
-    depth
-}
-
-/// Whether the expression/statement started at `so_far[0]` continues onto `rest[0]` (e.g. Rust method chains
-/// where clippy points at the expression start line while a later `.map_or_else(...)` line changed).
-fn continues_statement(so_far: &[(String, String)], rest: &[(String, String)]) -> bool {
-    if rest.is_empty() {
-        return false;
-    }
-    if paren_bracket_depth(so_far) > 0 {
-        return true;
-    }
-    let Some(last) = so_far.iter().rev().map(|(_, l)| strip_line_comment(l)).find(|l| !l.is_empty()) else {
-        return false;
-    };
-    if last.ends_with(';') || last.ends_with('{') || last.ends_with('}') {
-        return false;
-    }
-    if rest[0].1.trim().is_empty() {
-        return false;
-    }
-    let Some(next) = rest.iter().take_while(|(_, l)| !l.trim().is_empty()).map(|(_, l)| strip_line_comment(l)).find(|l| !l.is_empty()) else {
-        return false;
-    };
-    if next.starts_with('}') {
-        return false;
-    }
-    let next_cont = next.starts_with('.')
-        || next.starts_with('?')
-        || next.starts_with("&&")
-        || next.starts_with("||")
-        || next.starts_with("->")
-        || next.starts_with("=>")
-        || next.starts_with("::")
-        || next.starts_with("+ ")
-        || next.starts_with("* ")
-        || next.starts_with("/ ")
-        || next.starts_with("==")
-        || next.starts_with("!=")
-        || next.starts_with("<=")
-        || next.starts_with(">=")
-        || next.starts_with("where ");
-    let last_cont = last.ends_with('\\')
-        || last.ends_with('.')
-        || last.ends_with("::")
-        || last.ends_with("->")
-        || last.ends_with("=>")
-        || last.ends_with('=')
-        || last.ends_with("&&")
-        || last.ends_with("||")
-        || last.ends_with('+')
-        || last.ends_with('*')
-        || last.ends_with('/')
-        || last.ends_with('&')
-        || last.ends_with('|');
-    next_cont || last_cont
-}
-
-/// Maps first-parent blamed lines starting at the finding's `line` to landing(s) inside `window`.
-/// Exact line `lines[0]` wins immediately; if it predates the window, continuation lines of the same
-/// multi-line expression/statement are checked. Returns `None` when nothing in the statement changed in `window`.
-fn blamed_window_lanes(
-    window: &[(fleetd_land::kinds::ChangeId, String, Oid, Vec<String>)],
-    lines: &[(String, String)],
-) -> Option<Vec<(fleetd_land::kinds::ChangeId, String)>> {
-    let first = lines.first()?;
-    let by_commit: HashMap<&str, (&fleetd_land::kinds::ChangeId, &str)> = window
-        .iter()
-        .map(|(change, author, commit, _)| (commit.as_str(), (change, author.as_str())))
-        .collect();
-    if let Some((change, author)) = by_commit.get(first.0.as_str()) {
-        return Some(vec![((*change).clone(), (*author).to_owned())]);
-    }
-    let mut matched: Vec<(fleetd_land::kinds::ChangeId, String)> = Vec::new();
-    let mut i = 0;
-    while i + 1 < lines.len() && continues_statement(&lines[..=i], &lines[i + 1..]) {
-        if let Some((change, author)) = by_commit.get(lines[i + 1].0.as_str()) {
-            if !matched.iter().any(|(c, _)| c == *change) {
-                matched.push(((*change).clone(), (*author).to_owned()));
-            }
-        }
-        i += 1;
-    }
-    (!matched.is_empty()).then_some(matched)
-}
-
-pub(super) fn git_in_store(store: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
-    #[cfg(test)]
-    if args.first() == Some(&"ls-tree") {
-        if let Some(commit) = args.last() {
-            LS_TREE_READS.lock().unwrap().push((store.to_path_buf(), commit.to_string()));
-        }
-    }
-    let mut cmd = std::process::Command::new("git");
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
-        cmd.env_remove(name);
-    }
-    cmd.arg("--git-dir").arg(store).args(args);
-    // fail-open-allow: an unreadable or slow store falls back to asking all window lanes
-    let out = fleetd_infra::child::bounded(&mut cmd, input, BLAME_LIMIT).ok()?;
-    out.status.is_some_and(|s| s.success()).then_some(out.out)
-}
-
-
-/// The `ls-tree -r --name-only` listing of each commit already read, per store: a path that misses `cat-file
-/// --batch-check` shares its commit's one listing instead of walking the whole tree again. A commit's tree is
-/// immutable, so an entry never stales; only the newest few of each store are kept.
-type StoreTrees = HashMap<PathBuf, HashMap<String, Arc<HashSet<String>>>>;
-/// Tree listings kept per store: a red stretch blames its newest commit and a handful beside it.
-const STORE_TREE_COMMITS: usize = 8;
-
-fn resolve_path_in_store(trees: &Mutex<StoreTrees>, store: &Path, commit: &str, raw_path: &str) -> Option<String> {
-    let rust_path = format!("rust/{raw_path}");
-    let query = format!("{commit}:{raw_path}\n{commit}:{rust_path}\n");
-    if let Some(out) = git_in_store(store, &["cat-file", "--batch-check=%(objecttype)"], Some(query.as_bytes())) {
-        let mut lines = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect::<Vec<_>>().into_iter();
-        if lines.next().as_deref() == Some("blob") {
-            return Some(raw_path.to_owned());
-        }
-        if lines.next().as_deref() == Some("blob") {
-            return Some(rust_path);
-        }
-    }
-    let listed = {
-        let mut all = hold(trees);
-        let per_store = all.entry(store.to_path_buf()).or_default();
-        match per_store.get(commit) {
-            Some(hit) => Arc::clone(hit),
-            None => {
-                let tree = git_in_store(store, &["ls-tree", "-r", "--name-only", commit], None)?;
-                let paths: HashSet<String> = String::from_utf8_lossy(&tree).lines().map(str::to_owned).collect();
-                if per_store.len() >= STORE_TREE_COMMITS {
-                    per_store.clear();
-                }
-                let hit = Arc::new(paths);
-                per_store.insert(commit.to_owned(), Arc::clone(&hit));
-                hit
-            }
-        }
-    };
-    let suffix = format!("/{raw_path}");
-    let mut found: Option<String> = None;
-    for path in listed.iter() {
-        if path.as_str() == raw_path || path.ends_with(suffix.as_str()) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(path.clone());
-        }
-    }
-    found
-}
-
-fn parse_blame_porcelain(out: &[u8], start_line: usize) -> Option<Vec<(String, String)>> {
-    let text = String::from_utf8_lossy(out);
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        if let Some(code) = line.strip_prefix('\t') {
-            let oid = current.take()?;
-            entries.push((oid, code.strip_suffix('\r').unwrap_or(code).to_owned()));
-            continue;
-        }
-        if current.is_some() {
-            continue;
-        }
-        let mut words = line.split_whitespace();
-        let oid = words.next()?;
-        let _orig = words.next()?;
-        let final_line = words.next()?.parse::<usize>().ok()?;
-        if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        if final_line != start_line + entries.len() {
-            return None;
-        }
-        current = Some(oid.to_owned());
-    }
-    (!entries.is_empty()).then_some(entries)
-}
-
-fn blame_in_store(fleet_home: &Path) -> BlameOf {
-    let fleet_home = fleet_home.to_path_buf();
-    let trees: Arc<Mutex<StoreTrees>> = Arc::new(Mutex::new(HashMap::new()));
-    Arc::new(move |project, commit, raw_path, line| {
-        let store = fleetd_land::desk::store_of(&fleet_home, project).join(".git");
-        if !store.exists() {
-            return None;
-        }
-        let path = resolve_path_in_store(&trees, &store, commit, raw_path)?;
-        let range = format!("{line},+{BLAME_SPAN}");
-        let out = git_in_store(&store, &["blame", "--first-parent", "--porcelain", "-L", &range, commit, "--", &path], None)?;
-        parse_blame_porcelain(&out, line)
-    })
-}
-
 /// The refused changes of one project that nobody took up again, each with when it was refused.
 struct Left {
     project: String,
     trunk: String,
     changes: Vec<(u64, Change, Refusal)>,
-}
-
-/// The lints hold no landing, so each new red finding is told once to the lanes landed after the last check without it.
-struct RedLints {
-    project: String,
-    first: String,
-    /// The NEWEST failed answer's job and commit: where the red stands now.
-    job: String,
-    newest: String,
-    /// Failed heads in this red stretch, oldest to newest, each with what landed since the prior answered head.
-    runs: Vec<fleetd_land::lints::RedRun>,
-    /// How many failed answers this red rests on: 1 is one box so far, and a second one is being asked.
-    failed: u32,
-}
-
-impl RedLints {
-    fn of(project: &str, red: &Option<fleetd_land::lints::RedOwned>) -> Option<Self> {
-        let red = red.as_ref()?;
-        Some(Self {
-            project: project.to_owned(),
-            first: red.first.to_string(),
-            job: red.newest_job.clone(),
-            newest: red.newest_commit.to_string(),
-            runs: red.runs.clone(),
-            failed: red.failed,
-        })
-    }
 }
 
 impl Watch {
@@ -2148,10 +1397,10 @@ impl Watch {
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
 
-    /// Who hears that a landing system stands still: its keeper, whatever project it lands; else the trunk keeper's seat.
-    fn landing_seat(&self) -> String {
-        fleetd_tasks::keeper_of(&self.binds.fleet_home.join("_global"), None, &[concat!("rust/", file!())])
-            .or_else(|| super::escalation(&self.binds.fab_home)).unwrap_or_default()
+    fn landing_seat(binds: &Binds, project: Option<&str>) -> String {
+        fleetd_tasks::keeper_of(&binds.fleet_home.join("_global"), None, &[concat!("rust/", file!())])
+            .or_else(|| super::escalation(&binds.fleet_home, &binds.fab_home, project))
+            .unwrap_or_default()
     }
 
     /// One key signs for every project, so this is told once. A single look can fall into a change of the key.
@@ -2164,7 +1413,7 @@ impl Watch {
         if self.unsigned.0 < 2 || self.unsigned.1 == Some(hour) {
             return true;
         }
-        let seat = self.landing_seat();
+        let seat = Self::landing_seat(&self.binds, None);
         let text = format!("[ACT] @{seat} RED: the front can not sign, so no enter, read or undo of a seat reaches a landing engine: {why}");
         // A row to a seat is signed with the same key, so where that fails this goes the way that needs none.
         let told = !seat.is_empty() && (self.binds.tell)(&seat, &text, &format!("land-front-unsigned/{hour}")).is_ok() || (self.binds.push)(&text);
@@ -2199,7 +1448,6 @@ impl Watch {
     }
 
     fn tell_left(&mut self, left: Vec<Left>, now_ms: u64, after_ms: u64) -> Result<(), String> {
-        let lead = self.landing_seat();
         let state = self.binds.fleet_home.join("_global");
         let mut tasks: Option<fleetd_tasks::Tasks> = None;
         let mut failed = Vec::new();
@@ -2227,6 +1475,7 @@ impl Watch {
             if changes.is_empty() {
                 continue;
             }
+            let lead = Self::landing_seat(&self.binds, Some(project.as_str()));
             // Settings that do not read name nobody: the door itself still refuses a reason it may not take.
             let kept = crate::land::stand::kept(&self.binds.fleet_home, &project).ok();
             let store = fleetd_land::desk::store_of(&self.binds.fleet_home, &project).join(".git");
@@ -2270,21 +1519,25 @@ impl Watch {
 
     fn tell_lints(&mut self, reds: Vec<RedLints>) -> Result<(), String> {
         let live: HashSet<&str> = reds.iter().map(|r| r.project.as_str()).collect();
-        self.lints.retain(|p, _| live.contains(p.as_str()));
-        for (name, f) in hold(&self.held).projects.iter_mut() {
-            if !live.contains(name.as_str()) {
-                f.lint_finding = None;
+        {
+            let mut held = hold(&self.held);
+            self.lints.retain(|p, s| live.contains(p.as_str()) || (!s.tells_told.is_empty() && held.projects.contains_key(p)));
+            for (name, f) in held.projects.iter_mut() {
+                if !live.contains(name.as_str()) {
+                    f.lint_finding = None;
+                }
             }
         }
-        let lead = self.landing_seat();
         let mut failed = Vec::new();
-        for RedLints { project, first, job, newest, runs, failed: rests_on } in reds {
+        for RedLints { project, first, job, newest, runs, hard_start, failed: rests_on } in reds {
             let Some(newest_idx) = runs.len().checked_sub(1) else { continue };
             let state = self.lints.entry(project.clone()).or_insert_with(|| ProjectLints::for_stretch(first.clone()));
             if state.first != first {
+                let tells_told = std::mem::take(&mut state.tells_told);
                 *state = ProjectLints::for_stretch(first.clone());
+                state.tells_told = tells_told;
             }
-            let run_jobs: HashSet<&str> = runs.iter().map(|r| r.job.as_str()).collect();
+            let run_jobs: HashSet<&str> = runs[hard_start..].iter().map(|r| r.job.as_str()).collect();
             state.jobs.retain(|k, _| run_jobs.contains(k.as_str()));
             let newest_parsed = match state.jobs.get(&job).cloned() {
                 Some(cached) => cached,
@@ -2297,6 +1550,10 @@ impl Watch {
                 }
             };
             let told_only = newest_parsed.as_ref().is_some_and(|p| p.told_only);
+            let tells_skipped = newest_parsed.as_ref().is_some_and(|p| p.tells_skipped);
+            if let Some(parsed) = newest_parsed.as_ref().filter(|p| !p.tells_skipped) {
+                state.tells_told.retain(|key, _| parsed.findings.iter().any(|f| &f.key == key));
+            }
             let findings = match newest_parsed {
                 Some(parsed) if !parsed.findings.is_empty() => parsed.findings,
                 _ if !state.told.is_empty() || !state.told_truncated.is_empty() => continue,
@@ -2318,53 +1575,63 @@ impl Watch {
                 f.lint_finding = (!what.is_empty()).then_some(what);
             }
 
-            let mut probes = 0usize;
+            let (mut hard_probes, mut tells_probes) = (0, 0);
             let mut blame_cache: HashMap<(String, usize), Option<BlamedLines>> = HashMap::new();
             let mut groups: BTreeMap<(usize, usize, BlameTarget), Vec<LintFinding>> = BTreeMap::new();
-            for finding in findings {
+            'findings: for finding in findings {
+                let soft = finding.is_told_only();
+                if soft && tells_skipped {
+                    continue;
+                }
+                let (start, probes, cache) = if soft {
+                    (0, &mut tells_probes, &mut state.tells_jobs)
+                } else {
+                    (hard_start, &mut hard_probes, &mut state.jobs)
+                };
                 let mut first_with = newest_idx;
-                let mut clean_idx = None;
+                let mut from_idx = start;
                 let mut bounded_out = false;
-                for i in (0..newest_idx).rev() {
-                    let prev_job = &runs[i].job;
-                    let prev_parsed = if let Some(cached) = state.jobs.get(prev_job) {
-                        cached.clone()
-                    } else if probes >= PREV_LOG_PROBE_MAX {
-                        bounded_out = true;
+                'heads: for i in (start..newest_idx).rev() {
+                    let run = &runs[i];
+                    let jobs = if soft { &run.jobs[..] } else { &[] };
+                    if soft && jobs.is_empty() {
+                        from_idx = i + 1; // older green whose job was not recorded: count it as asked
                         break;
-                    } else {
-                        probes += 1;
-                        let parsed = (self.log_of)(prev_job).map(|log| parse_findings(&log));
-                        state.jobs.insert(prev_job.clone(), parsed.clone());
-                        parsed
-                    };
-                    match prev_parsed {
-                        Some(prev) if prev.holds(&finding) => first_with = i,
-                        Some(_) => {
-                            clean_idx = Some(i);
-                            break;
+                    }
+                    let jobs = jobs.iter().rev().map(|(job, passed)| (job, *passed)).chain((!soft).then_some((&run.job, false)));
+                    for (prev_job, passed) in jobs {
+                        let prev = if let Some(cached) = cache.get(prev_job) {
+                            cached.clone()
+                        } else if *probes >= PREV_LOG_PROBE_MAX {
+                            if soft {
+                                continue 'findings; // finish this window next round rather than guess an author
+                            }
+                            bounded_out = true;
+                            break 'heads;
+                        } else {
+                            *probes += 1;
+                            let parsed = (self.log_of)(prev_job).map(|log| parse_findings(&log));
+                            cache.insert(prev_job.clone(), parsed.clone());
+                            parsed
+                        };
+                        match prev {
+                            Some(p) if soft && p.tells_skipped => continue,
+                            Some(p) if !passed && p.holds(&finding) => { first_with = i; break; }
+                            None if !soft => break,
+                            _ => { from_idx = i + 1; break 'heads; }
                         }
-                        None => {}
                     }
                 }
-                let (from_idx, to_idx) = if bounded_out && clean_idx.is_none() {
-                    (0, 0)
-                } else {
-                    (clean_idx.map_or(0, |c| c + 1), first_with)
-                };
+                let (from_idx, to_idx) = if bounded_out { (start, start) } else { (from_idx, first_with) };
                 let intro = runs[to_idx].commit.as_str();
-                if state.already_told(intro, &finding) {
+                if state.already_told(intro, &finding)
+                    || (soft && state.tells_told.get(&finding.key).is_some_and(|old| old == intro))
+                {
                     continue;
                 }
                 let window: Vec<(fleetd_land::kinds::ChangeId, String, Oid, Vec<String>)> = runs[from_idx..=to_idx]
                     .iter()
-                    .flat_map(|r| {
-                        r.landed
-                            .iter()
-                            .zip(r.landed_commits.iter())
-                            .zip(r.landed_paths.iter())
-                            .map(|(((change, author), commit), paths)| (change.clone(), author.clone(), commit.clone(), paths.clone()))
-                    })
+                    .flat_map(|r| r.landed.iter().map(|l| (l.change.clone(), l.author.clone(), l.place.commit.clone(), l.touched.paths.iter().cloned().collect())))
                     .collect();
                 let brought = brought_by(&finding, &newest)
                     .and_then(|commit| blamed_window_lanes(&window, &[(commit.to_owned(), String::new())]));
@@ -2412,6 +1679,7 @@ impl Watch {
                 groups.entry((from_idx, to_idx, target)).or_default().push(finding);
             }
 
+            let lead = Self::landing_seat(&self.binds, Some(project.as_str()));
             let mut project_failed = false;
             for ((from_idx, to_idx, target), group) in groups {
                 let intro = runs[to_idx].commit.as_str();
@@ -2424,7 +1692,7 @@ impl Watch {
                     BlameTarget::Blamed(lanes) | BlameTarget::Touched(_, lanes) => lanes,
                     BlameTarget::Window => runs[from_idx..=to_idx]
                         .iter()
-                        .flat_map(|r| r.landed.iter().cloned())
+                        .flat_map(|r| r.landed.iter().map(|l| (l.change.clone(), l.author.clone())))
                         .collect(),
                 };
                 let due_lanes: Vec<(fleetd_land::kinds::ChangeId, String)> = if all_lanes.is_empty() {
@@ -2452,7 +1720,7 @@ impl Watch {
                     format!("lanes that touched {file}: {}", landed_list.join(", "))
                 } else if is_blamed {
                     format!("line brought by: {}", landed_list.join(", "))
-                } else if from_idx == 0 {
+                } else if from_idx == hard_start || from_idx == 0 {
                     format!("landed since it passed: {}", landed_list.join(", "))
                 } else {
                     let prev = runs[from_idx - 1].commit.as_str().get(..12).unwrap_or_default();
@@ -2494,6 +1762,9 @@ impl Watch {
                 };
                 if seats.iter().filter(|s| !told(s)).count() == 0 || told(&lead) {
                     for f in &group {
+                        if f.is_told_only() {
+                            state.tells_told.insert(f.key.clone(), intro.to_owned());
+                        }
                         state.record_told(intro, f, &due_lanes);
                     }
                 } else {
@@ -2514,7 +1785,7 @@ impl Watch {
             if lines.is_empty() || self.told.get(&project) == Some(&hour) {
                 continue;
             }
-            let seat = self.landing_seat();
+            let seat = Self::landing_seat(&self.binds, Some(project.as_str()));
             let text = format!("[ACT] @{seat} the landing system of {project} needs a person: {}. Nothing else runs the tests of main or takes a bad change out. fleet land heads {project}", lines.join("; "));
             let told = if seat.is_empty() { (self.binds.push)(&text) } else { (self.binds.tell)(&seat, &text, &format!("land-still/{project}/{hour}")).is_ok() };
             if told {
@@ -2536,7 +1807,7 @@ impl Watch {
             if self.not_tested.get(&project).map(String::as_str) == Some(spell.as_str()) {
                 continue;
             }
-            let seat = self.landing_seat();
+            let seat = Self::landing_seat(&self.binds, Some(project.as_str()));
             let text = format!("[ACT] @{seat} {project}: {lead}. fleet q main {project}; fleet land heads {project}");
             let key = format!("land-not-tested/{project}/{spell}");
             let told = if seat.is_empty() { (self.binds.push)(&text) } else { (self.binds.tell)(&seat, &text, &key).is_ok() };
@@ -2561,7 +1832,7 @@ impl Watch {
             if self.parts_incomplete.get(&project) == Some(&first) {
                 continue;
             }
-            let seat = self.landing_seat();
+            let seat = Self::landing_seat(&self.binds, Some(project.as_str()));
             let text = format!("@{seat} {project}: {n} rounds in a row have listed their parts incomplete since {}, {words}", pt(first, now));
             let key = format!("land-parts-incomplete/{project}/{first}");
             let told = if seat.is_empty() { (self.binds.push)(&text) } else { (self.binds.tell)(&seat, &text, &key).is_ok() };
@@ -2616,7 +1887,7 @@ impl Watch {
             if due.is_empty() {
                 continue;
             }
-            let seat = self.landing_seat();
+            let seat = Self::landing_seat(&self.binds, Some(project.as_str()));
             if seat.is_empty() {
                 continue;
             }
@@ -2680,6 +1951,13 @@ struct View {
     held: Held,
     which: Which,
     conf: Conf,
+    fleet_home: PathBuf,
+}
+
+fn asker_project(folder: &Path, fleet_home: &Path, standing: &BTreeMap<String, Follow>) -> Option<String> {
+    let registry = fleet_home.join("_global/registry.json");
+    let name = fleetd_infra::routeread::project_of(folder, &registry).ok().flatten()?;
+    standing.contains_key(&name).then_some(name)
 }
 
 impl Body for View {
@@ -2698,6 +1976,26 @@ impl Body for View {
         })
     }
 
+    fn answer_at(&self, args: &[String], cwd: Option<&str>) -> Option<Result<Vec<String>, String>> {
+        let now = secs(SystemTime::now());
+        Some(match self.which {
+            Which::Main => {
+                let conf = self.conf.now();
+                let held = hold(&self.held);
+                // Only the plain "list every project" ask is reordered: any word is a project, a TEST name or an option,
+                // and each of those answers exactly as today.
+                let plain = args.is_empty();
+                let here = cwd.filter(|c| Path::new(c).is_absolute()).map(Path::new);
+                let asker = here.and_then(|folder| asker_project(folder, &self.fleet_home, &held.projects));
+                match asker {
+                    Some(name) if plain => held.main_lines_from(args, now, conf.not_tested_bar(), conf.bars(), Some(&name)),
+                    _ => held.main_lines_with(args, now, conf.not_tested_bar(), conf.bars()),
+                }
+            },
+            Which::Lands => hold(&self.held).lands(args, now),
+        })
+    }
+
     fn query(&self, args: &[String]) -> Option<Vec<String>> {
         self.answer(args).map(|got| got.unwrap_or_else(|why| vec![why]))
     }
@@ -2711,7 +2009,7 @@ pub(super) fn mount(bones: &Bones, held: &Held, conf: &Conf, binds: &Binds, room
         ("main", Which::Main, "whether a test is red on main, since when, and what stands still in the landing; [PROJECT] [--json], or a TEST name, which the open reds answer by name"),
         ("lands", Which::Lands, "what landed, from ask to main and from a red test to its cure [--hours H] [--json]; --project P reads that project's lands, --all every project"),
     ] {
-        let view = View { held: Arc::clone(held), which, conf: conf.clone() };
+        let view = View { held: Arc::clone(held), which, conf: conf.clone(), fleet_home: binds.fleet_home.clone() };
         bones.project(name, 4, Mount { inputs: Vec::new(), due_in: None, at_start: false, doc: doc.into(), body: Box::new(view) })?;
     }
     Ok(())
@@ -2752,11 +2050,26 @@ mod tests {
 
         /// Rows at minutes after T.
         fn log(&self, from: u64, rows: &[(u64, Value)]) {
-            let path = self.0.join(fleetd_land::desk::DIR).join("toy.jsonl");
+            self.log_named("toy", from, rows);
+        }
+
+        fn log_named(&self, name: &str, from: u64, rows: &[(u64, Value)]) {
+            let path = self.0.join(fleetd_land::desk::DIR).join(format!("{name}.jsonl"));
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
             for (seq, (at, event)) in (from..).zip(rows) {
                 writeln!(file, "{}", json!({"seq": seq, "at_ms": T + at * MIN, "event": event})).unwrap();
             }
+        }
+
+        fn add_project(&self, name: &str) {
+            let dir = self.0.join(fleetd_land::desk::DIR);
+            let project = json!({"name": name, "url": "/x", "trunk": "main", "secrets": [], "types": [], "test": ["x"], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1});
+            let engine = json!({"look_ms": 1, "again_ms": 1, "hunts_at_once": 1, "fall_with": 1,
+                "behind": {"cores": 1, "round_ms": 1, "longest_age_ms": 1, "keep_ms": 1, "guard_ms": 1, "reruns": 1, "wall_ms": 1, "guess_core_ms": 1, "danger_weight": 1, "beat_ms": 1},
+                "out": {"red_runs": 1, "green_runs": 1, "cure_runs": 1, "each_at_once": 1, "commits_a_round": 1, "ask_again": 1, "guilty_a_red": 1, "out_an_hour": 1, "core_ms_a_red": 1, "wall_ms": 1, "apart_ms": 0}});
+            let whole = json!({"project": project, "log": dir.join(format!("{name}.jsonl")), "fab": "fab", "list_wall_ms": 1, "tests_a_job": 1, "engine": engine,
+                "door": {"check_ms": 1, "swaps": 1, "names": 1}});
+            std::fs::write(dir.join(format!("{name}.json")), whole.to_string()).unwrap();
         }
     }
 
@@ -2964,6 +2277,33 @@ mod tests {
         assert_eq!(*told.lock().unwrap(), [("seat-e".to_owned(), format!("land-still/toy/{}", (T + 9 * MIN) / 3_600_000))]);
     }
 
+    #[test]
+    fn a_still_landing_system_is_told_to_the_projects_own_escalation_seat() {
+        let home = Home::new("escalation-project");
+        std::fs::create_dir_all(home.0.join("fab/_global")).unwrap();
+        std::fs::create_dir_all(home.0.join("fab/toy")).unwrap();
+        std::fs::write(home.0.join("fab/_global/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "seat-host"}"#).unwrap();
+        std::fs::write(home.0.join("fab/toy/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "seat-toy"}"#).unwrap();
+        // The reader answers what `fab settings get tasks.trunk_keeper.escalation_seat --project toy` prints.
+        let fab = home.0.join("fab");
+        assert_eq!(crate::watch::escalation(&home.0, &fab, Some("toy")).as_deref(), Some("seat-toy"));
+        assert_eq!(crate::watch::escalation(&home.0, &fab, Some("other")).as_deref(), Some("seat-host"), "a project naming none keeps the host's");
+        assert_eq!(crate::watch::escalation(&home.0, &fab, None).as_deref(), Some("seat-host"));
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |seat, _, key| {
+                sink.lock().unwrap().push((seat.into(), key.into()));
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
+        let still = vec![("toy".to_owned(), vec!["RED: the part line stands still".to_owned()])];
+        watch.tell(still, at(9)).unwrap();
+        assert_eq!(*told.lock().unwrap(), [("seat-toy".to_owned(), format!("land-still/toy/{}", (T + 9 * MIN) / 3_600_000))]);
+    }
+
     /// danger: release: the project's row was changed and the engine's own settings were not. The engine that runs goes on with the
     /// old ones, every part goes round, and at the next restart or reboot none can start.
     #[test]
@@ -3118,6 +2458,109 @@ mod tests {
         let day = hold(&held).main_lines_with(&[], at(47), NotTestedBar::default(), tight.bars()).unwrap().remove(1);
         assert!(day.contains("half 10 min (bar 1 min), nine-of-ten 30 min (bar 2 min)"), "{day}");
         assert!(day.contains("spells over 15 min 1 (bar 5)"), "{day}");
+    }
+
+    #[test]
+    fn a_red_main_names_the_mainred_lane_curing_it() {
+        let home = Home::new("mainred");
+        // Write a custody book row: `worktree:<token>:<lane>` with holder, ts, and a live exp_wall.
+        let book = home.0.join("_global/chat/.claims.json");
+        std::fs::create_dir_all(book.parent().unwrap()).unwrap();
+        // A red main: one landed change answered failed at minute 3, so the red began at minute 3.
+        home.log(1, &[landed("lane/a", 'a', 'e', 0), answered('a', 'e', "failed", 3)]);
+        // The project registry names toy's checkout; its folder name is the repo token its lanes claim under.
+        let checkout = home.0.join("toy");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::write(home.0.join("_global").join("registry.json"),
+            json!({"projects": {"toy": {"name": "toy", "path": checkout.display().to_string()}}}).to_string()).unwrap();
+
+        // Case 1: a live mainred-x claimed AFTER the red began (minute 5) -> the line names it.
+        std::fs::write(&book, json!({"worktree:toy:mainred-x": {
+            "holder": "seat-cure",
+            "ts": fleetd_infra::time::epoch_ts((T / 1000) as i64 + 5 * 60),
+            "exp_wall": at(10) + 3600.0,
+        }}).to_string()).unwrap();
+        let held = Held::default();
+        hold(&held).look(&home.0, at(10));
+        let first = hold(&held).main_lines(&[], at(10)).unwrap().remove(0);
+        assert!(first.contains("; being cured on mainred-x by seat-cure"), "live mainred-x after the red must be named: {first}");
+
+        // Case 2: no mainred lease -> the line is as today (no cure words).
+        std::fs::write(&book, "{}").unwrap();
+        hold(&held).look(&home.0, at(11));
+        let first = hold(&held).main_lines(&[], at(11)).unwrap().remove(0);
+        assert!(!first.contains("being cured"), "no lease, no cure words: {first}");
+
+        // Case 3: a mainred lease claimed BEFORE the red began (minute 1, red began minute 3) -> not named.
+        std::fs::write(&book, json!({"worktree:toy:mainred-old": {
+            "holder": "seat-old",
+            "ts": fleetd_infra::time::epoch_ts((T / 1000) as i64 + 1 * 60),
+            "exp_wall": at(10) + 3600.0,
+        }}).to_string()).unwrap();
+        hold(&held).look(&home.0, at(12));
+        let first = hold(&held).main_lines(&[], at(12)).unwrap().remove(0);
+        assert!(!first.contains("being cured"), "an older lease is not the cure: {first}");
+
+        // Case 4: an unreadable lease list -> says nothing (line as today).
+        std::fs::write(&book, "not json").unwrap();
+        hold(&held).look(&home.0, at(13));
+        let first = hold(&held).main_lines(&[], at(13)).unwrap().remove(0);
+        assert!(!first.contains("being cured"), "an unreadable book says nothing: {first}");
+
+        // Case 5: a live mainred lease claimed after the red but for ANOTHER repo -> not named (the hook's fault).
+        std::fs::write(&book, json!({"worktree:other:mainred-y": {
+            "holder": "seat-other",
+            "ts": fleetd_infra::time::epoch_ts((T / 1000) as i64 + 5 * 60),
+            "exp_wall": at(10) + 3600.0,
+        }}).to_string()).unwrap();
+        hold(&held).look(&home.0, at(14));
+        let first = hold(&held).main_lines(&[], at(14)).unwrap().remove(0);
+        assert!(!first.contains("being cured"), "a lease for another repo does not cure toy's red: {first}");
+    }
+
+    #[test]
+    fn the_project_of_the_folder_one_stands_in_comes_first() {
+        let home = Home::new("asker");
+        // Two projects beside each other: toy (the asker's, green) and other (red).
+        home.add_project("other");
+        // toy is green: a landing answered passed.
+        home.log(1, &[landed("lane/a", 'a', 'e', 0), answered('a', 'e', "passed", 1)]);
+        // other is red: a landing answered failed.
+        home.log_named("other", 1, &[landed("lane/b", 'a', 'e', 0), answered('a', 'e', "failed", 1)]);
+        // The registry names both checkouts; kind git so `project_of` (git_only) reads them.
+        let toy_checkout = home.0.join("toy-checkout");
+        let other_checkout = home.0.join("other-checkout");
+        std::fs::create_dir_all(toy_checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(other_checkout.join(".git")).unwrap();
+        std::fs::write(home.0.join("_global").join("registry.json"),
+            json!({"projects": {
+                "toy": {"name": "toy", "path": toy_checkout.display().to_string(), "kind": "git"},
+                "other": {"name": "other", "path": other_checkout.display().to_string(), "kind": "git"},
+            }}).to_string()).unwrap();
+
+        let held = Held::default();
+        hold(&held).look(&home.0, at(2));
+        let standing = hold(&held).projects.keys().cloned().collect::<Vec<_>>();
+
+        // The folder one stands in names its project, and that project stands in the landing system.
+        let asker = asker_project(&toy_checkout, &home.0, &hold(&held).projects);
+        assert_eq!(asker.as_deref(), Some("toy"), "the folder must name its project: {standing:?}");
+
+        // As today (no asker), the red sorts first: this is the fault the row names.
+        let today = hold(&held).main_lines(&[], at(2)).unwrap();
+        assert!(today[0].contains("main of other is RED"), "without the asker the red must sort first: {today:?}");
+
+        // With the asker's folder, the asker's project comes first with its whole text; the red follows by name.
+        let ordered = hold(&held).main_lines_from(&[], at(2), NotTestedBar::default(), MainBars::default(), asker.as_deref()).unwrap();
+        assert!(ordered[0].starts_with("main of toy"), "the asker's project must come first: {ordered:?}");
+        assert!(ordered.iter().any(|l| l.contains("main of other is RED")), "the red other follows by name: {ordered:?}");
+
+        // A folder that names no project of the landing system answers as today.
+        let stranger = home.0.join("stranger");
+        std::fs::create_dir_all(&stranger).unwrap();
+        assert_eq!(asker_project(&stranger, &home.0, &hold(&held).projects), None, "an unregistered folder names no project");
+        let same = hold(&held).main_lines_from(&[], at(2), NotTestedBar::default(), MainBars::default(), None).unwrap();
+        assert_eq!(same, today, "no asker answers exactly as today");
     }
 
     /// danger: reached-people: the lints failed on 34 heads in a row while `fleet q main` said green
@@ -3285,6 +2728,138 @@ mod tests {
                 let after = hold(&told).clone();
                 assert_eq!(after, want, "other hex in the words is the same red: nobody is told again");
             }
+        }
+    }
+
+    const TELLS_RED: &str = "FAIL told-only: a rule about our own text does not hold\n  TOLD p::m::t: a page names seats.gone_mb\nfront-starts-once 0, checks/run 0, mac 0, tells 1\n";
+    const TELLS_GREEN: &str = "front-starts-once 0, checks/run 0, mac 0, tells 0\n";
+    const TELLS_SKIPPED: &str = "front-starts-once 0, checks/run 0, mac 0, tells not asked this time, about once an hour\nfabd-node: link slots: 21 links waited 0.0 s in total for this node's 4 slots (node.link_slots), the longest 0.0 s\nfabd-node: this job's own layer over shared folder 0 held 329617408 bytes, in memory\n";
+
+    struct LintRuns {
+        home: Home,
+        held: Held,
+        told: Arc<Mutex<Vec<String>>>,
+        logs: Arc<Mutex<HashMap<String, String>>>,
+        next: std::cell::Cell<u64>,
+    }
+
+    impl LintRuns {
+        fn new(name: &str) -> Self {
+            let home = Home::new(name);
+            home.log(1, &beats());
+            Self { home, held: Held::default(), told: Arc::default(), logs: Arc::default(), next: 5.into() }
+        }
+
+        fn watch(&self) -> Watch {
+            let sink = Arc::clone(&self.told);
+            let binds = Binds {
+                tell: Arc::new(move |seat, _, key| {
+                    if key.starts_with("land-lints/") {
+                        hold(&sink).push(seat.to_owned());
+                    }
+                    Ok(())
+                }),
+                ..binds_of(&self.home.0)
+            };
+            let mut watch = Watch::new(&self.held, &binds, &Conf::read(&|_| None), None);
+            let logs = Arc::clone(&self.logs);
+            watch.log_of = Arc::new(move |job| hold(&logs).get(job).cloned());
+            watch
+        }
+
+        fn run(&self, head: char, parent: char, min: u64, answer: &str, log: Option<&str>) {
+            let mut land = landed(&format!("lane/{head}"), head, parent, min);
+            land.1["landed"]["author"] = json!(format!("seat-{head}"));
+            let mut lint = answered(head, parent, answer, min);
+            lint.1["answered"]["check"] = json!("lints");
+            lint.1["answered"]["job"] = json!(head.to_string());
+            if let Some(log) = log {
+                hold(&self.logs).insert(head.to_string(), log.to_owned());
+            }
+            self.log(&[land, answered(head, parent, "passed", min), lint]);
+        }
+
+        fn log(&self, rows: &[(u64, Value)]) {
+            let seq = self.next.get();
+            self.home.log(seq, rows);
+            self.next.set(seq + rows.len() as u64);
+        }
+
+        fn history(&self) -> Arc<[fleetd_land::lints::RedRun]> {
+            Arc::clone(&hold(&self.held).projects["toy"].watch.red_lint.as_ref().unwrap().runs)
+        }
+
+        fn notices(&self) -> Vec<String> {
+            std::mem::take(&mut *hold(&self.told))
+        }
+    }
+
+    #[test]
+    fn tell_window_crosses_only_green_runs_that_skipped_tells() {
+        for (tag, middle, want) in [
+            ("skipped", Some(TELLS_SKIPPED), &["seat-b", "seat-c"][..]),
+            // Synthetic skip; the trailers are from job_4bb7e7279c32aff957079130 (which asked tells).
+            ("fab-footer", Some(concat!(
+                "front-starts-once 0, checks/run 0, mac 0, tells not asked this time, about once an hour\n",
+                "[fab] building: 103 of 122 libraries came from the node's cache, 19 compiled (234 s one after another)\n",
+                "[fab] 1 processes the command left behind were ended: sccache x1\n",
+            )), &["seat-b", "seat-c"][..]),
+            ("bare", Some("tells not asked this time\nfabd-node: link slots: 0 links waited\n"), &["seat-b", "seat-c"][..]),
+            ("asked", Some(TELLS_GREEN), &["seat-c"][..]),
+            ("incidental", Some(concat!(
+                "front-starts-once 0, checks/run 0, mac 0, tells not asked this time, about once an hour\n",
+                "front-starts-once 0, checks/run 0, mac 0, tells 0\n",
+                "tells not asked this time\n",
+            )), &["seat-c"][..]),
+            ("unreadable", None, &["seat-c"][..]),
+        ] {
+            let f = LintRuns::new(tag);
+            f.run('a', 'e', 1, "passed", Some(TELLS_GREEN));
+            f.run('b', 'a', 2, "passed", middle);
+            f.run('c', 'b', 3, "failed", Some(TELLS_RED));
+            f.watch().round(at(4)).unwrap();
+            assert_eq!(f.notices(), want, "{tag}");
+        }
+    }
+
+    #[test]
+    fn skipping_tells_does_not_make_the_same_finding_new_again() {
+        let f = LintRuns::new("tells-once");
+        let mut watch = f.watch();
+        f.run('a', 'e', 1, "passed", Some(TELLS_GREEN));
+        f.run('b', 'a', 2, "failed", Some(TELLS_RED));
+        watch.round(at(3)).unwrap();
+        assert_eq!(f.notices(), ["seat-b"]);
+        let history = f.history();
+        f.log(&[beat_of("lints", "still asking", 3)]);
+        watch.round(at(4)).unwrap();
+        assert!(Arc::ptr_eq(&history, &f.history()), "a beat must not rebuild lint history");
+        assert!(f.notices().is_empty());
+
+        f.run('c', 'b', 4, "passed", Some(TELLS_SKIPPED));
+        watch.round(at(5)).unwrap();
+        assert!(f.notices().is_empty());
+        f.run('d', 'c', 6, "failed", Some(TELLS_RED));
+        watch.round(at(7)).unwrap();
+        assert!(f.notices().is_empty(), "a skipped run did not cure the finding");
+
+        f.run('e', 'd', 8, "passed", Some(TELLS_GREEN));
+        f.run('f', 'e', 9, "failed", Some(TELLS_RED));
+        watch.round(at(10)).unwrap();
+        assert_eq!(f.notices(), ["seat-f"], "an asked clean run did cure it");
+    }
+
+    #[test]
+    fn hard_red_that_skipped_tells_keeps_its_green_boundary() {
+        for (tag, checks, mac) in [("checks", 1, 0), ("mac", 0, 1)] {
+            let f = LintRuns::new(tag);
+            let log = format!("front-starts-once 0, checks/run {checks}, mac {mac}, tells not asked this time, about once an hour\n");
+            f.run('a', 'e', 1, "passed", Some(TELLS_GREEN));
+            f.run('b', 'a', 2, "passed", Some(TELLS_SKIPPED));
+            f.run('c', 'b', 3, "failed", Some(&log));
+            f.watch().round(at(4)).unwrap();
+            assert_eq!(f.notices(), ["seat-c"], "{tag}");
+            assert!(hold(&f.held).main_lines(&[], at(4)).unwrap()[0].starts_with("main of toy is RED"));
         }
     }
 
@@ -3462,13 +3037,23 @@ mod tests {
         assert!(pushed[0].contains("RED: the front can not sign") && pushed[0].contains("agreement-key is not one"), "{pushed:?}");
     }
 
-    /// Writes `rows` into the home's `toy.jsonl` log and points `toy.json` at it, as a land log stands on disk.
-    fn write_left_log(root: &Path, rows: Vec<Value>) {
+    /// Writes `rows` into the home's `<name>.jsonl` log and points `<name>.json` at it, as a land log stands on disk.
+    /// `name` is the log's own: the watch reads a log by its path, and one written over at that path is read as the log
+    /// that stood there before it, so each log a round looks at is written under its own name.
+    fn write_left_log(root: &Path, name: &str, rows: Vec<Value>) {
         let dir = root.join(fleetd_land::desk::DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("toy.jsonl");
+        // One project stands at a time: a round tells of every project the estate holds, and a project left standing
+        // from the call before tells of its tip again in the call that follows.
+        for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let n = old.file_name().to_string_lossy().into_owned();
+            if n.starts_with("toy") && (n.ends_with(".json") || n.ends_with(".jsonl")) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        let log = dir.join(format!("{name}.jsonl"));
         std::fs::write(&log, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
-        std::fs::write(dir.join("toy.json"), json!({"log": log, "project": {
+        std::fs::write(dir.join(format!("{name}.json")), json!({"log": log, "project": {
             "name": "toy", "url": "", "trunk": "t", "secrets": [], "types": [], "test": [], "parts": [], "tests": [], "door_core_ms": 1, "chosen_core_ms": 1
         }}).to_string()).unwrap();
     }
@@ -3480,7 +3065,7 @@ mod tests {
         let asked = |seq: u64, id: &str, c: char| json!({"seq": seq, "at_ms": 1, "event": {"asked": {"id": id, "project": "toy", "author": "ann", "author_family": "red", "tip": c.to_string().repeat(40), "base": "d".repeat(40), "asked_at_ms": 1, "read": null}}});
         let refused = |seq: u64, id: &str| json!({"seq": seq, "at_ms": 1, "event": {"refused": {"change": id, "author": "ann", "why": {"read_first": ["guard"]}}}});
         // The author of the second one came back.
-        write_left_log(&root, vec![asked(1, "gone", 'a'), refused(2, "gone"), asked(3, "back", 'b'), refused(4, "back"), asked(5, "back", 'c')]);
+        write_left_log(&root, "toy", vec![asked(1, "gone", 'a'), refused(2, "gone"), asked(3, "back", 'b'), refused(4, "back"), asked(5, "back", 'c')]);
         let heard = Arc::new(Mutex::new(Vec::new()));
         let told = Arc::clone(&heard);
         let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(&root) };
@@ -3494,21 +3079,24 @@ mod tests {
         assert!(heard.len() == 1 && heard[0].starts_with("[ACT] @ann ") && heard[0].contains("gone (") && heard[0].contains(" of ann was refused 61 min ago") && heard[0].contains("fleet land read aaaa"), "{heard:?}");
     }
 
-    /// Writes one asked+refused pair for `lane` at `tip` into the home's desk dir, runs a round, and tells whether the tip
-    /// was told of. `measured` names the checkout the round reads, when the test has one.
-    fn rung_of(root: &Path, lane: &str, tip: &str, measured: Option<&Path>) -> bool {
+    /// Writes one asked+refused pair for `lane` at `tip` into the home's desk dir, runs a round, and gives back the lines that told of that tip: an empty list is no ring, and its length is how many times the tip rang.
+    fn rung_of(root: &Path, lane: &str, tip: &str, measured: Option<&Path>, because: Option<&str>) -> Vec<String> {
         // Each tip has a log of its own: one written over at the same length reads as the one before it.
         let by = "ann (by hand, the name is not proved)";
-        write_left_log(root, vec![
-            json!({"seq": 1, "at_ms": 1000, "event": {"asked": {"id": lane, "project": "toy", "author": by, "author_family": "red", "tip": tip, "base": "d".repeat(40), "asked_at_ms": 1000, "read": null}}}),
+        let mut asked = json!({"id": lane, "project": "toy", "author": by, "author_family": "red", "tip": tip, "base": "d".repeat(40), "asked_at_ms": 1000, "read": null});
+        if let Some(because) = because { asked["because"] = json!(because); }
+        write_left_log(root, &format!("toy-{tip}"), vec![
+            json!({"seq": 1, "at_ms": 1000, "event": {"asked": asked}}),
             json!({"seq": 2, "at_ms": 1000, "event": {"refused": {"change": lane, "author": by, "why": {"read_first": ["guard"]}}}})]);
-        let heard = Arc::new(Mutex::new(Vec::new()));
+        let heard: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let told = Arc::clone(&heard);
-        let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(root) };
+        let mut binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(root) };
+        // The record is read beneath the fleet home, so the round looks at this test's own estate and not the machine's.
+        binds.fleet_home = root.to_path_buf();
         let conf = Conf { measured: measured.map(|r| r.display().to_string()), ..Conf::read(&|_| None) };
         Watch::new(&Held::default(), &binds, &conf, None).round(6_000.0).unwrap();
-        let heard = hold(&heard);
-        heard.iter().any(|t| t.contains(&format!("({tip})")))
+        let lines = hold(&heard);
+        lines.iter().filter(|t| t.contains(&format!("({tip})"))).cloned().collect()
     }
 
     /// danger: reached-people: a lane its author gave up keeps ringing for a change nobody will land again
@@ -3528,30 +3116,60 @@ mod tests {
             "snapshot": {"head": old, "branch": format!("refs/heads/{lane}"), "phantom": false, "common": common, "intent_directory": bucket}});
         std::fs::create_dir_all(bucket.join(&old)).unwrap();
         std::fs::write(bucket.join(&old).join(format!("completed-{}.json", "0".repeat(32))), format!("{doc}\n")).unwrap();
-        assert!(rung_of(&root, lane, &old, None), "no checkout, so no receipt: it is told of");
-        assert!(!rung_of(&root, lane, &old, Some(&repo)), "a tip its author gave up is told of");
-        assert!(rung_of(&root, lane, &newer, Some(&repo)), "a newer tip of the lane is silent");
+        assert!(!rung_of(&root, lane, &old, None, None).is_empty(), "no checkout, so no receipt: it is told of");
+        assert!(rung_of(&root, lane, &old, Some(&repo), None).is_empty(), "a tip its author gave up is told of");
+        assert!(!rung_of(&root, lane, &newer, Some(&repo), None).is_empty(), "a newer tip of the lane is silent");
+    }
+
+    /// Writes the rows the record reads: the task record under the fleet home's `_global`, one JSON line a row, as
+    /// `Tasks::row_strict` folds it.
+    fn write_rows(root: &Path, rows: &[Value]) {
+        let dir = root.join("_global");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(fleetd_tasks::settings::FOLLOW_LEDGER_FILE);
+        std::fs::write(path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
     }
 
     #[test]
     fn a_lane_of_an_ended_row_does_not_ring_and_an_open_or_absent_row_does() {
-        let home = Home::new("row-ended");
-        let root = std::fs::canonicalize(&home.0).unwrap();
         // The task record under the fleet home's _global, as `Tasks::row_strict` reads it.
-        let global = root.join("_global");
-        std::fs::create_dir_all(&global).unwrap();
         let rows = [
-            json!({"id": "task/24551", "kind": "task", "state": "abandoned", "ev": "abandoned", "at": 1798107582.0, "by": "fleet-demotc-qwen-2"}),
-            json!({"id": "task/24576", "kind": "task", "state": "done", "ev": "close", "at": 1798108763.0, "by": "fleet-demomc"}),
+            json!({"id": "task/24551", "kind": "task", "state": "abandoned", "ev": "abandoned", "at": 1798107582.0, "by": "fleet-demovc-qwen-2"}),
+            json!({"id": "task/24576", "kind": "task", "state": "done", "ev": "close", "at": 1798108763.0, "by": "fleet-demonc"}),
             json!({"id": "task/1234", "kind": "task", "state": "open", "ev": "add", "at": 1798100000.0, "by": "ann"}),
         ];
-        std::fs::write(global.join("follow.jsonl"), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
-        assert!(!rung_of(&root, "lane/helper-fleet-demotc-qwen-2-task-14551", &"a".repeat(40), None), "an abandoned row's lane does not ring");
-        assert!(!rung_of(&root, "lane/neon-task-14576-foo", &"b".repeat(40), None), "a done row's lane does not ring");
-        assert!(rung_of(&root, "lane/t1234-still-open", &"c".repeat(40), None), "an open row's lane rings");
-        assert!(rung_of(&root, "lane/no-row-here", &"e".repeat(40), None), "a lane naming no row rings");
-        assert!(rung_of(&root, "lane/task-14551-and-task-1234", &"f".repeat(40), None), "a lane naming an ended and an open row rings");
+        // One lane per estate: a round tells of every lane the estate holds, so a lane rung here and a lane rung there
+        // tell of one another's tip and neither count is the count of its own lane.
+        let rung = |tag: &str, lane: &str, tip: char, because: Option<&str>| -> Vec<String> {
+            let home = Home::new(tag);
+            let root = std::fs::canonicalize(&home.0).unwrap();
+            write_rows(&root, &rows);
+            let lines = rung_of(&root, lane, &tip.to_string().repeat(40), None, because);
+            std::fs::remove_dir_all(&root).unwrap();
+            lines
+        };
+        assert!(rung("row-ended-a", "lane/helper-fleet-demovc-qwen-2-task-14551", 'a', None).is_empty(), "an abandoned row's lane does not ring");
+        assert!(rung("row-ended-b", "lane/neon-task-14576-foo", 'b', None).is_empty(), "a done row's lane does not ring");
+        assert!(!rung("row-ended-c", "lane/t1234-still-open", 'c', None).is_empty(), "an open row's lane rings");
+        assert!(!rung("row-ended-e", "lane/no-row-here", 'e', None).is_empty(), "a lane naming no row rings");
+        assert!(!rung("row-ended-f", "lane/task-14551-and-task-1234", 'f', None).is_empty(), "a lane naming an ended and an open row rings");
+        let home = Home::new("row-ended-g");
+        let root = std::fs::canonicalize(&home.0).unwrap();
+        let lane = "lane/helper-fleet-demovc-qwen-2-task-14551";
+        write_rows(&root, &rows);
+        write_left_log(&root, "toy", vec![
+            json!({"seq": 1, "at_ms": 1000, "event": {"asked": {"id": lane, "project": "toy", "author": "ann", "author_family": "red", "tip": "1".repeat(40), "base": "d".repeat(40), "asked_at_ms": 1000, "read": null, "because": "asked for by the lead"}}}),
+            json!({"seq": 2, "at_ms": 1000, "event": {"refused": {"change": lane, "author": "ann", "why": {"read_first": ["guard"]}}}})]);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&heard);
+        let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(&root) };
+        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
+        for now in [3_000.0, 3_700.0, 3_800.0] {
+            watch.round(now).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
+        let rings = hold(&heard).iter().filter(|t| t.contains("RED in toy: ")).cloned().collect::<Vec<_>>();
+        assert_eq!(rings.len(), 1, "the entered-on-purpose lane rings once");
     }
 
     #[test]
@@ -3562,7 +3180,7 @@ mod tests {
         std::fs::create_dir_all(&global).unwrap();
         let asked = |seq: u64, id: &str, c: char| json!({"seq": seq, "at_ms": 1000, "event": {"asked": {"id": id, "project": "toy", "author": "ann", "author_family": "red", "tip": c.to_string().repeat(40), "base": "d".repeat(40), "asked_at_ms": 1000, "read": null}}});
         let refused = |seq: u64, id: &str| json!({"seq": seq, "at_ms": 1000, "event": {"refused": {"change": id, "author": "ann", "why": {"read_first": ["guard"]}}}});
-        let ended = "lane/helper-fleet-demotc-qwen-2-task-14551";
+        let ended = "lane/helper-fleet-demovc-qwen-2-task-14551";
         let open = "lane/task-1234-still-open";
         let heard = Arc::new(Mutex::new(Vec::new()));
         let tell = Arc::clone(&heard);
@@ -3571,11 +3189,11 @@ mod tests {
         let rings = |tip: char| hold(&heard).iter().any(|t| t.contains(&tip.to_string().repeat(40)));
         // The record as it stands when the round reads it: the log is written first, for the round reads it after.
         let mut round = |rows: Vec<Value>, record: &str| {
-            write_left_log(&root, rows);
+            write_left_log(&root, "toy", rows);
             std::fs::write(global.join(fleetd_tasks::settings::FOLLOW_LEDGER_FILE), format!("{record}\n")).unwrap();
             watch.round(6_000.0).unwrap();
         };
-        let abandoned = "{\"id\": \"task/24551\", \"kind\": \"task\", \"state\": \"abandoned\", \"ev\": \"abandoned\", \"at\": 1798107582.0, \"by\": \"fleet-demotc-qwen-2\"}";
+        let abandoned = "{\"id\": \"task/24551\", \"kind\": \"task\", \"state\": \"abandoned\", \"ev\": \"abandoned\", \"at\": 1798107582.0, \"by\": \"fleet-demovc-qwen-2\"}";
         // Both lanes are judged in ONE tell: the ended one first, then the open one.
         let both = vec![asked(1, ended, 'a'), refused(2, ended), asked(3, open, 'b'), refused(4, open)];
         round(both.clone(), abandoned);
@@ -3587,30 +3205,6 @@ mod tests {
         round(vec![asked(1, ended, 'c'), refused(2, ended)], "{\"id\": \"task/24551\", \"kind\": \"task\", \"st");
         assert!(rings('c'), "a lane whose row cannot be read still rings");
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// danger: reached-people: a lane of a closed row whose change was entered on purpose with `--because` rings as today.
-    #[test]
-    fn a_lane_of_an_ended_row_entered_on_purpose_rings() {
-        let home = Home::new("row-ended-because");
-        let root = std::fs::canonicalize(&home.0).unwrap();
-        let global = root.join("_global");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::write(global.join("follow.jsonl"), "{\"id\": \"task/24551\", \"kind\": \"task\", \"state\": \"abandoned\", \"ev\": \"abandoned\", \"at\": 1798107582.0, \"by\": \"fleet-demotc-qwen-2\"}\n").unwrap();
-        let lane = "lane/helper-fleet-demotc-qwen-2-task-14551";
-        write_left_log(&root, vec![
-            json!({"seq": 1, "at_ms": 1000, "event": {"asked": {"id": lane, "project": "toy", "author": "ann", "author_family": "red", "tip": "a".repeat(40), "base": "d".repeat(40), "asked_at_ms": 1000, "read": null, "because": "asked for by the lead"}}}),
-            json!({"seq": 2, "at_ms": 1000, "event": {"refused": {"change": lane, "author": "ann", "why": {"read_first": ["guard"]}}}})]);
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let told = Arc::clone(&heard);
-        let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(&root) };
-        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
-        for now in [3_000.0, 3_700.0, 3_800.0] {
-            watch.round(now).unwrap();
-        }
-        std::fs::remove_dir_all(&root).unwrap();
-        let heard: Vec<String> = hold(&heard).iter().filter(|t| t.contains("RED in toy: ")).cloned().collect();
-        assert!(heard.len() == 1, "the entered-on-purpose lane rings once: {heard:?}");
     }
 
     #[test]

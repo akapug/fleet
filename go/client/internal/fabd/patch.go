@@ -84,7 +84,8 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 			words = after
 		}
 		return "", "", "", fmt.Errorf("fab: the --patch does not apply to %s (git: %s); make the diff against that commit,"+
-			" or name the commit it was made on with --ref", base, strings.Join(strings.Split(words, "\n"), "; "))
+			" or name the commit it was made on with --ref%s", base, strings.Join(strings.Split(words, "\n"), "; "),
+			patchNamesCureFor(repo, base, patch, err.Error()))
 	}
 	if tree, err = git(repo, true, env, "write-tree"); err != nil {
 		return "", "", "", err
@@ -105,6 +106,80 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 		return "", "", "", err
 	}
 	return tip, tree, base, nil
+}
+
+const patchNamesCure = " a patch names its files from the top of the repository: diff --git a/PATH b/PATH, --- a/PATH," +
+	" +++ b/PATH, with PATH from the top of this repository"
+
+// patchNamesCureFor is the line above, said only when git's own failure is a PATH failure: the patch names a file this
+// checkout does not hold ("does not exist in index", "unable to find filename", "git diff header lacks filename"). A
+// content mismatch ("patch failed: PATH", git already naming the path) says nothing new here. It adds the one file of
+// base's tree the patch's file could be, when exactly one ends with its name ("did you mean PATH?"). The tree is listed
+// in one git call of the tree git apply already read, and only once both tries have failed.
+func patchNamesCureFor(repo, base string, patch []byte, gitWords string) string {
+	if !strings.Contains(gitWords, "does not exist in index") && !strings.Contains(gitWords, "unable to find filename") &&
+		!strings.Contains(gitWords, "git diff header lacks filename") {
+		return ""
+	}
+	names := patchNames(patch)
+	if len(names) == 0 {
+		return ""
+	}
+	out, err := git(repo, false, nil, "ls-tree", "-r", "--name-only", "-z", base, "--")
+	if err != nil {
+		return patchNamesCure
+	}
+	held := strings.Split(out, "\x00")
+	for _, name := range names {
+		var meant string
+		ends, inTree := 0, false
+		for _, file := range held {
+			switch {
+			case file == "": // the listing ends with a NUL
+			case file == name:
+				inTree = true // the patch's own path is there: nothing to suggest
+			case strings.HasSuffix(file, "/"+name):
+				ends++
+				meant = file
+			}
+		}
+		if inTree {
+			continue // the paths are not what is wrong with this patch
+		}
+		if ends == 1 { // exactly one; two or more end with that name, and none is named
+			return patchNamesCure + "; did you mean " + meant + "?"
+		}
+		return patchNamesCure
+	}
+	return ""
+}
+
+// patchNames are the file paths the patch's --- and +++ lines name, each as git apply reads it: -p1 takes the a/ or b/
+// off, and a leading / goes too. A name that is not a path at all (a device, a file made from nothing) goes back out.
+// The `diff --git a/X b/Y` line is NOT read: its two paths cannot be split apart when a name carries a space, and the
+// --- and +++ lines name the same files (git apply needs them to apply a patch at all).
+func patchNames(patch []byte) []string {
+	var names []string
+	add := func(raw string) {
+		name := strings.TrimPrefix(strings.TrimPrefix(raw, "a/"), "b/")
+		name = strings.TrimPrefix(name, "/")
+		if i := strings.IndexByte(name, '\t'); i >= 0 { // git names a timestamp or mode after it
+			name = name[:i]
+		}
+		if name == "" || name == "/" || name == "/dev/null" {
+			return
+		}
+		names = append(names, name)
+	}
+	for _, line := range bytes.Split(patch, []byte("\n")) {
+		switch {
+		case bytes.HasPrefix(line, []byte("--- ")):
+			add(string(line[len("--- "):]))
+		case bytes.HasPrefix(line, []byte("+++ ")):
+			add(string(line[len("+++ "):]))
+		}
+	}
+	return names
 }
 
 func PatchConflict(words []string) string {

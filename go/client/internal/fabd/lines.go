@@ -249,9 +249,20 @@ func jobClass(rec map[string]any) string {
 // CutSentence is the one line fab test prints about what happens when this command is cut.
 // jobID names the job; rec is the submit reply's job_record (or nil when unknown).
 // The minutes are "about 10" for bulk (BULK_CLIENT_LOST_GRACE_S 600 s), not a second number in Go.
-func CutSentence(jobID string, rec map[string]any) string {
+//
+// detach says the submit asked for a detached job: it carries no `attached` field (fabc/main.go, fabclient/main.go),
+// so the server's client-lost reap never touches it (engine.rs client_lost_reason) and the 10-minute sentence is
+// false for it. What ends one is its own wall, and the wall is NOT one number: engine.rs gives a detached submit
+// CLIENT_KEPT_WALL_MS (a day) only when it carried keep_on_loss, which the client sends only when --cancel-on-exit
+// is absent; with --cancel-on-exit and no --wall-min it falls to default_job_timeout_secs (30 min). The client
+// cannot read either Rust constant, so the sentence names the wall and never a length of it.
+func CutSentence(jobID string, rec map[string]any, detach bool) string {
 	base := fmt.Sprintf("job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow (if a tool cuts this output, the failed tests stand at the end of that log)", jobID, jobID)
 	careful := base + fmt.Sprintf("; the job goes on if this command is cut or moved to the background, and fab job wait %s follows it", jobID)
+	if detach {
+		// Not the attached base: nothing prints here whole once the client has left, and this client did.
+		return fmt.Sprintf("job %s: submitted, and this client is not following it; the log is read with `fab job log %s --offset 0 --follow`; the job goes on when this command is cut, because nobody ends it for a lost client and the 10-minute grace does not apply — it ends at its own wall (--wall-min if you asked one) or when you cancel it; `fab job wait %s` follows it", jobID, jobID, jobID)
+	}
 	if rec == nil {
 		return careful
 	}

@@ -27,7 +27,7 @@ pub const EFFECTS_JOURNAL_RETENTION_S: f64 = 3600.0;
 pub const COMPACT_MIN_BYTES: u64 = 256 * 1024;
 /// Minimum interval between routine growth-triggered compactions so steady append churn does not
 /// repeatedly rewrite retained terminal rows.
-pub const COMPACT_MIN_INTERVAL: Duration = Duration::from_secs(60);
+pub const COMPACT_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// Periodic retention sweep interval once at least one retained terminal row is old enough to
 /// expire past `retain_s`.
 pub const COMPACT_MAX_INTERVAL: Duration = Duration::from_secs(300);
@@ -212,6 +212,8 @@ pub fn from_wire(w: &Wire) -> Option<Settlement> {
 
 use fleetd_infra::time::now_epoch as now;
 
+const SYNC_GAP: Duration = Duration::from_secs(1);
+
 /// Injectable file-sync operation for tests (`default_sync_file` calls `sync_all`).
 pub type SyncHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
@@ -226,6 +228,7 @@ struct SyncInner {
     synced: u64,
     paths: BTreeSet<PathBuf>,
     stop: bool,
+    hurry: bool,
     worker_started: bool,
 }
 
@@ -266,6 +269,7 @@ impl Syncer {
                     synced: 0,
                     paths: BTreeSet::new(),
                     stop: false,
+                    hurry: false,
                     worker_started: false,
                 }),
                 wake: Condvar::new(),
@@ -307,6 +311,20 @@ impl Syncer {
         }
     }
 
+    /// Syncs each path and answers those still owed. A path that is gone owes nothing.
+    fn sync_all_of(hook: &SyncHook, paths: BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        paths
+            .into_iter()
+            .filter(|p| match hook(p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!("fleet: {}: not synced, tried again: {e}", p.display());
+                    true
+                }
+                _ => false,
+            })
+            .collect()
+    }
+
     fn run(state: Arc<SyncState>) {
         loop {
             let (target, paths) = {
@@ -319,16 +337,21 @@ impl Syncer {
                 }
                 let target = inner.written;
                 let paths = std::mem::take(&mut inner.paths);
+                inner.hurry = false;
                 (target, paths)
             };
-            fleetd_infra::dutyio::fold("afterfx-sync", || {
-                for p in &paths {
-                    let _ = (state.hook)(p);
-                }
-            });
+            let owed = fleetd_infra::dutyio::fold("afterfx-sync", || Self::sync_all_of(&state.hook, paths));
             let mut inner = state.mu.lock().unwrap_or_else(|e| e.into_inner());
-            inner.synced = inner.synced.max(target);
+            if owed.is_empty() {
+                inner.synced = inner.synced.max(target);
+            } else if inner.stop {
+                state.done.notify_all();
+                return;
+            } else {
+                inner.paths.extend(owed);
+            }
             state.done.notify_all();
+            drop(state.wake.wait_timeout_while(inner, SYNC_GAP, |i| !i.stop && !i.hurry));
         }
     }
 
@@ -343,14 +366,18 @@ impl Syncer {
         if !inner.worker_started {
             let paths = std::mem::take(&mut inner.paths);
             drop(inner);
-            for p in &paths {
-                let _ = (self.state.hook)(p);
-            }
+            let owed = Self::sync_all_of(&self.state.hook, paths);
             let mut inner = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-            inner.synced = inner.synced.max(target);
+            let all = owed.is_empty();
+            if all {
+                inner.synced = inner.synced.max(target);
+            } else {
+                inner.paths.extend(owed);
+            }
             self.state.done.notify_all();
-            return true;
+            return all;
         }
+        inner.hurry = true;
         self.state.wake.notify_all();
         while inner.synced < target {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2334,5 +2361,25 @@ mod tests {
             canonical: None,
             held_notes: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_failure {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A journal whose sync failed is not synced: the worker keeps it owed and tries again.
+    #[test]
+    fn a_failed_sync_is_tried_again_before_the_journal_counts_as_synced() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let syncer = Syncer::with_sync_hook(Arc::new(move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(std::io::Error::other("disk said no")),
+            _ => Ok(()),
+        }));
+        syncer.note(PathBuf::from("journal"));
+        assert!(syncer.flush(Duration::from_secs(10)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a failed sync was counted as done");
     }
 }

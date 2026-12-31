@@ -796,7 +796,7 @@ else
         ( cd "$root/rust" && CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
             CFLAGS_x86_64_unknown_linux_musl="$cflags" \
             RUSTFLAGS="$rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land -p fleetc-hook --bin fleetc-hook )
     else
         if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
             cc_arm64=aarch64-linux-musl-gcc
@@ -845,7 +845,7 @@ EOF
             AR_aarch64_unknown_linux_musl="$ar_arm64" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker_arm64" \
             CFLAGS_aarch64_unknown_linux_musl="$cflags$extra_cflags" \
             RUSTFLAGS="$rustflags $extra_rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land -p fleetc-hook --bin fleetc-hook )
     fi
     mkdir "$work/$commit"
     # Set and empty: the packed release names no checkout as its home.

@@ -101,6 +101,15 @@ fn no1(text: impl Into<String>) -> Refused {
 
 type R<T> = Result<T, Refused>;
 
+/// A complete local append is visible even if its durability barrier failed.
+/// Keep that outcome until the room and operation-key locks are both free.
+struct Appended {
+    stored: Map<String, Value>,
+    target: String,
+    wrote: bool,
+    local_ack: Option<R<()>>,
+}
+
 /// The caller as the front proved it.
 #[derive(Clone)]
 pub struct Caller {
@@ -133,6 +142,7 @@ pub struct Poster<'a> {
     shared_named: std::sync::Mutex<Vec<String>>,
     /// What waits for an answer of this seat; None where no line is bound.
     questions: Option<&'a Questions>,
+    elsewhere: Option<&'a Elsewhere>,
 }
 
 /// A question that came to an agent here from a room over a line (fleetd-line) and has no answer yet.
@@ -148,6 +158,24 @@ pub struct Question {
 /// Those that stand in `room` for `seat`; None when what the lines keep does not read.
 pub type Questions = std::sync::Arc<dyn Fn(&str, &str) -> Option<Vec<Question>> + Send + Sync>;
 
+/// What the post door asks the lines about words of a seat (fleetd-line `say`).
+pub struct Afar<'a> {
+    /// The word of `--room`; None: only the way to who is named is asked for.
+    pub room: Option<&'a str>,
+    pub seat: &'a str,
+    pub helper: Option<&'a str>,
+    /// A room here has that name.
+    pub known: bool,
+    /// Whom the words address, and whether each is known to nobody here.
+    pub names: &'a dyn Fn() -> Vec<(String, bool)>,
+    /// For a commit the row's id and text.
+    pub post: Option<(&'a str, &'a str)>,
+}
+/// The lines' word about it. None: it is for a room here. Ok: it goes to a room of another home, and what the sender hears.
+pub type Elsewhere = std::sync::Arc<dyn Fn(&Afar) -> Option<Result<String, String>> + Send + Sync>;
+/// The stamp of a row that goes to a room of another home, and is written in none here.
+const ELSEWHERE: &str = "elsewhere";
+
 /// The post door's pane waker: the beacon census whose waker types, and the pane side it types through.
 pub type PaneWaker<'a> = (&'a crate::beaconcensus::Beacons, &'a (dyn crate::beaconpass::PaneSide + Send + Sync));
 
@@ -156,13 +184,37 @@ pub(crate) type Down = Option<(String, Option<bool>, Map<String, Value>)>;
 
 impl<'a> Poster<'a> {
     pub fn new(store: &'a ChatStore, settings: &'a Settings, wake: &'a WakePlane, me: Caller) -> Self {
-        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), rows: None, pane: None, party: true, read_any_lane: false, helper: None, helper_to: None, shared: None, shared_named: Default::default(), questions: None }
+        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), rows: None, pane: None, party: true, read_any_lane: false, helper: None, helper_to: None, shared: None, shared_named: Default::default(), questions: None, elsewhere: None }
     }
 
     /// Bind the open questions of the lines ([`Questions`]).
     pub fn with_questions(mut self, questions: Option<&'a Questions>) -> Self {
         self.questions = questions;
         self
+    }
+
+    /// Bind the joined rooms of other homes ([`Elsewhere`]).
+    pub fn with_elsewhere(mut self, elsewhere: Option<&'a Elsewhere>) -> Self {
+        self.elsewhere = elsewhere;
+        self
+    }
+
+    /// `id`: the row's, whose words go now; without it they are only asked about.
+    fn afar(&self, room: &str, local: bool, text: &str, id: Option<&str>) -> Option<Result<String, String>> {
+        let names = || {
+            // Beside a rooms' writer nobody here can say who is unknown; and who asked by the line is answered here.
+            let writer = crate::outbox::has_writer(&self.store.global_dir);
+            address::addressed_tokens(text).iter().filter(|t| !address::broadcast_token(&format!("@{t}"))).map(|t| {
+                let name = address::split(t).map_or_else(|| t.trim_end_matches('.').to_owned(), |parts| parts.0);
+                let unknown = !writer && self.unknown_here(&name) && !self.asked_from_afar(room, &name);
+                (name, unknown)
+            }).collect()
+        };
+        self.elsewhere.and_then(|ask| ask(&Afar { room: Some(room), seat: &self.me.name, helper: self.helper.as_deref(), known: local, names: &names, post: id.map(|id| (id, text)) }))
+    }
+
+    fn stands_here(&self, room: &str) -> bool {
+        crate::shared_rooms::project_for(self.settings, room).is_some() || crate::shared_rooms::effective_room_path(self.store, self.settings, room).exists()
     }
 
     /// The open questions of `room` that this seat was shown whole: one it never read is not what it answers. None: unknown.
@@ -253,10 +305,11 @@ impl<'a> Poster<'a> {
     }
 }
 
-const ROW_FIELDS: [&str; 27] = [
+const ROW_FIELDS: [&str; 29] = [ELSEWHERE,
     "ts", "from", "text", "id", "addressees", "dm", "dm_display", "slot", "reply_to", "rts", "rfrom", "rtext", "display_from",
     "meld_marker", "foreign", "tagged", "hold_why", "relay_owner", "routed_to", "helper", "helper_to", "ambient",
     crate::ownerproof::FIELD, crate::modelstamp::FIELD, crate::meld::MELD_UNTIL, fleetd_infra::outside::LABEL, fleetd_infra::outside::MEMBER_LABEL,
+    fleetd_infra::outside::LET_IN,
 ];
 const FOREIGN_FLAGS: [(&str, &str); 4] = [
     ("--foreign-service", "service"),
@@ -700,6 +753,15 @@ impl Poster<'_> {
         })
     }
 
+    /// The names under which the person of `lane` wrote in it, each with that row's id, the last one first. That he did opens the lane for this agent's
+    /// answer, as the owner's own row opens its lane with him.
+    fn person_of(&self, lane: &str) -> Vec<(String, String)> {
+        if !crate::store::is_person_lane(lane) { return Vec::new(); }
+        read_checked(self.store, lane).rows.iter().rev()
+            .filter(|row| row.get("foreign").is_some_and(|f| f["person"]["id"].is_string()))
+            .filter_map(|row| Some((row.get("from")?.as_str()?.to_owned(), row.get("id")?.as_str()?.to_owned()))).collect()
+    }
+
     fn foreign_refusal(&self, seat: &str, foreign: Option<&Value>) -> Option<String> {
         foreign?;
         let allowed: Vec<String> =
@@ -862,6 +924,10 @@ impl Poster<'_> {
         if record.is_some() && matches!(self.pane_woken(&canon), crate::beacons::Reading::Known(true)) {
             return None;
         }
+        // An answer to what a person said to this agent alone must not end in a room for want of the way back.
+        if let Some((_, row)) = crate::viewer::people_lanes(self.store, &self.me.name).iter().flat_map(|lane| self.person_of(lane)).find(|(name, _)| name.eq_ignore_ascii_case(&display)) {
+            return Some(format!("fleet chat: {shown} is a person, not an agent, so no name of theirs is an address. Nothing was sent.\n  \u{60}fleet chat reply {row} 'TEXT'\u{60} answers what they wrote to you alone, and only they read it: never answer that in a room. In a room, write the name without the @."));
+        }
         // A seat held to named rooms (`chat.only_rooms`) and a guest learn no name from outside them.
         if let Some(rooms) = self.held_to(rows) {
             let shares = |n: &&String| roster::seat_row(n, rows).is_some_and(|r| {
@@ -878,6 +944,11 @@ impl Poster<'_> {
         if self.store.room_path(&key).is_file() {
             let name = crate::roomname::shown(self.settings, &key);
             return Some(format!("fleet chat: {shown} is a room, not a seat. Nothing was sent.\n  `fleet chat post --room {name} 'TEXT'` writes there."));
+        }
+        // An agent of a home that a line joined: the way there is named.
+        let names = || vec![(display.clone(), true)];
+        if let Some(Err(way)) = self.elsewhere.and_then(|ask| ask(&Afar { room: None, seat: &self.me.name, helper: self.helper.as_deref(), known: false, names: &names, post: None })) {
+            return Some(way);
         }
         let near = suggest(&canon, &known);
         if !near.is_empty() {
@@ -933,8 +1004,8 @@ impl Poster<'_> {
     fn nobody_there_refusal(&self, room: &str, name: &str, held: &crate::shared_rooms::Held) -> Option<String> {
         let name = address::split(name).map_or_else(|| name.to_owned(), |parts| parts.0);
         let mut there: Vec<String> = held.words().iter().map(|word| format!("@{}", launder(word))).collect();
-        // What is not known of the room refuses nobody.
-        if there.is_empty() || held.stands_for(&name).is_some() {
+        let his = name.eq_ignore_ascii_case(fleetd_infra::outside::ADMIN_NAME) || self.owner_names().contains(&name.to_lowercase());
+        if his || there.is_empty() || held.stands_for(&name).is_some() {
             return None;
         }
         there.sort();
@@ -1023,10 +1094,20 @@ impl Poster<'_> {
         out
     }
 
-    /// Whether `row` is a reply to what a room elsewhere asked in `room` ([`crate::post::from_a_room_elsewhere`]).
-    fn answers_afar(&self, room: &str, row: &Map<String, Value>) -> bool {
+    /// What a room elsewhere asked in `room` ([`crate::post::from_a_room_elsewhere`]), where `row` is a reply to it.
+    fn asked_afar(&self, room: &str, row: &Map<String, Value>) -> Option<Row> {
         let asked = row.get("reply_to").and_then(Value::as_str).and_then(|id| self.resolve_ref(room, id));
-        asked.is_some_and(|asked| crate::post::from_a_room_elsewhere(&asked))
+        asked.filter(crate::post::from_a_room_elsewhere)
+    }
+
+    /// Refuses `seat` an answer to a question that was put to somebody else here: the line carries the asked agent's
+    /// own answer alone (fleetd-line `rows::answers`), so this one reached nobody.
+    fn anothers_question(&self, asked: &Row, seat: &str) -> Option<String> {
+        let whose: Vec<&str> = asked.get("to").and_then(Value::as_array)?.iter().filter_map(Value::as_str).collect();
+        let mine = roster::aliases_for(self.store, seat);
+        if !self.party || whose.is_empty() || whose.iter().any(|name| recipient_matches(name, seat) || mine.iter().any(|own| recipient_matches(name, own))) { return None; }
+        let (whose, id) = (launder(&whose.join(", ")), launder(asked.get("id").and_then(Value::as_str).unwrap_or("?")));
+        Some(format!("fleet chat: row {id} asks {whose}, not you, and only the answer of {whose} goes out to who asked. Nothing was sent: leave it to {whose}. To say something about it in this room, post it without --reply-to."))
     }
 
     /// post.py _reply_home: (room, parent fields, notes); a parent no room holds is refused.
@@ -1074,6 +1155,13 @@ impl Poster<'_> {
             let is_party = is_sender || own_lane;
             if !is_party {
                 return Err(no(format!("fleet chat reply: row {rid} is a DM in a private lane, so a room reply would put it before readers it was never for. Nothing was sent.")));
+            }
+            if let (true, Some(row), Some((name, _))) = (own_lane, parent.as_ref(), self.person_of(&where_).into_iter().next()) {
+                let mut fields = Self::fields_of(row);
+                fields.insert("dm".into(), json!(name));
+                fields.insert("dm_display".into(), json!(name));
+                let lane = self.store.resolve_dm_target(&where_).map_err(|e| no(format!("fleet chat reply: {e}; nothing was sent")))?;
+                return Ok((lane, fields, vec![format!("fleet chat reply: row {rid} is in your lane with {name}, so the reply goes there")]));
             }
             if own_lane {
                 if let Some(row) = parent.as_ref() {
@@ -1239,6 +1327,7 @@ impl Poster<'_> {
         }
         let mut caps = Self::addressee_caps(self.store, text, &[], &rows, failed);
         self.route_rested(&mut caps, room, &rows, failed, epoch_now());
+        self.stamp_shared_membership(&mut caps, room);
         if !caps.is_empty() {
             row.insert("addressees".into(), Value::Array(caps));
         }
@@ -1393,6 +1482,17 @@ impl Poster<'_> {
         if to.is_none() {
             validate_room_name(&room).map_err(no)?;
         }
+        // A room that was named and is one of a joined home: the row goes there and is written in none here.
+        let mut afar = false;
+        if to.is_none() && got.room.is_some() && got.reference.is_none() && got.foreign.is_none() {
+            match room.strip_suffix(".here").filter(|base| self.afar(base, true, &text, None).is_some()) {
+                Some(base) => room = base.to_string(),
+                None => if let Some(said) = self.afar(&room, self.stands_here(&room), &text, None) {
+                    said.map_err(no)?;
+                    afar = true;
+                },
+            }
+        }
         let target_is_shared = if to.is_none() {
             match crate::shared_rooms::room_status(self.settings, &room) {
                 crate::shared_rooms::RoomStatus::Bad(why) => return Err(no(why)),
@@ -1405,7 +1505,7 @@ impl Poster<'_> {
         if target_is_shared && is_machine(&seat) {
             return Err(no(format!("fleet chat: #{} is a shared room; machine rows are not allowed in shared rooms.", slug(&room))));
         }
-        if to.is_none()
+        if to.is_none() && !afar
             && address::broadcast(if foreign.is_some() { fleetd_infra::chat_lead::foreign_lead(&text) } else { &text }, self.settings.flag("wake.broadcast_lead_only"), false)
             && got.basis.is_none()
             && !self.settings.flag("chat.lean")
@@ -1441,7 +1541,7 @@ impl Poster<'_> {
         // A question over a line ends with a reply to its row and with nothing else. An agent that answers who asked, and has
         // one question open here, means that one; with more, or with nobody named, it is asked which.
         let (mut reference, mut askers) = (got.reference.clone(), Vec::new());
-        if to.is_none() && !target_is_shared && !is_foreign {
+        if to.is_none() && !target_is_shared && !is_foreign && !afar {
             let named = crate::post::extract_mentions(&text);
             match self.asked_here(&room) {
                 Some(open) if !open.is_empty() => {
@@ -1462,7 +1562,7 @@ impl Poster<'_> {
                 _ => {}
             }
         }
-        if !target_is_shared && reference.is_none() && !got.integrator && !is_foreign {
+        if !target_is_shared && !afar && reference.is_none() && !got.integrator && !is_foreign {
             if let Some(peer) = self.asked_seat(&seat, &text, to.as_deref(), room_chosen || got.room.is_some(), &rows, failed, epoch_now()) {
                 if let Some((moved_room, moved_text, before, note)) = self.move_into_room(&seat, &peer, &text, client, &rows, failed) {
                     room = moved_room;
@@ -1480,7 +1580,9 @@ impl Poster<'_> {
             (room, parent) = (home, fields);
             warned.extend(notes);
         }
-        let answers_afar = to.is_none() && self.answers_afar(&room, &parent);
+        let asked_afar = if to.is_none() { self.asked_afar(&room, &parent) } else { None };
+        if let Some(refusal) = asked_afar.as_ref().and_then(|asked| self.anothers_question(asked, &seat)) { return Err(no(refusal)); }
+        let answers_afar = asked_afar.is_some();
         let mut row = Map::new();
         row.insert("ts".into(), json!(now_ts()));
         row.insert("from".into(), json!(seat));
@@ -1528,7 +1630,7 @@ impl Poster<'_> {
             room = if owner_reply { dm_room(&seat) } else { dm_room(&canon) };
             to = Some(canon);
         } else {
-            let refusal = if notice_recipients(&said) || answers_afar { None } else { self.lead_addressee_refusal(&room, &said, &rows, failed) };
+            let refusal = if notice_recipients(&said) || answers_afar || afar { None } else { self.lead_addressee_refusal(&room, &said, &rows, failed) };
             if let Some(refusal) = refusal {
                 return Err(no1(refusal));
             }
@@ -1536,6 +1638,12 @@ impl Poster<'_> {
             // Who asked from elsewhere has no roster row, and is reached all the same.
             // Nor does anybody of a shared room owe one.
             caps.retain(|cap| cap["membership"] != "ABSENT" || !(target_is_shared || cap["raw"].as_str().is_some_and(|raw| askers.contains(&raw.to_lowercase()))));
+            if afar {
+                // Its names are of there, and the rules of that room say whom it calls.
+                row.insert(ELSEWHERE.into(), json!(true));
+                row.insert("ambient".into(), json!(true));
+                caps.clear();
+            }
             if answers_afar {
                 // The room it goes to decides whom its @ calls, by its own rules. Told here as well, a call refused there went on
                 // here, and two agents of one Fleet played on without end.
@@ -1546,6 +1654,7 @@ impl Poster<'_> {
                 caps.clear();
             }
             self.route_rested(&mut caps, &room, &rows, failed, epoch_now());
+            self.stamp_shared_membership(&mut caps, &room);
             if !caps.is_empty() {
                 row.insert("addressees".into(), Value::Array(caps));
             }
@@ -1614,20 +1723,21 @@ impl Poster<'_> {
             return Err(no1(resend));
         }
         if let Some(wish) = fleetd_infra::outside::writes_for(self.store.fleet_global(), &seat, self.helper.as_deref()) {
-            if let Some(why) = self.order_for(&text, &wish) { return Err(no1(why)); }
+            if let Some(why) = Self::order_for(&text, &wish) { return Err(no1(why)); }
             let (field, who) = wish.label();
             row.insert(field.into(), who);
+            // A teammate it calls works for him only as long as the owner lets him ask ([`crate::members::let_in`]).
+            if let Some(word) = wish.let_in { row.insert(fleetd_infra::outside::LET_IN.into(), word.into()); }
         }
         self.touch_seen(&seat);
         Self::ready(row, &room, to, warned, before_rows)
     }
 
     /// Why a row written for somebody outside is no order to an agent, whatever program sent it: the check before a tool call reads
-    /// only what a command line shows.
-    fn order_for(&self, text: &str, wish: &fleetd_infra::outside::Wish) -> Option<String> {
-        use fleetd_infra::{guardmodes, outside};
+    /// only what a command line shows. What the owner made of that check eases this one no more than a landing (fleetd-front server.rs).
+    fn order_for(text: &str, wish: &fleetd_infra::outside::Wish) -> Option<String> {
         let who = &wish.who;
-        if wish.member || !outside::orders(text) || guardmodes::GuardModes::of_value(self.settings.lookup(guardmodes::KEY).as_ref()).names(outside::RULE) { return None; }
+        if wish.member || !fleetd_infra::outside::orders(text) { return None; }
         Some(format!("fleet chat: {who}, who is not of this Fleet, asked in this turn, and a turn with such a row may not give another agent an order ([ACT]); nothing was sent. Say it as a plain sentence, or let somebody of this Fleet ask for it."))
     }
 
@@ -1765,7 +1875,7 @@ impl Poster<'_> {
         if row.keys().any(|k| !ROW_FIELDS.contains(&k.as_str())) {
             return Some("chat.post: a row carries only what prepare wrote".into());
         }
-        let stamped = || (row.contains_key("helper") && row.contains_key("helper_to")) || (!row.contains_key("dm") && self.answers_afar(room, row));
+        let stamped = || row.contains_key(ELSEWHERE) || (row.contains_key("helper") && row.contains_key("helper_to")) || (!row.contains_key("dm") && self.asked_afar(room, row).is_some());
         if row.get("ambient").is_some_and(|a| a.as_bool() != Some(true) || !stamped()) {
             return Some("chat.post: a row carries only what prepare wrote".into());
         }
@@ -1817,8 +1927,8 @@ impl Poster<'_> {
             return Some("chat.post: who asked from outside is the name prepare wrote".into());
         }
         if let Some(wish) = fleetd_infra::outside::writes_for(self.store.fleet_global(), &self.me.name, self.helper.as_deref()) {
-            if let Some(why) = self.order_for(text, &wish) { return Some(why); }
-            if row.get(wish.label().0).is_none() { return Some("chat.post: somebody from outside asks in this turn, and the row does not say so; nothing was sent, post it again".into()); }
+            if let Some(why) = Self::order_for(text, &wish) { return Some(why); }
+            if row.get(wish.label().0).is_none() || row.get(fleetd_infra::outside::LET_IN).and_then(Value::as_str) != wish.let_in.as_deref() { return Some("chat.post: somebody from outside asks in this turn, and the row does not say so; nothing was sent, post it again".into()); }
         }
         if let Some(foreign) = row.get("foreign") {
             let fields: Vec<&str> = FOREIGN_FLAGS.iter().map(|(_, k)| *k).collect();
@@ -1848,11 +1958,15 @@ impl Poster<'_> {
                 && room == dm_room(&self.me.name)
                 && self.owner_lane_open(&self.me.name)
         });
+        // The same for a person: only into the lane it keeps with him, and only under a name he wrote there with.
+        let person_reply = dm.as_deref().is_some_and(|d| {
+            crate::store::is_lane_of(room, &self.me.name) && self.person_of(room).iter().any(|(name, _)| name.eq_ignore_ascii_case(d.trim()))
+        });
         if let Some(dm) = &dm {
             if recipient_matches(&self.me.name, dm) && helper_field.is_none() {
                 return Some("fleet chat: a DM to yourself would never deliver (own posts don't); a helper reports to its own agent in its final answer".into());
             }
-            if room != dm_room(dm) && !owner_reply {
+            if room != dm_room(dm) && !owner_reply && !person_reply {
                 return Some("chat.post: a DM goes to its recipient's lane".into());
             }
         } else {
@@ -1896,6 +2010,13 @@ impl Poster<'_> {
         if let Some(refusal) = self.send_refusal(row, room) {
             return Some(refusal);
         }
+        if row.contains_key(ELSEWHERE) {
+            match self.afar(room, self.stands_here(room), text, None).filter(|_| dm.is_none() && !meld) {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => return Some(why),
+                None => return Some(format!("fleet chat: #{room} is no room of a joined home now; nothing was sent.")),
+            }
+        }
         if dm.is_none() {
             match crate::shared_rooms::room_status(self.settings, room) {
                 crate::shared_rooms::RoomStatus::Bad(why) => return Some(why),
@@ -1926,7 +2047,7 @@ impl Poster<'_> {
             return None;
         }
         if let Some(dm) = &dm {
-            return self.unknown_addressee_refusal(dm, &rows, failed);
+            return if person_reply { None } else { self.unknown_addressee_refusal(dm, &rows, failed) };
         }
         if row.contains_key("ambient") {
             // An answer to a room elsewhere, as the stamp above was proven: its names are of there.
@@ -1960,9 +2081,8 @@ impl Poster<'_> {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let path = self.post_key_path(&id);
         if !path.exists() {
-            let (stored, target, wrote) = self.append(&row, room, signature.unwrap_or(""), false, &mut |_| Ok(()))?;
-            self.after_append(&stored, &target, wrote);
-            return Ok((stored, target, wrote));
+            let appended = self.append(&row, room, signature.unwrap_or(""), false, &mut |_| Ok(()))?;
+            return self.after_append(appended, Ok(()));
         }
         let _lock = self.post_key_lock(&path)?;
         let mut custody = Self::read_post_key(&path)?.ok_or_else(|| no("chat.post: operation key custody disappeared; nothing was written"))?;
@@ -1974,6 +2094,21 @@ impl Poster<'_> {
         if let Some(saved) = custody.get("committed").and_then(Value::as_object) {
             let stored = saved.get("row").and_then(Value::as_object).cloned().unwrap_or_default();
             let at = saved.get("room").and_then(Value::as_str).unwrap_or(room).to_string();
+            // A pre-barrier receipt is not proof of a durable local journal.
+            // Never copy a shared row or a stale (e.g. redacted) receipt into it.
+            if !stored.contains_key(ELSEWHERE) && stored.get("ksig").and_then(|k| k.get("rc")).is_none() {
+                let saved: crate::types::ChatRow = serde_json::from_value(Value::Object(stored.clone()))
+                    .map_err(|e| no(format!("chat.post: {e}")))?;
+                if saved.immediate_ack(self.settings) {
+                    let _locked = self.store.room_lock(&at).map_err(|e| no(format!("chat.post: {e}")))?;
+                    let actual = crate::span_index::find_first_obj_by_id_fast(self.store, &at, &id)
+                        .map_err(|e| no(format!("chat.post: {e}")))?;
+                    if actual.as_ref() != Some(&stored) {
+                        return Err(no("chat.post: cannot confirm the original room row for this operation key"));
+                    }
+                    crate::rotate_flush::journal_replayed(self.store, &at, &saved).map_err(|e| no(format!("chat.post: {e}")))?;
+                }
+            }
             return Ok((stored, at, false));
         }
         let mut before = |file: &fs::File| -> R<()> {
@@ -1990,25 +2125,45 @@ impl Poster<'_> {
             }
             Ok(())
         };
-        let (stored, target, wrote) = self.append(&row, room, signature.unwrap_or(""), true, &mut before)?;
-        let mut custody = Self::read_post_key(&path)?.unwrap_or_default();
-        custody.insert("committed".into(), json!({"row": stored, "room": target}));
-        Self::save_post_key(&path, &custody)?;
-        self.after_append(&stored, &target, wrote);
-        Ok((stored, target, wrote))
+        let appended = self.append(&row, room, signature.unwrap_or(""), true, &mut before)?;
+        let receipt = (|| {
+            if matches!(appended.local_ack, Some(Err(_))) { return Ok(()); }
+            let mut custody = Self::read_post_key(&path)?.unwrap_or_default();
+            custody.insert("committed".into(), json!({"row": appended.stored, "room": appended.target}));
+            Self::save_post_key(&path, &custody)
+        })();
+        drop(_lock);
+        self.after_append(appended, receipt)
     }
 
-    /// What a committed row owes once it is in: its relayed owner directives, and the routed copy of a DM to a resting seat
-    /// (`restroute::deliver`). The row is already committed, so a failed copy is logged, never turned into a refused post.
-    fn after_append(&self, stored: &Map<String, Value>, target: &str, wrote: bool) {
-        self.record_relays(stored);
-        if !wrote {
-            return;
+    fn after_append(&self, appended: Appended, receipt: R<()>) -> R<(Map<String, Value>, String, bool)> {
+        let Appended { stored, target, wrote, local_ack } = appended;
+        let ack = if let Some(sync) = local_ack {
+            self.touch_seen(&self.me.name);
+            self.wake.notify_room(&target);
+            // Only non-helper rows were stamped with shown_answers under the room lock.
+            if let Some(shown) = stored.get("ksig").and_then(|k| k.get("shown_answers")) {
+                crate::delivery::retire_whole(self.store, &self.me.name, Some(shown));
+            }
+            sync.and(receipt)
+        } else {
+            receipt?;
+            Ok(())
+        };
+        if ack.is_ok() { self.record_relays(&stored); }
+        if wrote {
+            if let Some(Err(e)) = crate::restroute::deliver(self.store, &target, &stored) {
+                eprintln!("fleet chat: the copy of this row for its resting addressee's lead was not written: {e}");
+            }
+            // A refusal bypasses op_post's echo, and replay will have wrote=false.
+            // Ring the same pane readers here without announcing success or repeating an order.
+            if ack.is_err() && !crate::render::truthy(stored.get("ambient")) && !crate::render::truthy(stored.get("react")) {
+                self.wake_notes(&stored, Some(&target));
+            }
+            if ack.is_ok() { crate::meld::mirror_row(self.store, self.settings, &target, &stored); }
         }
-        if let Some(Err(e)) = crate::restroute::deliver(self.store, target, stored) {
-            eprintln!("fleet chat: the copy of this row for its resting addressee's lead was not written: {e}");
-        }
-        crate::meld::mirror_row(self.store, self.settings, target, stored);
+        ack?;
+        Ok((stored, target, wrote))
     }
 
     fn record_relays(&self, stored: &Map<String, Value>) {
@@ -2024,7 +2179,7 @@ impl Poster<'_> {
     }
 
     /// post.py _commit_append: the signed append under the room lock; a row already there under this id is answered.
-    fn append(&self, row: &Map<String, Value>, room: &str, signature: &str, durable: bool, before: &mut dyn FnMut(&fs::File) -> R<()>) -> R<(Map<String, Value>, String, bool)> {
+    fn append(&self, row: &Map<String, Value>, room: &str, signature: &str, durable: bool, before: &mut dyn FnMut(&fs::File) -> R<()>) -> R<Appended> {
         let mut stored = row.clone();
         stored.insert("ksig".into(), json!({"v": crate::store::KSIG_VERSION, "pk": self.me.public_key_hex.to_lowercase(), "sig": signature.to_lowercase()}));
         let dm = crate::render::truthy(row.get("dm"));
@@ -2042,6 +2197,14 @@ impl Poster<'_> {
                     target = dm_room(from);
                 }
             }
+        }
+        if row.contains_key(ELSEWHERE) {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            let said = self.afar(&target, self.stands_here(&target), text("text"), Some(text("id")));
+            let said = said.unwrap_or_else(|| Err(format!("fleet chat: #{target} is no room of a joined home now; nothing was sent."))).map_err(no)?;
+            self.touch_seen(&self.me.name);
+            self.shared_named.lock().unwrap_or_else(|e| e.into_inner()).push(said);
+            return Ok(Appended { stored, target, wrote: true, local_ack: None });
         }
         if !dm {
             match crate::shared_rooms::room_status(self.settings, &target) {
@@ -2062,7 +2225,7 @@ impl Poster<'_> {
                     self.touch_seen(&self.me.name);
                     self.wake.notify_room(&target);
                     *self.shared_named.lock().unwrap_or_else(|e| e.into_inner()) = named;
-                    return Ok((stored, target, wrote));
+                    return Ok(Appended { stored, target, wrote, local_ack: None });
                 }
                 crate::shared_rooms::RoomStatus::Ordinary => {}
             }
@@ -2079,6 +2242,8 @@ impl Poster<'_> {
         let mut line = serde_json::to_vec(&stored).map_err(|e| no(format!("chat.post: {e}")))?;
         line.push(b'\n');
         crate::store::ChatStore::check_row_line(&line).map_err(no)?;
+        let said: crate::types::ChatRow = serde_json::from_slice(&line).map_err(|e| no(format!("chat.post: {e}")))?;
+        let immediate = said.immediate_ack(self.settings);
         let path = self.store.room_path(&target);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| no(format!("chat.post: {e}")))?;
@@ -2098,40 +2263,42 @@ impl Poster<'_> {
                 file.write_all(b"\n").map_err(|e| no(format!("chat.post: {e}")))?;
             }
         }
-        if let Some(prior) = crate::span_index::find_first_obj_by_id_fast(self.store, &target, &id).ok().flatten() {
+        if let Some(prior) = crate::span_index::find_first_obj_by_id_fast(self.store, &target, &id).map_err(|e| no(format!("chat.post: {e}")))? {
             if recipient_matches(prior.get("from").and_then(Value::as_str).unwrap_or(""), &self.me.name) {
-                if durable {
+                let existing: crate::types::ChatRow = serde_json::from_value(Value::Object(prior.clone()))
+                    .map_err(|e| no(format!("chat.post: {e}")))?;
+                let replay = immediate || existing.immediate_ack(self.settings);
+                if durable || replay {
                     let mut bare = prior.clone();
                     bare.remove("ksig");
                     if canonical_row_bytes(&Value::Object(bare)).ok() != canonical_row_bytes(&Value::Object(row.clone())).ok() {
                         return Err(no("chat.post: operation key row differs from its prepared body; nothing was written"));
                     }
-                    let _ = file.sync_data();
+                    file.sync_data().map_err(|e| no(format!("chat.post: {e}")))?;
+                }
+                if replay {
+                    crate::rotate_flush::journal_replayed(self.store, &target, &existing).map_err(|e| no(format!("chat.post: {e}")))?;
                 }
                 drop(locked);
-                return Ok((prior, target, false));
+                return Ok(Appended { stored: prior, target, wrote: false, local_ack: None });
             }
             return Err(no(format!("chat.post: row id {id} is another seat's")));
         }
         before(&file)?;
         file.write_all(&line).map_err(|e| no(format!("chat.post: {e}")))?;
-        if durable {
-            file.sync_data().map_err(|e| no(format!("chat.post: {e}")))?;
-        }
-        if let Ok(said) = serde_json::from_slice::<crate::types::ChatRow>(&line) {
-            crate::rotate_flush::journal_posted(self.store, &target, &said);
-        }
+        let ack = (|| {
+            if durable || immediate {
+                file.sync_data().map_err(|e| no(format!("chat.post: {e}")))?;
+            }
+            crate::rotate_flush::journal_posted(self.store, &target, &said, immediate)
+                .map_err(|e| no(format!("chat.post: {e}")))
+        })();
         drop(locked);
-        self.touch_seen(&self.me.name);
-        self.wake.notify_room(&target);
-        if !is_helper_row {
-            crate::delivery::retire_whole(self.store, &self.me.name, shown.as_ref());
-        }
-        Ok((stored, target, true))
+        Ok(Appended { stored, target, wrote: true, local_ack: Some(ack) })
     }
 
     /// posttime.notes: for each addressee, whether it has a wake path.
-    fn wake_notes(&self, row: &Map<String, Value>, room: Option<&str>) -> Vec<String> {
+    pub(crate) fn wake_notes(&self, row: &Map<String, Value>, room: Option<&str>) -> Vec<String> {
         // A shared room calls its agents over a line, our own too (fleetd-line): told here as well, they answer twice.
         if room.is_some_and(|room| matches!(crate::shared_rooms::room_status(self.settings, room), crate::shared_rooms::RoomStatus::Shared(_))) {
             return Vec::new();
@@ -2477,6 +2644,25 @@ impl Poster<'_> {
         crate::restroute::route_caps(caps, partner.as_deref(), &|seat| self.rest_route(seat, now), &|to| self.capability(to, rows, failed));
     }
 
+    fn stamp_shared_membership(&self, caps: &mut Vec<Value>, room: &str) {
+        let project = match crate::shared_rooms::room_status(self.settings, room) {
+            crate::shared_rooms::RoomStatus::Shared(project) => project,
+            _ => return,
+        };
+        let held = crate::shared_rooms::Held::kept(self.store, &project);
+        for cap in caps.iter_mut() {
+            let name = cap.get("raw").and_then(Value::as_str).unwrap_or("").to_string();
+            if name.is_empty() || !held.holds_agent(&name) {
+                continue;
+            }
+            if let Some(map) = cap.as_object_mut() {
+                map.insert("membership".into(), json!("JOINED"));
+                map.insert("evidence".into(), json!("shared-room"));
+                map.insert("canonical".into(), json!(map.get("canonical").and_then(Value::as_str).unwrap_or(name.as_str()).to_string()));
+            }
+        }
+    }
+
     /// The sender's line for an addressee whose row the post routed to `to` (`chat.rest_routed_sender_line`): the
     /// rest's own phrase, and who holds the row now. None when the seat no longer reads resting.
     pub(crate) fn routed_line(&self, seat: &str, to: &str, now: f64) -> Option<String> {
@@ -2587,7 +2773,7 @@ impl Poster<'_> {
             }
         }
         // In a shared room its own names count, and the home has said which of them nobody bears.
-        if !matches!(crate::shared_rooms::room_status(self.settings, room), crate::shared_rooms::RoomStatus::Shared(_)) {
+        if !row.contains_key(ELSEWHERE) && !matches!(crate::shared_rooms::room_status(self.settings, room), crate::shared_rooms::RoomStatus::Shared(_)) {
             notes.extend(self.ghost_mention_notes(row));
         }
         notes.extend(self.shared_named.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
@@ -2631,7 +2817,9 @@ impl Poster<'_> {
             }
             let raw = cap.get("raw").and_then(Value::as_str).unwrap_or("").trim_end_matches('.').to_string();
             let parent = address::split(&raw).map(|p| p.0).unwrap_or_else(|| raw.clone());
-            if raw.is_empty() || folded.contains(&parent.to_lowercase()) || !seen.insert(raw.to_lowercase()) {
+            // A service has no roster row: an answer to a row of the voice reaches it by that row.
+            let answers = crate::render::truthy(row.get("reply_to")) && is_service_name(self.settings, &parent);
+            if raw.is_empty() || answers || folded.contains(&parent.to_lowercase()) || !seen.insert(raw.to_lowercase()) {
                 continue;
             }
             if let Some(record) = roster::register_record(self.store, &parent) {
@@ -3157,7 +3345,7 @@ mod tests {
         // Real time, as `wake_notes` reads it: the record's `until` is measured against the pass's own clock.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let mark = |until: f64| json!({"topic": "fleetd front", "sid": "sid", "until": until});
-        let stopped = json!({"by": "fleet-demogd-expert", "at": "2026-12-25T20:38:03Z"});
+        let stopped = json!({"by": "fleet-demohd-expert", "at": "2026-12-25T20:38:03Z"});
         // The last three are the controls: each must read exactly as it did before.
         for (seat, expert, stop) in [
             ("expert-sleeping", Some(mark(now - 3600.0)), Some(stopped.clone())),
@@ -3306,7 +3494,7 @@ mod tests {
         let mut roster: Map<String, Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         roster.insert(seat.into(), json!({"seat": seat, "session": format!("s-{seat}")}));
         std::fs::write(&path, Value::Object(roster).to_string()).unwrap();
-        let d = store.global_dir.join(".state").join("reflex-state").join(format!("s-{seat}"));
+        let d = store.fleet_global().join(".state").join("reflex-state").join(format!("s-{seat}"));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("counters.json"), json!({"call-at": now - 10.0, "turn-opened-at": now - 40.0, "turn-ended-at": now - 900.0}).to_string()).unwrap();
     }
@@ -3568,6 +3756,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_row_to_the_voice_is_not_told_as_one_to_nobody() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-voice-named-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let (store, settings, wake) = poster(&dir);
+        crate::testkit::write_roster(&store, serde_json::json!({"xray": {}}));
+        let p = Poster::new(&store, &settings, &wake, Caller { name: "xray".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
+        let row = |name: &str| json!({"from": "xray", "reply_to": "aa0000000001", "text": format!("@{name} it is on"), "addressees": [{"raw": name, "membership": "ABSENT"}]}).as_object().unwrap().clone();
+        assert!(p.ghost_mention_notes(&row("voice-front")).is_empty(), "{:?}", p.ghost_mention_notes(&row("voice-front")));
+        assert!(p.ghost_mention_notes(&row("voice-frond"))[0].contains("names no registered seat"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A row the seat posted in this post's room inside chat.recipient_posted_fresh_s refuses a stale DOWN verdict for
     /// the wake note exactly as it does for the RECIPIENT DOWN line: one claim, both lines.
     #[test]
@@ -3620,7 +3820,7 @@ mod tests {
         std::fs::create_dir_all(&store.chat_dir).unwrap();
         std::fs::write(store.chat_dir.join(".roster.json"), Value::Object(roster).to_string()).unwrap();
         let counters = |seat: &str, doc: Value| {
-            let d = store.global_dir.join(".state").join("reflex-state").join(format!("s-{seat}"));
+            let d = store.fleet_global().join(".state").join("reflex-state").join(format!("s-{seat}"));
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("counters.json"), doc.to_string()).unwrap();
         };
@@ -3708,6 +3908,54 @@ mod tests {
         let got = p.parse("post", &w(&["-", "-"]), None).unwrap();
         assert_eq!(got.text, "- -", "a dash inside a longer text is that text");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a signed order could lose its only wake or be acknowledged without a durable journal frame.
+    #[test]
+    fn critical_ack_retries_signed_rows_before_and_after_key_custody() {
+        for keyed in [false, true] {
+            let dir = std::env::temp_dir().join(format!("fleetd-chat-journal-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+            let (store, settings, wake) = poster(&dir);
+            store.ensure_dirs().unwrap();
+            fs::create_dir_all(dir.join(".state")).unwrap();
+            crate::testkit::write_roster(&store, json!({"seat-c": {}, "a": {}}));
+            fs::write(dir.join(".state/owner-words.jsonl"), format!("{}\n",
+                json!({"id":"aaaa1111-0000-4000-8000-000000000001", "seat":"a", "session":"s-1", "text":"keep the ledger whole"}))).unwrap();
+            let seed = [0x42u8; 32];
+            let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+            let mut p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: pk, principal_id: None, project_id: None });
+            let args = ["seat-c".into(), "please do it".into(), "--relay-owner".into(), "aaaa1111".into()];
+            let ready = if keyed {
+                p.prepare_keyed("dm", &args, None, ("ops", false), "send-once", None)
+            } else {
+                p.prepare("dm", &args, None, "ops", "aa0000000014", None)
+            }.unwrap();
+            let row = &ready["row"];
+            let room = ready["room"].as_str().unwrap();
+            let sig = crypto::hex_encode(&crypto::ed25519_sign(&seed, &canonical_row_bytes(row).unwrap()));
+            let send = || p.commit(row, room, Some(&sig), false);
+            let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+            fs::create_dir_all(&log).unwrap();
+            let before = wake.token();
+            assert!(p.commit(row, room, Some("bad"), false).is_err());
+            assert_eq!(wake.token(), before, "pre-write refusal must not wake");
+            assert!(send().is_err());
+            assert_eq!(wake.token(), before + 1, "signed row stands despite journal refusal");
+            assert!(wake.since(before).unwrap().contains(room));
+            let acts = dir.join(".state/owner-words.directives.jsonl");
+            assert!(!acts.exists(), "a refused ACK must not issue an order");
+            assert!(send().is_err());
+            fs::remove_dir(&log).unwrap();
+            assert!(!send().unwrap().2);
+            assert_eq!(wake.token(), before + 1, "replay does not wake twice");
+            assert_eq!(fs::read_to_string(acts).unwrap().lines().count(), 1, "one committed relay");
+            assert_eq!(fs::read_to_string(store.room_path(room)).unwrap().lines().count(), 1);
+            assert!(fs::metadata(&log).unwrap().len() > 0);
+            fs::remove_file(&log).unwrap();
+            fs::create_dir(&log).unwrap();
+            assert!(send().is_err());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -3813,18 +4061,18 @@ mod tests {
             &store,
             &settings,
             &wake,
-            Caller { name: "demoqd-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
+            Caller { name: "demord-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
         );
         // The token is the one the read printed: built by the renderer, not typed by hand.
-        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demotc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
+        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demovc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
         let label = crate::render::helper_sender_label(&row).expect("a helper row prints its label");
-        assert_eq!(label, "fleet-demotc-qwen-2/helper/5fc57022ded8");
+        assert_eq!(label, "fleet-demovc-qwen-2/helper/5fc57022ded8");
         let refusal = p
             .prepare("dm", &[label.clone(), "the parser edge case is fixed".into()], None, "ops", "aa00000000d1", None)
             .expect_err("a dm to a helper's label is refused");
         let said = refusal.text.clone();
         assert!(
-            said.contains("Tell fleet-demotc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
+            said.contains("Tell fleet-demovc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
             "the refusal must name the way that works, got: {said}"
         );
         assert!(!said.contains("lane slot"), "a helper label is not a lane slot, got: {said}");
@@ -3840,7 +4088,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-helperdm-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
         let (store, settings, wake) = poster(&dir);
-        let seat = "demokd-claude";
+        let seat = "demold-claude";
         let (caller_id, to_id) = ("a7c8f414a791", "a9a96f9beb97cbad5");
         let seed = [0x42u8; 32];
         let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
@@ -3892,7 +4140,7 @@ mod tests {
             "the row carries the address once"
         );
         // The helper that typed the address into its words too: the text stays as it wrote it, so the row reads
-        // "@@demokd-claude/helper/…" to nobody.
+        // "@@demold-claude/helper/…" to nobody.
         let mut p = Poster::new(&store, &settings, &wake, caller(seat)).with_helper(Some(caller_id.to_string()));
         let typed = format!("@{seat}/helper/{to_id} the second fact");
         let ready = p
@@ -3906,7 +4154,7 @@ mod tests {
             let dir = dir.join(format!("runs-{runs}"));
             std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
             let (store, settings, wake) = poster(&dir);
-            crate::testkit::write_roster(&store, json!({"demokd-claude": {}}));
+            crate::testkit::write_roster(&store, json!({"demold-claude": {}}));
             let project = dir.join("home").join("projects").join("p");
             let helpers = project.join("s1").join("subagents");
             std::fs::create_dir_all(&helpers).unwrap();

@@ -174,7 +174,7 @@ pub(crate) fn taken_out(rows: &[Entry], red: &LandRed) -> Option<String> {
         _ => None,
     })?;
     rows.iter().rev().find_map(|e| match &e.event {
-        Event::TakenOut { change: out, commit, because, reds } if branch_of(out) == branch_of(brought.1) => {
+        Event::TakenOut { change: out, commit, because, reds } if out == brought.1 => {
             let for_it = match because {
                 Because::Test(test) => red.ids.iter().any(|id| id == &id_of(test)),
                 Because::Word { .. } => reds.iter().any(|t| red.ids.iter().any(|id| id == &id_of(t))),
@@ -546,4 +546,54 @@ pub fn land_taken(home: &FireHome, setting: &Setting, desk: &Desk, fab: &dyn Fab
         hold(&LANDING).remove(&ask.id);
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetd_land::kinds::{Oid, Place, TestId};
+
+    fn oid(c: char) -> Oid {
+        Oid::try_from(c.to_string().repeat(40)).unwrap()
+    }
+
+    fn test() -> TestId {
+        TestId::try_from(["fleetd-toy", "suite", "calc::t"].map(String::from)).unwrap()
+    }
+
+    fn landed(change: &str, commit: char, at_ms: u64) -> Entry {
+        Entry::new(at_ms, at_ms, Event::Landed(Landed::plain(
+            ChangeId(change.to_owned()),
+            "ann".to_owned(),
+            Place { commit: oid(commit), tree: oid('d'), parent: oid('e') },
+            0,
+        )))
+    }
+
+    fn taken(change: &str, at_ms: u64, test: &TestId) -> Entry {
+        Entry::new(at_ms, at_ms, Event::TakenOut {
+            change: ChangeId(change.to_owned()),
+            commit: oid('f'),
+            because: Because::Word { by: "ann".to_owned(), why: "w".to_owned() },
+            reds: vec![test.clone()],
+        })
+    }
+
+    #[test]
+    fn only_the_fold_that_brought_the_red_counts_as_taken_out() {
+        let t = test();
+        let red = LandRed { guilty: "c".repeat(40), ids: vec![id_of(&t)], ..LandRed::default() };
+
+        // lane/x went out after lane/x~2 landed: lane/x~2 is still on main, so nothing is suppressed.
+        let rows = vec![landed("lane/x~2", 'c', 1000), taken("lane/x", 2000, &t)];
+        assert_eq!(taken_out(&rows, &red), None, "lane/x~2 is still on main");
+
+        // The very fold that brought the red went out: the cure is suppressed.
+        let rows = vec![landed("lane/x~2", 'c', 1000), taken("lane/x~2", 2000, &t)];
+        assert!(taken_out(&rows, &red).is_some(), "the fold that brought the red went out");
+
+        // A take-out before the landing does not count either.
+        let rows = vec![taken("lane/x~2", 500, &t), landed("lane/x~2", 'c', 1000)];
+        assert_eq!(taken_out(&rows, &red), None);
+    }
 }

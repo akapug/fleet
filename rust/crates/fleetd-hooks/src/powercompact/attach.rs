@@ -215,6 +215,59 @@ fn open_obligations_bounded(
     open.into_iter().take(commitments_max).map(|(_, v)| v).collect()
 }
 
+#[derive(Default)]
+struct PendingRead {
+    known: bool,
+    unjudged: i64,
+}
+
+/// The inbound half of `fleet chat pending`, not the asks this seat sent. The caller
+/// has already checked the session binding. Never mark delivery or advance a cursor.
+fn append_pending(
+    knobs: &Knobs<'_>, environ: &BTreeMap<String, String>, seat: &str,
+    open: &mut Vec<Value>, max_n: usize, chars: usize,
+) -> PendingRead {
+    use fleetd_chat::{pending::Pending, settings::Settings, store};
+    let global = knobs.global_dir;
+    let root = knobs.state_root.map(Path::to_path_buf).unwrap_or_else(|| store::resolve_store_paths(global, None).1);
+    let wired = root.join(store::chat_dir_setting(global));
+    let chat = crate::facts::call_chat_dir(environ, Some(&wired), knobs.settings, global);
+    let store = store::resolve_chat_store(global, Some((&chat, &root)));
+    if !chat.is_dir() || fleetd_chat::roster::on_roster(&store, seat) != Some(true) {
+        return PendingRead::default();
+    }
+    let settings = Settings::new(global).snapshot();
+    let pending = Pending { store: &store, settings: &settings };
+    let Ok((count, rows, unjudged)) = pending.comms_owed_rows(seat) else { return PendingRead::default() };
+    // Age exclusions are neither owed nor a read fault. Keep their count even without a receipt.
+    let mut known = usize::try_from(count) == Ok(rows.len());
+    // Keep typed receipts, then owner asks before peers, oldest first within each group.
+    // Check even rows beyond the display limit: only the read, not the display, decides known.
+    let typed = open.len();
+    for row in rows.iter().filter(|r| r.his).chain(rows.iter().filter(|r| !r.his)) {
+        if row.id.is_empty() || row.id.len() > 256 || row.id.chars().any(char::is_whitespace) {
+            known = false;
+            continue;
+        }
+        if open.iter().any(|ob| ob["id"] == row.id) { continue; }
+        if open.len() >= max_n { continue; }
+        // Private and owner bodies stay in their own scoped, verbatim channels.
+        let text = if row.his || row.room.starts_with(store::DM_PREFIX) {
+            "private ask (see fleet chat pending)".to_string()
+        } else {
+            fleetd_infra::mask::mask_prompt(row.text.as_deref().unwrap_or_default())
+                .trim().lines().next().unwrap_or_default().chars().take(chars.min(160)).collect()
+        };
+        open.push(json!({"id": row.id, "revision": "chat", "text": text}));
+    }
+    // The renderer gets a slice of receipts. Carry the counts on a real row, even if typed
+    // receipts filled every slot, never as an extra obligation that the scorer would count.
+    if count > 0 && !open.is_empty() {
+        open[0]["pending_chat"] = json!({"shown": open.len() - typed, "total": count});
+    }
+    PendingRead { known, unjudged }
+}
+
 /// `collect_live_workers`: the session's live background worker records (`<session dir>/live-workers.json`).
 fn live_workers(global_dir: &Path, session: &str) -> Vec<Value> {
     if session.is_empty() { return Vec::new(); }
@@ -271,12 +324,21 @@ pub fn precompact_in(
             });
     let (at, attempt, position) = (now(), random_hex16(), transcript_position(transcript));
     let power = agent.is_none() && (knobs.enabled(environ, seat) || (is_devin && knobs.enabled_for_devin(environ, seat)));
+    let mut inbox = PendingRead::default();
     let (obligations, workers, cuts) = if power {
         let chars: usize = 420;
         let max_n: usize = 8;
         let win_s: i64 = 21_600;
+        let mut open = Vec::new();
+        if !is_devin {
+            open = open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at);
+        }
+        if let Some(seat) = seat.filter(|s| !s.trim().is_empty()) {
+            inbox = append_pending(&knobs, environ, seat, &mut open, max_n, chars);
+        }
+        open = condense::substitute_withdrawn_tail(&open, &condense::active_withdrawals(global_dir, settings));
         (
-            if is_devin { Vec::new() } else { open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at) },
+            open,
             live_workers(global_dir, session),
             crate::aftlog::cuts_for(global_dir, session, crate::aftlog::CARRY_CUTS),
         )
@@ -296,17 +358,22 @@ pub fn precompact_in(
         // Ahead of the shared text, whose end is what a full hint cuts.
         let mut instructions = knobs.summary_instructions(seat, session);
         if let Some(memory) = seat.and_then(|s| fleetd_seats::expert_demotb::in_summary(state_root, global_dir, s, session)) { instructions = format!("{memory}\n{instructions}"); }
-        render::steering_hint(&Carry {
+        let carry = Carry {
             session_id: session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
             owner_words: &words, relayed: &[], obligations: &obligations, workers: &workers,
             recent_tail: &[], tail_window_s: 0, transcript_path: transcript, recent_tail_fault: "", cuts: &cuts,
-        }, &instructions, DEFAULT_STEERING_MAX_BYTES)
+        };
+        if inbox.unjudged > 0 {
+            render::steering_hint_with_pending(&carry, &instructions, DEFAULT_STEERING_MAX_BYTES, inbox.unjudged)
+        } else {
+            render::steering_hint(&carry, &instructions, DEFAULT_STEERING_MAX_BYTES)
+        }
     });
     let family = if is_devin { "devin" } else { "claude" };
     let effect = ValidatedEffect::from_value(&json!({"op": PRECOMPACT, "args": {"capture": {
         "session": session, "seat": seat, "family": family, "trigger": text("trigger"), "agent": agent, "transcript": transcript, "at": at,
         "attempt": attempt, "position": position.map(|(len, ino, dev)| json!([len, ino, dev])), "power": power,
-        "obligations": obligations, "workers": workers, "cuts": cuts,
+        "obligations": obligations, "open_obligations_known": inbox.known, "pending_unjudged": inbox.unjudged, "workers": workers, "cuts": cuts,
     }}})).ok();
     (hint, effect)
 }
@@ -370,6 +437,9 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
             "transcript_path": transcript, "transcript_size": cut, "witness_sha": witness,
             "captured_at": captured_at, "owner_words": words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
             "relayed_directives": relayed,
+            "open_obligations": cap.get("obligations").cloned().unwrap_or(json!([])),
+            "open_obligations_known": cap.get("open_obligations_known").and_then(Value::as_bool).unwrap_or(false),
+            "pending_unjudged": cap.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0),
         });
         write_pyjson_line(&manifest_path(global_dir, session), &manifest, Some(2));
         return recorded;
@@ -400,6 +470,8 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
         "transcript_path": transcript, "transcript_size": snap.cut, "transcript_cursor": snap.cursor, "witness_sha": witness,
         "captured_at": captured_at, "owner_words": words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
         "relayed_directives": relayed, "open_obligations": cap.get("obligations").cloned().unwrap_or(json!([])),
+        "open_obligations_known": cap.get("open_obligations_known").and_then(Value::as_bool).unwrap_or(false),
+        "pending_unjudged": cap.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0),
         "live_workers": cap.get("workers").cloned().unwrap_or(json!([])), "aftlog_cuts": cap.get("cuts").cloned().unwrap_or(json!([])),
         "tail_window_s": window, "recent_tail": tail,
         "recent_tail_fault": tail_fault,
@@ -514,7 +586,7 @@ fn note_precompact(global_dir: &Path, key: &str, rec: Value) -> bool {
 
 /// Extracts assistant text and condensed tool calls (command + outcome hint) from one non-sidechain transcript record,
 /// updating `tool_uses` with any `tool_use` blocks seen.
-fn collect_tail_from_record(
+pub(super) fn collect_tail_from_record(
     rec: &Map<String, Value>,
     ts: &str,
     tool_uses: &mut HashMap<String, (usize, String)>,
@@ -596,8 +668,10 @@ fn collect_tail_from_record(
                 });
                 if !tool_use_id.is_empty() {
                     item["id"] = json!(tool_use_id);
-                } else if let Some(u) = rec.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    item["id"] = json!(u);
+                }
+                if let Some(u) = rec.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    item["source_uuid"] = json!(u);
+                    if tool_use_id.is_empty() { item["id"] = json!(u); }
                 }
                 if let Some(cmd) = command {
                     item["command"] = json!(cmd);
@@ -1673,9 +1747,11 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
     // Live withdrawal substitution: any statement withdrawn before or after PreCompact is replaced with [WITHDRAWN].
     let withdrawn = condense::active_withdrawals(global_dir, knobs.settings);
     let words = condense::substitute_withdrawn_owner_words(&words, &withdrawn);
-    if let Some(tail) = manifest.get("recent_tail").and_then(Value::as_array) {
-        let updated_tail = condense::substitute_withdrawn_tail(tail, &withdrawn);
-        manifest.insert("recent_tail".into(), Value::Array(updated_tail));
+    for key in ["recent_tail", "open_obligations"] {
+        if let Some(items) = manifest.get(key).and_then(Value::as_array) {
+            let updated = condense::substitute_withdrawn_tail(items, &withdrawn);
+            manifest.insert(key.into(), Value::Array(updated));
+        }
     }
     if let Some(relayed) = manifest.get("relayed_directives").and_then(Value::as_array) {
         let updated_relayed = condense::substitute_withdrawn_relayed(relayed, &withdrawn);
@@ -1821,7 +1897,8 @@ pub fn render_manifest(
         recent_tail_fault: manifest.get("recent_tail_fault").and_then(Value::as_str).unwrap_or(""),
         cuts: &cuts,
     };
-    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, frame, carried)
+    let unjudged = manifest.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0);
+    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, true, frame, carried, unjudged)
 }
 
 /// Like [`render_manifest`], referencing `overflow` in inline overflow pointers without rewriting `overflow` on disk
@@ -1847,7 +1924,8 @@ pub(super) fn render_manifest_ref(
         recent_tail_fault: manifest.get("recent_tail_fault").and_then(Value::as_str).unwrap_or(""),
         cuts: &cuts,
     };
-    render::verbatim_with_frame_ref(&carry, max_bytes, tail_max_bytes, inline, overflow, frame, carried)
+    let unjudged = manifest.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0);
+    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, false, frame, carried, unjudged)
 }
 
 /// `_mark_consumed`, once the carried fold's answer has left: its generation key joins the session's consumed record
@@ -2032,6 +2110,12 @@ pub(crate) fn devin_compact_carry(
     let overflow = overflow_path(global_dir, session, epoch, attempt);
     let witness = witness_sha(session, epoch, attempt, words.len() as u64);
     let seat_str = effective_seat.unwrap_or("");
+    // Devin can deliver from its boundary marker alone. Read the inbox here too, not
+    // the transcript or an earlier fold's manifest, before replacing that manifest.
+    let mut open = Vec::new();
+    let inbox = effective_seat.map_or_else(PendingRead::default, |s| append_pending(&knobs, &BTreeMap::new(), s, &mut open, 8, 420));
+    let open = condense::substitute_withdrawn_tail(&open, &withdrawn);
+    let owed = render::obligation_lines(&open, inbox.unjudged).join("\n");
     let manifest = json!({
         "v": 1,
         "family": "devin",
@@ -2046,12 +2130,13 @@ pub(crate) fn devin_compact_carry(
         "captured_at": now_s,
         "owner_words": words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
         "relayed_directives": relayed,
+        "open_obligations": open, "open_obligations_known": inbox.known, "pending_unjudged": inbox.unjudged,
     });
     write_pyjson_line(&manifest_path(global_dir, session), &manifest, Some(2));
     let mut shown = words;
     replies::newest_only(&mut shown, knobs.reply_marks());
     let witness_field = format!("compact={epoch}");
-    let relayed_text = format_relayed_section(&relayed);
+    let relayed_text = join_blocks([format_relayed_section(&relayed).as_str(), owed.as_str()]);
     let what = effective_seat.and_then(|s| crate::sessionstart::orchestrator_line(global_dir, settings, s));
     let best = effective_seat.map_or_else(String::new, |s| seat_pages(global_dir, state_root, settings, s));
     let owner_named = super::skills::extract_owner_named_skills(global_dir, &shown);
@@ -2462,650 +2547,5 @@ pub(crate) fn agy_checkpoint_carry(
 }
 
 #[cfg(test)]
-mod hardening_w3_tests {
-    use super::*;
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::symlink;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
-
-    fn fresh_dir(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("g5-pc-attach-w3-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    // danger: lost-data: the line that says what the seat is, or a reply mark, pushes one of the owner's words out of the carry.
-    #[test]
-    fn what_the_seat_is_and_the_marks_never_displace_an_owner_word_in_the_agy_carry() {
-        let dir = fresh_dir("agy-what");
-        let words = |marked: bool| -> Vec<OwnerWord> {
-            (0..12)
-                .filter_map(|i| {
-                    let mut row = json!({"id": format!("w{i:02}"), "ts": "2026-12-03T12:00:00Z", "text": format!("word number {i:02} {}", "far ".repeat(20))});
-                    if marked { row["reply"] = json!({"at": "2026-12-03T12:00:09Z"}); }
-                    OwnerWord::of_row(&row)
-                })
-                .collect()
-        };
-        let (bare, marked) = (words(false), words(true));
-        let what = "[fleet seat] You orchestrate up to 6 helpers.";
-        let held = |block: &str| bare.iter().filter(|w| block.contains(&w.text)).count();
-        let (mut all_three, mut filed) = (false, false);
-        for cap in (600..2600).step_by(10) {
-            // The file's path takes room in the block, so the two names are of one length.
-            let (plain, both) = (dir.join(format!("bare-{cap}")), dir.join(format!("both-{cap}")));
-            let alone = render_agy_carry("s", 7, "abc", &bare, cap, &plain);
-            let block = agy_block("s", 7, "abc", &marked, Some(what), cap, &both);
-            assert!(block.len() <= cap, "cap {cap}: {} bytes\n{block}", block.len());
-            assert_eq!(held(&block), held(&alone), "cap {cap}: an owner word was pushed out\n{block}");
-            if block.contains(what) {
-                all_three |= block.contains(" [answered 2026-12-03 4:00am PT]");
-            } else if held(&block) < bare.len() {
-                assert!(fs::read_to_string(&both).unwrap().ends_with(what), "cap {cap}: neither the block nor its file says it");
-                filed = true;
-            }
-        }
-        assert!(all_three && filed, "{all_three} {filed}");
-        let block = agy_block("s", 7, "abc", &marked, Some(what), 0, &dir.join("none"));
-        assert!(held(&block) == 12 && block.contains(what) && block.matches(" [answered 2026-12-03 4:00am PT]").count() == 12, "{block}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn run_no_block_on_fifo<T, F>(fifo: &Path, label: &str, f: F) -> T
-    where
-        T: Send + 'static,
-        F: FnOnce(String) -> T + Send + 'static,
-    {
-        let (tx, rx) = mpsc::channel();
-        let path_str = fifo.to_string_lossy().into_owned();
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(f(path_str));
-        });
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(val) => {
-                let _ = handle.join();
-                val
-            }
-            Err(_) => {
-                let _ = OpenOptions::new().write(true).open(fifo);
-                let _ = handle.join();
-                panic!("{label} blocked on FIFO");
-            }
-        }
-    }
-
-    #[test]
-    fn transcript_readers_do_not_block_on_fifo_and_follow_regular_symlink() {
-        let dir = fresh_dir("fifo");
-        let fifo = dir.join("transcript.jsonl");
-        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-
-        let obs = run_no_block_on_fifo(&fifo, "open_obligations", |p| open_obligations(&p, 4096));
-        assert!(obs.is_empty());
-
-        let dir_tail = dir.clone();
-        let tail = run_no_block_on_fifo(&fifo, "recent_tail", move |p| {
-            let settings = BTreeMap::new();
-            let knobs = Knobs::new(&dir_tail, &settings);
-            recent_tail(&knobs, &p, 600, 1_700_000_000.0, 16, None)
-        });
-        assert!(tail.is_empty());
-
-        let dir_since = dir.clone();
-        let since_none = run_no_block_on_fifo(&fifo, "since", move |p| {
-            let settings = BTreeMap::new();
-            let knobs = Knobs::new(&dir_since, &settings);
-            let mut manifest = Map::new();
-            manifest.insert("transcript_size".into(), json!(100));
-            manifest.insert(
-                "transcript_cursor".into(),
-                json!({"offset": 0, "dev": 1, "ino": 1, "anchor": ""}),
-            );
-            since(&knobs, &manifest, &p, 1_700_000_000.0, &mut Vec::new()).is_none()
-        });
-        assert!(since_none);
-
-        // Symlink to a regular transcript file must still read obligations.
-        let regular = dir.join("real.jsonl");
-        let line = json!({"type": "obligation", "id": "ob-1", "revision": 1, "state": "open", "text": "finish audit"}).to_string();
-        fs::write(&regular, format!("{line}\n")).unwrap();
-        let link = dir.join("link.jsonl");
-        symlink(&regular, &link).unwrap();
-        let got = open_obligations(&link.to_string_lossy(), 4096);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].get("id").and_then(Value::as_str), Some("ob-1"));
-    }
-
-    #[test]
-    fn precompact_obligations_honour_carry_commitment_chars_max_and_window_s() {
-        let dir = fresh_dir("carry-bounds");
-        let tx = dir.join("tx.jsonl");
-        let now_s = 1_700_000_000.0_f64;
-        let ts = |delta: i64| {
-            fleetd_infra::time::UtcTimestamp::from_unix_parts(now_s as i64 - delta, 0)
-                .unwrap()
-                .format_utc_seconds()
-        };
-        let rows = [
-            json!({"type": "obligation", "id": "old", "revision": 1, "state": "open", "timestamp": ts(3600), "text": "too old promise"}),
-            json!({"type": "obligation", "id": "p1", "revision": 1, "state": "open", "timestamp": ts(100), "text": "a".repeat(120)}),
-            json!({"type": "obligation", "id": "p2", "revision": 1, "state": "open", "timestamp": ts(50), "text": "b".repeat(120)}),
-            json!({"type": "obligation", "id": "p3", "revision": 1, "state": "open", "timestamp": ts(10), "text": "c".repeat(120)}),
-        ];
-        let content: String = rows.iter().map(|r| format!("{r}\n")).collect();
-        fs::write(&tx, content).unwrap();
-
-        let got = open_obligations_bounded(&tx.to_string_lossy(), 65536, 80, 2, 600, now_s);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(got.len(), 2, "commitments_max=2 caps newest open obligations");
-        assert_eq!(got[0]["id"], json!("p3"));
-        assert_eq!(got[1]["id"], json!("p2"));
-        assert_eq!(got[0]["text"].as_str().unwrap().chars().count(), 80, "commitment_chars=80 clips text");
-        assert!(got[0]["text"].as_str().unwrap().ends_with("..."));
-    }
-
-    #[test]
-    fn g2_fallback_recent_tail_reuses_transcript_tail_cache_and_handles_truncation() {
-        use std::io::Write as _;
-        let dir = fresh_dir("fallback-tail-cache");
-        let tx = dir.join("sess.jsonl");
-        let now_s = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(1_797_600_000.0);
-        let stamp = UtcTimestamp::from_unix_parts(now_s as i64 - 5, 0)
-            .unwrap()
-            .format_utc_seconds();
-        let pad = "x".repeat(4000);
-        {
-            let mut f = fs::File::create(&tx).unwrap();
-            for i in 0..320 {
-                writeln!(
-                    f,
-                    "{}",
-                    json!({"type": "progress", "timestamp": &stamp, "pad": format!("{pad}-{i}")})
-                )
-                .unwrap();
-            }
-            writeln!(
-                f,
-                "{}",
-                json!({"type": "assistant", "uuid": "a-1", "timestamp": &stamp, "message": {"content": "first note"}})
-            )
-            .unwrap();
-        }
-        let meta = fs::metadata(&tx).unwrap();
-        let scan = 1024 * 1024;
-        assert!(meta.len() > scan, "test transcript must exceed 1 MiB");
-        let tx_str = tx.to_string_lossy().into_owned();
-        let cached_settings = BTreeMap::new();
-        let mut uncached_settings = BTreeMap::new();
-        uncached_settings.insert(crate::transcript_tail::K_TAIL_HOLD_BYTES.to_string(), json!(0));
-
-        let want = Some((meta.dev(), meta.ino()));
-        // Warm cache.
-        let warm = fallback_recent_tail(&tx_str, 600, meta.len(), want, scan, &cached_settings);
-        let oracle = fallback_recent_tail(&tx_str, 600, meta.len(), want, scan, &uncached_settings);
-        assert_eq!(warm, oracle);
-        assert!(!warm.is_empty());
-
-        // Re-warm after uncached call (which clears entry when hold=0).
-        let _ = fallback_recent_tail(&tx_str, 600, meta.len(), want, scan, &cached_settings);
-        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
-        for _ in 0..5 {
-            let hit = fallback_recent_tail(&tx_str, 600, meta.len(), want, scan, &cached_settings);
-            assert_eq!(hit, oracle);
-        }
-        let repeat_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
-        assert!(
-            repeat_bytes * 10 < scan,
-            "5 cached fallback_recent_tail repeats must read <1/10 of 1 MiB window, read {repeat_bytes} B"
-        );
-
-        // Append a new assistant turn: incremental read must drop >10x and include the new note.
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&tx).unwrap();
-            writeln!(
-                f,
-                "{}",
-                json!({"type": "assistant", "uuid": "a-2", "timestamp": &stamp, "message": {"content": "second note"}})
-            )
-            .unwrap();
-        }
-        let meta2 = fs::metadata(&tx).unwrap();
-        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
-        let grew = fallback_recent_tail(&tx_str, 600, meta2.len(), Some((meta2.dev(), meta2.ino())), scan, &cached_settings);
-        let append_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r1);
-        assert!(
-            append_bytes * 10 < scan,
-            "append-only fallback_recent_tail must read <1/10 of 1 MiB window, read {append_bytes} B"
-        );
-        let oracle2 = fallback_recent_tail(&tx_str, 600, meta2.len(), Some((meta2.dev(), meta2.ino())), scan, &uncached_settings);
-        assert_eq!(grew, oracle2);
-        assert!(grew.iter().any(|v| v.get("id").and_then(Value::as_str) == Some("a-2")));
-
-        // Truncate/rewrite must invalidate cache and match fresh content.
-        fs::write(
-            &tx,
-            format!(
-                "{}\n",
-                json!({"type": "assistant", "uuid": "a-fresh", "timestamp": &stamp, "message": {"content": "after shrink"}})
-            ),
-        )
-        .unwrap();
-        let meta3 = fs::metadata(&tx).unwrap();
-        let shrunk = fallback_recent_tail(&tx_str, 600, meta3.len(), Some((meta3.dev(), meta3.ino())), scan, &cached_settings);
-        assert_eq!(shrunk.len(), 1);
-        assert_eq!(shrunk[0].get("id").and_then(Value::as_str), Some("a-fresh"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // danger: lost-data: agy checkpoint carry silently drops SKILLS when owner words fill inline_max_bytes
-    #[test]
-    fn agy_checkpoint_carry_keeps_skills_pointer_when_owner_words_fill_inline_cap() {
-        let dir = fresh_dir("agy-skills-cap");
-        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
-        fs::create_dir_all(dir.join("skills-hub/rust")).unwrap();
-        fs::create_dir_all(dir.join("skills-hub/learn")).unwrap();
-        fs::create_dir_all(dir.join("skills-hub/meld")).unwrap();
-        fs::write(dir.join("skills-hub/rust/SKILL.md"), "# rust").unwrap();
-        fs::write(dir.join("skills-hub/learn/SKILL.md"), "# learn").unwrap();
-        fs::write(dir.join("skills-hub/meld/SKILL.md"), "# meld").unwrap();
-
-        let tx = dir.join("transcript.jsonl");
-        let mut lines = Vec::new();
-        for step in 0..14_i64 {
-            let body = format!("owner directive {step:02}: {}", "keep every detail verbatim ".repeat(8));
-            lines.push(
-                json!({
-                    "step_index": step,
-                    "source": "USER_EXPLICIT",
-                    "type": "USER_INPUT",
-                    "status": "DONE",
-                    "created_at": format!("2026-12-25T02:00:{step:02}Z"),
-                    "content": format!("<USER_REQUEST>\n{body}\n</USER_REQUEST>"),
-                })
-                .to_string(),
-            );
-        }
-        let rust_skill = dir.join("skills-hub/rust/SKILL.md");
-        lines.push(
-            json!({
-                "step_index": 14,
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "created_at": "2026-12-25T02:13:00Z",
-                "tool_calls": [{
-                    "name": "read_file",
-                    "args": {"Path": rust_skill.display().to_string()}
-                }],
-            })
-            .to_string(),
-        );
-        lines.push(
-            json!({
-                "step_index": 15,
-                "source": "SYSTEM",
-                "type": "CHECKPOINT",
-                "status": "DONE",
-                "created_at": "2026-12-25T02:14:06Z",
-                "content": "# Resuming from a compaction",
-            })
-            .to_string(),
-        );
-        fs::write(&tx, format!("{}\n", lines.join("\n"))).unwrap();
-
-        let cap = 2600_usize;
-        let optin_dir = dir.join(".state/powercompact");
-        fs::create_dir_all(&optin_dir).unwrap();
-        fs::write(optin_dir.join("optin-seats.json"), json!({"fleet-demomc": {"inline_max_bytes": cap}}).to_string()).unwrap();
-        let mut settings = BTreeMap::new();
-        settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demomc"]));
-        settings.insert("skills.front".into(), json!(["learn", "meld"]));
-
-        let payload: Map<String, Value> = serde_json::from_value(json!({
-            "conversationId": "e7bcf37d-cap-test",
-            "transcriptPath": tx.display().to_string(),
-        }))
-        .unwrap();
-        let checkpoint = Some(crate::adapters::AgyTranscriptCheckpoint::Read {
-            latest_checkpoint: Some(15),
-            latest_step: Some(15),
-            earliest_step: Some(0),
-            truncated: false,
-        });
-        let mut environ = BTreeMap::new();
-        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demomc"), checkpoint, 0)
-            .expect("agy_checkpoint_carry must return a carry block");
-        assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
-        assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
-        assert!(
-            block.contains("SKILLS (reload if needed): used before compaction: rust; standing: learn, meld"),
-            "agy carry must keep inline SKILLS pointer even when owner words overflow inline_max_bytes:\n{block}"
-        );
-        let overflow_full = fs::read_to_string(overflow_path(&dir, "e7bcf37d-cap-test", "agy-step-15", "agy:15"))
-            .expect("overflow file must hold all displaced owner words verbatim");
-        assert!(
-            overflow_full.contains("owner directive 00:") && overflow_full.contains("owner directive 13:"),
-            "overflow file must preserve every owner word verbatim"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// danger: stuck: fold_carry re-scans up to 16 MiB of transcript a second time in skills::carry_line
-    /// whenever the manifest adds an owner-named skill beyond owners.json
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fold_carry_scans_transcript_once_when_manifest_adds_owner_named_skill() {
-        let dir = std::env::temp_dir().join(format!(
-            "g5-fold-skills-once-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        for skill in ["build", "fix"] {
-            let sd = dir.join("skills-hub").join(skill);
-            fs::create_dir_all(&sd).unwrap();
-            fs::write(sd.join("SKILL.md"), format!("# {skill}\n")).unwrap();
-        }
-        fs::create_dir_all(store_dir(&dir)).unwrap();
-        fs::create_dir_all(dir.join(".state")).unwrap();
-
-        let session = "sess-skills-once";
-        let tx = dir.join(format!("{session}.jsonl"));
-        let pad = "p".repeat(4000);
-        let filler = format!("{}\n", json!({"type": "user", "message": {"content": pad}}));
-        let mut body = String::with_capacity(4_600_000);
-        // Place one skill + one boundary > 1.2 MiB before the final boundary so scan_claude_transcript expands to 4 MiB.
-        body.push_str(&format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"})));
-        body.push_str(&format!(
-            "{}\n",
-            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "build"}}]}}),
-        ));
-        for _ in 0..700 {
-            body.push_str(&filler);
-        }
-        let pre_len = body.len() as u64;
-        body.push_str(&format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"})));
-        fs::write(&tx, &body).unwrap();
-        let meta = fs::metadata(&tx).unwrap();
-        let epoch = "2026-12-25T08:00:00Z";
-        let attempt = "att-1";
-        let witness = witness_sha(session, epoch, attempt, pre_len);
-        let cut_start = fleetd_infra::transcript::manifest_cut_start(pre_len, pre_len) as usize;
-        let anchor = fleetd_infra::crypto::sha256_hex(&body.as_bytes()[cut_start..pre_len as usize]);
-        let manifest = json!({
-            "session_id": session,
-            "seat": "seat-a",
-            "compact_epoch": epoch,
-            "carry_attempt": attempt,
-            "witness_sha": witness,
-            "transcript_size": pre_len,
-            "transcript_path": tx.to_string_lossy(),
-            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": anchor},
-            "captured_at": 1_798_215_000.0,
-            "owner_words": [{"id": "w1", "ts": epoch, "text": "please run /fix on this"}],
-            "relayed_directives": [],
-            "open_obligations": [],
-            "live_workers": [],
-            "recent_tail": [],
-            "tail_window_s": 0
-        });
-        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
-        let resume = json!({
-            "seat-a": {
-                "precompact": {
-                    "session": session,
-                    "at": epoch,
-                    "carry_attempt": attempt,
-                    "transcript_len": pre_len,
-                    "transcript_ino": meta.ino(),
-                    "transcript_dev": meta.dev()
-                }
-            }
-        });
-        fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
-
-        let mut settings = BTreeMap::new();
-        settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("punt.tail_hold_bytes".into(), json!(0));
-        let mut environ = BTreeMap::new();
-        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let payload: Map<String, Value> = serde_json::from_value(json!({
-            "source": "compact",
-            "session_id": session,
-            "transcript_path": tx.to_string_lossy(),
-        }))
-        .unwrap();
-        let caller = super::CallerSeat::Seat(Some("seat-a".into()));
-
-        // Warm process-wide catalog OnceLock and the withdrawal cache before measuring fold_carry's skills scan.
-        let _ = crate::facts::catalog_default("skills.front");
-        let _ = condense::active_withdrawals(&dir, &settings);
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let got = fold_carry(
-            &dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(1_798_215_010.0), &[], None,
-        )
-        .unwrap()
-        .expect("fold_carry returns Carried");
-        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(got.text.contains("used before compaction: build") && got.text.contains("named by owner: fix"), "got: {}", got.text);
-        // Single progressive scan reads 1 MiB + ~3 MiB (~4 MiB); double scan reads ~8 MiB+.
-        assert!(delta < 5_800_000, "fold_carry scanned transcript twice in skills::carry_line: read {delta} B (expected < 5.8 MB)");
-    }
-
-    /// danger: stuck: rapid PreCompact bursts rewrite resumeturn.json within 2 s, poisoning cached_resumeturn,
-    /// OwnerReader, and owner_provenance Ledgers into re-reading ~834 KiB per call and stalling hook settlement.
-    #[test]
-    fn note_precompact_reuses_self_written_resumeturn_without_reread() {
-        let dir = std::env::temp_dir().join(format!("g5-pc-resumeturn-selfwrite-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join(".state")).unwrap();
-        let path = dir.join(".state/resumeturn.json");
-
-        let mut root = Map::new();
-        for i in 0..160usize {
-            let text = format!("resume-injection-{i:04}-{}", "z".repeat(2200));
-            let digest = sha256_hex(text.as_bytes());
-            root.insert(
-                format!("seat-{i:03}"),
-                json!({"typed_injections": {format!("gen-{i}"): {"generation": format!("gen-{i}"), "text": text, "digest": digest}}}),
-            );
-        }
-        let target = format!("resume-injection-0005-{}", "z".repeat(2200));
-        let seed_bytes = serde_json::to_vec(&Value::Object(root.clone())).unwrap();
-        assert!(seed_bytes.len() > 350_000);
-        fs::write(&path, &seed_bytes).unwrap();
-
-        let settings = BTreeMap::new();
-        let mk_rec = |i: usize| {
-            json!({"session": "s-devin", "trigger": "auto", "agent": null, "at": 1_798_215_000.0 + i as f64, "carry_attempt": format!("att-{i}")})
-        };
-        assert!(note_precompact(&dir, "seat-devin", mk_rec(0)));
-        assert_eq!(OwnerReader::new(&dir).fleet_typed(&target), Some(true));
-        let _ = crate::settle::owner_provenance::Ledgers::new(&dir, &settings)
-            .fleet_typed_words(&target, None, Some("s-devin"));
-
-        // 9 rapid PreCompact + reader cycles inside the 2 s racy window must not re-read ~350 KiB resumeturn.json.
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for i in 1..=9usize {
-            assert!(note_precompact(&dir, "seat-devin", mk_rec(i)));
-            let doc = cached_resumeturn(&dir).expect("cached resumeturn");
-            assert_eq!(doc["seat-devin"]["precompact"]["carry_attempt"], json!(format!("att-{i}")));
-            let reader = OwnerReader::new(&dir);
-            assert_eq!(reader.fleet_typed(&target), Some(true));
-            assert_eq!(reader.fleet_typed("genuine owner prompt"), Some(false));
-            assert_eq!(
-                crate::settle::owner_provenance::Ledgers::new(&dir, &settings)
-                    .fleet_typed_words(&target, None, Some("s-devin")),
-                Some(true)
-            );
-        }
-        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(warm_rchar < 256 * 1024, "9 rapid cycles read {warm_rchar} B (expected < 256 KiB)");
-
-        // External atomic replacement inside the 2 s window must invalidate all three caches immediately.
-        let fresh = "external-fresh-injection-payload";
-        root.insert(
-            "seat-ext".into(),
-            json!({"typed_injections": {"gen-ext": {"generation": "gen-ext", "text": fresh, "digest": sha256_hex(fresh.as_bytes())}}}),
-        );
-        replace_atomic(&path, &serde_json::to_vec(&Value::Object(root)).unwrap(), ReplaceOptions { mode: 0o600 }).unwrap();
-        assert!(cached_resumeturn(&dir).and_then(|d| d.get("seat-ext").cloned()).is_some());
-        assert_eq!(OwnerReader::new(&dir).fleet_typed(fresh), Some(true));
-        assert_eq!(
-            crate::settle::owner_provenance::Ledgers::new(&dir, &settings).fleet_typed_words(fresh, None, Some("s-devin")),
-            Some(true)
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // danger: lost-data: a console or other-session owner word written to owner-words.jsonl between PreCompact
-    // (especially precomputed compaction) and SessionStart(compact) must be carried by prepare_attach instead of
-    // silently dropped from OWNER WORDS, carry.full.txt, and the fold score.
-    #[test]
-    fn fold_carry_includes_console_owner_words_arrived_after_precompact() {
-        let dir = std::env::temp_dir().join(format!(
-            "g5-fold-post-precompact-lineage-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(store_dir(&dir)).unwrap();
-        fs::create_dir_all(dir.join(".state")).unwrap();
-
-        let session = "sess-post-precompact-lineage";
-        let tx = dir.join(format!("{session}.jsonl"));
-        let now_s = now().floor();
-        let older_ts = fleetd_infra::time::UtcTimestamp::from_unix_parts((now_s - 3600.0) as i64, 0).unwrap().to_string();
-        let console_ts = fleetd_infra::time::UtcTimestamp::from_unix_parts((now_s - 31.0) as i64, 0).unwrap().to_string();
-        let pre_line = format!("{}\n", json!({"type": "user", "message": {"content": "warmup"}}));
-        let pre_len = pre_line.len() as u64;
-        let boundary = format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"}));
-        fs::write(&tx, format!("{pre_line}{boundary}")).unwrap();
-        let meta = fs::metadata(&tx).unwrap();
-
-        let epoch = format!("{}", now_s - 1800.0);
-        let attempt = "att-lineage-1";
-        let witness = witness_sha(session, &epoch, attempt, pre_len);
-        let cut_start = fleetd_infra::transcript::manifest_cut_start(pre_len, pre_len) as usize;
-        let anchor = sha256_hex(&pre_line.as_bytes()[cut_start..pre_len as usize]);
-        let manifest = json!({
-            "session_id": session, "seat": "seat-a", "compact_epoch": epoch, "carry_attempt": attempt,
-            "witness_sha": witness, "transcript_size": pre_len, "transcript_path": tx.to_string_lossy(),
-            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": anchor},
-            "captured_at": now_s - 1800.0,
-            "owner_words": [{"id": "older-word-1", "ts": older_ts, "text": "earlier directive before precompact"}],
-            "relayed_directives": [], "open_obligations": [], "live_workers": [], "recent_tail": [], "tail_window_s": 0
-        });
-        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
-
-        let resume = json!({"seat-a": {"precompact": {
-            "session": session, "at": epoch, "carry_attempt": attempt,
-            "transcript_len": pre_len, "transcript_ino": meta.ino(), "transcript_dev": meta.dev()
-        }}});
-        fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
-
-        // Console verdict written to owner-words.jsonl AFTER PreCompact and BEFORE SessionStart(compact).
-        let ow_path = dir.join(".state/owner-words.jsonl");
-        let ow_lines = format!(
-            "{}\n{}\n",
-            json!({
-                "id": "console-word-2", "at": console_ts, "speaker": "owner", "speaker_by": "console",
-                "device": "device", "seat": Value::Null, "session": Value::Null, "to": "seat-a",
-                "text": "updated instruction from console after precompact"
-            }),
-            json!({
-                "id": "other-seat-word-9", "at": console_ts, "speaker": "owner", "speaker_by": "console",
-                "device": "device", "seat": Value::Null, "session": Value::Null, "to": "seat-b",
-                "text": "must not leak to another seat"
-            }),
-        );
-        fs::write(&ow_path, ow_lines).unwrap();
-
-        let mut settings = BTreeMap::new();
-        settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("quote_check.record_file".into(), json!(ow_path.to_string_lossy()));
-        let mut environ = BTreeMap::new();
-        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let payload: Map<String, Value> = serde_json::from_value(json!({
-            "source": "compact", "session_id": session, "transcript_path": tx.to_string_lossy(),
-        })).unwrap();
-        let caller = super::CallerSeat::Seat(Some("seat-a".into()));
-
-        let got = fold_carry(
-            &dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(now_s), &[], None,
-        ).unwrap().expect("fold_carry returns Carried");
-        let _ = fs::remove_dir_all(&dir);
-
-        assert!(
-            got.text.contains("console-word-2") && got.text.contains("updated instruction from console after precompact"),
-            "post-PreCompact console owner word missing from carry: {}", got.text
-        );
-        assert!(got.text.contains("earlier directive before precompact"), "pre-existing owner word dropped: {}", got.text);
-        assert!(
-            !got.text.contains("other-seat-word-9") && !got.text.contains("must not leak to another seat"),
-            "other seat's console word leaked into carry: {}", got.text
-        );
-        let score = got.score.expect("score effect staged");
-        assert_eq!(score.args["row"]["fidelity"]["owner_words_total"], json!(2), "score args: {:?}", score.args);
-    }
-
-    #[test]
-    fn fold_carry_finds_its_own_compaction_after_a_rename() {
-        let dir = std::env::temp_dir().join(format!("g5-fold-renamed-{}-{}", std::process::id(), now()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(store_dir(&dir)).unwrap();
-        fs::create_dir_all(dir.join(".state")).unwrap();
-        let session = "sess-renamed-midway";
-        let tx = dir.join(format!("{session}.jsonl"));
-        let pre_line = format!("{}\n", json!({"type": "user", "message": {"content": "warmup"}}));
-        let pre_len = pre_line.len() as u64;
-        fs::write(&tx, format!("{pre_line}{}\n", json!({"type": "system", "subtype": "compact_boundary"}))).unwrap();
-        let meta = fs::metadata(&tx).unwrap();
-        let (at, attempt) = (format!("{}", now().floor() - 1800.0), "att-renamed");
-        let manifest = json!({
-            "session_id": session, "seat": "seat-a", "compact_epoch": at, "carry_attempt": attempt,
-            "witness_sha": witness_sha(session, &at, attempt, pre_len), "transcript_size": pre_len,
-            "transcript_path": tx.to_string_lossy(),
-            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": sha256_hex(pre_line.as_bytes())},
-            "captured_at": now() - 1800.0,
-            "owner_words": [{"id": "kept-word-1", "ts": "2026-12-25T08:00:00Z", "text": "keep the old name's work"}],
-            "relayed_directives": [], "open_obligations": [], "live_workers": [], "recent_tail": [], "tail_window_s": 0
-        });
-        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
-        let entry = |session: &str| json!({"precompact": {
-            "session": session, "at": at, "carry_attempt": attempt,
-            "transcript_len": pre_len, "transcript_ino": meta.ino(), "transcript_dev": meta.dev()
-        }});
-        fs::write(dir.join(".state/actors.json"), json!({
-            "by_name": {"seat-a": "one", "seat-b": "one"},
-            "actors": {"one": {"canonical_name": "seat-b", "aliases": ["seat-a"]}}
-        }).to_string()).unwrap();
-        let settings = BTreeMap::from([("powercompact.enabled".to_string(), json!(true))]);
-        let environ = BTreeMap::from([("FLEET_POWER_COMPACT".to_string(), "1".to_string())]);
-        let payload: Map<String, Value> = serde_json::from_value(json!({
-            "source": "compact", "session_id": session, "transcript_path": tx.to_string_lossy(),
-        })).unwrap();
-        let carry = |resume: Value| {
-            fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
-            let caller = super::CallerSeat::Seat(Some("seat-b".into()));
-            fold_carry(&dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(now()), &[], None)
-                .unwrap().expect("a fold answers").text
-        };
-        // Another session's entry is never taken, under the old name or any other.
-        let other = carry(json!({"seat-a": entry("sess-of-another"), "seat-b": entry("sess-of-another-2")}));
-        assert!(other.contains("missing-precompact-witness") && !other.contains("kept-word-1"), "{other}");
-        let own = carry(json!({"seat-a": entry(session), "seat-b": entry("sess-of-another")}));
-        assert!(own.contains("kept-word-1") && !own.contains("INCOMPLETE"), "{own}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "../../tests/unit/powercompact/attach/hardening_w3_tests.rs"]
+mod hardening_w3_tests;

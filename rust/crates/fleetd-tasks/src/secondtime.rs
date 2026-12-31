@@ -6,6 +6,7 @@
 //! "acted": {matter key: times}}), `reasks` (how often he said it) and `reask_days` ({"YYYY-MM-DD": n}, by the UTC day HE said
 //! it), which the scoreboard's `owner_repeats_today` sums.
 
+use fleetd_infra::keeperasks::push_ask;
 use serde_json::{json, Map, Value};
 
 use crate::record::{self, Expect, Row};
@@ -273,13 +274,6 @@ fn bumped(current: &Row) -> Row {
     let rev = current.get("rev").and_then(Value::as_u64).unwrap_or(0);
     row.insert("rev".into(), Value::from(rev.saturating_add(1)));
     row
-}
-
-fn push_ask(asks: &mut Vec<String>, ask: &str) {
-    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
-    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
-        asks.push(ask.to_owned());
-    }
 }
 
 fn matter_asks(said: &Said) -> Vec<String> {

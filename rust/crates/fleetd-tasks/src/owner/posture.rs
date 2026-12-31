@@ -6,6 +6,7 @@ use crate::settings::Settings;
 use crate::text::strerror;
 use crate::verbs::{said, Say};
 use fleetd_chat::owneraway;
+use fleetd_infra::plural::plural;
 use crate::Tasks;
 use serde_json::{Map, Value};
 use std::fs;
@@ -1053,14 +1054,6 @@ fn or_dash<'a>(s: &'a str, dash: &'a str) -> &'a str {
         dash
     } else {
         s
-    }
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 {
-        ""
-    } else {
-        "s"
     }
 }
 

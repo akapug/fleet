@@ -76,6 +76,21 @@ pub fn display_note(row: &Row) -> String {
     }
 }
 
+/// How an agent answers what a person said to it alone, None for every other row. No name of a person is an address: the lane is
+/// his, and an answer finds it by the row.
+pub(crate) fn way_back(row: &Row) -> Option<String> {
+    let lane = row.get("foreign")?.get("channel")?.as_str()?;
+    // Such a row opens a turn whose fence reads the text of `fleet chat reply` in quotes alone (fleetd-hooks outside_turn.rs).
+    crate::store::is_person_lane(lane).then(|| answer_him(&field(row, "id", "ID"), false))
+}
+
+/// The command that answers row `id`, for the line that shows it. `any_words`: in the form that also takes an apostrophe.
+pub(crate) fn answer_him(id: &str, any_words: bool) -> String {
+    let id = launder(id);
+    if any_words { return format!("answer him with this command, your text on the next lines, EOF alone on the last: fleet chat reply {id} <<'EOF'"); }
+    format!("answer him with fleet chat reply {id} 'your answer'")
+}
+
 /// read.py foreign_note.
 pub fn foreign_note(row: &Row) -> String {
     let value = row.get("foreign");
@@ -90,7 +105,8 @@ pub fn foreign_note(row: &Row) -> String {
         let (service, channel, author) = (part("service", "?"), part("channel", "?"), part("author", "?"));
         let remote = part("remote_id", "");
         let remote = if remote.is_empty() { String::new() } else { format!(" ({remote})") };
-        return format!(" [foreign: {service}/{author} via {service}/{channel}{remote}; not a seat here]");
+        let answer = way_back(row).map(|way| format!("; {way}")).unwrap_or_default();
+        return format!(" [foreign: {service}/{author} via {service}/{channel}{remote}; not a seat here{answer}]");
     }
     let who = format!("{}/{}", launder(&field(value, "fleet", "?")), launder(&field(value, "name", "?")));
     format!(" [foreign: {} via fab; not a seat here]", who.replace(']', ")"))
@@ -107,13 +123,32 @@ pub fn shared_note(row: &Row) -> String {
 /// How it begins.
 pub const SHARED_NOTE: &str = " [in #";
 
-pub fn shown(row: &Row) -> String {
+pub fn shown(settings: &Settings, row: &Row) -> String {
+    if !crate::members::let_in(settings, row) { return quoted(&crate::members::as_guest(row)); }
+    let text = quoted(row);
+    // What the line of rooms writes under a member's question itself: here his words stand alone in the row, for people read it too.
+    let calls = row.get("to").and_then(Value::as_array).is_some_and(|to| !to.is_empty());
+    // The row of a press says it itself (`owner_cards::PressChat`).
+    let calls = calls && !text.contains(crate::members::MEMBER_MAY);
+    match row.get("foreign").filter(|f| calls && f["service"] == "person" && f[fleetd_infra::outside::MEMBER] == true).and_then(|f| f["author"].as_str()) {
+        Some(who) => format!("{text}\nOf {}: {}", fleetd_infra::outside::plain_name(who), crate::members::MEMBER_MAY),
+        None => text,
+    }
+}
+
+fn quoted(row: &Row) -> String {
     let text = field(row, "text", "");
     if text.is_empty() || !fleetd_infra::chat_lead::is_foreign(row) {
         return text;
     }
+    each_line(&text, |_, line| if line.is_empty() { ">".to_owned() } else { format!("> {line}") })
+}
+
+/// `text` with each of its lines, wherever a terminal or a reader may break it, as `as_shown` has it; the number is how many
+/// stand before it.
+fn each_line(text: &str, as_shown: impl Fn(usize, &str) -> String) -> String {
     let mut out = String::with_capacity(text.len() + 16);
-    let mut rest = Some(text.as_str());
+    let (mut rest, mut before) = (Some(text), 0);
     while let Some(chunk) = rest {
         // One line: up to its break, or to the end of the text.
         let end = chunk.find(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']).unwrap_or(chunk.len());
@@ -121,13 +156,37 @@ pub fn shown(row: &Row) -> String {
         // Past the break: "\r\n" as one, each other break one character.
         let tail = &chunk[end..];
         let tail = if tail.starts_with("\r\n") { &tail[2..] } else { &tail[tail.chars().next().map_or(0, char::len_utf8)..] };
-        if !out.is_empty() { out.push('\n'); }
-        if line.is_empty() { out.push('>'); } else { out.push_str("> "); out.push_str(line); }
+        if before > 0 { out.push('\n'); }
+        out.push_str(&as_shown(before, line));
+        before += 1;
         if tail.is_empty() { break; }
         rest = Some(tail);
     }
     out
 }
+
+/// What the line of rooms says under a person's question: who asks, what may be done on their word, how to answer
+/// (fleetd-line `ASK`, `OUT`). It is one paragraph, the same under every question but for the name, and the command stands under it.
+/// Said once a page, for an agent keeps all it reads: a later question whose paragraph stood above has only its name and its own
+/// command, and the id of the row whose paragraph holds: a member may stand between two guests, and what he may ask for they may
+/// not. By its id and by no name, for a guest calls himself what he likes. (the paragraph without the name, the row's text in short
+/// for the id printed of that row), or None for a row that has no such paragraph.
+pub fn said_above(settings: &Settings, row: &Row) -> Option<(String, impl Fn(&str) -> String)> {
+    if row.get("from").and_then(Value::as_str) != Some(crate::post::RELAY) || !fleetd_infra::chat_lead::is_foreign(row) {
+        return None;
+    }
+    let text = shown(settings, row);
+    let at = text.rfind("\n> fleet chat post --room ")?;
+    let (above, command) = (&text[..at], &text[at + 1..]);
+    if command.split_once('\n').is_some_and(|(line, answer)| !line.ends_with(" <<'EOF'") || answer != "> your answer\n> EOF") { return None; }
+    let (above, paragraph) = above.rsplit_once('\n')?;
+    let who = row.get("foreign")?.get("author")?.as_str().filter(|w| !w.is_empty())?;
+    let rest = paragraph.strip_prefix(&format!("> {who} "))?.to_owned();
+    let below = format!(" above holds for {who} too, word for word. Your answer goes out by this command alone:\n{command}");
+    let above = format!("{above}\n{SAID_UNDER}");
+    Some((rest, move |id: &str| format!("{above}{id}{below}")))
+}
+const SAID_UNDER: &str = "> What stands under ";
 
 /// One read's signature verdicts: the keyring and machine ledger read once (sig.py `reading()`).
 pub struct Verifier<'a> {
@@ -137,7 +196,13 @@ pub struct Verifier<'a> {
     aliases: std::sync::Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     /// The clock every row of this read is stamped on, made at the first row; None prints `day_stamp`.
     clock: std::sync::OnceLock<Option<OwnerClock>>,
+    /// The owner reads, no agent, and where: what a person of his console wrote stands in that person's words.
+    owner: Option<OwnerAt>,
 }
+
+/// Where the owner reads. On his page a message is a box; at a terminal nothing but its look says whose line it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OwnerAt { Page, Terminal }
 
 impl<'a> Verifier<'a> {
     pub fn new(store: &'a ChatStore) -> Self {
@@ -147,7 +212,19 @@ impl<'a> Verifier<'a> {
             machine: store.load_machine_key_states().map_err(|e| e.to_string()),
             aliases: crate::roster::load_alias_map(store),
             clock: std::sync::OnceLock::new(),
+            owner: None,
         }
+    }
+
+    pub fn for_owner(self, owner: Option<OwnerAt>) -> Self { Self { owner, ..self } }
+
+    /// A person's row in his own words, where it is the owner who reads: who, and what (`members::own_words`). At a terminal each
+    /// line after the first is set in, so that none can stand as a line of Fleet's own, and no control character of his gets there.
+    fn own_words(&self, row: &Row) -> Option<(String, String)> {
+        let at = self.owner?;
+        let (who, said) = crate::members::own_words(row)?;
+        let set_in = |before: usize, line: &str| format!("{}{}", if before > 0 { "  " } else { "" }, launder(line));
+        Some((launder(&who), if at == OwnerAt::Terminal { each_line(said, set_in) } else { said.to_owned() }))
     }
 
     /// The same verifier with its rows stamped in UTC (`day_stamp`), for a page that draws each time itself.
@@ -197,6 +274,10 @@ impl<'a> Verifier<'a> {
         if (row.get("redacted").is_some_and(Value::is_object) || truthy(row.get("redacted_quote")))
             && !row.contains_key("ksig")
         {
+            return String::new();
+        }
+        let actor = row.get("rc").and_then(|rc| rc.get("actor"));
+        if row.get("foreign").is_none_or(Value::is_null) && actor.is_some_and(|a| a["sort"] == "service" && a["id"] == "fleet") {
             return String::new();
         }
         " [unsigned]".into()
@@ -318,18 +399,18 @@ impl<'r> Index<'r> {
 
     /// A visible reply (even a STOP) must not bring a held job with it as a quote. Check the actual parent,
     /// which can be outside the page, without changing the reply's own visibility or receipt.
-    pub(crate) fn for_read(&self, row: &Row, moving: Option<&crate::look::ForAfterMove<'_>>) -> Option<&Self> {
-        (!moving.is_some_and(|kept| self.parent_of(row).is_some_and(|parent| kept.keeps(parent)))).then_some(self)
+    pub(crate) fn for_read(&self, row: &Row, later: Option<&crate::look::ForLater<'_>>) -> Option<&Self> {
+        (!later.is_some_and(|kept| self.parent_of(row).is_some_and(|parent| kept.keeps(parent)))).then_some(self)
     }
 
     /// Who a reply answers and the start of what they said; `None` for a row that answers none.
-    pub fn quote_of(&self, m: &Row) -> Option<(String, String)> {
+    pub fn quote_of(&self, m: &Row, v: &Verifier) -> Option<(String, String)> {
         if !is_reply(m) {
             return None;
         }
         Some(match self.parent_of(m) {
             None => (field(m, "rfrom", "?"), "(parent rotated out)".into()),
-            Some(p) => (field(p, "from", "?"), snip(&shown(p))),
+            Some(p) => { let (who, said) = v.own_words(p).unwrap_or_else(|| (field(p, "from", "?"), quoted(p))); (who, snip(&said)) }
         })
     }
 }
@@ -343,12 +424,23 @@ pub(crate) fn snip(text: &str) -> String {
     }
 }
 
-/// The bytes of `text` that hold `row` as a read prints it, after its [n] and id, at `text`'s start; a printed space may be a
+/// The bytes of `text` that hold `row` as a read prints it, whole or by [`said_above`], after its [n] and id, at `text`'s start; a printed space may be a
 /// wrapped line's end. The words must be the row's own to the last byte. Its stamp need only hold the row's own clock: the
 /// age beside it, and whether it names the day, were true when the line was printed and may not be now.
 pub fn printed(text: &[u8], row: &Row, v: &Verifier, idx: Option<&Index>) -> Option<usize> {
+    printed_as(text, row, v, idx, None).or_else(|| {
+        let (_, short) = said_above(&v.store.settings(), row)?;
+        // Which row it names is the page's to say.
+        text.windows(SAID_UNDER.len()).enumerate().filter(|(_, words)| *words == SAID_UNDER.as_bytes()).find_map(|(at, _)| {
+            let id = text.get(at + SAID_UNDER.len()..)?.get(..ID_SHOWN).and_then(|id| std::str::from_utf8(id).ok()).filter(|id| is_row_id(id))?;
+            printed_as(text, row, v, idx, Some(&short(id)))
+        })
+    })
+}
+
+fn printed_as(text: &[u8], row: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> Option<usize> {
     let ts = field(row, "ts", "");
-    let (line, stamp) = (fmt(row, v, idx, None), v.stamp(&ts));
+    let (line, stamp) = (fmt(row, v, idx, body), v.stamp(&ts));
     let words = line.strip_prefix(stamp.as_str())?.as_bytes();
     let clock = v.clock().and_then(|c| c.clock(&ts)).unwrap_or(stamp);
     let same = |hay: &[u8], want: &[u8]| hay.len() >= want.len() && want.iter().zip(hay).all(|(&w, &g)| w == g || (w == b' ' && g == b'\n'));
@@ -393,7 +485,10 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
         String::new()
     };
     let asked = fleetd_infra::outside::label(m).map(|who| format!(" [asked from outside by {who}]")).unwrap_or_default();
-    let tag = words + &display_note(m) + &foreign_note(m) + &shared_note(m) + &asked + &v.tag(m);
+    // Of a person's row his console vouches for who wrote it: only a broken signature is news.
+    let own = v.own_words(m);
+    let (foreign, sign) = if own.is_some() { (String::new(), v.tag(m).replace(" [unsigned]", "")) } else { (foreign_note(m), v.tag(m)) };
+    let tag = words + &display_note(m) + &foreign + &shared_note(m) + &asked + &sign;
     if truthy(m.get("react")) {
         return format!(
             "{stamp} {} {} {} -> {}@{}{tag}",
@@ -408,15 +503,45 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
         return fmt_acks(&[m], v);
     }
     let quote = idx
-        .and_then(|i| i.quote_of(m))
+        .and_then(|i| i.quote_of(m, v))
         .map(|(who, text)| format!(" \u{21b3}{} \"{text}\"", launder(&who)))
         .unwrap_or_default();
     let n = idx.and_then(|i| i.replies.get(&tkey(m)).copied()).unwrap_or(0);
     let thread = if n > 0 { format!(" \u{21a9}{n}") } else { String::new() };
-    let text = body.map(str::to_string).unwrap_or_else(|| shown(m));
+    let (own_name, own_text) = own.unzip();
+    let text = body.map(str::to_owned).or(own_text).unwrap_or_else(|| shown(&v.store.settings(), m));
+    let text = if text.is_empty() {
+        // Check if this is a Work/Accepted row with no body.
+        if let Some(rc) = m.get("rc").and_then(Value::as_object) {
+            if let Some(said) = rc.get("said").and_then(Value::as_object) {
+                let kind = said.get("kind").and_then(Value::as_str).unwrap_or("");
+                let state = said.get("state").and_then(Value::as_str).unwrap_or("");
+                if kind == "work" && state == "accepted" {
+                    // Print "taken by {actor.name}" like the console page does.
+                    if let Some(actor) = rc.get("actor").and_then(Value::as_object) {
+                        if let Some(name) = actor.get("name").and_then(Value::as_str) {
+                            format!("taken by {name}")
+                        } else {
+                            "taken".to_string()
+                        }
+                    } else {
+                        "taken".to_string()
+                    }
+                } else {
+                    text
+                }
+            } else {
+                text
+            }
+        } else {
+            text
+        }
+    } else {
+        text
+    };
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
-    let base_from = helper_sender_label(m).unwrap_or_else(|| dsan_field(m, "from", "?"));
+    let base_from = helper_sender_label(m).or(own_name).unwrap_or_else(|| dsan_field(m, "from", "?"));
     let quoting = if truthy(m.get(crate::ownerproof::FIELD)) { crate::wake::speaker_header(m, &v.store.settings()) } else { "".into() };
     let from = base_from + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK))
         + &if quoting.starts_with(crate::names::QUOTING_HEADER) { format!(" {}", quoting.trim_end()) } else { String::new() }
@@ -435,7 +560,7 @@ pub fn fmt_acks(rows: &[&Row], v: &Verifier) -> String {
     let stamp = v.stamp(&field(m, "ts", ""));
     let mut notes: Vec<String> = Vec::new();
     for r in rows {
-        let t = shown(r);
+        let t = quoted(r);
         if !t.is_empty() && !notes.contains(&t) {
             notes.push(t);
         }
@@ -653,7 +778,7 @@ pub fn cut_line(
     idx: Option<&Index>,
     line: String,
     full: bool,
-    _s: &Settings,
+    s: &Settings,
     v: &Verifier,
 ) -> Line {
     let (i, m) = run[0];
@@ -661,7 +786,7 @@ pub fn cut_line(
         return Line { text: line, partial: false };
     }
     let big = full || owner_origin(m);
-    let text = shown(m);
+    let text = v.own_words(m).map_or_else(|| shown(s, m), |(_, said)| said);
     const READ_FULL_ROW_BYTES: usize = 65_536;
     let (mut body, mut dropped, mut unit) = if big {
         clip(&text, None, Some(READ_FULL_ROW_BYTES))
@@ -688,7 +813,7 @@ pub const SHORT_CHARS: usize = 160;
 pub fn short_line(run: &[(usize, &Row)], prefix: &Prefix, idx: Option<&Index>, v: &Verifier) -> Option<Line> {
     let (i, m) = run[0];
     if run.len() > 1 || truthy(m.get("react")) || truthy(m.get("ack")) { return None; }
-    let body = shown(m).split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = v.own_words(m).map_or_else(|| shown(&v.store.settings(), m), |(_, said)| said).split_whitespace().collect::<Vec<_>>().join(" ");
     let (cut, dropped, unit) = clip(&body, Some(SHORT_CHARS), None);
     (dropped > 0).then(|| Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&format!("{cut}\u{2026} [+{dropped} {unit}]"))), partial: true })
 }
@@ -761,7 +886,7 @@ pub fn empty_room_line(store: &ChatStore, room: &str, label: &str, rows_known: b
     match state {
         "has" | "empty" => format!(
             "fleet chat [{label}]: no messages \u{2014} post one: fleet chat post <text>{}",
-            if label == "dm" { " (or: fleet chat dm <seat> <text>)" } else { "" }
+            if room.starts_with(DM_PREFIX) { " (or: fleet chat dm <seat> <text>)" } else { "" }
         ),
         "unreadable" => format!(
             "fleet chat [{label}]: CANNOT SAY \u{2014} the room file for {} could not be read ({detail}), so whether anything was posted here is UNKNOWN, which is a third answer and not the empty one.",
@@ -851,5 +976,59 @@ mod tests {
         assert_eq!(py_str(&serde_json::json!(["a", 1])), "['a', 1]");
         assert_eq!(py_str(&serde_json::json!(1.5)), "1.5");
         assert_eq!(py_str(&serde_json::json!(2.0)), "2.0");
+    }
+
+    #[test]
+    fn work_accepted_row_prints_taken_by_name_not_empty() {
+        use fleetd_room::{Actor, ActorSort, Adds, DecidedBy, Entry, Kept, Origin, Said, WorkItem};
+        use fleetd_room::{By, Kind, Via};
+        // The entry as the producer (rules.rs Post::Work) writes it: kind Work, state accepted, and the
+        // accepted WorkItem whose id is the said work_id. The guest's own Fleet takes it, so actor.id
+        // names that agent.
+        let entry = Entry {
+            n: 1,
+            id: "a1b2c3d4e5f60708".into(),
+            project_id: "proj".into(),
+            room_id: Some("room".into()),
+            actor: Actor {
+                id: "guest-agent".into(),
+                name: "guest-agent".into(),
+                sort: ActorSort::Agent,
+            },
+            origin: Origin {
+                by: By::Key,
+                via: Via::Fleet,
+                caller: Some("guest-fleet".into()),
+            },
+            at: 1798700000,
+            decided_by: DecidedBy { core: 1, rules: 1 },
+            said: Said {
+                kind: Kind::Work,
+                body: None,
+                work_id: Some("a1b2c3d4e5f60708".into()),
+                state: Some("accepted".into()),
+                ..Said::default()
+            },
+            adds: Adds {
+                work: vec![WorkItem::Accepted {
+                    id: "a1b2c3d4e5f60708".into(),
+                    agent_id: "guest-agent".into(),
+                }],
+                ..Adds::default()
+            },
+            kept: Kept::default(),
+            rest: Map::new(),
+        };
+        // The row as the read path holds it, built by the real producer.
+        let row = crate::shared_rooms::build_commit_row(&entry, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-taken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ChatStore::new(dir.join("chat"), dir.join("global"));
+        let v = Verifier::new(&store);
+        // fmt() on the real row: the sentence stands under the name, not an empty line.
+        let line = fmt(&row, &v, None, None);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(line.contains("taken by guest-agent"), "fmt printed: {line}");
+        assert!(!line.trim_end().ends_with(':'), "fmt printed an empty line under the name: {line}");
     }
 }

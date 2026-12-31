@@ -1,15 +1,6 @@
 //! The words of the model that he hears: cleaned, cut to length, and held back where they promise or claim too much.
 
-use super::his_words::wants_it_all;
 use super::text::normalize_sentence;
-
-/// One answer read to him ends after so many sentences or words, whichever comes first; a sentence begun is spoken whole.
-const MAX_SPOKEN_SENTENCES: usize = 3;
-const MAX_SPOKEN_WORDS: usize = 60;
-/// The question to him that ends a longer answer is still asked, when it is this short.
-const MAX_CLOSING_QUESTION_WORDS: usize = 20;
-/// Said where an answer that came back was cut; the call keeps the rest.
-pub(crate) const MORE_LINE: &str = "There is more, say go on.";
 
 /// True when a model output fragment looks like raw JSON rather than spoken prose.
 pub(crate) fn looks_like_json(raw: &str) -> bool {
@@ -240,96 +231,6 @@ fn is_long_hex_id(core: &str) -> bool {
     has_digit && (has_hex_letter || core.len() >= 10)
 }
 
-/// How much of one answer is read to him. The model is asked for three sentences and does not hold it, so every
-/// answer passes here: what he is told at once, what comes back from a look-up, what an agent replied.
-pub(crate) struct SpokenCap {
-    all: bool,
-    /// A tone's own limit, which no sentence after the first goes over.
-    most: Option<usize>,
-    sentences: usize,
-    words: usize,
-    withheld: Vec<String>,
-}
-
-impl SpokenCap {
-    /// The cap for the answer to `asked`; `most` is the limit of the tone, if it has one.
-    pub(crate) fn new(asked: &str, most: Option<usize>) -> Self {
-        Self { all: wants_it_all(asked), most, sentences: 0, words: 0, withheld: Vec::new() }
-    }
-
-    /// Whether the next sentence of the answer is spoken; one that is not, or that would go over the limit, is withheld.
-    pub(crate) fn admits(&mut self, sentence: &str) -> bool {
-        let count = sentence.split_whitespace().count();
-        if !self.all && (!self.withheld.is_empty() || self.sentences >= MAX_SPOKEN_SENTENCES || !self.fits(count, self.most.unwrap_or(MAX_SPOKEN_WORDS))) {
-            self.withheld.push(sentence.to_owned());
-            return false;
-        }
-        self.sentences += 1;
-        self.words += count;
-        true
-    }
-
-    fn fits(&self, count: usize, most: usize) -> bool {
-        self.sentences == 0 || self.words + count <= most
-    }
-
-    /// The answer is over: the short question to him it ended with, which is spoken after all, and the rest that is not.
-    pub(crate) fn close(mut self) -> (Option<String>, String) {
-        let short = |count: usize| count <= MAX_CLOSING_QUESTION_WORDS && self.most.is_none_or(|most| self.fits(count, most));
-        let asks = self.withheld.last().is_some_and(|s| s.ends_with('?') && short(s.split_whitespace().count()));
-        let question = if asks { self.withheld.pop() } else { None };
-        (question, self.withheld.join(" "))
-    }
-
-    /// A whole answer that came back: what is read to him, and the rest.
-    pub(crate) fn cut(asked: &str, text: &str, most: Option<usize>) -> (String, String) {
-        let mut cap = Self::new(asked, most);
-        let mut said: Vec<String> = crate::voice::text::split_sentences_for_dedup(text).into_iter().filter(|s| cap.admits(s)).collect();
-        if cap.withheld.is_empty() {
-            return (text.to_owned(), String::new());
-        }
-        let (question, rest) = cap.close();
-        if !rest.is_empty() {
-            said.push(MORE_LINE.to_owned());
-        }
-        said.extend(question);
-        (said.join(" "), rest)
-    }
-}
-
-/// A lead's answer to a report he asked for, up to this long, is read whole.
-const MOST_REPORT_SENTENCES: usize = 5;
-const MOST_REPORT_WORDS: usize = 110;
-
-/// `(read, rest)` of such an answer. What is held back of a longer one are its figures, never the things he asked for.
-pub(crate) fn cut_report(text: &str) -> (String, String) {
-    let all = crate::voice::text::split_sentences_for_dedup(text);
-    let words = |s: &str| s.split_whitespace().count();
-    let figures = |s: &str| {
-        let n = s.split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_digit())).count();
-        n >= 2 && n * 6 >= words(s)
-    };
-    let mut kept = vec![true; all.len()];
-    let over = |kept: &[bool]| {
-        let (n, total) = all.iter().zip(kept).filter(|(_, k)| **k).fold((0, 0), |(n, total), (s, _)| (n + 1, total + words(s)));
-        n > 1 && (n > MOST_REPORT_SENTENCES || total > MOST_REPORT_WORDS)
-    };
-    // The figures go first, from the last; only then whatever stands last.
-    for only_figures in [true, false] {
-        for at in (0..all.len()).rev() {
-            if over(&kept) && (!only_figures || figures(&all[at])) {
-                kept[at] = false;
-            }
-        }
-    }
-    let pick = |want: bool| all.iter().zip(&kept).filter(|(_, k)| **k == want).map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(" ");
-    let (mut read, rest) = (pick(true), pick(false));
-    if !rest.is_empty() {
-        read = format!("{read} {MORE_LINE}");
-    }
-    (read, rest)
-}
-
 /// Of the sentences [`claims_agent_asked`] finds: one that says what was done before, not what is done now.
 pub(crate) fn claims_asked_before(sentence: &str) -> bool {
     handed_on_by_her(sentence) == Some(true)
@@ -349,7 +250,7 @@ pub(crate) fn claims_agent_asked(sentence: &str) -> bool {
 
 /// "I'll flag it", "I have reported that", "let me raise it", "Flagged it.": she says that something is or was handed on.
 /// Some(true): each time as done before. "I'll tell you" hands on nothing, nor does "I have not flagged it" or "Shall I?".
-fn handed_on_by_her(sentence: &str) -> Option<bool> {
+pub(super) fn handed_on_by_her(sentence: &str) -> Option<bool> {
     // The verb, its past and its "-ing".
     const VERBS: &[[&str; 3]] = &[
         ["ask", "asked", "asking"], ["tell", "told", "telling"], ["pass", "passed", "passing"], ["forward", "forwarded", "forwarding"],
@@ -449,9 +350,93 @@ pub(super) fn strip_false_retry_promises(sentences: &[String]) -> String {
     kept.join(" ")
 }
 
+/// The model's words as they stream in, given out as whole sentences. What it writes as a call, as JSON or as its own thinking is
+/// not speech: from there on nothing of that answer is spoken.
+#[derive(Default)]
+pub(super) struct Sentences {
+    buf: String,
+    /// Something came that is no speech.
+    pub(super) broken: bool,
+}
+
+impl Sentences {
+    pub(super) fn push(&mut self, piece: &str, out: &mut Vec<String>) {
+        for c in piece.chars().filter(|_| !self.broken).collect::<Vec<_>>() {
+            if c.is_whitespace() && self.ends_a_sentence() {
+                self.give(out);
+            } else if c == '\n' {
+                self.buf.push(' ');
+            } else {
+                self.buf.push(c);
+            }
+            // The mark may still be growing: only what stands before it is a sentence.
+            if let Some(at) = no_speech(&self.buf) {
+                self.buf.truncate(at);
+                self.give(out);
+                self.broken = true;
+                return;
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, out: &mut Vec<String>) {
+        // "<func" at the end is the beginning of a mark that never came whole.
+        if let Some(at) = self.buf.rfind('<').filter(|at| !self.buf[*at..].contains(char::is_whitespace)) {
+            self.buf.truncate(at);
+        }
+        self.give(out);
+    }
+
+    fn give(&mut self, out: &mut Vec<String>) {
+        let said = clean_spoken_talk(&std::mem::take(&mut self.buf));
+        if said.chars().any(char::is_alphanumeric) {
+            out.push(said);
+        }
+    }
+
+    fn ends_a_sentence(&self) -> bool {
+        let said = self.buf.trim_end_matches(['"', '\'', ')', ']']);
+        let Some(last) = said.chars().last().filter(|c| matches!(c, '.' | '?' | '!')) else { return false };
+        let word = said.trim_end_matches('.').rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+        // "Mr." ends none, nor does "1." before a point of a list.
+        said.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+            && !(last == '.' && (matches!(word.as_str(), "mr" | "mrs" | "ms" | "dr" | "st" | "vs" | "eg" | "ie") || !said.contains(char::is_alphabetic)))
+    }
+}
+
+/// Where in `said` begins what nobody should hear.
+fn no_speech(said: &str) -> Option<usize> {
+    let marks = ["<function", "<tool_call", "<parameter", "<think", "</", "```", "{\""].iter().filter_map(|mark| said.find(mark));
+    marks.chain(said.trim_start().starts_with('{').then(|| said.len() - said.trim_start().len())).min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // danger: reached-people: a call, a payload or a thought of the model is read aloud to him
+    #[test]
+    fn words_come_out_as_whole_sentences_and_nothing_else_of_an_answer_does() {
+        let told = |text: &str, by: usize| {
+            let (mut words, mut out) = (Sentences::default(), Vec::new());
+            text.chars().collect::<Vec<_>>().chunks(by).for_each(|part| words.push(&part.iter().collect::<String>(), &mut out));
+            words.finish(&mut out);
+            (out.join("|"), words.broken)
+        };
+        for by in [1, 3, 500] {
+            for (text, spoken, broken) in [
+                ("The kiln is lit. It holds 2.5 tons. Ask Dr. Pike", "The kiln is lit.|It holds 2.5 tons.|Ask Dr. Pike", false),
+                ("**Two** things:\n- the `kiln`\n- the gate.\nDone", "Two things: - the kiln - the gate.|Done", false),
+                ("Let me look. <function=run> <parameter=command> fleet seat list", "Let me look.", true),
+                ("One moment. {\"command\": \"fleet seat list\"} Done.", "One moment.", true),
+                ("<think>He wants the list.</think> Here.", "", true),
+                ("Right. <func", "Right.", false),
+                ("It is commit abcdef0123 now.", "It is commit now.", false),
+            ] {
+                assert_eq!(told(text, by), (spoken.to_owned(), broken), "{text} by {by}");
+            }
+        }
+    }
     use crate::voice::his_words::{looks_like_action_request, may_be_to_others};
     use crate::voice::parser::{Directive, StreamEvent, TalkStreamParser};
     use crate::voice::room_watch::clean_reply_text;

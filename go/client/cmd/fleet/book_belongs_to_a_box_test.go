@@ -15,7 +15,7 @@ func TestBookBelongsToABoxNotAProject(t *testing.T) {
 	}
 	stub := "#!/bin/sh\n{ echo BOXBOOK; echo \"FABD_CLIENT_ROOT=$FABD_CLIENT_ROOT\"; echo \"FABD_PROJECT=$FABD_PROJECT\"; " +
 		"for a in \"$@\"; do echo \"$a\"; done; } >" + record + "\n"
-	if err := os.WriteFile(filepath.Join(release, "bin", "fabclient"), []byte(stub), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(release, "bin", "fabc-client"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	home := t.TempDir()

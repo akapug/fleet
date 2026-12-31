@@ -104,7 +104,7 @@ pub fn census(seats_dir: &Path, archive_dir: &Path, idle_days: f64, now: f64) ->
 }
 
 /// The `*.json` files directly inside `dir`, sorted; Err when the dir itself does not read.
-fn record_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn record_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

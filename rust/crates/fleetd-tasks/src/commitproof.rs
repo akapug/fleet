@@ -1704,6 +1704,21 @@ pub(crate) fn taken_out(repo: &Path, sha: &str, trunk_sha: &str) -> bool {
     is_ancestor_commit(repo, sha, before, &git) == Ok(false) && is_reverted_on_trunk(repo, merge, trunk_sha, &git)
 }
 
+static TAKEN_OUT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (String, bool)>>> = OnceLock::new();
+
+pub fn taken_out_at(repo: &Path, sha: &str, tip: &str) -> Option<bool> {
+    let key = normalize_checkout(repo.to_path_buf())?;
+    let mut c = TAKEN_OUT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, out)) = c.get(&(key.clone(), sha.to_owned())) {
+        if at == tip {
+            return Some(*out);
+        }
+    }
+    let out = taken_out(&key, sha, tip);
+    c.insert((key, sha.to_owned()), (tip.to_owned(), out));
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lane_proof(
     repo: &Path,
@@ -2674,7 +2689,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`, `mood:SEAT`, `pain:SLUG`).
-        assert!(named_paths(&row(&["claimed:fleet-demomc"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demonc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert!(named_paths(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
         assert!(named_dir_prefixes(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
@@ -2976,11 +2991,11 @@ mod close_tests {
             repo.git(&["branch", "-D", tmp]);
             (merge, tip)
         };
-        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demomc-task-15033~3");
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demonc-task-15033~3");
         let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
-        let lane_row = lanes_only(&["lane/helper-fleet-demomc-task-15033"]);
-        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demomc-task-15033");
-        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demomc-task-15033");
+        let lane_row = lanes_only(&["lane/helper-fleet-demonc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demonc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demonc-task-15033");
         assert!(repo.check(&lane_row, &other_merge, true).is_err());
         assert!(repo.check(&lane_row, &other_tip, true).is_err());
 

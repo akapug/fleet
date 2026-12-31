@@ -71,7 +71,7 @@ pub fn seat_down_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &
     }
     if words.len() != 1 { return usage("one seat"); }
     let seat = words[0].clone();
-    if let Some(denied) = may_act(duty, call, "down", &seat) { return denied; }
+    if let Some(denied) = may_act(duty, call, "down", &seat, false) { return denied; }
     let mark_reason: Option<String> = reason.map(|r: String| r.chars().take(400).collect::<String>()).filter(|r: &String| !r.is_empty());
     let record = match duty.register().get_map(&seat) {
         Ok(Some(rec)) if rec.get("error").is_none() => rec,
@@ -158,7 +158,7 @@ pub fn seat_up_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &dy
     }
     if words.len() != 1 { return usage("one seat"); }
     let seat = words[0].clone();
-    if let Some(denied) = may_act(duty, call, "up", &seat) { return denied; }
+    if let Some(denied) = may_act(duty, call, "up", &seat, false) { return denied; }
     let record = match duty.register().get_map(&seat) {
         Ok(Some(rec)) if rec.get("error").is_none() => rec,
         Ok(Some(_)) | Ok(None) => return CliAnswer::refuse(1, format!("fleet seat up: unknown seat {}", crate::pytext::py_repr(&seat))),

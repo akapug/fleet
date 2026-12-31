@@ -470,17 +470,40 @@ fn plan_seats(v: Option<&Value>, later: bool) -> String {
 
 const UNIFY_FILE: &str = "unify.json";
 const UNIFY_MAX_BYTES: u64 = 512 * 1024;
+const PLAN_PARTS_FILE: &str = "plan-parts.json";
+const PLAN_PARTS_MAX_BYTES: u64 = 512 * 1024;
+/// A parts file this old may be out of date: the task clock rewrites it, so fifteen minutes without a rewrite is said.
+const PLAN_PARTS_STALE_S: f64 = 15.0 * 60.0;
+/// An open count whose `since` is over two hours old has not moved: the page says when it last changed.
+const PLAN_PIECES_STALE_S: f64 = 2.0 * 3600.0;
 /// Over two hours since the tracker last wrote, its numbers may be out of date — the old page's own bar.
 const UNIFY_STALE_S: f64 = 2.0 * 3600.0;
 /// The newest news the tab draws; the rest stay in the file.
 const UNIFY_NEWS_SHOWN: usize = 8;
 
 /// The tracker as a fact: `{"state":"ok","doc":...}` when it reads, else `"missing"` or `"unread"` with its why.
-/// A file that is not there, or that does not read, is UNKNOWN on the page — never a count of zero.
-pub(crate) fn unify_fact(settings: &ConsoleSettings) -> Value {
+pub(crate) fn unify_fact(global: &std::path::Path, settings: &ConsoleSettings) -> Value {
     let path = crate::node_history::dir(settings).join(UNIFY_FILE);
-    match read_no_follow(&path, UNIFY_MAX_BYTES, false) {
+    let tracker = match read_no_follow(&path, UNIFY_MAX_BYTES, false) {
         Ok((_, true)) => json!({"state": "unread", "why": format!("the file is over the {UNIFY_MAX_BYTES}-byte bound")}),
+        Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).map_or_else(
+            |e| json!({"state": "unread", "why": e.to_string()}),
+            |doc| if doc.is_object() { json!({"state": "ok", "doc": doc}) } else { json!({"state": "unread", "why": "the file holds no document" }) },
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"state": "missing"}),
+        // No path in the words: a page says what it reads, never where the file stands.
+        Err(e) => json!({"state": "unread", "why": e.to_string()}),
+    };
+    let parts = plan_parts_fact(global);
+    let mut fact = tracker;
+    if let Some(map) = fact.as_object_mut() { map.insert("parts".into(), parts); }
+    fact
+}
+
+fn plan_parts_fact(global: &std::path::Path) -> Value {
+    let path = global.join(PLAN_PARTS_FILE);
+    match read_no_follow(&path, PLAN_PARTS_MAX_BYTES, false) {
+        Ok((_, true)) => json!({"state": "unread", "why": format!("the file is over the {PLAN_PARTS_MAX_BYTES}-byte bound")}),
         Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).map_or_else(
             |e| json!({"state": "unread", "why": e.to_string()}),
             |doc| if doc.is_object() { json!({"state": "ok", "doc": doc}) } else { json!({"state": "unread", "why": "the file holds no document" }) },
@@ -511,6 +534,91 @@ fn check_status(s: &str) -> Option<(&'static str, &'static str)> {
     match s { "done" => Some(("var(--ok)", "seen working")), "now" => Some(("var(--warn)", "being worked on")), "open" => Some(("var(--line2)", "not started")), _ => None }
 }
 
+fn plan_parts_html(parts: Option<&Value>, zone: &Zone) -> String {
+    let Some(fact) = parts else {
+        return r#"<p class="sub">The parts are not counted yet.</p>"#.to_owned();
+    };
+    let Some(doc) = (fact.get("state").and_then(Value::as_str) == Some("ok")).then(|| fact.get("doc")).flatten().filter(|d| d.is_object()) else {
+        // No file is said as such; one that does not read says why, and neither shows a number in its place.
+        let missing = fact.get("state").and_then(Value::as_str) == Some("missing");
+        if missing { return r#"<p class="sub">The parts are not counted yet.</p>"#.to_owned(); }
+        let said = esc(fact.get("why").and_then(Value::as_str).unwrap_or("the parts did not read"));
+        return format!(r#"<p class="notice warn">{said}.</p>"#);
+    };
+    let unread = doc.get("why").and_then(Value::as_str).map(|why| format!(r#"<p class="notice warn">The parts could not be read: {}.</p>"#, esc(why))).unwrap_or_default();
+    let mut rows: Vec<&Value> = arr_field(doc, "parts").iter().collect();
+    // A standing part comes first and red; a done part comes last, grey; the file's own order holds within each group.
+    rows.sort_by_key(|p| if p.get("stands").and_then(Value::as_str).is_some() { 0 } else if p.get("done").and_then(Value::as_bool) == Some(true) { 2 } else { 1 });
+    let stale = doc.get("at").and_then(Value::as_u64).map_or_else(
+        || r#"<p class="notice warn">When this was last written is UNKNOWN, so it may be out of date.</p>"#.to_owned(),
+        |at| if now_epoch() - at as f64 > PLAN_PARTS_STALE_S {
+            format!(r#"<p class="notice warn">Not updated for {}, so this may be out of date.</p>"#, ago_words((now_epoch() - at as f64).max(0.0)))
+        } else { String::new() },
+    );
+    let lines: String = rows.iter().map(|p| plan_part_row(p, zone)).collect();
+    // The header row is the other tables' (console_supply.css): `data-l` labels are the phone's cells only, and on a
+    // computer the heading is what names each column.
+    format!(r#"<h2>Every part of the plan</h2>{unread}{stale}<div class="scroll"><table class="cols"><thead><tr><th>Part</th><th>Open</th><th>Landed in 2 h</th><th>Landed in 24 h</th><th>Last landing</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
+}
+
+/// One part of the plan as one row: label and title, keeper, open pieces, lines landed in 2 h and in 24 h, and the
+/// last landing in the owner's clock. A standing part is red with its words; a done part is grey.
+fn plan_part_row(p: &Value, zone: &Zone) -> String {
+    // The writer marks a part that stands under `stands`; when it could not read, the mark moves to `stood`.
+    // `stands` may be present but null, so the fallback must look past it.
+    let stands = p.get("stands").and_then(Value::as_str).or_else(|| p.get("stood").and_then(Value::as_str));
+    let done = p.get("done").and_then(Value::as_bool) == Some(true);
+    let word: String = match stands {
+        Some("no task") => "no task".into(),
+        Some("no keeper") => "no keeper".into(),
+        // The writer marks this after two hours (planstand.rs STILL_S 7200); say what it does, not what the brief said.
+        Some("no landing") => "nothing landed for over 2 hours".into(),
+        Some("waits") | Some("waits for a clock") => match sopt(p, "waits") {
+            Some(name) => format!("waits for a clock: {name}"),
+            None => "waits for a clock".into(),
+        },
+        // A word this reader does not know is still said, in red: it stands for a reason unknown here.
+        Some(w) => w.to_owned(),
+        None => String::new(),
+    };
+    let mark = if !word.is_empty() { format!(" {}", crate::render::pill("bad", &word)) } else { String::new() };
+    let grey = if done { r#" style="color:var(--mut)""# } else { "" };
+    // A part whose reading failed says UNKNOWN with its reason, never 0.
+    let (pieces, h2, h24) = match sopt(p, "why") {
+        Some(why) => (format!("UNKNOWN: {why}"), format!("UNKNOWN: {why}"), format!("UNKNOWN: {why}")),
+        None => (pieces_words(p.get("pieces"), zone), landed_words(p.get("h2")), landed_words(p.get("h24"))),
+    };
+    // The writer looks only 24 h back: a null `last` means none in that window, not never.
+    let last = p.get("last").and_then(Value::as_u64).map_or_else(
+        || "none in 24 h".to_owned(),
+        |secs| day_tag(secs * 1000, zone),
+    );
+    format!(
+        r#"<tr{grey}><td class="cut"><code>{}</code> {}{mark}<p class="sub">Keeper: {}</p></td><td data-l="Open">{pieces}</td><td data-l="Landed in 2 h">{h2}</td><td data-l="Landed in 24 h">{h24}</td><td data-l="Last landing">{last}</td></tr>"#,
+        esc(sv(p, "label")), esc(sv(p, "title")), esc(match sopt(p, "keeper") { Some(k) => k, None => "nobody" }),
+    )
+}
+
+/// The open pieces as the page says them: "6 of 7 open". An open count whose `since` is over two hours old has not
+/// moved: the page says when it last changed, in the owner's clock. A number that did not read is UNKNOWN, never 0.
+fn pieces_words(v: Option<&Value>, zone: &Zone) -> String {
+    let Some(p) = v else { return "UNKNOWN".to_owned() };
+    let (Some(all), Some(open)) = (p.get("all").and_then(Value::as_u64), p.get("open").and_then(Value::as_u64)) else { return "UNKNOWN".to_owned() };
+    let moved = p.get("since").and_then(Value::as_u64).map_or_else(
+        || "has not moved: the time is UNKNOWN".to_owned(),
+        |secs| if now_epoch() - secs as f64 > PLAN_PIECES_STALE_S { format!("has not moved since {}", day_tag(secs * 1000, zone)) } else { String::new() },
+    );
+    let head = format!("{open} of {all} open");
+    if moved.is_empty() { head } else { format!("{head}; {moved}") }
+}
+
+/// Lines landed in one window, as the page says them: "+410 -12 in 3 commits". A window that did not read is UNKNOWN.
+fn landed_words(v: Option<&Value>) -> String {
+    let Some(h) = v else { return "UNKNOWN".to_owned() };
+    let (Some(added), Some(removed), Some(commits)) = (h.get("added").and_then(Value::as_u64), h.get("removed").and_then(Value::as_u64), h.get("commits").and_then(Value::as_u64)) else { return "UNKNOWN".to_owned() };
+    format!("+{added} -{removed} in {commits} commit{}", if commits == 1 { "" } else { "s" })
+}
+
 /// The tracker's checks as one bar: a piece per check, its colour its status, its words the check itself.
 fn unify_bar(checks: &[&Value]) -> String {
     let mut bar = String::from("<div class=\"sbar\">");
@@ -527,10 +635,11 @@ fn unify_tab(fact: Option<&Value>, zone: &Zone) -> String {
         return r#"<p class="notice warn">The unify numbers are UNKNOWN: the tracker did not read.</p>"#.to_owned();
     };
     let missing = fact.get("state").and_then(Value::as_str) == Some("missing");
+    let parts = plan_parts_html(fact.get("parts"), zone);
     let Some(doc) = (fact.get("state").and_then(Value::as_str) == Some("ok")).then(|| fact.get("doc")).flatten().filter(|d| d.is_object()) else {
         // No file is said as such; one that does not read says why, and neither shows a number in its place.
         let said = if missing { "no unify tracker file was found".to_owned() } else { esc(fact.get("why").and_then(Value::as_str).unwrap_or("the tracker did not read")) };
-        return format!(r#"<p class="notice warn">The unify numbers are UNKNOWN: {said}.</p>"#);
+        return format!(r#"<p class="notice warn">The unify numbers are UNKNOWN: {said}.</p>{parts}"#);
     };
     let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
     let steps = doc.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
@@ -576,7 +685,7 @@ fn unify_tab(fact: Option<&Value>, zone: &Zone) -> String {
         format!("<p>{when} {}</p>", esc(sv(n, "t")))
     }).collect();
     let updated = at.map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ms| day_tag(ms, zone));
-    format!("<h2>{}</h2><p class=\"lead\">{}</p>{banner}{head}{bar}{legend}{unread_line}{rows}<h2>Latest</h2>{news}<p class=\"sub\">Updated {updated}.</p>",
+    format!("<h2>{}</h2><p class=\"lead\">{}</p>{banner}{head}{bar}{legend}{unread_line}{parts}{rows}<h2>Latest</h2>{news}<p class=\"sub\">Updated {updated}.</p>",
         esc(text("title")), esc(text("mark")))
 }
 
@@ -830,13 +939,95 @@ mod unify_tab_tests {
     #[test]
     fn the_unify_fact_reads_the_file_and_says_missing_when_there_is_none() {
         let dir = std::env::temp_dir().join(format!("fleet-unify-17472-{}", std::process::id()));
+        let global = std::env::temp_dir().join(format!("fleet-parts-18055-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
         let settings = ConsoleSettings { node_history_dir: dir.to_string_lossy().into_owned(), ..Default::default() };
-        assert_eq!(unify_fact(&settings), json!({"state": "missing"}), "no file is missing, never a zero");
+        let fact = unify_fact(&global, &settings);
+        assert_eq!(fact["state"], json!("missing"), "no file is missing, never a zero");
+        assert_eq!(fact["parts"]["state"], json!("missing"), "no parts file is missing, never a zero");
         std::fs::write(dir.join("unify.json"), r#"{"title": "T", "steps": [{"n": "1", "g": []}]}"#).unwrap();
-        assert_eq!(unify_fact(&settings)["state"], json!("ok"));
+        let fact = unify_fact(&global, &settings);
+        assert_eq!(fact["state"], json!("ok"));
+        std::fs::write(global.join("plan-parts.json"), r#"{"schema": "plan-parts/1", "parts": []}"#).unwrap();
+        let fact = unify_fact(&global, &settings);
+        assert_eq!(fact["state"], json!("ok"));
+        assert_eq!(fact["parts"]["state"], json!("ok"));
+        std::fs::write(global.join("plan-parts.json"), "{ not json").unwrap();
+        let fact = unify_fact(&global, &settings);
+        assert_eq!(fact["parts"]["state"], json!("unread"));
         std::fs::write(dir.join("unify.json"), "{ not json").unwrap();
-        assert_eq!(unify_fact(&settings)["state"], json!("unread"));
+        let fact = unify_fact(&global, &settings);
+        assert_eq!(fact["state"], json!("unread"));
         std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&global).ok();
+    }
+
+    /// danger: reached-people: a part of the plan that stands (no task, no keeper, nothing landed) stood unseen on the
+    /// owner's page; it must come first and red with its words, and a done part must come last, grey.
+    #[test]
+    fn a_standing_part_is_drawn_first_and_red_and_a_done_part_last() {
+        let ms = (now_epoch() * 1000.0) as u64;
+        let doc = json!({"schema": "plan-parts/1", "at": (ms / 1000), "why": null, "parts": [
+            {"label": "A", "title": "the moving part", "tasks": ["task/1"], "keeper": "node-a",
+             "pieces": {"all": 7, "open": 6, "since": (now_epoch() - 60.0) as u64},
+             "h2": {"commits": 3, "added": 410, "removed": 12}, "h24": {"commits": 9, "added": 2100, "removed": 300},
+             "last": (now_epoch() - 300.0) as u64, "stands": null, "stands_since": null, "done": false},
+            {"label": "B", "title": "the done part", "tasks": ["task/2"], "keeper": "fleet-demovc-qwen-2",
+             "pieces": {"all": 4, "open": 0, "since": (now_epoch() - 60.0) as u64},
+             "h2": {"commits": 1, "added": 5, "removed": 0}, "h24": {"commits": 2, "added": 6, "removed": 1},
+             "last": (now_epoch() - 3600.0) as u64, "stands": null, "stands_since": null, "done": true},
+            {"label": "C", "title": "the standing part", "tasks": [], "keeper": "",
+             "pieces": {"all": 2, "open": 2, "since": (now_epoch() - 3.0 * 3600.0) as u64},
+             "h2": {"commits": 0, "added": 0, "removed": 0}, "h24": {"commits": 0, "added": 0, "removed": 0},
+             "last": null, "stands": "no task", "stands_since": (now_epoch() - 4.0 * 3600.0) as u64, "done": false}]});
+        let html = plan_parts_html(Some(&json!({"state": "ok", "doc": doc})), &Zone::utc());
+        let at = |word: &str| html.find(word).unwrap_or_else(|| panic!("{word} not drawn: {html}"));
+        assert!(at("the standing part") < at("the moving part"), "a standing part comes first: {html}");
+        assert!(at("the moving part") < at("the done part"), "a done part comes last: {html}");
+        assert!(html.contains("pill bad"), "a standing part is red: {html}");
+        assert!(html.contains("no task"), "its words are said: {html}");
+        assert!(html.contains("Keeper: nobody"), "a part with no keeper says nobody: {html}");
+        assert!(html.contains("6 of 7 open"), "open pieces are drawn: {html}");
+        assert!(html.contains("+410 -12 in 3 commits"), "lines landed are drawn: {html}");
+        assert!(html.contains("has not moved since"), "an open count over two hours old says when it last changed: {html}");
+        assert!(html.contains(r#"style="color:var(--mut)""#), "a done part is grey: {html}");
+    }
+
+    /// danger: reached-people: a part whose reading failed must say UNKNOWN with its reason, never 0; a file over fifteen minutes old says it may be out of date; a file that never arrived keeps the tab as it was.
+    #[test]
+    fn an_unknown_part_says_unknown_and_never_zero_and_no_file_keeps_the_tab() {
+        let ms = (now_epoch() * 1000.0) as u64;
+        let doc = json!({"schema": "plan-parts/1", "at": (ms / 1000) - 1200, "why": "the ledger did not read", "parts": [
+            {"label": "D", "title": "the part whose reading failed", "keeper": "fleet-demomc",
+             "pieces": null, "h2": null, "h24": null, "last": null,
+             "stands": null, "stood": "no landing", "stands_since": null, "done": false}]});
+        let html = plan_parts_html(Some(&json!({"state": "ok", "doc": doc})), &Zone::utc());
+        assert!(html.contains("The parts could not be read: the ledger did not read"), "the writer's reason is drawn above the table: {html}");
+        assert!(html.contains(">UNKNOWN<"), "a null count is UNKNOWN in its cell, never 0: {html}");
+        assert!(html.contains("nothing landed for over 2 hours"), "a mark moved to `stood` keeps its red word: {html}");
+        assert!(!html.contains(">0<") && !html.contains("0 of"), "never 0 in its place: {html}");
+        assert!(html.contains("none in 24 h"), "a null last is none in the window the writer looks back, never never: {html}");
+        assert!(html.contains("Not updated for 20m"), "a file over fifteen minutes old says so: {html}");
+        assert!(html.contains("<thead>"), "the columns are named on a computer, as the other tables name them: {html}");
+        // A file that never arrived at all, and one the page was never given.
+        assert_eq!(plan_parts_html(Some(&json!({"state": "missing"})), &Zone::utc()), "<p class=\"sub\">The parts are not counted yet.</p>");
+        assert!(plan_parts_html(None, &Zone::utc()).contains("The parts are not counted yet"), "{html}");
+        assert!(plan_parts_html(Some(&json!({"state": "unread", "why": "not a document"})), &Zone::utc()).contains("not a document"), "an unread file says why: {html}");
+    }
+
+    #[test]
+    fn a_part_waiting_for_a_clock_names_it_and_is_red() {
+        let ms = (now_epoch() * 1000.0) as u64;
+        let doc = json!({"schema": "plan-parts/1", "at": (ms / 1000), "why": null, "parts": [
+            {"label": "E", "title": "the waiting part", "keeper": "fleet-demomc",
+             "pieces": {"all": 1, "open": 1, "since": (now_epoch() - 60.0) as u64},
+             "h2": null, "h24": null, "last": null, "stands": "waits", "waits": "the task clock", "done": false},
+            {"label": "F", "title": "the waiting part spelled long", "keeper": "fleet-demomc",
+             "pieces": {"all": 1, "open": 1, "since": (now_epoch() - 60.0) as u64},
+             "h2": null, "h24": null, "last": null, "stands": "waits for a clock", "waits": "the task clock", "done": false}]});
+        let html = plan_parts_html(Some(&json!({"state": "ok", "doc": doc})), &Zone::utc());
+        assert_eq!(html.matches("waits for a clock: the task clock").count(), 2, "both spellings name the piece it waits for: {html}");
+        assert!(html.contains("pill bad"), "it is red like the others: {html}");
     }
 }

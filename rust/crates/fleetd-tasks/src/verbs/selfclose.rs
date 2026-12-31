@@ -255,6 +255,30 @@ fn resolve_repo(call: &Call<'_>, own_repo: Option<&str>, git: &Git, live: &str) 
     repo_candidates(call, own_repo).into_iter().find(|dir| commit_exists(git, dir, live))
 }
 
+pub(super) fn waits_live(root: &Path, row: &Row, repo_flag: Option<&str>, sha: &str, git_timeout: std::time::Duration) -> Option<(String, String)> {
+    let live = fleetd_seats::duty::live_release_commit(root)?;
+    let git = Git { timeout: git_timeout };
+    let vals = crate::resident::values_arc(root);
+    let project = crate::custodyserve::project_key(root, super::tagged_project(row));
+    let call = Call {
+        root,
+        chat_dir: PathBuf::new(),
+        row,
+        git_timeout,
+        cited: vec![sha.to_owned()],
+        repo: repo_flag,
+        project: project.as_deref(),
+        union_fab_home: vals.get("tasks.union_fab_home").and_then(Value::as_str).unwrap_or(""),
+        inline_seen: None,
+        allow_not_seen_event: false,
+    };
+    let repo = resolve_repo(&call, crate::finished::trunk_commit(row).map(|(r, _)| r), &git, &live)?;
+    match ancestor_result(&git, &repo, sha, &live) {
+        Ok(false) if on_main(&git, root, &repo, sha) => Some((repo.display().to_string(), sha.to_owned())),
+        _ => None,
+    }
+}
+
 pub(super) struct LiveProof {
     pub shas: Vec<String>,
     pub live: String,
@@ -420,6 +444,16 @@ fn wait_way(id: &str, sha: &str) -> String {
 }
 pub(super) const NOT_LIVE_WAY: &str = "Do not close yet";
 
+pub(super) fn stranger_not_live(why: &str) -> String {
+    match why.find(NOT_LIVE_WAY) {
+        Some(at) => format!(
+            "{}{NOT_LIVE_WAY}: this row waits for the commit to go live by itself; you are asked again when it is live, and then once",
+            &why[..at]
+        ),
+        None => why.to_owned(),
+    }
+}
+
 fn not_live_word(live: &str, repo: &Path, sha: &str, git: &Git, tail: &str) -> String {
     let short: String = sha.chars().take(10).collect();
     let live_short: String = live.chars().take(10).collect();
@@ -457,6 +491,72 @@ pub(super) fn seen_since_or_inline(
         let tail = crate::text::seen_tail(note)?;
         liveseen::is_proved_seen_comment(row, tail).then(|| (by.to_owned(), now))
     })
+}
+
+/// The git reads go through `revlist_cache` and `commitproof`'s caches, so a repeat over the same live estate spawns
+/// no git; the caller reads this OUTSIDE the record's lock (`verbs.rs` `fenced`), as `file_look` is.
+pub(crate) fn close_offer(t: &crate::Tasks, global: &Path, st: &crate::settings::Settings, row: &Row, by: &str, note: &str) -> Option<String> {
+    if !st.seat_closes_own {
+        return None;
+    }
+    // The writer must own the row: a peer's SEEN on somebody else's row is not an offer to close it.
+    if !fleetd_seats::record::row_belongs_to(global, row, by) {
+        return None;
+    }
+    let id = s(row, "id");
+    // The door's own row-field gates (owner-ask, owner row, waits-on-owner, second-time, close scope, complete
+    // criteria, and the door's restricted-wait gate), read WITHOUT the SEEN: the offer is made before the comment verb
+    // records the SEEN, so the look and the live proof are asked below by `judge`, not by `self_closeable` (which needs
+    // the SEEN already on the row).
+    if !super::close::close_row_gates(t, global, st, row) {
+        return None;
+    }
+    let chat_dir = fleetd_chat::store::resolve_chat_store(global, None).chat_dir;
+    let project = crate::custodyserve::project_key(global, super::tagged_project(row));
+    let call = Call {
+        root: global,
+        chat_dir,
+        row,
+        git_timeout: st.git_timeout,
+        cited: Vec::new(),
+        repo: None,
+        project: project.as_deref(),
+        union_fab_home: &st.union_fab_home,
+        inline_seen: Some((by, note)),
+        allow_not_seen_event: false,
+    };
+    match judge(&call)? {
+        // The whole proof settled: the close can settle in one call. Name the landed sha and the first criterion.
+        Ok(judged) => {
+            let sha = judged.shas.first()?.as_str();
+            // The first criterion, quoted so a multi-word criterion stays one argument of the close command.
+            let criterion = super::close::criteria_of(row).first().cloned().unwrap_or_default();
+            let tail = if criterion.is_empty() {
+                None
+            } else {
+                Some(fleetd_chat::meld::block::shlex_quote(&criterion))
+            };
+            Some(format!(
+                "close it now: {}",
+                ready_command(row, Some(sha), Some(SEEN_BLANK), tail.as_deref()).trim_start_matches("Ready: ")
+            ))
+        }
+        // The door refused. A commit on main but NOT in the live version names the wait (it will ring when it goes
+        // live); a commit already in the live version is never sent to wait for itself, and every other refusal (a
+        // miss, an unknown liveness) offers nothing.
+        Err(_) => {
+            let (repo, sha) = crate::finished::trunk_commit(row)?;
+            let git = Git { timeout: st.git_timeout };
+            let repo_path = Path::new(repo);
+            let live = fleetd_seats::duty::live_release_commit(global);
+            let not_live = live.as_deref().map(|tip| ancestor_result(&git, repo_path, sha, tip) != Ok(true)).unwrap_or(true);
+            if on_main(&git, global, repo_path, sha) && not_live {
+                Some(wait_way(id, sha))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Verified self-close payload alongside the live commit metadata so callers can enforce

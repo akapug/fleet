@@ -1,16 +1,3 @@
-// Ported by hand, line for line. The rung's own decision stays here: its mode and seat gates, the push loop and its
-// `unsure` bookkeeping, `_published_tips`' word checks (a dynamic or glob word, a destination option or its abbreviation,
-// a git option before `push` other than `-C`, a GIT_ assignment but the config-file pair), the refspec walk with its delete and glob arms, the
-// HEAD fallback, the rescan past other remotes' tips, and the refusal's text (`attribution.refusal`, a pure text helper).
-// What other modules and git answer is asked as facts (rust/crates/fleetd-rulehost/RULES.md, "seat-attribution's facts"):
-//   git.push_words         `_git.git(call, "push")` with each push's words after `git`, its assigned names and globs
-//   git.rev_parse          `git rev-parse --verify <src>^{commit}`: exit code and stdout; null where Python's except caught
-//   git.published_tips     `_published_tips` past its word checks: the config walk, the push url, `_live_commits`;
-//                          `ok` false with the target's own tracking refs (`_tracking_commits`) when the live refs did not answer
-//   git.other_remote_tips  `_other_remote_tips`
-//   git.scan_commits       `_scan_commits` with `attribution.credit`; null where it raised OSError or SubprocessError
-// Each git read carries `seconds` (`judge.attribution_git_seconds`), the bound its reader keeps.
-//
 // NOT EXPRESSED: none. The rung writes nothing.
 //
 // A setting or a fact that is not the shape the Python rung reads throws: the host answers cannot_decide.
@@ -24,7 +11,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "setting:judge.attribution_mode", "seat.chat_name", "git.push_words", "setting:judge.attribution_git_seconds",
     "git.published_tips", "git.rev_parse", "setting:judge.attribution_max_commits", "setting:judge.attribution_marks",
-    "setting:judge.attribution_models", "git.scan_commits", "git.other_remote_tips",
+    "setting:judge.attribution_models", "git.scan_commits", "git.other_remote_tips", "git.fork_parent",
   ],
 };
 
@@ -232,9 +219,10 @@ export function judge(_facts: Facts, host: Host): Verdict {
       continue;
     }
     let hit = scan.hit;
+    let extra: readonly string[] = [];
     if (hit && ok) {
-      const extra = texts(host.fact("git.other_remote_tips", { at, target, destination, seconds }) as Json,
-                          "git.other_remote_tips is not a list of commits");
+      extra = texts(host.fact("git.other_remote_tips", { at, target, destination, seconds }) as Json,
+                    "git.other_remote_tips is not a list of commits");
       if (extra.length > 0) {
         // `sorted(set(published) | set(extra))`: commit ids are ASCII, so code units sort as Python's code points.
         const excluded = Array.from(new Set([...published, ...extra])).sort();
@@ -249,8 +237,24 @@ export function judge(_facts: Facts, host: Host): Verdict {
     }
     if (hit) {
       if (mode === "warn") continue;
+      let parent = "";
+      if (destination !== null && /github\.com/i.test(destination)) {
+        // The project's own commits on a fork that is behind it: nobody here can rewrite one. What is left is judged whole,
+        // without `cap`: past the parent's commits the first ones may not reach ours.
+        const why = "git.fork_parent is not an answer";
+        const fork = object(host.fact("git.fork_parent", { at, target, destination, seconds }) as unknown as Json, why);
+        if (typeof fork.said !== "string") throw new TypeError(why);
+        parent = fork.said && " " + fork.said;
+        const lent = texts(fork.commits, why);
+        if (lent.length > 0) {
+          const excluded = Array.from(new Set([...published.filter((sha) => SHA.test(sha)), ...extra, ...lent])).sort();
+          scan = scanned(host.fact("git.scan_commits", { at, revs, excluded, cap: -1, seconds, marks, models }));
+          if (scan !== null && scan.rc === 0) hit = scan.hit;
+          if (!hit) continue;
+        }
+      }
       const [sha, said] = hit;
-      return { kind: "refuse", reason: refusal(sha, said) };
+      return { kind: "refuse", reason: refusal(sha, said) + parent };
     }
   }
   return unsure ? { kind: "cannot_decide", why: "a push this rung could not read" } : ABSTAIN;

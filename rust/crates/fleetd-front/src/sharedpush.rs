@@ -3,7 +3,7 @@
 //! -> `HubLeg` -> `fleetd-console/src/push.rs::PushHub`), with the same voice-call quiet hold,
 //! retry cooldown, `notify.phone_kinds` / `console.push_enabled` / `notify.phone` / `alive.notifications`
 //! switches, and durable once-per-row memory across restarts. It is also the clock of the shared rooms: once an hour it
-//! ends the questions nobody answered in their project's time. Zero syscalls while `chat.shared_rooms` is empty.
+//! ends the questions nobody answered in their project's time, and when a Fleet's visit is over it clears up after it. Zero syscalls while `chat.shared_rooms` is empty.
 
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_infra::fs::open_no_follow;
@@ -25,6 +25,8 @@ const MAX_WAIT_S: f64 = 300.0;
 const MAX_TELL_AGE_S: f64 = 86_400.0;
 /// How often the questions nobody answered are looked through.
 const OLD_CALLS_S: f64 = 3600.0;
+/// When clearing up after a visit that did not go is tried again.
+const VISIT_AGAIN_S: f64 = 60.0;
 /// Minutes a voice call stays open after quiet; formerly `console.voice_quiet_end_min`.
 const VOICE_QUIET_END_MIN: u64 = 3;
 
@@ -96,6 +98,7 @@ struct SharedPush {
 impl Body for SharedPush {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = fleetd_bones::clock::now_utc().as_unix_f64();
+        let mut clock = OLD_CALLS_S;
         if !self.shared.home.projects().is_empty() {
             // A clock set back does not hold it up.
             if (now - self.old_calls_at).abs() >= OLD_CALLS_S {
@@ -104,7 +107,14 @@ impl Body for SharedPush {
                     eprintln!("{PASS}: old questions stay open: {why}");
                 }
             }
-            ctx.wake_in(safe_duration_secs(OLD_CALLS_S));
+            match self.shared.end_visits() {
+                Ok(next) => clock = next.map_or(clock, |ms| clock.min((ms as f64 / 1000.0 - now).max(1.0))),
+                Err(why) => {
+                    eprintln!("{PASS}: a visit is over and not cleared up yet: {why}");
+                    clock = VISIT_AGAIN_S;
+                }
+            }
+            ctx.wake_in(safe_duration_secs(clock));
         }
         let pending = self.shared.home.pending_owner_tells();
         if pending.is_empty() {
@@ -117,7 +127,7 @@ impl Body for SharedPush {
         let durable = match durable_refs(&self.global, &ref_set) {
             Ok(map) => map,
             Err(why) => {
-                ctx.wake_in(safe_duration_secs(retry));
+                ctx.wake_in(safe_duration_secs(retry.min(clock)));
                 return Outcome::Failed(why);
             }
         };
@@ -182,7 +192,7 @@ impl Body for SharedPush {
             }
         }
         if let Some(wait) = next_wake {
-            ctx.wake_in(safe_duration_secs(wait));
+            ctx.wake_in(safe_duration_secs(wait.min(clock)));
         }
         if changed { Outcome::Changed } else { Outcome::Unchanged }
     }
@@ -208,7 +218,7 @@ pub fn mount(
         .mount(
             PASS,
             Mount {
-                inputs: vec![Input::File(global.join("settings.json"))],
+                inputs: vec![Input::File(global.join("settings.json")), Input::File(fleetd_chat::fleets::fleets_book_path(state_root))],
                 due_in: None,
                 at_start: true,
                 doc: "shared-room rows whose Commit.tell names the owner go through the console's one push, once each, held during his call".into(),

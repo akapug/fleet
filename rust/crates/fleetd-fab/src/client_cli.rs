@@ -266,6 +266,12 @@ pub fn admin_rpc(socket: &Path, token: Option<String>, op: &str, mut body: Map<S
 /// `fabd client-init DIR --socket PATH --project P --repo R [--seat-key FILE]`
 /// `fabd client-init DIR --fabd-place` (a root already bound to a gateway: rewrite only its address)
 pub fn cmd_client_init(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: fabd client-init DIR --socket PATH --project P --repo R [--seat-key FILE] | \
+                         client-init DIR --fabd-place (a gateway-bound root)";
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("{USAGE}");
+        return 0;
+    }
     let run = || -> Result<String, String> {
         let (local, rest) = take_opt(args, "--socket")?;
         let (project, rest) = take_opt(&rest, "--project")?;
@@ -274,12 +280,9 @@ pub fn cmd_client_init(args: &[String]) -> i32 {
         let (host, rest) = take_opt(&rest, "--host")?;
         let (gateway_json, rest) = take_opt(&rest, "--gateway-json")?;
         let (place, rest) = take_place_flag(&rest);
-        if rest.len() != 1 {
-            return Err(
-                "usage: fabd client-init DIR --socket PATH --project P --repo R [--seat-key FILE] | \
-                 client-init DIR --fabd-place (a gateway-bound root)"
-                    .to_owned(),
-            );
+        // A flag it does not know is no folder's name; one that begins so is written ./-NAME.
+        if rest.len() != 1 || rest[0].starts_with('-') {
+            return Err(USAGE.to_owned());
         }
         let dir = PathBuf::from(&rest[0]);
         let root = if dir.is_absolute() {

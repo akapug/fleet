@@ -1,4 +1,4 @@
-//! `fab release proofs`: the two proofs a release owes that take a run of their own, and whether each was found. The live
+//! `fab release proofs`: the proofs a release owes that take a run of their own, and whether each was found. The live
 //! release is started in a virtual machine that is switched off under it (`scripts/release-vm-boot`), and the newest release with
 //! an answer from every test gets its HARM-1 run (`scripts/harm1-wrong-allows`), which the day's pass asks for (`daily`). The
 //! few answers a release lacks, or has a red test in place of, are asked once more (`answers`).
@@ -392,6 +392,49 @@ fn start_vm_boot(launch: Option<&Launch>, global: &Path, state_dir: &Path, relea
     start_run(launch, &run, state_dir, &repo, sha, now_secs)
 }
 
+// The 900 s timer leaves at least 45 minutes after the first eligible pass. One fixed
+// unit serializes all three walks, even across flips. This is not a public cut receipt.
+const WALKS: &str = "live Linux pack, stop and Remove it";
+
+fn live_walks(launch: Option<&Launch>, state: &Path, follower: &Path, dir: &Path, sha: &str, now: u64) -> Option<RunStart> {
+    use RunStart::{Pending, Refused};
+    let receipt = state.join(format!("walks-{sha}.json"));
+    match read_regular(&receipt) {
+        Ok(raw) => {
+            let Ok(doc) = serde_json::from_slice::<Value>(&raw) else { return Some(Refused("unreadable walk receipt".into())); };
+            if doc["release"] != sha || !doc["ok"].is_boolean() {
+                return Some(Refused(format!("invalid receipt {}", receipt.display())));
+            }
+            return Some(if doc["ok"] == true { Pending(format!("passed {WALKS}")) } else {
+                Refused(format!("{}; author {}; log {}", doc["error"], doc["author"], doc["log"]))
+            });
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Some(Refused(format!("{}: {e}", receipt.display()))),
+    }
+    // A flip in progress still has the previous release's timestamp.
+    let doc = read_regular(&follower.join(FOLLOWER_STATE_FILE)).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())?;
+    let at = parse_ts_u64(doc.get("last_flip_at"))?;
+    if at == 0 || now.saturating_sub(at) < 7200 || follow_link_sha(&follower.join(crate::release_follower::LIVE_LINK)).as_deref() != Some(sha)
+        || read_regular(&follower.join(FOLLOWER_ACTIVATION_FILE)).map_or_else(|e| e.kind() != ErrorKind::NotFound, |raw| !matches!(serde_json::from_slice(&raw), Ok(Value::Null))) {
+        return None;
+    }
+    let repo = match resolve_home_repo(dir) {
+        Ok(repo) => repo,
+        Err(why) => return Some(Refused(why)),
+    };
+    let author = git_cmd(&repo, &["show", "-s", "--format=%H%n%B", sha], None, &[]).ok().filter(|ran| ran.ok())
+        .and_then(|ran| crate::route_unit_install::parse_commit_author(&ran.out_text()).1);
+    let Some(author) = author.filter(|a| !a.starts_with('-')) else { return Some(Refused("no landing author for live walks".into())); };
+    let run = OwedRun {
+        what: WALKS, unit: "fleet-release-live-walks".into(), record: "walks-run.json",
+        words: vec!["python3".into(), "-I".into(), "scripts/release-live-walks".into(), "job".into(),
+                    dir.display().to_string(), receipt.display().to_string(), author],
+        receipt,
+    };
+    start_run(launch, &run, state, &repo, sha, now)
+}
+
 /// Within [`HARM1_RUN_S`] of a start of this commit nothing starts beside it: its unit is under way, or it ended with no
 /// receipt, which is said with the unit's journal. Past that with still no receipt it starts again. While the unit runs nothing
 /// starts, whatever the record says, and another commit's run is left to finish first. None: nothing is owed, or `launch` is none.
@@ -669,6 +712,7 @@ pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) ->
         }
     }
     found.run(BOOT, &live, start_vm_boot(launch, global, &state_dir, &dir, &live, now_secs));
+    found.run(WALKS, &live, live_walks(launch, &state_dir, &follower, &dir, &live, now_secs));
     match boots(global) {
         Ok(None) => found.said.push("no release was started in a virtual machine yet".to_owned()),
         Ok(Some(Boots { newest, why: None, .. })) => found.said.push(format!("{} came back after a reboot and after a power cut", &newest[..12])),

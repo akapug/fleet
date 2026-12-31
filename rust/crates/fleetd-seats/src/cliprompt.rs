@@ -13,11 +13,15 @@
 //! CLAUDE CODE'S OWN MENUS: its multiple-choice question and its permission prompt have no heading a row could name, so a pane at one read "shows no prompt" after ten minutes and a typed line's Enter took an option.
 
 use crate::host::Settings;
+use serde_json::{Map, Value};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// The table setting.
 pub const KEY: &str = "seats.blocking_prompts";
+
+mod mark;
+pub use mark::{screen_mark, ScreenMark};
 /// How long a start watches its new pane for a question it answers (120 s).
 pub const WATCH_DEFAULT_S: f64 = 120.0;
 /// The bottom screen window a question is looked for in (non-blank lines).
@@ -25,8 +29,11 @@ const WINDOW: usize = 30;
 /// The most non-blank rows one question or option is read across: a narrow pane wraps it (Claude Code 2.1.355's exit
 /// dialog at 13 columns draws "Move to background and exit" over six rows).
 const WRAPS: usize = 12;
-/// The refusal code of a send that met a question ([`asking`]): nothing was typed, so what it carried is still owed.
+/// The refusal code of a send that met a question ([`asking`]): nothing was typed, so what it carried is still owed. A page
+/// in [`NO_KEY_PAGES`] is refused under this same code, because a no-key page's refusal must read [`ASKING`] in the
+/// hold/unsent readers, which match the code and nothing else.
 pub const ASKING: &str = "cli_prompt";
+pub const NO_KEY_PHRASE: &str = "no key is ever pressed on this page";
 /// The head of an answer that names its option.
 const OPTION: &str = "option:";
 /// A menu's keys: its cursor one row down, one row up, and Enter on the row it is on.
@@ -48,6 +55,52 @@ pub const NO_KEY_PAGES: [&str; 3] = [
     "Antigravity CLI quota limit reached",
     "Purchase top-up credits in your browser",
 ];
+
+/// A VENDOR CLI'S OWN SIGN-IN PAGE: the heading its window draws when that CLI has no login, and what a person does IN THE SEAT'S WINDOW to give it one.
+pub const SIGNIN_PAGES: &[(&str, &str, &str)] = &[
+    ("codex", "Choose how you want to use Codex", "In its window choose 2, Device Code."),
+    ("agy", "Select login method", "Choose 1, open the link on your other computer, paste the code back."),
+    ("devin", "How would you like to log in", "In its window choose 2, Paste a token manually."),
+];
+
+/// The program word a seat record names: its own `cli`, else the CLI its program row runs. None for a seat of no program.
+pub fn cli_of(record: &Map<String, Value>) -> Option<&str> {
+    record.get("cli").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| crate::recipe::program_row(record).and_then(|row| row.cli))
+}
+
+/// The one window command a seat is reached by, as its pane host is: tmux's own for a tmux seat (the pane host docs' own
+/// line, `tmux attach -t seat-NAME`), and plain words for a host with no such command. `host` and `seat` are read apart
+/// from the record, whose `seat` field the add has not written yet.
+pub fn window_word(host: Option<&str>, seat: &str) -> String {
+    match host.filter(|h| *h == "tmux") {
+        Some(_) => format!("tmux attach -t seat-{seat}"),
+        None => "its window".to_owned(),
+    }
+}
+
+/// The one sentence that says a seat is signed out and what to do about it, written by every reader that sees it
+/// ([`blocked`] for the seat list and the turn reader, [`waits`] for a start): it begins with [`crate::state::NOT_SIGNED_IN`],
+/// the head [`crate::state::shown_with_reason`] reads to say `Not signed in` in place of the seat's other word.
+pub fn not_signed_in(cli: &str, way: &str, host: Option<&str>, seat: &str) -> String {
+    format!("{}: {} stands at its own sign-in page, so nothing it is given reaches a model. {} Sign it in there: `{}`",
+        crate::state::NOT_SIGNED_IN, cli, way, window_word(host, seat))
+}
+
+/// Whether `screen` shows `cli`'s own sign-in page, and the words that say it with what to do: None for a seat whose record
+/// names no program of [`SIGNIN_PAGES`], and for any other screen. The heading is read off the page the pane ends in, as
+/// [`asking`] reads a question off it, never off the scrollback above it, so a hub that wrote its own
+/// `seats.blocking_prompts` table still has its signed-out seats read.
+pub fn signed_out(screen: &str, cli: Option<&str>, host: Option<&str>, seat: &str) -> Option<String> {
+    let (cli, heading, way) = SIGNIN_PAGES.iter().find(|(word, _, _)| Some(*word) == cli)?;
+    let heading = heading.to_lowercase();
+    let seen = window(screen);
+    let hit = seen.iter().position(|line| words(line).starts_with(&heading))?;
+    if crate::host::shows_input_box(&seen[hit + 1..].join("\n")) {
+        return None;
+    }
+    Some(not_signed_in(cli, way, host, seat))
+}
 
 /// The menus Claude Code ends with a line of its own, as rows of the table: its multiple-choice question ("Enter to
 /// select · ↑/↓ to navigate · Esc to cancel", its keys varying in the middle) and its permission prompt ("Esc to
@@ -610,7 +663,11 @@ pub fn asking<'a>(screen: &str, rows: &'a [Prompt]) -> Option<&'a Prompt> {
 
 /// What a start says when the pane it made asks a question no row answers, in place of "started". Nothing is
 /// pressed.
-pub fn waits(screen: &str, rows: &[Prompt], seat: &str, handle: &str) -> Option<String> {
+pub fn waits(screen: &str, rows: &[Prompt], seat: &str, handle: &str, record: &Map<String, Value>) -> Option<String> {
+    if let Some(signed) = signed_out(screen, cli_of(record), record.get("pane_host").and_then(Value::as_str), seat) {
+        return Some(format!("{signed} The start is left running and nothing was pressed; \
+`fleet seat close {seat} --force --because TEXT` ends it instead"));
+    }
     let page = asking(screen, rows).filter(|p| p.answer.is_none() && !p.helper_page())?;
     Some(format!("WAITS at its CLI's page {:?} in pane {handle} and takes no turn until a person answers it there. Its process is left running and nothing was pressed; \
 `fleet seat close {seat} --force --because TEXT` ends it instead", page.text))
@@ -666,7 +723,7 @@ pub fn unsent(prompt: &Prompt) -> String {
         return format!("its pane stands in a helper's page (its last line is {:?}), where a typed letter is a key of the page and `x` cancels the helper, so nothing was typed; `fleet seat key <seat> esc` goes back one page and the line can go in at the input box", prompt.text);
     }
     if prompt.no_key_page() {
-        return format!("its pane shows {:?} (whose first line buys credits); no key is ever pressed on this page, so nothing was typed; stop and start the seat (`fleet seat relaunch <seat> --no-drain`) instead", prompt.text);
+        return format!("its pane shows {:?} (whose first line buys credits); {} so nothing was typed; stop and start the seat (`fleet seat relaunch <seat> --no-drain`) instead", prompt.text, NO_KEY_PHRASE);
     }
     format!("its pane is at its CLI's own question {:?} (seats.blocking_prompts), where a typed Enter picks an option, so nothing was typed; answer it in the pane and the line can go in", prompt.text)
 }
@@ -1018,12 +1075,13 @@ fn leave_pages(first: &str, step_s: f64, read: &dyn Fn() -> Result<String, Strin
 }
 
 /// The turn reader's words for a pane at `prompt`.
-pub fn blocked(screen: &str, prompt: &Prompt) -> String {
+pub fn blocked(screen: &str, prompt: &Prompt, record: &Map<String, Value>, seat: &str) -> String {
+    if let Some(signed) = signed_out(screen, cli_of(record), record.get("pane_host").and_then(Value::as_str), seat) { return signed; }
     if prompt.helper_page() {
         return format!("stands in a helper's page: its last line is {:?} and no input box shows, so no line reaches it. The seat-health sensor presses esc once the same screen has stood seats.frame_stale_s, for a seat with rows owed and no turn running; `fleet seat key <seat> esc` goes back one page now", prompt.text);
     }
     if prompt.no_key_page() {
-        return format!("blocked at a CLI prompt: {:?}; no key is ever pressed on this page (its first line buys credits): stop and start the seat instead", prompt.text);
+        return format!("blocked at a CLI prompt: {:?}; {} (its first line buys credits): stop and start the seat instead", prompt.text, NO_KEY_PHRASE);
     }
     if let Some(said) = permission_no(screen).filter(|_| prompt.answer.is_none()) {
         return said;
@@ -1119,6 +1177,18 @@ pub(crate) const GROK_PERMISSION: &str = " \u{2503} \u{203a} Run a command\u{202
 pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_signed_in_seat_whose_login_heading_is_scrolled_away_is_not_read_signed_out() {
+        let heading = "Choose how you want to use Codex";
+        let scrolled = [heading.to_owned(), "\u{276f} 1. Sign in with ChatGPT".to_owned()].into_iter()
+            .chain(std::iter::repeat_with(|| "  a turn it finished long ago".to_owned()).take(WINDOW + 4))
+            .chain(["\u{276f} ".to_owned()]).collect::<Vec<_>>().join("\n");
+        assert_eq!(signed_out(&scrolled, Some("codex"), Some("tmux"), "seat-x"), None, "the login menu is scrolled away");
+        // The same page with the heading still on it reads signed out, as it did on the first run.
+        let standing = [heading.to_owned(), "  a turn it finished long ago".to_owned(), "\u{276f} 1. Sign in with ChatGPT".to_owned()].join("\n");
+        assert!(signed_out(&standing, Some("codex"), Some("tmux"), "seat-x").is_some(), "the menu still stands");
+    }
 
     /// The question as the CLI draws it in a resumed seat's pane, with a synthetic prompt line and folders: the shape
     /// is the fixture, the names are not.
@@ -1259,7 +1329,7 @@ pub(crate) mod tests {
                 assert!(asking(&boxed, &table).is_none(), "answered, the box back under it");
             }
         }
-        let told = |page: &str| blocked(page, asking(page, &table).unwrap());
+        let told = |page: &str| blocked(page, asking(page, &table).unwrap(), &Map::new(), "seat-x");
         assert_eq!(told(&unsure_page(80, "")), "blocked at a CLI prompt: \"Do you want to proceed?\"; a person answers it: No (down, then Enter), or `fleet seat key <seat> esc` dismisses it");
         let three = unsure_page(80, "").replace("   2. No", "   2. Yes, and don't ask again\n   3. No");
         assert!(!told(&three).contains("then Enter"), "a second option that says yes is never one key away in the words");
@@ -1550,6 +1620,8 @@ pub(crate) mod tests {
             ("WARNING: Claude Code running in Bypass Permissions mode", None),
             ("This session belongs to another account", None),
             ("Select login method", None),
+            ("Choose how you want to use Codex", None),
+            ("How would you like to log in", None),
             ("Detected a custom API key in your environment", None),
             ("Go Back", None),
             ("Background work is running", None),
@@ -1787,7 +1859,7 @@ pub(crate) mod tests {
             ("a page fleet does not know", &finished, vec![&"something else\n".to_owned(), &chat], 1, "no page fleet knows"),
         ] {
             let page = asking(at, &rows).unwrap_or_else(|| panic!("{name}: not read"));
-            assert!(page.helper_page() && blocked("", page).starts_with("stands in a helper's page"), "{name}");
+            assert!(page.helper_page() && blocked("", page, &Map::new(), "seat-x").starts_with("stands in a helper's page"), "{name}");
             let pane = std::cell::RefCell::new(HelperPane::new(at.clone(), then.into_iter().cloned().collect()));
             let left = answer(page, 1.0, &|| Ok(pane.borrow().at.clone()), &|key| { pane.borrow_mut().press(key); Ok(()) }, &mut |_| {});
             assert_eq!(pane.borrow().keys, vec!["\u{1b}".to_owned(); presses], "{name}: {left:?}");

@@ -39,6 +39,9 @@ func TestHelpTopicsAnswerHereAndNeverReachTheOldRelease(t *testing.T) {
 		{[]string{"help", "--all"}, 0, "fleet commands in this build, served or not"},
 		{[]string{"help", "--json"}, 2, "fleet help: unknown flag \"--json\""},
 		{[]string{"help", "nosuchverbatall"}, 3, "unknown command"},
+		{[]string{"help", "friend"}, 0, "Guards page"},
+		{[]string{"help", "friends"}, 0, "Guards page"},
+		{[]string{"help", "friend"}, 0, "Let in a friend who looks in"},
 	} {
 		home := t.TempDir()
 		out, stderr, code := runEntry(t, home, entry, []string{"FLEETD_SOCK=" + filepath.Join(home, "absent.sock")}, c.args...)

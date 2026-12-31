@@ -101,6 +101,9 @@ pub trait Waker {
     fn ask(&self, seat: &str, line: &str, key: &str, _rest_at: f64) -> Result<Option<(String, String)>, String> { self.resume(seat, line, key) }
     /// The seat's typed-row ledger (an unreadable ledger is empty).
     fn typed_rows(&self, seat: &str) -> BTreeMap<String, Value>;
+    fn relaunch(&self, _seat: &str) -> Result<Said, String> {
+        Ok(Said { ok: false, words: "no seat domain is bound here, so nothing was restarted".to_owned() })
+    }
 }
 
 /// One guarded continue look: `unbound` when no waker is bound, `off` for the rollback's empty line, `already` when a
@@ -1627,6 +1630,40 @@ impl Door {
         self.save(&held).map_err(|e| format!("its record did not write: {e}"))
     }
 
+    /// Close `seat`'s open entry as RESUMED at `now` with `did` (a guest told in its own inbox), the way [`resumed`] does
+    /// but without paging the lead: the guest's own machine reads its inbox, so nobody here is asked. The door's own standing
+    /// rest is ended first, as a normal resume ends it. -> Err when the record does not read or does not write.
+    pub fn told(&self, seat: &str, did: &str, now: f64) -> Result<(), String> {
+        self.close_open(seat, |entry| {
+            // End the door's own standing rest, as [`Self::tick_due`] does before closing, so no open rest is left behind.
+            let rest_at = num(entry, "rest_at");
+            if let Reader::Read(was_rest) = read::rest_record(&self.global_dir, seat) {
+                if was_rest.by == BY && was_rest.ended.is_none() && Some(was_rest.at) == rest_at {
+                    let _ = rest::end_over(&self.global_dir, seat, &was_rest, BY, ROLE, Some(did), now);
+                }
+            }
+            entry.insert("resumed".into(), json!(now));
+            entry.insert("resume_said".into(), json!(did));
+        }, now)
+    }
+
+    /// Release `seat`'s open entry with `why` (the door's own `let_go`), thawing a freeze first. Used where a seat is let go
+    /// without being resumed and no page follows. -> Err when the record does not read or does not write.
+    pub fn released(&self, seat: &str, why: &str, now: f64) -> Result<(), String> {
+        self.close_open(seat, |entry| let_go(entry, why, now), now)
+    }
+
+    /// Under the record's lock, thaw and mutate `seat`'s open entry (`f`), then write: the one place the guest's told and
+    /// released closes share. -> Err when the lock, record or write fails.
+    fn close_open(&self, seat: &str, f: impl FnOnce(&mut Map<String, Value>), now: f64) -> Result<(), String> {
+        let _held_lock = self.locked()?;
+        let mut held = self.held().ok_or("its record does not read")?;
+        let Some(entry) = held.get_mut(seat).and_then(Value::as_object_mut).filter(|e| open(e)) else { return Ok(()) };
+        self.thaw_entry(seat, entry, now)?;
+        f(entry);
+        self.save(&held).map_err(|e| format!("its record did not write: {e}"))
+    }
+
     /// A WALL RUN PAST: `seat`'s derived wall rest `lapsed`, past its date with no hand's ending, whose seat's own run since
     /// that date is `evidence`, is ended by this door (`wall over: <evidence>`), and the entry that held it records the same
     /// release, with when it ran (`ran`) as `served`. Its seat is never resumed: it already runs. -> the ending's words, Err when the rest is no longer `lapsed`
@@ -2180,7 +2217,25 @@ impl Door {
                     }
                     Some(Ok(Some((status, detail)))) => {
                         let last = FINAL.contains(&status.as_str());
-                        (format!("did not type: {status} ({detail})"), false, last)
+                        let did = format!("did not type: {status} ({detail})");
+                        let no_key = detail.contains(crate::cliprompt::NO_KEY_PHRASE);
+                        let asked = entry.get("relaunch_asked").and_then(Value::as_bool) == Some(true);
+                        let (did, reached, last) = if no_key && !asked && now >= wall_end(entry) {
+                            match seams.waker {
+                                Some(waker) => {
+                                    entry.insert("relaunch_asked".into(), json!(true));
+                                    match waker.relaunch(seat) {
+                                        Ok(said) if said.ok => (format!("relaunched with no key pressed ({})", crate::pytext::clip(&said.words, 160)), true, false),
+                                        Ok(said) => (format!("relaunch refused ({})", crate::pytext::clip(&said.words, 160)), false, last),
+                                        Err(why) => (format!("relaunch failed ({why})"), false, last),
+                                    }
+                                }
+                                None => (format!("{did}; no seat domain is bound here, so nothing was restarted"), false, last),
+                            }
+                        } else {
+                            (did, false, last)
+                        };
+                        (did, reached, last)
                     }
                     Some(Ok(None)) => {
                         let (said, ok, _) = come_back();
@@ -2329,13 +2384,23 @@ mod resume_tests {
     const LOOK: f64 = 120.0;
 
     /// A pane that gives each typed line the same word, None for a pane that is gone; it keeps every key it took.
-    struct Pane { word: Cell<Option<&'static str>>, keys: RefCell<BTreeMap<String, Value>> }
+    struct Pane { word: Cell<Option<&'static str>>, keys: RefCell<BTreeMap<String, Value>>, refusal: RefCell<Option<String>>, relaunches: Cell<u32> }
+    impl Pane {
+        fn refusing(&self, refusal: &str) { *self.refusal.borrow_mut() = Some(refusal.to_owned()); }
+    }
     impl Waker for Pane {
         fn resume(&self, _: &str, _: &str, key: &str) -> Result<Option<(String, String)>, String> {
+            if let Some(refusal) = self.refusal.borrow().as_ref() {
+                return Ok(Some(("held".to_owned(), refusal.clone())));
+            }
             if self.word.get() == Some("sent") { self.keys.borrow_mut().insert(key.into(), json!(true)); }
             Ok(self.word.get().map(|w| (w.to_owned(), "the fixture's pane".to_owned())))
         }
         fn typed_rows(&self, _: &str) -> BTreeMap<String, Value> { self.keys.borrow().clone() }
+        fn relaunch(&self, _: &str) -> Result<Said, String> {
+            self.relaunches.set(self.relaunches.get() + 1);
+            Ok(Said { ok: true, words: "the fixture's relaunch".into() })
+        }
     }
 
     struct Rig {
@@ -2354,7 +2419,7 @@ mod resume_tests {
             let answer = Arc::new(Mutex::new(Answer::Not("nothing ran".into())));
             let read = Arc::clone(&answer);
             let door = Door::new(&dir).with_answered(Arc::new(move |_, _, _| read.lock().unwrap().clone()));
-            Rig { dir, door, pane: Pane { word: Cell::new(Some("sent")), keys: RefCell::default() }, answer, told: RefCell::default(),
+            Rig { dir, door, pane: Pane { word: Cell::new(Some("sent")), keys: RefCell::default(), refusal: RefCell::default(), relaunches: Cell::new(0) }, answer, told: RefCell::default(),
                 stop: RefCell::new(Ok(Said { ok: true, words: "stopped".into() })), stops: Cell::new(0), back: Cell::new(true), resumes: Cell::new(0), tickets: RefCell::default() }
         }
         fn with<R>(&self, act: impl FnOnce(&Seams<'_>) -> R) -> R {
@@ -2368,10 +2433,224 @@ mod resume_tests {
         fn enter(&self, until: f64, now: f64) -> String {
             self.with(|s| self.door.enter(s, SEAT, &Wall { until, reading: "429", since: now, meter: &|| Err("no meter".into()), login: None, refused_at: None }, now))
         }
+        /// A watch-only wall (a vendor CLI's pane, never stopped): its seat is typed at, never stopped, exactly as agy's is.
+        fn watch(&self, until: f64, now: f64) {
+            self.door.enter_watch(SEAT, until, "agy quota", now, now, Some("told"), SENDER).unwrap();
+        }
         fn tick(&self, now: f64) -> Vec<String> { self.with(|s| self.door.tick(s, now)) }
         fn entry(&self) -> Value { self.door.held().unwrap()[SEAT].clone() }
         fn acts(&self) -> usize { self.told.borrow().iter().filter(|t| t.starts_with("[ACT]")).count() }
         fn keeps_running(&self) { *self.stop.borrow_mut() = Ok(Said { ok: false, words: "not stopped: a tool call runs".into() }); }
+    }
+
+    /// The no-key page's refusal, as the pane host writes it: the page's own words, and the one phrase
+    /// [`cliprompt::NO_KEY_PHRASE`] the wall door keys on ([`cliprompt::unsent`] carries it through `HostError`'s Display).
+    const NO_KEY_REFUSAL: &str = "refused [cli_prompt]: its pane shows \"Antigravity CLI  quota limit reached\" \
+        (whose first line buys credits); no key is ever pressed on this page, so nothing was typed; stop and start the seat \
+        (`fleet seat relaunch <seat> --no-drain`) instead";
+
+    /// A seat's rest stands, written by a hand (not the door): the agent rests by a person's word.
+    fn rest_by_hand(dir: &Path, seat: &str, until: f64, now: f64) {
+        rest::mark(dir, seat, "the owner said rest", "a-teammate", "owner", Some(until), now).unwrap();
+    }
+
+    #[test]
+    fn a_no_key_page_past_its_hour_is_restarted_once_and_nothing_is_typed() {
+        let r = Rig::new("no-key");
+        r.pane.refusing(NO_KEY_REFUSAL);
+        r.watch(AT + 3_600.0, AT);
+        r.tick(AT + 3_600.0 + 60.0);
+        let entry = r.entry();
+        assert_eq!(entry["relaunch_asked"], json!(true), "the restart was asked once: {entry}");
+        assert_eq!(r.pane.relaunches.get(), 1, "one restart: {}", r.pane.relaunches.get());
+        assert!(r.pane.keys.borrow().is_empty(), "no key or letter was typed into the page");
+        assert!(r.told.borrow().iter().all(|t| !t.starts_with("[ACT]")), "its lead is not told, for it came back");
+    }
+
+    #[test]
+    fn a_no_key_page_before_its_hour_is_left_alone() {
+        let r = Rig::new("no-key-early");
+        r.pane.refusing(NO_KEY_REFUSAL);
+        r.watch(AT + 3_600.0, AT);
+        let lines = r.tick(AT + 60.0);
+        let entry = r.entry();
+        assert_eq!(r.pane.relaunches.get(), 0, "nothing was restarted before the hour");
+        assert!(entry["relaunch_asked"].is_null(), "{entry}");
+        assert!(r.pane.keys.borrow().is_empty(), "nothing was typed");
+        assert!(open(r.entry().as_object().unwrap()), "the wall still stands: {entry}");
+        assert!(lines.iter().all(|l| !l.contains("relaunch")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_no_key_page_is_restarted_once_even_when_the_page_stands_again() {
+        let r = Rig::new("no-key-once");
+        r.pane.refusing(NO_KEY_REFUSAL);
+        r.watch(AT + 3_600.0, AT);
+        r.tick(AT + 3_600.0 + 60.0);
+        assert_eq!(r.pane.relaunches.get(), 1, "the first restart: {}", r.pane.relaunches.get());
+        let after = r.entry()["relaunch_asked"].clone();
+        r.tick(AT + 3_600.0 + 120.0);
+        r.tick(AT + 3_600.0 + 180.0);
+        assert_eq!(r.pane.relaunches.get(), 1, "the page standing again asked no second restart: {}", r.pane.relaunches.get());
+        assert_eq!(r.entry()["relaunch_asked"], after, "the asked flag stands: {}", r.entry());
+    }
+
+    // danger: money: a hand's rest is restarted over and a key typed into agy's limit page buys credits; this test is the one that proves a hand's rest is honoured and nothing is typed.
+    #[test]
+    fn an_agent_at_rest_by_a_hand_is_not_restarted() {
+        let r = Rig::new("no-key-rest");
+        r.pane.refusing(NO_KEY_REFUSAL);
+        r.watch(AT + 3_600.0, AT);
+        rest_by_hand(&r.dir, SEAT, AT + 86_400.0, AT);
+        let lines = r.tick(AT + 3_600.0 + 60.0);
+        assert_eq!(r.pane.relaunches.get(), 0, "a hand's rest was not restarted over");
+        let entry = r.entry();
+        assert!(entry["relaunch_asked"].is_null(), "the restart was not even asked: {entry}");
+        assert!(r.pane.keys.borrow().is_empty(), "nothing was typed into the page");
+        assert!(entry["released"].is_number(), "the hand's rest ended the wall, as every other page does: {entry}");
+        assert!(lines.iter().any(|l| l.contains("released")), "{lines:?}");
+    }
+
+    /// A pane whose screen stands on agy's quota limit page, captured in production: `cliprompt::tests::AGY_LIMIT_PAGE`.
+    /// Its first option (`> Add AI credits`) buys credits, so no key, letter or Enter may ever be pressed into it.
+    const AGY_PAGE: &str = crate::cliprompt::tests::AGY_LIMIT_PAGE;
+
+    /// A pane host that reads only the limit page, and remembers every byte it was asked to send. `stop` counts the pane's
+    /// close, the one act a restart's own door takes; a key press is counted nowhere, because a press is the fault.
+    #[derive(Default)]
+    struct PageHost { sent: std::sync::Mutex<Vec<String>>, stops: std::sync::atomic::AtomicU32 }
+    impl PageHost {
+        fn presses(&self) -> Vec<String> { self.sent.lock().unwrap().clone() }
+        fn stopped(&self) -> u32 { self.stops.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+    impl crate::host::PaneHost for PageHost {
+        fn name(&self) -> &str { "orca" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<crate::host::Pane>, crate::host::HostError> { Ok(Vec::new()) }
+        fn start(&self, _: &crate::host::Start) -> Result<String, crate::host::HostError> { Err(crate::host::HostError::refused("a restart starts its own pane")) }
+        fn tail(&self, _: &str, _: usize) -> Result<String, crate::host::HostError> { Ok(AGY_PAGE.to_owned()) }
+        fn send(&self, _: &str, text: &str, _: bool) -> Result<(), crate::host::HostError> {
+            self.sent.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        fn stop(&self, _: &str) -> Result<(), crate::host::HostError> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// The turn read of a seat whose pane stands on the limit page: the real production path, over the real cliprompt table
+    /// (`gather::LiveReads::turn` -> `blocked_at` -> `cliprompt::asking` -> `cliprompt::blocked`). No `TURN_JAMMED` is
+    /// written here by hand; the word comes off the screen the pane host reads.
+    struct PageReads<'a> { panes: &'a dyn crate::gather::Panes, settings: &'a dyn crate::host::Settings }
+    impl<'a> PageReads<'a> {
+        fn turn(&self, rec: &Map<String, Value>, pane: &crate::host::Pane) -> Result<(String, String), String> {
+            let cache = crate::gather::LiveCache::default();
+            let reads = crate::gather::LiveReads {
+                global_dir: std::path::Path::new("/nonexistent"), proc_root: std::path::Path::new("/nonexistent"),
+                settings: self.settings, panes: self.panes, now: AT + 3_720.0, cache: &cache, chat: None,
+            };
+            let (turn, why) = reads.turn(Some(rec), Some(pane), None, Some(true));
+            let word = turn.as_word().ok_or_else(|| format!("its turn did not read a word: {turn:?}"))?;
+            Ok((word.to_owned(), why.unwrap_or_default()))
+        }
+    }
+
+    // danger: money: agy's limit page opens with the cursor on "> Add AI credits", so a key, letter or Enter typed into it buys credits; this test is the one that proves the door restarts the seat instead of typing.
+    #[test]
+    fn a_seat_on_agys_limit_page_is_restarted_once_after_its_hour_and_nothing_is_typed() {
+        // A pane of the real host, reading the real page: its last output is 5h12m old, so `turn` reads it quiet, and its
+        // screen stands on the limit page, so the quiet pane reads TURN_JAMMED with `cliprompt::blocked`'s words.
+        let host = PageHost::default();
+        let pane = crate::host::Pane { handle: HANDLE.into(), alive: true, last_output_s: Some(18_720.0), ..crate::host::Pane::default() };
+        let panes = PagePanes { host: &host };
+        let shipped: BTreeMap<String, Value> = crate::duty::shipped_defaults().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let settings = crate::host::MapSettings(&shipped);
+        let rec = json!({
+            "seat": SEAT, "harness": crate::recipe::VENDOR_CLI, "family": "agy", "cli": "agy",
+            "pane_host": "orca", "handle": HANDLE,
+        });
+        let (turn, why) = PageReads { panes: &panes, settings: &settings }.turn(rec.as_object().unwrap(), &pane).unwrap();
+        assert_eq!(turn, crate::state::TURN_JAMMED, "a quiet pane on the limit page reads jammed, naming it: {why}");
+        assert!(why.contains(crate::cliprompt::NO_KEY_PHRASE), "the words say no key is ever pressed on this page: {why}");
+
+        // The door's waker answers the resume through the REAL `unjam`: a jammed turn whose CLI has no measured Escape
+        // dismiss key is held, and its held words carry the turn detail — which is what the door's no-key arm matches.
+        let mut ledger = crate::wake::panewake::Ledger::default();
+        let mut clock = || AT + 3_720.0;
+        let mut sleep = |_: f64| {};
+        let held = crate::wake::panewake::continue_pane(
+            SEAT, rec.as_object().unwrap(), &|| None, "orca", HANDLE, &|_| None,
+            &|record| PageReads { panes: &panes, settings: &settings }.turn(record, &pane),
+            None, &host, rec.as_object().unwrap(), &mut ledger, "the owed turn", &key(),
+            &mut clock, &mut sleep, None,
+        );
+        assert_eq!(held.status, "held", "the jammed page is held, not typed into: {held:?}");
+        assert!(held.why.contains(crate::cliprompt::NO_KEY_PHRASE), "the held words carry the no-key phrase: {}", held.why);
+        assert!(host.presses().is_empty(), "unjam typed nothing into the page: {:?}", host.presses());
+
+        // A waker that answers the resume with the words `unjam` produced, and restarts the seat the way its own refusal
+        // names it — stopping the pane, the one act a restart takes, and pressing no key on the way.
+        let waker = PageWaker { host: &host, refusal: held.why.clone(), relaunches: Default::default() };
+        let dir = std::env::temp_dir().join(format!("wall-no-key-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let door = Door::new(&dir);
+        let lanes = |_: &str| (Vec::new(), None);
+        let tickets = |_: &str| (Some(Vec::new()), None);
+        let tell = |_: &str, _: &str, _: &str| {};
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+        door.enter_watch(SEAT, AT + 3_600.0, "agy quota", AT, AT, Some("told"), SENDER).unwrap();
+        // Before the hour: nothing happens, no restart, nothing typed.
+        let before = door.tick(&seams, AT + 60.0);
+        assert_eq!(waker.asked(), 0, "nothing was restarted before the hour");
+        assert!(host.presses().is_empty(), "nothing was typed into the page before the hour");
+        assert!(before.iter().all(|l| !l.contains("relaunch")), "{before:?}");
+        // Past the hour: the door restarts the seat ONCE, and types nothing into the page.
+        let after = door.tick(&seams, AT + 3_600.0 + 60.0);
+        assert_eq!(waker.asked(), 1, "the restart was asked once after its hour");
+        assert!(host.presses().is_empty(), "no key, letter or Enter was typed into the page: {:?}", host.presses());
+        assert_eq!(host.stopped(), 1, "the restart stopped the pane once, and only once");
+        let entry = door.held().unwrap()[SEAT].clone();
+        assert_eq!(entry["relaunch_asked"], json!(true), "the asked flag stands: {entry}");
+        assert!(after.iter().any(|l| l.contains("relaunch")), "{after:?}");
+        // A later tick asks no second restart while the page stands again.
+        door.tick(&seams, AT + 3_600.0 + 120.0);
+        assert_eq!(waker.asked(), 1, "the page standing again asked no second restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const HANDLE: &str = "h1";
+
+    /// The wall door's own typed key for the first try of a watch-only entry.
+    fn key() -> String { format!("wall-door/{SEAT}@{}", AT as i64) }
+
+    /// A pane reader over one pane host: its panes list and its tails both come from the host, as a real host's do.
+    struct PagePanes<'a> { host: &'a PageHost }
+    impl<'a> crate::gather::Panes for PagePanes<'a> {
+        fn panes(&self, _: Option<&str>) -> Result<Vec<crate::host::Pane>, String> { Ok(Vec::new()) }
+        fn tail(&self, _: Option<&str>, handle: &str, _: usize, _: bool) -> Result<String, String> {
+            crate::host::PaneHost::tail(self.host, handle, 40).map_err(|e| e.to_string())
+        }
+    }
+
+    /// A waker that answers a resume with the words the real path produced, and restarts by stopping the pane — the one act
+    /// a restart takes — pressing no key into it on the way.
+    struct PageWaker<'a> { host: &'a PageHost, refusal: String, relaunches: std::sync::atomic::AtomicU32 }
+    impl<'a> PageWaker<'a> {
+        fn asked(&self) -> u32 { self.relaunches.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+    impl<'a> crate::walldoor::Waker for PageWaker<'a> {
+        fn resume(&self, _: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> {
+            Ok(Some(("held".to_owned(), self.refusal.clone())))
+        }
+        fn typed_rows(&self, _: &str) -> BTreeMap<String, Value> { BTreeMap::new() }
+        fn relaunch(&self, _: &str) -> Result<crate::walldoor::Said, String> {
+            self.relaunches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::host::PaneHost::stop(self.host, HANDLE).map_err(|e| e.to_string())?;
+            Ok(crate::walldoor::Said { ok: true, words: "relaunched with no key pressed".into() })
+        }
     }
 
     #[test]

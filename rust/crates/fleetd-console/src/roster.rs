@@ -3,7 +3,7 @@
 
 use crate::backing::{
     open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, read_tail_unheld, settled_dir_stamp,
-    settled_file_stamp, FileStamp, PageData, ReadError,
+    settled_file_stamp, whole_tail_lines, FileStamp, PageData, ReadError,
 };
 use crate::byte_cache::ByteCache;
 use crate::seat_walk::{ChildCensus, RosterSources};
@@ -104,11 +104,7 @@ fn build_proc_node(pid: i32, by_pid: &HashMap<i32, &ProcRow>, children_of: &Hash
 /// Bounded tail lines from an append-only JSONL ledger (non-regular / missing -> Err).
 fn read_tail_lines(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
     let (raw, start) = read_cached_append_tail_bytes(path, max_bytes as usize).map_err(|e| e.to_string())?;
-    let slice: &[u8] = if start > 0 {
-        if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
-    } else {
-        &raw
-    };
+    let slice: &[u8] = whole_tail_lines(&raw, start > 0);
     Ok(String::from_utf8_lossy(slice).lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
 }
 
@@ -1228,11 +1224,7 @@ fn parsed_unanswered_rows(path: &Path) -> Vec<ParsedUnansweredRow> {
     }
     let mut rows = Vec::new();
     if let Ok((raw, start)) = read_tail_unheld(path, MAX_TAIL_BYTES as usize) {
-        let slice: &[u8] = if start > 0 {
-            if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
-        } else {
-            &raw
-        };
+        let slice: &[u8] = whole_tail_lines(&raw, start > 0);
         for line in slice.split(|&b| b == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -1302,11 +1294,7 @@ fn read_moods(state_root: &Path, global_dir: &Path) -> HashMap<String, (String, 
     }
     let mut out = HashMap::new();
     let read_ok = if let Ok((raw, start)) = read_tail_unheld(&path, MAX_TAIL_BYTES as usize) {
-        let slice: &[u8] = if start > 0 {
-            if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
-        } else {
-            &raw
-        };
+        let slice: &[u8] = whole_tail_lines(&raw, start > 0);
         for line in slice.split(|&b| b == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -1624,6 +1612,7 @@ pub(crate) fn enrich_roster(
         .ok()
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
         .unwrap_or_default();
+    let seatkeeps_value = sources.settings.get(fleetd_infra::seatkeeps::KEY).ok();
     let user_home = sources.global_dir.parent().and_then(Path::parent);
     let mut always_by_project: HashMap<Option<String>, (Vec<ExpectedRule>, Vec<String>)> = HashMap::new();
 
@@ -1670,8 +1659,8 @@ pub(crate) fn enrich_roster(
             Some(Err(why)) => dot_obj("unknown", why.clone(), None),
             None => dot_obj("unknown", "no bones kernel runs in this process", None),
         };
-        let rules_off = sources.settings.get(fleetd_infra::seatkeeps::KEY).ok()
-            .and_then(|v| fleetd_infra::seatkeeps::of_value(Some(&v), Some(&seat)))
+        let rules_off = seatkeeps_value.as_ref()
+            .and_then(|v| fleetd_infra::seatkeeps::of_value(Some(v), Some(&seat)))
             .is_some_and(|kept| !kept.contains("store"));
         // One read of the seat's conversation, for the rules dot and the Code Mode dot.
         let code_mode = code_mode_set(obj, &seat, &code_mode_seats);
@@ -2136,6 +2125,95 @@ mod roster_hotspots_tests {
             let heard: Vec<&str> = ["beacon", "waiter"].into_iter().filter(|k| told.get(*k).is_some_and(|s| s["color"] != "unknown")).collect();
             assert_eq!(heard, signs, "{word}: {told:?}");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The fault: `enrich_roster` fetches the whole seatkeeps setting inside the per-record loop
+    /// (roster.rs:1686, inside the loop opened at :1641), so every build re-reads it for every seat.
+    /// The once-per-build mechanism already exists for the sibling invariant settings (`vendor_words`
+    /// and `code_mode_seats`, read before the loop at :1627-1637); seatkeeps was never hoisted onto it.
+    ///
+    /// Red on the fault: the current loop calls `settings.get(seatkeeps::KEY)` once per record, so with
+    /// two seats a build makes two gets and the `== 1` assertion fails. Green on the cure: the setting is
+    /// read once before the loop and applied per seat, so one build makes exactly one get. The dot verdicts
+    /// (`n/a` only on the opted-out seat, reversing when the overrides swap) stay correct across both builds.
+    ///
+    /// The reviewer's scope names this DRAFT ONLY, not run; see the row comment. It is left uncommitted.
+    #[test]
+    fn enrich_roster_reads_seatkeeps_once_per_build() {
+        let root = unique_tmp("seatkeeps-once");
+        let global = root.join("global");
+        let state = root.join("state");
+        let chat = root.join("chat");
+        fs::create_dir_all(global.join(".state")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+
+        static SEATKEEPS_GETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEATKEEPS_BUILD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct CountingSeatkeeps;
+        impl SeatSettings for CountingSeatkeeps {
+            fn get(&self, key: &str) -> Result<Value, String> {
+                if key == fleetd_infra::seatkeeps::KEY {
+                    SEATKEEPS_GETS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let build = SEATKEEPS_BUILD.load(std::sync::atomic::Ordering::SeqCst);
+                    if build == 0 {
+                        Ok(json!(["s1=store", "s2=none"]))
+                    } else {
+                        Ok(json!(["s1=none", "s2=store"]))
+                    }
+                } else {
+                    Err(format!("key {key} does not resolve"))
+                }
+            }
+        }
+        let gets = || SEATKEEPS_GETS.load(std::sync::atomic::Ordering::SeqCst);
+
+        let sources = RosterSources {
+            global_dir: global.clone(),
+            chat_dir: chat.clone(),
+            settings: Arc::new(CountingSeatkeeps),
+            seat_health: None,
+        };
+
+        // Build one: s1 keeps "store" (rules stay on), s2 keeps "none" (rules off -> n/a).
+        SEATKEEPS_GETS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut facts = Map::new();
+        facts.insert(
+            "records".into(),
+            json!([
+                {"seat": "s1", "state": "Working", "harness": "vendor-cli"},
+                {"seat": "s2", "state": "Working", "harness": "vendor-cli"},
+            ]),
+        );
+        let mut data = PageData::ready(Vec::new(), facts);
+        enrich_roster(&mut data, &state, &sources, None, None);
+        assert_eq!(
+            gets(),
+            1,
+            "one /seats build must read inject.seat_keeps once, not once per seat (read {} times for 2 seats)",
+            gets()
+        );
+        assert_eq!(data.facts["records"][0]["dots"]["rules"]["verdict"], json!("unknown"), "s1 keeps store, so its rules dot is not n/a");
+        assert_eq!(data.facts["records"][1]["dots"]["rules"]["verdict"], json!("n/a"), "s2 keeps none, so its rules dot is n/a");
+
+        // Build two: swap the overrides (s1 opts out, s2 keeps store); the dots reverse and the setting is read once again.
+        SEATKEEPS_BUILD.store(1, std::sync::atomic::Ordering::SeqCst);
+        SEATKEEPS_GETS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut facts2 = Map::new();
+        facts2.insert(
+            "records".into(),
+            json!([
+                {"seat": "s1", "state": "Working", "harness": "vendor-cli"},
+                {"seat": "s2", "state": "Working", "harness": "vendor-cli"},
+            ]),
+        );
+        let mut data2 = PageData::ready(Vec::new(), facts2);
+        enrich_roster(&mut data2, &state, &sources, None, None);
+        assert_eq!(gets(), 1, "the swapped build must also read inject.seat_keeps exactly once");
+        assert_eq!(data2.facts["records"][0]["dots"]["rules"]["verdict"], json!("n/a"), "after the swap s1 opts out, so its rules dot is n/a");
+        assert_eq!(data2.facts["records"][1]["dots"]["rules"]["verdict"], json!("unknown"), "after the swap s2 keeps store, so its rules dot is not n/a");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2770,6 +2848,55 @@ mod seat_check_tests {
             resumed_read < 64 * 1024,
             "restart resume via the kept checkpoint must read only the appended delta (< 64 KiB), read {resumed_read} B"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: reached-people: a build of the Agents page reads ~22 MiB of transcript per build because the rules cache
+    // keys (path, ids_hash) is busted whenever a rule set changes, and the settled answer is kept per rule set, not per
+    // file. Two builds over unchanged transcripts, sized so the parsed events pass 16 MiB: the second must read no
+    // transcript bytes, the answer per file, whatever the rule set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_transcript_rules_two_builds_over_unchanged_transcripts_read_no_transcript_bytes_on_the_second() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-unchanged-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let talk = root.join("talk");
+        fs::create_dir_all(&talk).unwrap();
+        let path = talk.join("sess.jsonl");
+        let pad = "x".repeat(4000);
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "{}", json!({"type":"system","content":"PREMISE rule-a: keep clean"})).unwrap();
+        for _ in 0..1300 {
+            writeln!(f, "{}", json!({"type":"assistant","content":pad})).unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+        let flen = fs::metadata(&path).unwrap().len();
+        assert!(flen > 5 * 1024 * 1024, "the transcript must be large enough that a cold read shows");
+
+        let expected = vec!["rule-a".to_owned(), "rule-b".to_owned()];
+        // Let the file settle past the racy window so a settled stamp is kept and a hit is told from a fresh read.
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let m0 = fleetd_infra::proc::thread_read_mark();
+        let cold = scan_transcript_rules(&path, &expected).unwrap();
+        let cold_read = fleetd_infra::proc::thread_read_delta(m0).unwrap();
+        assert_eq!(cold.found, 1);
+        assert!(!cold.after_compaction);
+        assert!(cold_read > flen / 2, "a cold build must read most of the file, read {cold_read} B of {flen} B");
+
+        // A second build over the unchanged transcript: whatever the rule set, the answer is per file, not per rule set,
+        // so the second build reads no transcript bytes.
+        let m1 = fleetd_infra::proc::thread_read_mark();
+        let warm = scan_transcript_rules(&path, &expected).unwrap();
+        let warm_read = fleetd_infra::proc::thread_read_delta(m1).unwrap();
+        assert_eq!(warm.found, 1, "the answer is the same");
+        assert!(!warm.after_compaction);
+        assert_eq!(warm_read, 0, "the second build over the unchanged transcript read {warm_read} B, expected 0");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

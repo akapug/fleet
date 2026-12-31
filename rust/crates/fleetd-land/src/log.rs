@@ -954,6 +954,8 @@ struct WireLanded {
     lines: Option<LineCounts>,
     #[serde(default, skip_serializing_if = "crate::kinds::none_of_it")]
     reader_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    looked_at: Option<Place>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1559,6 +1561,7 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
                 unread: w.unread,
                 lines: w.lines,
                 reader_ms: w.reader_ms,
+                looked_at: w.looked_at,
             }))
         } else if let Some(w) = decoded.event.listed {
             let reads = catalog.decode_reads(w.reads, w.digests, w.read_runs)?;
@@ -2125,6 +2128,7 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool, c
                     unread: l.unread,
                     lines: l.lines,
                     reader_ms: l.reader_ms,
+                    looked_at: l.looked_at.clone(),
                 });
                 serde_json::to_writer(&mut lines, &Row { seq, at_ms: e.at_ms, event: wire }).map_err(|e| Fault(e.to_string()))?;
             }
@@ -2841,7 +2845,7 @@ mod tests {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 ..Touched::default()
-            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demomc".into(), h2.clone(), 200) };
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demonc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),

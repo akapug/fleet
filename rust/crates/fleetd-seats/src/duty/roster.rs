@@ -53,11 +53,13 @@ pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
 }
 
 /// This boot's live set and the last pre-boot one: the seat names each holds that still count (`sets`), and the members
-/// carried past `seats.live_set_carry_s` that no longer do, each with why (`stale`, wake::live_set::carried_past).
+/// carried past `seats.live_set_carry_s` that no longer do, each with why (`stale`, wake::live_set::carried_past). `ended`: the
+/// members the newer of the two says were found dead and dropped.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LiveSetNames {
     pub(super) sets: Vec<std::collections::BTreeSet<String>>,
     pub(super) stale: BTreeMap<String, String>,
+    pub(super) ended: std::collections::BTreeSet<String>,
 }
 
 const LIVE_SET_CACHE_CAP: usize = 32;
@@ -132,6 +134,7 @@ fn live_sets_from_docs(_global_dir: &Path, docs: &[Value]) -> LiveSetNames {
     let bound = crate::wake::live_set::CARRY_DEFAULT_S;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut out = LiveSetNames::default();
+    out.ended = docs.first().and_then(|doc| doc.get("ended")).and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
     for doc in docs {
         let mut names = std::collections::BTreeSet::new();
         match doc.get("seats").or_else(|| doc.get("live")) {

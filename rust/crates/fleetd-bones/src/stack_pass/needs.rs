@@ -29,6 +29,7 @@ use fleetd_infra::filecache::FileStamp;
 use super::{fmt_g, layer_state, LayerRow, LayerState, StackItem};
 use fleetd_infra::fs::read_no_follow_meta;
 use fleetd_infra::json::{decode, truthy_opt};
+use fleetd_infra::tail::read_proof;
 use fleetd_infra::time::ago_words as span_words;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -667,16 +668,6 @@ fn read_consumed_cached(path: &Path, stem: &str, max_bytes: u64) -> Result<Optio
     }
 }
 
-fn read_boundary_proof(file: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
-    if len == 0 || offset < len as u64 {
-        return Some(Vec::new());
-    }
-    file.seek(SeekFrom::Start(offset - len as u64)).ok()?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf).ok()?;
-    Some(buf)
-}
-
 fn parse_compact_boundary_line(line: &[u8], min_ts: Option<f64>) -> Option<Option<f64>> {
     let needle = fleetd_infra::transcript::BOUNDARY_NEEDLE.as_bytes();
     if !line.windows(needle.len()).any(|w| w == needle) {
@@ -880,7 +871,7 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
         let proof_ok = same_file
             && (entry.scanned_to == offset
                 || (!entry.proof.is_empty()
-                    && read_boundary_proof(&mut fh, entry.scanned_to, entry.proof.len()).as_deref()
+                    && read_proof(&mut fh, entry.scanned_to, entry.proof.len()).as_deref()
                         == Some(entry.proof.as_slice())));
         if proof_ok {
             if let BoundaryOutcome::Landed(at) = entry.outcome {
@@ -947,7 +938,7 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
                 };
                 if let Some(at) = found {
                     let plen = BOUNDARY_PROOF_BYTES.min(committed as usize);
-                    if let Some(proof) = read_boundary_proof(&mut fh, committed, plen) {
+                    if let Some(proof) = read_proof(&mut fh, committed, plen) {
                         store_boundary_entry(
                             &target,
                             key,
@@ -982,7 +973,7 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
     }
 
     let plen = BOUNDARY_PROOF_BYTES.min(committed as usize);
-    if let Some(proof) = read_boundary_proof(&mut fh, committed, plen) {
+    if let Some(proof) = read_proof(&mut fh, committed, plen) {
         store_boundary_entry(
             &target,
             key,

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"strconv"
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/byname"
@@ -36,6 +38,41 @@ func readyLine(repo, tip string, command []string) string {
 		}
 	}
 	return byName
+}
+
+func readyCommand(defaultKind string, words []string) string {
+	verb := "test"
+	switch defaultKind {
+	case "CARGO_BUILD":
+		verb = "build"
+	case "BUILD":
+		verb = "run"
+	}
+	quoted := make([]string, len(words))
+	for i, w := range words {
+		quoted[i] = readyWord(w)
+	}
+	return "fab " + verb + " " + strings.Join(quoted, " ")
+}
+
+// readyWord quotes a word that holds a space (or a quote) so the line runs whole when pasted: `"a b"`, never `a b`.
+func readyWord(w string) string {
+	if w == "" || !strings.ContainsAny(w, " \t\"'") {
+		return w
+	}
+	return strconv.Quote(w)
+}
+
+func readyWhole(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	for _, w := range words {
+		if strings.HasPrefix(w, "-") || strings.ContainsAny(w, " \n\t\"'") {
+			return false
+		}
+	}
+	return true
 }
 
 // unrunnable is the refusal for a job command whose first word cannot run, or "".
@@ -117,6 +154,18 @@ func wrongRoot(repo, tip string, command []string) (folder, why string) {
 	for len(words) > 0 && (words[0] == "env" || strings.Contains(words[0], "=")) {
 		words = words[1:]
 	}
+	fromScript := false
+	if script, ok := shellScript(words); ok {
+		call, ok := scriptCall(script)
+		if !ok {
+			return "", ""
+		}
+		words = call
+		fromScript = true
+		for len(words) > 0 && (words[0] == "env" || strings.Contains(words[0], "=")) {
+			words = words[1:]
+		}
+	}
 	if len(words) < 2 {
 		return "", ""
 	}
@@ -139,6 +188,11 @@ func wrongRoot(repo, tip string, command []string) (folder, why string) {
 	}
 	verb := words[0] + " " + words[1]
 	if asked {
+		if fromScript {
+			// A script is never refused: its --manifest-path is the script's own, and moving the job would resolve
+			// it against the wrong folder. The call goes out as typed.
+			return "", ""
+		}
 		return "", fmt.Sprintf("fab test: REFUSED, nothing sent: --manifest-path names %s and the tree this job ships has no such file, so `%s` there fails; no job was sent. %s", need[0], verb, readyLine(repo, tip, command))
 	}
 	several := ""
@@ -151,8 +205,57 @@ func wrongRoot(repo, tip string, command []string) (folder, why string) {
 			several = " More than one folder has one: " + strings.Join(found, "/, ") + "/."
 		}
 	}
+	if fromScript {
+		// A script is never refused: no workspace manifest one folder down, or more than one, leaves the call as
+		// typed. The row's keep stands for the script form as it does for every call this cannot read.
+		return "", ""
+	}
 	return "", fmt.Sprintf("fab test: the job starts at the checkout's root, which has no %s, so `%s` there fails; no job was sent.%s "+
 		"Run tests by name from any folder: fab test NAME|FILE... (or `cd` to it: fab test -- sh -c 'cd DIR && %s')", need[0], verb, several, strings.Join(command, " "))
+}
+
+// shellScript is the script of a `sh -c TEXT`, `bash -c TEXT` or `dash -lc TEXT` call: the text after the shell's flag,
+// when the command opens with a shell name and a flag that takes a script (-c and its joined forms, -lc, -ec, and the
+// rest shellFlag names). ok is false for anything else: a program that is no shell here, a flag that takes a file of
+// its own, or too few words.
+func shellScript(words []string) (string, bool) {
+	if len(words) < 3 || !shellNames.MatchString(path.Base(words[0])) || !shellFlag.MatchString(words[1]) {
+		return "", false
+	}
+	return words[2], true
+}
+
+func scriptCall(script string) ([]string, bool) {
+	segments, ok := shellSegments(script)
+	if !ok || len(segments) != 1 {
+		return nil, false
+	}
+	words := segments[0]
+	for len(words) > 0 && (words[0].text == "env" || strings.Contains(words[0].text, "=")) {
+		words = words[1:]
+	}
+	if len(words) < 2 {
+		return nil, false
+	}
+	switch {
+	case words[0].text == "cargo" && (words[1].text == "test" || words[1].text == "check" || words[1].text == "clippy"):
+	case words[0].text == "go" && words[1].text == "test":
+	default:
+		return nil, false
+	}
+	for _, w := range words {
+		if strings.Contains(w.text, "$") {
+			return nil, false
+		}
+		if w.text == "cd" || strings.HasPrefix(w.text, "--manifest-path") || w.text == "-C" || strings.HasPrefix(w.text, "-C") && len(w.text) > 2 {
+			return nil, false
+		}
+	}
+	out := make([]string, len(words))
+	for i, w := range words {
+		out[i] = w.text
+	}
+	return out, true
 }
 
 // foldersWithManifest is the folders one level down whose Cargo.toml the command could mean: those that declare a

@@ -877,6 +877,7 @@ pub struct WatchShown {
     pub beats: crate::engine::Still,
     pub reds: Shown,
     pub red_lint: Option<crate::lints::RedOwned>,
+    lint_snapshot_seq: u64,
     pub landed: Vec<Arc<crate::lands::Land>>,
     pub waits: Vec<(String, u64)>,
     pub past: Vec<PastPush>,
@@ -904,6 +905,7 @@ impl Default for WatchShown {
             beats: Default::default(),
             reds: Default::default(),
             red_lint: None,
+            lint_snapshot_seq: 0,
             landed: Vec::new(),
             waits: Vec::new(),
             past: Vec::new(),
@@ -956,7 +958,11 @@ pub fn show_watch(
                     judged: state.reds.judged.clone(),
                     shaky,
                 };
-                shown.red_lint = state.lints.red_owned();
+                // Keep the shared attribution history across beats and unrelated answers.
+                if anew || shown.lint_snapshot_seq != state.lints.snapshot_seq {
+                    shown.red_lint = state.lints.red_owned();
+                    shown.lint_snapshot_seq = state.lints.snapshot_seq;
+                }
                 shown.landed = state.lands.landed.clone();
                 shown.waits = state.lands.waits().map(|(b, _, at)| (b.to_owned(), at)).collect();
                 shown.past = state.past_pushes.clone();
@@ -1075,6 +1081,8 @@ fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
         undoes: Option<ChangeId>,
         #[serde(default)]
         unread: bool,
+        #[serde(default)]
+        looked_at: Option<crate::kinds::Place>,
     }
     let Line { seq, at_ms, event: Kind { landed: l } } = serde_json::from_slice(line).map_err(|e| e.to_string())?;
     let landed = crate::kinds::Landed {
@@ -1090,6 +1098,7 @@ fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
         none_owed: None,
         reader_ms: 0,
         lines: None,
+        looked_at: l.looked_at,
     };
     Ok((seq, Some(Entry::new(seq, at_ms, Event::Landed(landed)))))
 }
@@ -3167,6 +3176,29 @@ mod tests {
         show_watch(&path, &mut shown, 3, false, 1, None).unwrap();
         assert!(shown.round.is_some(), "the whole round was read");
         assert_eq!(shown.round_parts_incomplete, Some((1, 1, format!("parts listing incomplete on {head} (job ended early); falling back"))), "the spell's own round does not end its spell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incomplete_beat_read_again_in_its_round_counts_no_new_round() {
+        use crate::log::Log as _;
+        let dir = std::env::temp_dir().join(format!("g5-heads-same-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        let log = crate::log::Rows::open(&path).unwrap();
+        let head = "b".repeat(40);
+        let bad = format!("{}{head} (job ended early); falling back", behind::INCOMPLETE);
+        log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did: bad.clone(), ended: None }).unwrap();
+        log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did: bad, ended: None }).unwrap();
+        let newer = "e".repeat(40);
+        let bad = format!("{}{newer} (job ended early); falling back", behind::INCOMPLETE);
+        log.append(3, Event::Beat { tally: None, part: behind::PART.into(), round: 6, did: bad.clone(), ended: None }).unwrap();
+        log.append(4, Event::Beat { tally: None, part: behind::PART.into(), round: 6, did: bad.clone(), ended: None }).unwrap();
+        drop(log);
+        let mut shown = WatchShown::default();
+        show_watch(&path, &mut shown, 5, false, 1, None).unwrap();
+        assert_eq!(shown.round_parts_incomplete, Some((1, 2, bad)), "two rounds in a row, each round's beat read twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

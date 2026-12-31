@@ -7,6 +7,9 @@ use crate::verbs::tagged_project;
 use crate::ledger::Row;
 use serde_json::{json, Value};
 
+/// Post-commit hint for the planner. Only the task id travels; the current row decides eligibility.
+pub const PUBLISHED: &str = "task.close_proposal";
+
 pub(crate) const ENDED_LOOK_OWED: &str = "ended, look owed";
 pub const ENDED_LOOK_DROPPED: &str = "dropped";
 /// Window within which another model family looks at a provisionally ended task (1 day).

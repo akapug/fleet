@@ -8,7 +8,9 @@ say user "$(id -un)"
 say uid "$(id -u)"
 say home "$HOME"
 say cores "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
-say memory_kb "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)"
+mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+[ -n "$mem" ] || mem=$(sysctl -n hw.memsize 2>/dev/null | awk '$1 > 0 {printf "%.0f", $1 / 1024}')
+say memory_kb "$mem"
 say disk_kb "$(df -Pk -- "$HOME" 2>/dev/null | awk 'NR == 2 {print $2 " " $4}')"
 lacks=
 # program[:the package that holds it]

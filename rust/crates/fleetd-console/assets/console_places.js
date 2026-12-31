@@ -1,6 +1,7 @@
 // "This device" on the Settings page (crate::places): the lines only this browser can answer. The server draws each line; its
 // words stand here. Messages are console_push.js's. Read again whenever the page is drawn again, so coming back is enough.
 import{android,ask,dial,el,forget,held,link,make,runs,unsure}from"/console_call.js";
+import{copied}from"/console_press.js";
 const D=document,at=id=>D.getElementById(id);
 const say=(id,state,...body)=>{const d=at(id);d.querySelector("summary span").textContent=state;d.lastElementChild.replaceChildren(...body)};
 const button=(word,act,c="")=>{const b=el("button",word,c);b.type="button";b.onclick=()=>act(b);return b};
@@ -8,8 +9,6 @@ const kept=(k,v)=>{try{if(v==null)return localStorage.getItem(k);localStorage.se
 const when=s=>new Date(s*1000).toLocaleString([],{dateStyle:"medium",timeStyle:"short"});
 const long=s=>s<60?s+" s":Math.round(s/60)+" min";
 const line=(...what)=>{const l=el("p");l.append(...what);return l};
-// A word he has to put into another program, whole, with the button that copies it.
-const copied=word=>{const c=el("code",word);return[c," ",button("Copy",b=>navigator.clipboard?.writeText(word).then(()=>{b.textContent="Copied"},()=>getSelection().selectAllChildren(c)))]};
 
 let asked=0;
 async function calls(action="call",by){

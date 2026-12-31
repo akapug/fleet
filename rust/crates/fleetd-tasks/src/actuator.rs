@@ -578,7 +578,7 @@ impl Actuator {
             Ok(l) => l,
             Err(r) => return refused_answer(&r),
         };
-        match advise(row, seat, snap, crate::clock::now(), live.floor, moving, &live) {
+        match advise(row, seat, snap, crate::clock::now(), live.floor, moving, &live, Some(self.root.as_path())) {
             Ok(advice) => {
                 let head = headroom(seat, &snap["pools"], crate::clock::now(), live.floor, &live.provider_families);
                 fields(answer("OK"), json!({"prior_art": advice.prior_art, "headroom": head, "width": width(seat)}))
@@ -589,7 +589,7 @@ impl Actuator {
 
     pub(crate) fn advise_answer(&self, row: &Value, seat: &Value, snap: &Value, moving: bool) -> Value {
         self.live_refused("custody settings")
-            .and_then(|live| advise(row, seat, snap, crate::clock::now(), live.floor, moving, &live))
+            .and_then(|live| advise(row, seat, snap, crate::clock::now(), live.floor, moving, &live, Some(self.root.as_path())))
             .map(|_| answer("OK"))
             .unwrap_or_else(|r| refused_answer(&r))
     }
@@ -1434,7 +1434,7 @@ impl Actuator {
                 return Err(refused("FAIL", "CAS revision changed"));
             }
             policy_fence(&snap, row, dest, policy_rev, claim_policy.as_ref())?;
-            let advice = advise(row, dest, &snap, crate::clock::now(), live.floor, source.is_some(), &live)?;
+            let advice = advise(row, dest, &snap, crate::clock::now(), live.floor, source.is_some(), &live, Some(self.root.as_path()))?;
             let old_lease = active_leases(doc).into_iter().find(|l| l["row_id"].as_str() == Some(row_id));
             let mut participants = vec![seat.to_owned()];
             if let Some(src) = source {
@@ -2130,10 +2130,6 @@ fn policy_fence(
     Ok(())
 }
 
-fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
-    row_ready_in(row, seat, moving, None)
-}
-
 fn row_ready_in(row: &Value, seat: &str, moving: bool, global: Option<&Path>) -> Result<(), Refused> {
     let Some(status) = row.as_object().and_then(crate::record::work_status) else {
         return Err(refused(UNKNOWN, "row state unread"));
@@ -2173,6 +2169,9 @@ pub fn row_reason_map_in_at(row: &Map<String, Value>, seat: &str, global: Option
     let owner = row.get("owner").map(py_str).unwrap_or_default();
     if !owner.eq_ignore_ascii_case(seat) {
         return Ok(Some((format!("owned by {}", if owner.is_empty() { "nobody" } else { owner.as_str() }), false)));
+    }
+    if let Some(hold) = crate::brief::no_cure_hold(global, row) {
+        return Ok(Some((hold.why(), false)));
     }
     Ok(None)
 }
@@ -2547,6 +2546,10 @@ fn hold_or_drop_line(line: &str) -> Option<(&'static str, String)> {
     Some((kind, if clean.is_empty() { format!("marked {kind}") } else { clean }))
 }
 
+pub(crate) fn mark_comment(text: &str) -> bool {
+    text.lines().any(|line| hold_or_drop_line(line).is_some() || unhold_line(line))
+}
+
 /// Whether `line` opens with a directive that lifts a prior comment HOLD (`UNHOLD`, `HOLD LIFTED`, `CLEAR HOLD`, `RESUME:`).
 fn unhold_line(line: &str) -> bool {
     let s = trim_directive_lead(line);
@@ -2733,6 +2736,13 @@ pub fn stood_down_ids(rows: &BTreeMap<String, std::sync::Arc<Map<String, Value>>
     rows.iter().filter(|(_, row)| stood_down(row, now, lift_max_s).is_some()).map(|(id, _)| id.clone()).collect()
 }
 
+pub fn standdown_rests_until(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> Option<f64> {
+    standdown_hold_map(row, now, lift_max_s).filter(|(_, unknown)| !unknown)?;
+    row.get("standdown").and_then(Value::as_object)
+        .and_then(|sd| sd.get("until")).and_then(Value::as_f64)
+        .filter(|u| u.is_finite() && *u > now)
+}
+
 fn advise(
     row: &Value,
     seat: &Value,
@@ -2741,6 +2751,7 @@ fn advise(
     floor: f64,
     moving: bool,
     live: &Live,
+    global: Option<&Path>,
 ) -> Result<Advice, Refused> {
     if snap["state"].as_str() != Some("OK") {
         let why = snap["why"]
@@ -2789,7 +2800,18 @@ fn advise(
         let leaky = if room["state"].as_str() == Some("FAIL") { "FAIL" } else { UNKNOWN };
         return Err(refused(leaky, room["why"].as_str().unwrap_or("pool headroom unread")));
     }
-    row_ready(row, seat_name, moving)?;
+    row_ready_in(row, seat_name, moving, global)?;
+    if let Some(map) = row.as_object() {
+        if let Some(hold) = crate::brief::no_cure_hold(global, map) {
+            return Err(refused("FAIL", hold.why()));
+        }
+        if let Some(hold) = row_hold_or_drop(map, now, crate::resident::idleassigned::STANDDOWN_LIFT_S) {
+            return Err(refused(
+                "FAIL",
+                format!("marked {} by {}: {}", hold.kind, hold.by, hold.why),
+            ));
+        }
+    }
     let topic = topic_of(row);
     let row_id = row["id"].as_str().unwrap_or("");
     for lease in snap["active"].as_array().into_iter().flatten() {
@@ -2993,10 +3015,10 @@ mod work_status_tests {
         let folded = |state: &str, status: &str| json!({"id": "task/1", "project": "proj", "owner": "seat-zed",
                                                          "state": state, "status": status, "refs": []});
         for state in ["active", "late"] {
-            assert!(row_ready(&folded(state, "in_progress"), "seat-zed", false).is_ok(), "{state}");
+            assert!(row_ready_in(&folded(state, "in_progress"), "seat-zed", false, None).is_ok(), "{state}");
         }
-        assert!(row_ready(&folded("open", "open"), "seat-zed", false).is_ok());
-        let refused_why = |row: &Value| row_ready(row, "seat-zed", false).err().map(|r| r.why);
+        assert!(row_ready_in(&folded("open", "open"), "seat-zed", false, None).is_ok());
+        let refused_why = |row: &Value| row_ready_in(row, "seat-zed", false, None).err().map(|r| r.why);
         assert_eq!(refused_why(&folded("met", "in_progress")).as_deref(), Some("row is not open"));
         let ledger = json!({"id": "task/2", "project": "proj", "owner": "seat-zed", "status": "in_progress", "refs": []});
         assert_eq!(refused_why(&ledger).as_deref(), Some("row is not open"));

@@ -69,7 +69,7 @@ pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA [--read-first] WHY... 
 /// Printed under a successful undo when the take-out holds the lane read-first for its next entry.
 pub const UNDO_READ_FIRST: &str = "held read-first: its lane's next entry waits until another family runs fleet land read SHA on the new tip";
 
-pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --fix COMMIT WHY... [--repo DIR]   (the cure of SHA, by the same code as fleet land unread fix SHA COMMIT WHY)\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway and the project names no reader for its author, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; the seat that holds the hand may give it on to the seat --hand names, and a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
+pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --fix COMMIT WHY... [--repo DIR]   (the cure of SHA, by the same code as fleet land unread fix SHA COMMIT WHY)\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --not-mine WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway and the project names no reader for its author, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; the seat that holds the hand may give it on to the seat --hand names, and a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --not-mine WHY, a seat of another family than the author's says it gives no word on this commit — a login, or another reader has it. It ends the wait for its author's reader at once, and it is no read: not for the first-rank list, the unread book, a no, or any count of reads. Only such a seat's word ends the hold; the author's own and one of his family do not.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
 
 pub const READ_BARE: &str = "it counts, and is recorded as BARE: say what you opened, as fleet land read SHA \"FILE:LINE what you saw\" or \"nothing found in FILE\"";
 
@@ -731,6 +731,11 @@ impl No {
         format!("{} of family {} said no to {}, which this tip builds on: {}; a yes on this tip by a seat of a family that wrote no part of it lifts it", self.by, self.family, &self.tip.as_str()[..12], self.why)
     }
 
+    /// The words of the refusal of a commit that makes the refused change again: a newer one with nothing cured.
+    pub fn refusal_again(&self) -> String {
+        format!("{} of family {} said no to {}{SAID_NO_SAME}{}; cure what it names, or a yes on this tip by a seat of a family that wrote no part of it lifts it", self.by, self.family, &self.tip.as_str()[..12], self.why)
+    }
+
     /// Who holds the hand to cure this finding: `hand` when named, else the reader who said no.
     pub fn holder(&self) -> &str {
         self.hand.as_deref().filter(|s| !s.is_empty()).unwrap_or_else(|| crate::desk::seat_of(&self.by))
@@ -752,6 +757,25 @@ pub fn say_hand(hand: &Hand) -> String {
 /// The hand of a row that [say_hand] wrote.
 pub fn hand(did: &str) -> Option<Hand> {
     serde_json::from_str(did.strip_prefix(HAND)?).ok()
+}
+
+const NOT_MINE: &str = "not mine: ";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotMine {
+    pub tip: Oid,
+    pub by: String,
+    pub family: String,
+    pub why: String,
+}
+
+pub fn say_not_mine(nm: &NotMine) -> String {
+    format!("{NOT_MINE}{}", serde_json::to_string(nm).unwrap_or_default())
+}
+
+/// The word of a row that [say_not_mine] wrote.
+pub fn not_mine(did: &str) -> Option<NotMine> {
+    serde_json::from_str(did.strip_prefix(NOT_MINE)?).ok()
 }
 
 /// One line naming who cures a finding: either the new/same holder (`already == false`), or an existing holder when a second
@@ -852,9 +876,11 @@ const SAID_NO: &str = " said no to this commit: ";
 /// So marked is a no that was said of an older commit the refused tip builds on: it names that commit.
 const SAID_NO_BEFORE: &str = ", which this tip builds on: ";
 
-/// Whether these are the words of [No::refusal] or [No::refusal_of].
+const SAID_NO_SAME: &str = ", and this tip is the same change: ";
+
+/// Whether these are the words of [No::refusal], [No::refusal_of] or [No::refusal_again].
 pub fn is_no(refused: &Refusal) -> bool {
-    matches!(refused, Refusal::NotAllowed(why) if why.contains(SAID_NO) || why.contains(SAID_NO_BEFORE))
+    matches!(refused, Refusal::NotAllowed(why) if [SAID_NO, SAID_NO_BEFORE, SAID_NO_SAME].iter().any(|said| why.contains(said)))
 }
 
 pub fn say_no(no: &No) -> String {
@@ -871,8 +897,8 @@ pub const PAST: &str = "goes past a no: ";
 
 const PAST_ROW: &str = "past a no: ";
 
-pub fn say_past(c: &Change, no: &No, how: &str) -> String {
-    format!("{PAST_ROW}{} ({}): {PAST}{}: {how}", c.id.0, c.tip, no.refusal_of(&c.tip))
+pub fn say_past(c: &Change, said: &str, how: &str) -> String {
+    format!("{PAST_ROW}{} ({}): {PAST}{said}: {how}", c.id.0, c.tip)
 }
 
 /// The commit and the words of a row that [say_past] wrote.

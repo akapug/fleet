@@ -409,7 +409,7 @@ impl Redactor<'_> {
                     if let Some((settings, root, ref aliases, own_lane)) = dm_auth {
                         let allowed = own_lane || crate::readop::is_dm_sender(aliases, o);
                         if let Err(refusal) =
-                            crate::readop::enforce_lane_gate(settings, root, allowed, false)
+                            crate::readop::enforce_lane_gate_for(settings, root, allowed, false, Some(crate::readop::LaneAsk::Found))
                         {
                             return Ok(Rewrite::Denied(refusal));
                         }
@@ -447,7 +447,7 @@ impl Redactor<'_> {
         if found.is_none() {
             if let Some((settings, root, _, own_lane)) = dm_auth {
                 if let Err(refusal) =
-                    crate::readop::enforce_lane_gate(settings, root, own_lane, false)
+                    crate::readop::enforce_lane_gate_for(settings, root, own_lane, false, Some(crate::readop::LaneAsk::Found))
                 {
                     return Ok(Rewrite::Denied(refusal));
                 }

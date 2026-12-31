@@ -1095,12 +1095,20 @@ fn read_seat_api(
         ),
         None => (session.and_then(|s| recorded_failure(duty.global(), s, now)), false),
     };
-    let posted = bind.posted.as_ref().and_then(|f| f(seat, now - settings.window_s));
     let provider_from_record = record.get("provider").and_then(Value::as_str).map(str::to_owned);
     let mut guard = hold(fold);
     if refresh_fold {
         guard.read(now);
     }
+    let floor = now - settings.window_s;
+    let has_failure = guard
+        .state()
+        .seats
+        .get(seat)
+        .is_some_and(|rows| rows.iter().any(|r| r.at >= floor && r.failed));
+    let posted = has_failure
+        .then(|| bind.posted.as_ref().and_then(|f| f(seat, floor)))
+        .flatten();
     let input = LedgerInput {
         state: guard.state(),
         why: guard.why.clone(),
@@ -1205,6 +1213,15 @@ impl Tick {
             ("trying_last", json!(r.trying_last)), ("gates", json!(r.gates)), ("remedy", json!(r.remedy)), ("remedies", json!(r.remedies)), ("wait_until", json!(r.wait_until))] {
             m.insert(k.into(), v);
         }
+        let watched = crate::gather::Watched::read(&self.duty.global().join(".state").join("proxywatch.json"));
+        m.insert("route_watched".into(), json!(watched.seats.get(seat).is_some_and(|routes| !routes.is_empty())));
+        let hook_call_at = record
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| crate::gather::hook_times(self.duty.global(), s, now))
+            .and_then(|times| times.0);
+        m.insert("hook_call_at".into(), json!(hook_call_at));
         Some(m)
     }
 
@@ -4157,6 +4174,34 @@ mod working_pane_tests {
         assert_eq!(api_ev3["firing"], json!(false), "recovery turn must clear firing: {api_ev3:?}");
         assert!(crate::health::active_agy_signin_refusal(&root, &root, "seat-agy", &rec, 1 << 20).is_none());
         bones2.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn api_event_carries_route_watched_and_hook_call_at() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-api-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let (bones, mut tick) = tick_over(&root, "idle\n");
+        // proxywatch watches a route of watched-seat only (the fleet-demovc-qwen-2 shape: absent means unwatched).
+        std::fs::write(root.join(".state/proxywatch.json"), json!({
+            "ts": 2000.0,
+            "upstream": {"qwen4": {"seats": {"watched-seat": {"state": "OK"}}}}
+        }).to_string()).unwrap();
+        // The seat's own hook record dates a call 5 s ago.
+        let counters = crate::gather::counters_path(&root, "sess-api-1");
+        std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+        std::fs::write(&counters, json!({"call-at": 1995.0}).to_string()).unwrap();
+        let Value::Object(record) = json!({"seat": "api-seat", "harness": "vendor-cli", "cli": "devin", "session": "sess-api-1"}) else { unreachable!() };
+        let now = 2000.0;
+        let unwatched = tick.api("unwatched-seat", &record, now, false).expect("api event for an unwatched seat");
+        assert_eq!(unwatched["route_watched"], json!(false), "{unwatched:?}");
+        assert_eq!(unwatched["hook_call_at"], json!(1995.0), "{unwatched:?}");
+        let watched = tick.api("watched-seat", &record, now, false).expect("api event for a watched seat");
+        assert_eq!(watched["route_watched"], json!(true), "{watched:?}");
+        assert_eq!(watched["hook_call_at"], json!(1995.0), "{watched:?}");
+        bones.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 

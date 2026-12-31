@@ -2,6 +2,8 @@
 
 **Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead — on a Mac, `launchctl bootout gui/$(id -u)/fleet-fleetd-current` and the same for `fleet-fabd`. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number. A later `fab` command starts it again.
 
+**Did `fab init-local` set limits for this computer?** On Linux it does so on a new setup. Run `fab init-local --as none` first, while the server still runs: it takes back the setting and the files `40-fleet-this-computer.conf` and `60-fleet-this-computer.conf` it wrote under `~/.config/systemd/user`. If you also typed the lines with `sudo` that it printed, delete the files named `60-fleet.conf` in the folders under `/etc/systemd/system` that those lines name, then restart the computer.
+
 **Installed with `--service`?** Remove the two services before you delete Fleet's folders. Otherwise they stay behind and try to start a program that is gone. On Linux these lines stop them, turn off their start at login and delete their files, with any change you made through `systemctl --user edit`:
 
 ```sh
@@ -41,10 +43,11 @@ rm -f "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
 | `~/.devin/AGENTS.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
 | `<project>/.git/config` | `fleet projects add --apply`, and each lane an agent claims | `fleet projects forget NAME --apply` before you remove Fleet: it takes its lines `fab.trunkRef` and `fab.trunkRemote` out, or puts back what stood there before; `git branch -D lane/NAME` takes a lane's lines out with its branch |
 | `~/.config/orca/claude-profiles/*` | only once you turn `precompute.force_all_homes` on, then every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json` | nothing: it is Claude Code's own cache, and Claude Code fetches it again (to stop it: `precompute.force_all_homes`) |
-| `~/.trash` | cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest | look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
+| `~/.trash` | cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest | look through `gcloop`, `work-gc` and `fleet-disk` in it, then `rm -rf ~/.trash/gcloop ~/.trash/work-gc ~/.trash/fleet-disk` and, once it is empty, `rmdir ~/.trash`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
 | `<mount>/.fleet-trash` | the same cleanup, for a file on another disk or mount: the folder is at the top of that mount | look through it, then delete it (to stop it: `gcloop.enabled`) |
 | `~/corpus-archive` | only when you run `fleet corpus backup`: copies of your agents' transcripts and your own | delete it if you do not want the copies |
 | `~/.cache/fleet/config-backups` | Fleet changes a settings file of an agent program: copies of the file as it was before | delete it if you do not want the copies |
+| `~/.agent-browser` | an agent starts and the program `agent-browser` is on this computer: a folder for that agent's web pages, with a link to the logins you saved | Check `~/.agent-browser/namespaces` first. If any name like Fleet's (`a` and 16 hexadecimal digits) is yours, skip this step. Otherwise `find ~/.agent-browser -mindepth 4 -maxdepth 4 -path '*/namespaces/a????????????????/state/sessions' ! -path '*/namespaces/*[!0-9a-f]*/state/sessions' -lname ../../../sessions -delete` removes the links, not the saved logins. To remove all empty folders there too: `find ~/.agent-browser -mindepth 1 -type d -empty -delete` and `rmdir ~/.agent-browser` |
 | `~/.local/bin/agent` | only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again | nothing: it is Grok's link (to stop it: `incidents.effects_enabled`) |
 
 **Did you connect other computers?** Undo that before you remove Fleet, while its server still runs:
@@ -52,7 +55,7 @@ rm -f "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
 - An agent of another computer that you let in: `fleet seat guest leave SEAT` takes its line out of your `~/.ssh/authorized_keys`. On that computer `~/.local/share/fleet-seat/bin/fleet seat-off` takes its setup off, if it made one.
 - A computer that runs your tests: `fab node remove NAME` takes Fab's folder and its line in `authorized_keys` off that computer.
 
-Notes about sent messages in `$XDG_RUNTIME_DIR/fleet-chat-intents` are gone after a restart.
+On Linux the chat rooms can lie in memory, in a folder `/dev/shm/fleet-chat-…`; `readlink ~/.fleet/_global/fleetd-front/chat` prints its name while Fleet is still there. Delete that folder with `rm -rf`, or restart the computer: it is gone then. So are the notes about sent messages in `$XDG_RUNTIME_DIR/fleet-chat-intents`.
 
 In Orca, Fleet can leave a workspace for `~/.fleet/orca-panes` and a short note under a project's name: remove both in Orca. Fleet can also keep the results of push tests in the project's `.git/fleet-push-verdicts`; if that folder is there, you can delete it.
 

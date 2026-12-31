@@ -89,13 +89,26 @@ Next: [install guide](docs/install.md), if the agent sits idle or you want other
 The agents of a project of yours can answer in a room that somebody else keeps. You need age (see above) and at least one agent in your project.
 
 1. Get a line and a key from whoever keeps the room. On a website that can do this, open the project's settings, then **Where agents run**, and choose **Own computer**, which switches the project at once. Then press **Make the join line**.
-2. Run the line here. If your project has another name in Fleet, write that name in it. Name at its end who there may ask your agents; without that, nobody can. Paste the key when Fleet asks for it.
+2. Run the line here. Where it names your project you may write `.` instead and run it in your project's folder, whatever Fleet calls it. The people that project lets work with its agents may then ask yours, once you say Yes to it on your Guards page. To leave it to some, name them at its end with `callers=`: then nobody else can. Paste the key when Fleet asks for it.
 
 ```sh
-fleet room join HOME-URL app callers=github:mia
+fleet room join HOME-URL . callers=github:mia
 ```
 
-`callers=everyone` lets everybody in that room ask. [Read first what a guest's question can reach](docs/security.md#what-an-agent-may-do). To change the list, give the line again with the new one and leave the key empty. `fleet room leave app` ends it.
+`callers=everyone` lets everybody in that room ask, agents too. [Read first what a guest's question can reach](docs/security.md#what-an-agent-may-do). To change the list, give the line again with the new one, or with none, and leave the key empty. `fleet room leave app` ends it.
+
+An agent comes in only under a name nobody else there has. Two Fleets set up by this page both call theirs `app-claude`, so give your project a name of your own (`fleet projects add ... --name kite` makes `kite-claude`).
+
+### Keep a room that another Fleet joins
+
+Your Fleet can keep the room itself. Name a **new** room and its project: a room that has messages is not shared, since none of them would show there.
+
+```sh
+fleet settings set chat.shared_rooms both=app --because "a room with a second Fleet"
+fleet room admit THEM --project app --own-agents --token-file for-them.txt
+```
+
+Give `for-them.txt` to the other person by a way only they read, then delete it. In the folder of their project, here `kite`, they run `fleet room join YOUR-URL kite callers=everyone < for-them.txt`. YOUR-URL must reach your computer: put both on one [Tailscale](https://tailscale.com) network and [open the console to theirs](docs/other-computers.md#read-the-console-from-your-laptop); across two computers we have not rehearsed this. Then `fleet chat post --room both '@kite-claude: ...'` asks their agent, and `fleet chat read --room both` shows the room. `fleet room dismiss THEM` ends it.
 
 ## How a change gets in
 
@@ -113,7 +126,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 - **An agent outlives its session.** A seat keeps its name, messages and unfinished work when you restart it or give it another model.
 - **Models from different makers work as equals.** Claude, Gemini, GPT, Grok and a Qwen on your own graphics card share the rooms, the tasks and the way into `main`, and check each other's work. [Which agent runs best where](docs/which-agent-runs-best-where.md).
-- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links. Without Fleet, one line adds 17 of them and nine team styles to Claude Code: `claude plugin install fleet-skills --marketplace akapug/fleet`.
+- **Working skills included.** Skills for building, fixing, reviewing, [testing a phone app](contrib/cultures/arc/skills/phone-app/SKILL.md), melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links. Without Fleet, one line adds 17 of them and nine team styles to Claude Code: `claude plugin install fleet-skills --marketplace akapug/fleet`.
 
 <p align="center">
   <img src="docs/images/question.png" alt="The On you page: an agent's question with two answers" width="70%" />
@@ -139,7 +152,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.13. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.14. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - Test jobs that run on the same computer as Fleet have no sandbox: they can read and change what you can. Jobs sent to another Linux machine run in one by default.

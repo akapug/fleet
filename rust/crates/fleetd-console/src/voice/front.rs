@@ -3,14 +3,17 @@
 use super::after_call::{pass_on_unanswered, tell_lead_after_call, AFTER_CALL_EVERY};
 use super::answers::HeldOwnerState;
 use super::briefing::LiveDigest;
-use super::call_record::TurnSource;
+use super::call_record::{CutReceipt, TurnSource};
 use super::call_sheet::CallSheetStore;
+use super::find::{read_early, Early};
 use super::heard::{asks_for_the_unheard, ask_whole, CallKey, CUT_AFTER_NUDGE_WINDOW, CUT_SENTENCE_WAIT, Overheards, PendingCuts, SaidNear, TurnAtWork};
 use super::her_words::{claims_agent_asked, only_says_she_looks};
 use super::his_words::{is_cut_sentence, may_be_said_near};
 use super::line::{agent_named, line_word, LineWord};
 use super::lookups::VoiceLookups;
-use super::look_rounds::Finding;
+use super::parser::LookCmd;
+use super::look_rounds::{searched_question, Finding};
+use super::one_loop;
 use super::outgoing::resolve_talk_pass;
 use super::projects::HeldNames;
 use super::prompt::{no_think_chat_body, question_of, talk_messages, talk_turn_body, LONG_PROMPT_LANE};
@@ -19,7 +22,7 @@ use super::room_watch::WATCH_STEP;
 use super::say::append_front_say_id;
 use super::settings::FrontConfig;
 use super::stream::{llm_request_target, LlmGate, LlmPriority, Tries, TOTAL_STREAM_TIMEOUT_S};
-use super::told_by_code::{goes_on, told_by_code};
+use super::told_by_code::told_by_code;
 use super::tone::Tone;
 use super::turn::run_talk_turn;
 use fleetd_chat::settings::Settings as ChatSettings;
@@ -58,11 +61,14 @@ pub(super) struct FrontRuntime {
     pub(super) turn_seq: Arc<AtomicU64>,
     pub(super) tries: Arc<Tries>,
     pub(super) pending_cut: PendingCuts,
+    /// The calls he is speaking in, by the page's word.
+    pub(super) speaking: Arc<Mutex<HashSet<CallKey>>>,
     pub(super) overheard: Overheards,
     pub(super) cut_seq: Arc<AtomicU64>,
     pub(super) held_for_owner: HeldOwnerState,
     pub(super) lookups: VoiceLookups,
     pub(super) finding: Finding,
+    pub(super) early: Arc<Early>,
     pub(super) names: Arc<HeldNames>,
     pub(super) closing: Arc<AtomicBool>,
     pub(super) calls: Arc<OnceLock<CallGates>>,
@@ -83,6 +89,7 @@ pub(crate) struct VoiceFront {
     turn_seq: Arc<AtomicU64>,
     tries: Arc<Tries>,
     pending_cut: PendingCuts,
+    speaking: Arc<Mutex<HashSet<CallKey>>>,
     overheard: Overheards,
     cut_seq: Arc<AtomicU64>,
     held_for_owner: HeldOwnerState,
@@ -92,6 +99,7 @@ pub(crate) struct VoiceFront {
     spoken_to: Arc<AtomicBool>,
     lookups: OnceLock<VoiceLookups>,
     finding: Finding,
+    early: Arc<Early>,
     names: Arc<HeldNames>,
     calls: Arc<OnceLock<CallGates>>,
     wait_s_override: Arc<Mutex<Option<f64>>>,
@@ -138,6 +146,7 @@ impl VoiceFront {
             turn_seq: Arc::new(AtomicU64::new(0)),
             tries: Arc::default(),
             pending_cut: Arc::default(),
+            speaking: Arc::default(),
             overheard: Arc::default(),
             cut_seq: Arc::new(AtomicU64::new(0)),
             held_for_owner: Arc::new((Mutex::new((false, Vec::new())), Condvar::new())),
@@ -146,6 +155,7 @@ impl VoiceFront {
             spoken_to: Arc::new(AtomicBool::new(false)),
             lookups: OnceLock::new(),
             finding: Arc::default(),
+            early: Arc::default(),
             names: Arc::default(),
             calls: Arc::default(),
             wait_s_override,
@@ -182,14 +192,30 @@ impl VoiceFront {
         let guard = WorkerGuard(Arc::clone(&self.warming));
         let (call, gate, names, tries) = (Arc::clone(&self.call), Arc::clone(&self.gate), Arc::clone(&self.names), Arc::clone(&self.tries));
         let newest = tries.newest();
+        let lookups = self.lookups.get().cloned().unwrap_or_default();
         let (chat_dir, state_root, settings_root) = (self.chat_dir.clone(), self.state_root.clone(), self.settings_root.clone());
         let spawned = std::thread::Builder::new().name("voice-front-warm".into()).spawn(move || {
             let _guard = guard;
             fleetd_infra::dutyio::fold("voice-front", || {
-                let active_projects = &names.read(&ChatStore::new(&chat_dir, &state_root).with_settings_root(&settings_root), &cfg.lead).spoken;
+                let names = names.read(&ChatStore::new(&chat_dir, &state_root).with_settings_root(&settings_root), &cfg.lead);
+                let active_projects = &names.spoken;
                 let digest = digest(&cfg);
                 // His own asks go first: a warm-up waits for the first sentence of an answer, then takes a free place or none.
                 let Some(_permit) = gate.acquire_behind(WARM_TIMEOUT) else { return };
+                if cfg.one_loop {
+                    let told = one_loop::names(&names, &lookups);
+                    let body = {
+                        let mut call = call.lock().unwrap_or_else(|e| e.into_inner());
+                        call.go_on();
+                        call.ensure_active(false);
+                        one_loop::body(&cfg, &one_loop::messages(&settings_root, &told, &call, None), true)
+                    };
+                    let (endpoint, headers) = llm_request_target(&cfg, LlmPriority::Warm);
+                    if let Err(e) = fleetd_infra::http::post_reply(&endpoint, &body.to_string(), &headers, WARM_TIMEOUT) {
+                        eprintln!("fleetd-console: voice-front not warmed: {e}");
+                    }
+                    return;
+                }
                 let (messages, changes) = {
                     let mut call = call.lock().unwrap_or_else(|e| e.into_inner());
                     // A try has asked meanwhile: the model has read all this, and a status told now would part his turn from its try.
@@ -226,15 +252,33 @@ impl VoiceFront {
         }
     }
 
+    /// He begins to speak, or ends: what waits to be sent waits for his words. The page names no call as he ends.
+    pub(crate) fn he_speaks(&self, window: Option<&str>, call: &str, begins: bool) {
+        let of = CallKey::new(window, call);
+        {
+            let mut speaking = self.speaking.lock().unwrap_or_else(|e| e.into_inner());
+            speaking.retain(|key| !of.covers(key));
+            if begins {
+                speaking.insert(of.clone());
+            }
+        }
+        let (cuts, cv) = &self.pending_cut[window.map_or(TurnSource::Page, |_| TurnSource::Phone) as usize];
+        cuts.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|(key, _)| of.covers(key)).for_each(|(_, cut)| cut.he_speaks(begins));
+        cv.notify_all();
+    }
+
     /// He is silent, and it may be the end of his turn: ask the model now what the turn would ask, with try number `no`, and
     /// give back the first sentence it would say. Nothing is written, handed on or said here: `run_talk_turn` takes the text
     /// over when his turn comes with the same words. No words: he goes on speaking, and the try before is given up.
     pub(crate) fn try_ahead(&self, no: u64, words: &str, cfg: &FrontConfig, digest: &LiveDigest) -> Option<String> {
         let words = words.trim();
+        if cfg.one_loop {
+            self.tries.begin(no, None);
+            return None;
+        }
         let joins = self.pending_cut.iter().any(|(cut, _)| !cut.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        // His turn asks no model for these: the rest of the last answer is kept, and the tone he sets or a topic he ends has its own words.
-        let kept = { let call = self.call.lock().unwrap_or_else(|e| e.into_inner()); (call.has_rest() || !call.cut_off_projects().is_empty()) && goes_on(&call, words) }
-            || Tone::asked_for(words).is_some()
+        // His turn asks no model for these: the tone he sets or a topic he ends has its own words.
+        let kept = Tone::asked_for(words).is_some()
             || cfg.tone.ends_topic(words).is_some()
             || line_word(words, &[]).is_some()
             || self.call.lock().unwrap_or_else(|e| e.into_inner()).has_line()
@@ -269,7 +313,10 @@ impl VoiceFront {
         let first = fleetd_infra::time::safe_duration_secs(cfg.timeout_s);
         let total = fleetd_infra::time::safe_duration_secs(TOTAL_STREAM_TIMEOUT_S);
         let (asking, gate, target) = (Arc::clone(&one), Arc::clone(&self.gate), llm_request_target(cfg, LlmPriority::Warm));
-        let asks = move || asking.run(&gate, target, &body, first, total);
+        let (early, store, lead, asked) = (Arc::clone(&self.early), self.store(), cfg.lead.clone(), words.to_owned());
+        let lookups = self.lookups.get().cloned().unwrap_or_default();
+        let looks = move |looks: &[LookCmd]| read_early(&early, &store, &lookups, &lead, &searched_question(&asked, looks));
+        let asks = move || asking.run(&gate, target, &body, first, total, looks);
         if std::thread::Builder::new().name("voice-front-try".into()).spawn(asks).is_err() {
             one.overtake();
             return None;
@@ -399,11 +446,13 @@ impl VoiceFront {
             turn_seq: Arc::clone(&self.turn_seq),
             tries: Arc::clone(&self.tries),
             pending_cut: Arc::clone(&self.pending_cut),
+            speaking: Arc::clone(&self.speaking),
             overheard: Arc::clone(&self.overheard),
             cut_seq: Arc::clone(&self.cut_seq),
             held_for_owner: Arc::clone(&self.held_for_owner),
             lookups: self.lookups.get().cloned().unwrap_or_default(),
             finding: Arc::clone(&self.finding),
+            early: Arc::clone(&self.early),
             names: Arc::clone(&self.names),
             closing: Arc::clone(&self.closing),
             calls: Arc::clone(&self.calls),
@@ -435,10 +484,12 @@ impl VoiceFront {
         drop(gone);
         // Half a sentence of this call is no beginning of the next one's. Its turn wakes and keeps the words, and the lead is told
         // of them with the rest of the call.
+        self.speaking.lock().unwrap_or_else(|e| e.into_inner()).retain(|of| !end.covers(of));
         let mut halves = Vec::new();
         for (via, (cuts, cv)) in [TurnSource::Page, TurnSource::Phone].into_iter().zip(self.pending_cut.iter()) {
             let mut cuts = cuts.lock().unwrap_or_else(|e| e.into_inner());
-            halves.extend(cuts.extract_if(|of, _| end.covers(of)).map(|(_, cut)| cut).filter(|cut| !cut.joined && cut.nudged_at.is_none()).map(|cut| (via, cut)));
+            // A whole order that only waited for more goes out now: he has hung up on it.
+            halves.extend(cuts.extract_if(|of, cut| end.covers(of) && !cut.goes_out()).map(|(_, cut)| cut).filter(|cut| !cut.joined && cut.nudged_at.is_none()).map(|cut| (via, cut)));
             cv.notify_all();
         }
         let mut c = self.call.lock().unwrap_or_else(|e| e.into_inner());
@@ -498,9 +549,9 @@ impl VoiceFront {
 
     /// Owner cut in during `turn_id` / `row_id`: stop emitting remaining rows of THAT answer
     /// and mark unheard rows in the call sheet (Contract §0a & §4).
-    pub(crate) fn on_cut_in(&self, turn_id: &str, row_id: Option<&str>) {
+    pub(crate) fn on_cut_in(&self, turn_id: &str, row_id: Option<&str>, receipt: Option<CutReceipt>) {
         let mut c = self.call.lock().unwrap_or_else(|e| e.into_inner());
-        c.mark_cut_in(turn_id, row_id);
+        c.mark_cut_in(turn_id, row_id, receipt);
     }
 
     /// Spawn one non-blocking voice-front turn after the owner's DM row has been recorded.
@@ -568,7 +619,7 @@ mod tests {
     use crate::voice::his_words::says_it_was_for_her;
     use crate::voice::outgoing::{execute_talk_pass, talk_fallback_to_lead, HisWords};
     use crate::voice::parser::PassCmd;
-    use crate::voice::restart::{notify_unanswered_after_restart, RESTARTED_SENT_NOTICE};
+    use crate::voice::restart::RESTARTED_SENT_NOTICE;
     use crate::voice::say::append_front_reply_or_dm;
     use fleetd_chat::post::{dm as chat_dm, post as chat_post, PostOptions};
     use fleetd_chat::rows::read_checked;
@@ -617,20 +668,51 @@ mod tests {
         assert!(turns.iter().any(|t| t["role"] == "assistant" && t["text"] == RESTARTED_SENT_NOTICE), "the notice has no row on the sheet: {sheet}");
     }
 
-    // danger: reached-people: a release makes the new server write its stale sheet over the turn the old one finished
+    // danger: lost-data: cutting a row erased the words already played, including across a restart.
     #[test]
-    fn the_restart_notice_keeps_the_turn_and_open_item_the_old_server_wrote_after_this_one_started() {
-        let (root, store, cfg, turn) = handover_fixture("keeps");
-        let mut old = CallSheetStore::open(&root);
-        old.record_owner_turn(&turn, "Tell the lead to hold the release.", TurnSource::Page);
-        // The new server starts while the old one is still answering: it holds the sheet as it stood.
-        let stale = Mutex::new(CallSheetStore::open(&root));
-        // The old one finishes its turn: the order went out and waits for the lead's answer.
-        let order = chat_post(&store, "alpha", "owner-fixture", "@lead-seat [ACT] hold the release", &PostOptions::default()).unwrap();
-        old.add_item("the lead", "hold the release", "", &turn, order.id.clone());
-        assert!(notify_unanswered_after_restart(&store, &cfg, &stale, &Arc::default(), 0.0), "the lane has no answer of his: the notice is spoken");
-        assert_old_servers_sheet_kept(&root, &turn, order.id.as_deref());
-        let _ = std::fs::remove_dir_all(&root);
+    fn cut_receipt_keeps_only_the_played_prefix() {
+        let (root, _, _, _) = handover_fixture("cut-prefix");
+        let page = Arc::new(crate::ChatPage::new(&root.join("chat"), &root));
+        let cut = |event: Value| assert_eq!(page.voice_call(event.as_object().unwrap(), None).0, 200);
+        {
+            let mut call = page.voice_front.call.lock().unwrap();
+            call.record_front_row("a", "one", "Café   opens\nat noon.");
+            call.record_front_row("b", "one", "Not on Sundays.");
+            call.record_front_row("c", "two", "Another answer.");
+        }
+        cut(json!({"event":"cut", "turn_id":"one", "row_id":"a", "heard":"Café opens", "played_ms":123, "piece_ms":456}));
+        cut(json!({"event":"cut", "turn_id":"one", "row_id":"c", "heard":"Another"}));
+        cut(json!({"event":"cut", "row_id":"a", "heard":""}));
+        let rows = &sheet_on_disk(&root)["turns"];
+        assert_eq!(rows[0]["cut"], json!({"heard":"Café opens", "played_ms":123, "piece_ms":456}));
+        assert_eq!(rows[0]["text"], "Café   opens\nat noon.");
+        assert_eq!(rows[0]["heard"], "unheard");
+        assert_eq!(rows[1]["heard"], "unheard");
+        assert!(rows[1].get("cut").is_none());
+        assert_eq!(rows[2]["heard"], "pending");
+        let call = CallSheetStore::open(&root);
+        assert_eq!(call.told_him(), "Café opens Another answer.");
+        assert_eq!(call.cut_words(Some("c")).as_deref(), Some("Café opens"));
+        assert!(call.recent_verbatim_messages(None)[0].1.ends_with("[cut off; he heard only: \"Café opens\"]"));
+        cut(json!({"event":"cut", "row_id":"c", "heard":"", "played_ms":999, "piece_ms":-1}));
+        let rows = &sheet_on_disk(&root)["turns"];
+        assert_eq!(rows[2]["cut"], json!({"heard":"", "played_ms":999}));
+        let call = CallSheetStore::open(&root);
+        assert_eq!(call.cut_words(None), None);
+        assert_eq!(call.last_spoken().as_deref(), Some("Café opens"));
+        for event in [
+            json!({"event":"cut", "row_id":"d", "heard":"noon", "played_ms":234}),
+            json!({"event":"cut", "row_id":"d", "heard":123}),
+            json!({"event":"cut", "row_id":"d"}),
+        ] {
+            page.voice_front.call.lock().unwrap().record_front_row("d", "three", "123 at noon");
+            cut(event);
+            let sheet = sheet_on_disk(&root);
+            let last = sheet["turns"].as_array().unwrap().last().unwrap();
+            assert!(last.get("cut").is_none());
+            assert_eq!(last["heard"], "unheard");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // danger: lost-data: losing the phone window erases a desktop correction and the beginning of an order.
@@ -772,7 +854,7 @@ mod tests {
         // An answer held for him asks its call again when it is written.
         let (looks, lane) = (AtomicUsize::new(0), dm_room("voice-front"));
         let gate = PostGate::new(move || looks.fetch_add(1, Ordering::SeqCst) == 0);
-        rt.held_for_owner.0.lock().unwrap().1.push(("The pump is fixed.".into(), String::new(), Some(gate), String::new()));
+        rt.held_for_owner.0.lock().unwrap().1.push(("The pump is fixed.".into(), Some(gate), String::new()));
         release_held_answers(&store, &cfg, &rt);
         assert_ne!(last(&lane)["text"], json!("The pump is fixed."));
 
@@ -835,13 +917,14 @@ mod tests {
     #[test]
     fn a_question_without_an_answer_goes_to_the_lead_once_when_it_is_late_or_he_hangs_up() {
         let asked = "What is the state of the harbor?";
-        for (label, how) in [("late", 45_000), ("hung-up", 0), ("waits", 44_000), ("told", 60_000), ("small", 60_000), ("sent", 60_000), ("dropped", 60_000)] {
-            let (root, store, cfg, _) = handover_fixture(label);
+        for (label, how) in [("late", 45_000), ("hung-up", 0), ("waits", 44_000), ("told", 60_000), ("small", 60_000), ("sent", 60_000), ("dropped", 60_000), ("loop", 60_000), ("loop-hung-up", 0)] {
+            let (root, store, mut cfg, _) = handover_fixture(label);
+            cfg.one_loop = label.starts_with("loop");
             let page = crate::ChatPage::new(&root.join("chat"), &root);
             let (rt, at) = (page.voice_front.runtime(), page.voice_front.resume_paths());
             {
                 let mut call = rt.call.lock().unwrap();
-                call.record_owner_turn("q1", if label == "small" { "Tell me the rest" } else { asked }, TurnSource::Page);
+                call.record_owner_turn("q1", if label == "small" { "Go on, please" } else { asked }, TurnSource::Page);
                 call.record_front_row("r1", "q1", "One moment.");
                 if label != "small" {
                     let item = call.add_item("harbor", "looked tasks harbor", "tasks:harbor", "q1", (label == "sent").then(|| "row-1".to_owned()));
@@ -852,7 +935,7 @@ mod tests {
                     }
                 }
                 match label {
-                    "hung-up" => call.end_call(),
+                    "hung-up" | "loop-hung-up" => call.end_call(),
                     "dropped" => assert!(call.close_latest_out_as_changed().is_some()),
                     _ => {}
                 }
@@ -869,7 +952,7 @@ mod tests {
                 pass_on_unanswered(&store, &cfg, &other.voice_front.runtime(), &other.voice_front.resume_paths());
             }
             let got: Vec<String> = read_checked(&store, &dm_room("lead-seat")).rows.iter().map(|r| r["text"].as_str().unwrap().to_owned()).collect();
-            let why = match label { "late" => "no answer came within 45 seconds", "hung-up" => "he hung up before an answer came", _ => "" };
+            let why = match label { "late" => "no answer came within 45 seconds", "hung-up" | "loop-hung-up" => "he hung up before an answer came", _ => "" };
             assert_eq!(got.len(), usize::from(!why.is_empty()), "{label}: {got:?}");
             assert!(got.iter().all(|t| t.contains("[ACT] ") && t.contains(asked) && t.contains("One moment.") && t.contains(why)), "{label}: {got:?}");
             let said = read_checked(&store, &dm_room("voice-front")).rows.iter().filter(|r| r["text"] == "I passed that on to the lead.").count();
@@ -879,41 +962,32 @@ mod tests {
         }
     }
 
-    // danger: stuck: he waits in silence after a release and nobody watches the question the old server sent out
+    // Each row: (tag, his turn already answered, a restart notice spoken, the open item watched again).
+    // danger: lost-data: a release writes its stale sheet over the turn and the open item the old server left.
     #[test]
     fn the_restart_notice_after_a_handover_also_wakes_the_open_item_of_the_old_servers_turn() {
-        let (root, store, cfg, turn) = handover_fixture("wakes");
-        let mut old = CallSheetStore::open(&root);
-        old.record_owner_turn(&turn, "Tell the lead to hold the release.", TurnSource::Page);
-        // The page is made while the old server still answers: its sheet is the one before the order went out.
-        let page = crate::ChatPage::new(&root.join("chat"), &root);
-        let front = &page.voice_front;
-        let order = chat_post(&store, "alpha", "owner-fixture", "@lead-seat [ACT] hold the release", &PostOptions::default()).unwrap();
-        old.add_item("the lead", "hold the release", "", &turn, order.id.clone());
-        let at = front.resume_paths();
-        assert!(!at.resumed.load(Ordering::SeqCst));
-        assert!(look_after_restart(&store, &cfg, &front.runtime(), &at, 0.0));
-        assert_old_servers_sheet_kept(&root, &turn, order.id.as_deref());
-        assert!(at.resumed.load(Ordering::SeqCst), "nobody watches the open item until he speaks again");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // danger: stuck: an open room question after a release stays silent until the owner speaks again
-    #[test]
-    fn open_question_resumes_on_start_even_when_owner_turn_was_already_answered() {
-        let (root, store, cfg, turn) = handover_fixture("answered-open");
-        let mut old = CallSheetStore::open(&root);
-        old.record_owner_turn(&turn, "Tell the lead to hold the release.", TurnSource::Page);
-        let order = chat_post(&store, "alpha", "owner-fixture", "@lead-seat [ACT] hold the release", &PostOptions::default()).unwrap();
-        old.add_item("the lead", "hold the release", "", &turn, order.id.clone());
-        let front_rid = append_front_reply_or_dm(&store, &cfg.seat, &turn, "Got it, I will ask the lead.").unwrap();
-        old.record_front_row(&front_rid, &turn, "Got it, I will ask the lead.");
-        let page = crate::ChatPage::new(&root.join("chat"), &root);
-        let front = &page.voice_front;
-        let at = front.resume_paths();
-        assert!(!look_after_restart(&store, &cfg, &front.runtime(), &at, 0.0), "already answered turn must not post a restart notice");
-        assert!(at.resumed.load(Ordering::SeqCst), "open question must still resume watching on start");
-        let _ = std::fs::remove_dir_all(&root);
+        for (tag, answered, notice) in [("wakes", false, true), ("answered-open", true, false)] {
+            let (root, store, cfg, turn) = handover_fixture(tag);
+            let mut old = CallSheetStore::open(&root);
+            old.record_owner_turn(&turn, "Tell the lead to hold the release.", TurnSource::Page);
+            let order = chat_post(&store, "alpha", "owner-fixture", "@lead-seat [ACT] hold the release", &PostOptions::default()).unwrap();
+            old.add_item("the lead", "hold the release", "", &turn, order.id.clone());
+            if answered {
+                let front_rid = append_front_reply_or_dm(&store, &cfg.seat, &turn, "Got it, I will ask the lead.").unwrap();
+                old.record_front_row(&front_rid, &turn, "Got it, I will ask the lead.");
+            }
+            // The page is made while the old server still answers: its sheet is the one before the order went out.
+            let page = crate::ChatPage::new(&root.join("chat"), &root);
+            let front = &page.voice_front;
+            let at = front.resume_paths();
+            assert!(!at.resumed.load(Ordering::SeqCst));
+            assert_eq!(look_after_restart(&store, &cfg, &front.runtime(), &at, 0.0), notice, "{tag}");
+            if notice {
+                assert_old_servers_sheet_kept(&root, &turn, order.id.as_deref());
+            }
+            assert!(at.resumed.load(Ordering::SeqCst), "{tag}: nobody watches the open item until he speaks again");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     // danger: reached-people: warm() or the next turn spawns a second watcher on a question THIS process already watches, speaking the reply twice

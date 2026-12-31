@@ -23,6 +23,7 @@ pub mod pushretry;
 pub mod notwhole;
 pub mod ownerwait;
 pub mod planparts;
+pub mod planstand;
 pub mod rowclock;
 pub mod saiddone;
 pub mod standdownwatch;
@@ -255,6 +256,14 @@ pub(super) mod watch_test_support {
 
     pub(super) fn lead() -> LeadOf {
         Arc::new(|p: &str| Ok(format!("{p}-lead")))
+    }
+
+    /// A lead lookup that answers the given word, Ok or Err, for the pass that must say so in the file.
+    pub(super) fn lead_answering(res: Result<&'static str, &'static str>) -> LeadOf {
+        match res {
+            Ok(s) => Arc::new(move |_| Ok(s.to_owned())),
+            Err(e) => Arc::new(move |_| Err(e.to_owned())),
+        }
     }
 
     pub(super) fn sink() -> (Tell, Said) {

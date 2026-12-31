@@ -164,6 +164,8 @@ pub mod andon {
     pub struct Andon {
         pub cfg: AndonConfig, pub state_dir: PathBuf, pub doc: AndonDoc,
         pub seen_at: Option<f64>, pub error: Option<String>,
+        /// The record as it stands on the disk, saved.
+        saved: Option<serde_json::Value>,
     }
 
     impl Andon {
@@ -174,15 +176,20 @@ pub mod andon {
                 Ok(None) => (AndonDoc::default(), None),
                 Err(err) => (AndonDoc::default(), Some(err)),
             };
-            Self { cfg, state_dir: dir, doc, seen_at: None, error }
+            Self { cfg, state_dir: dir, doc, seen_at: None, error, saved: None }
         }
         fn threshold(&self) -> usize { self.cfg.readings.max(1) }
         fn rooms(&self) -> Vec<String> {
             self.cfg.rooms.iter().map(|r| r.trim_start_matches('#').to_string()).filter(|r| !r.is_empty()).collect()
         }
         fn save(&mut self) {
-            if let Err(err) = atomic_write_json(&self.state_dir.join(STATE_FILE), &self.doc, 0o644) {
-                self.error = Some(format!("andon state not saved: {err}"));
+            let path = self.state_dir.join(STATE_FILE);
+            let now = serde_json::to_value(&self.doc).ok();
+            if now.is_some() && now == self.saved && path.exists() { return; }
+            self.saved = None;
+            match atomic_write_json(&path, &self.doc, 0o644) {
+                Ok(()) => self.saved = now,
+                Err(err) => self.error = Some(format!("andon state not saved: {err}")),
             }
         }
         fn log_row(&mut self, row: &Value) {

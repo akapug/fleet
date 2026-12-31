@@ -18,26 +18,72 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::fs::{create_private_dirs, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use crate::people_list;
 
 /// The guard's id: the friction ledger counts it so, and the owner's Guards page names it.
 pub const RULE: &str = "foreign-turn";
 /// What a marked turn may do, as its refusals say it.
-pub const MAY: &str = "Such a turn may read and edit in its own lane, commit there, speak in the chat and file tasks, whoever else asked in it.";
+pub const MAY: &str = "Such a turn may read and edit in its own lane, commit there, read what is committed in its own project (git show HEAD:FILE), speak in the chat and file tasks, whoever else asked in it.";
 /// The name of the administrator's key: a person, not an agent. No turn of his ends, so a guest's row that he reads marks nothing.
 pub const ADMIN_NAME: &str = "admin";
 /// The label a chat row or a task row bears that an agent wrote in a marked turn: the name of who asked.
 pub const LABEL: &str = "asked_outside";
 /// The same for a turn that only members of the project asked in, over the room's line.
 pub const MEMBER_LABEL: &str = "asked_by_member";
+/// The field a task row keeps when added, commented or changed in a marked turn: who asked, from which room, and their standing.
+pub const ASKED: &str = "asked_for";
 /// In a row's `foreign` record: its writer is an owner or a member of the project whose own room this is. Only the line writes it
-/// (fleetd-line `rows::hand`), where the home says so and `chat.join_rooms` names that home as the project's own; the door for
-/// other systems' words takes no fifth word.
+/// (fleetd-line `rows::hand`), where the home says so and is the one this Fleet was started for (`fleetd_line::OwnHome`), or
+/// `chat.members_may_ask` lets its members ask, and this Fleet's own console for somebody the owner's list lets ask for work
+/// ([`people_list`]); the door for other systems' words takes no fifth word.
 pub const MEMBER: &str = "member";
+/// Beside it, where [`MEMBERS_MAY_ASK`] let him in, or the owner's list of people: the word that did ([`lets_in`]). While it
+/// stands he is a member.
+pub const LET_IN: &str = "let_in";
+/// The joined homes whose members may ask this Fleet's agents, `PROJECT=URL#ID` each; owner-only. While it names one, a row from
+/// outside stops no turn that runs: it opens one of its own ([`turn`]).
+pub const MEMBERS_MAY_ASK: &str = "chat.members_may_ask";
 /// How many rows one file holds, ended ones too: a wake line may name a row the agent was given before.
 const KEPT: usize = 50;
 const NAME_CHARS: usize = 60;
 /// A mark whose turn's end nobody told is over by then: no agent stays held because one event was lost.
 const LASTS_S: f64 = 6.0 * 3600.0;
+/// After this long an answer is late: the line to a room elsewhere hands on the next question then, and a question that waits
+/// behind another's waits no longer ([`asking`]).
+pub const LATE_S: i64 = 5 * 60;
+/// How often a call under a mark is noted ([`works`]).
+const NOTED_S: f64 = 60.0;
+
+/// The home of a person of this Fleet's own list.
+pub const HERE: &str = "this Fleet";
+/// The `service` of what a person who is not the owner wrote in this Fleet's own console.
+pub const PERSON: &str = "person";
+
+/// A person's attribution, never an authorization. The name may change without moving usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub home: String,
+    pub project: String,
+    pub id: String,
+    pub name: String,
+}
+
+impl Member {
+    pub fn key(&self) -> (&str, &str, &str) { (&self.home, &self.project, &self.id) }
+
+    pub fn from_room(row: &Map<String, Value>) -> Option<Self> {
+        let foreign = row.get("foreign")?;
+        if foreign[MEMBER] != true { return None; }
+        let person = foreign.get("person")?;
+        let here = foreign["service"] == PERSON && person["by"] == "local_project";
+        if !here && (foreign["service"] != "room" || person["by"] != "linked") || !matches!(person["role"].as_str(), Some("member" | "admin" | "owner")) { return None; }
+        let part = |v: &Value| v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)).map(str::to_owned);
+        Some(Self {
+            home: if here { HERE.to_owned() } else { part(&foreign["home"])? }, project: part(&foreign["project"])?, id: part(&person["id"])?,
+            name: plain_name(person["name"].as_str()?),
+        })
+    }
+}
 
 /// One row that called the agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +95,11 @@ pub struct Handed {
     /// He is a member of this project ([`MEMBER`]): only the service's own acts are not for him to ask.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub member: bool,
+    /// The words of the setting that let him in ([`LET_IN`]), one a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Member>,
     /// Its turn stands.
     pub live: bool,
     /// It waits to open a turn: the end of the turn that runs now does not end it.
@@ -69,9 +120,108 @@ struct Held {
     /// When a row of this Fleet's own was last handed over that opens a turn.
     #[serde(default)]
     ours: f64,
+    /// When the running turn began, 0 once it is over; None where the program does not tell both ([`turn`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runs: Option<f64>,
+    /// The program's own session of that turn: the name its hooks write their record by, which no roster knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    /// The rows whose line left for the waiter that prints it, while nobody has said that it was printed ([`offer`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    offered: Vec<String>,
+    /// The rows that wait for a turn of their own and that the agent was told of ([`tell`]), newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
     /// Of a helper's file: whose helper works on under these marks, until it is over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     works_for: Option<String>,
+    // A minute may hold several short turns. Keep their starts beside the marks, not in a second ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    member_starts: Vec<(f64, Member)>,
+    // Unlike works_for, still known at the first sample after a short helper ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    helper_of: Option<String>,
+    /// When a call under a mark was last seen ([`works`]).
+    #[serde(default)]
+    works: f64,
+}
+
+impl Held {
+    fn start_member(&mut self, at: f64) {
+        let Some(who) = sole_member(self.rows.iter().filter(|r| r.live && !r.opens)) else { return };
+        self.member_starts.push((at, who.to_owned()));
+        self.member_starts.drain(..self.member_starts.len().saturating_sub(KEPT));
+    }
+}
+
+// A guest or two different askers in one turn: never charge the whole thing to either.
+fn sole_member<'a>(mut rows: impl Iterator<Item = &'a Handed>) -> Option<&'a Member> {
+    let first = rows.next()?;
+    let who = first.attribution.as_ref()?;
+    (first.member && rows.all(|r| r.member && r.attribution.as_ref().is_some_and(|m| m.key() == who.key()))).then_some(who)
+}
+
+/// A reading of existing marks for the board only. Names are display labels, not authority.
+#[derive(Default)]
+pub struct MemberWork {
+    pub turns: Vec<Member>,
+    pub helpers: Vec<Member>,
+    pub working: Option<Member>,
+    pub helping: Vec<Member>,
+}
+
+/// Starts since the previous board row, plus the work that still stands. A helper carries its
+/// own task's marks even when its parent is doing something else now.
+/// The flag certifies the scan, not the absence of marks. Keep known starts on a partial read.
+pub fn member_work(global: &Path, seats: &[&str], since: f64, now: f64) -> (std::collections::BTreeMap<String, MemberWork>, bool) {
+    let mut work = std::collections::BTreeMap::new();
+    let dir = folder(global);
+    // A failed mark may have left no file to read. Snapshot this global only, before any I/O.
+    let mut complete = {
+        let pending = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        !pending.iter().any(|file| file.parent() == Some(dir.as_path()))
+    };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    // A seat with no mark file has no marks. A helper we just enumerated must still read.
+    let read = |file: &Path, seat: bool| -> Option<Held> {
+        match crate::fs::read_no_follow(file, 1 << 20, false) {
+            Ok((bytes, false)) => serde_json::from_slice(&bytes).ok(),
+            Err(e) if seat && e.kind() == ErrorKind::NotFound => Some(Held::default()),
+            _ => None,
+        }
+    };
+    let fresh = |(at, _): &(f64, Member)| *at > since && *at <= now;
+    // A full start buffer with no preceding entry may have dropped starts in this interval.
+    let covers = |held: &Held| held.member_starts.len() < KEPT || held.member_starts[0].0 <= since;
+    let active = |held: &Held| sole_member(held.rows.iter().filter(|r| r.live && !r.opens && r.at > now - LASTS_S)).cloned();
+    for seat in seats {
+        if Instant::now() >= deadline { return (work, false); }
+        let out = work.entry(seat.to_lowercase()).or_insert_with(MemberWork::default);
+        let Some(held) = read(&path(global, seat, None), true) else { complete = false; continue };
+        complete &= covers(&held);
+        out.working = active(&held);
+        out.turns = held.member_starts.into_iter().filter(fresh).map(|(_, name)| name).collect();
+    }
+    // Old helper files can outlive a session. Do not stall the board on their directory.
+    let Ok(files) = std::fs::read_dir(dir) else { return (work, false) };
+    for entry in files {
+        if Instant::now() >= deadline { return (work, false); }
+        let Ok(entry) = entry else { complete = false; continue };
+        if !entry.file_name().to_str().is_some_and(|n| n.contains(".helper-") && n.ends_with(".json")) { continue; }
+        let file = entry.path();
+        let Some(stamp) = crate::filecache::FileStamp::of_file(&file) else { complete = false; continue };
+        if stamp.mtime_ns() as f64 * 1e-9 < now - LASTS_S { continue; }
+        let Some(held) = read(&file, false) else { complete = false; continue };
+        let Some(parent) = held.helper_of.as_ref() else {
+            if held.works_for.is_some() || held.member_starts.iter().any(fresh) { complete = false; }
+            continue;
+        };
+        let Some(seat) = work.get_mut(parent) else { continue };
+        complete &= covers(&held);
+        if held.works_for.is_some() { seat.helping.extend(active(&held)); }
+        seat.helpers.extend(held.member_starts.into_iter().filter(fresh).map(|(_, name)| name));
+    }
+    (work, complete)
 }
 
 /// Files a mark could not be written to: until a write goes through they read as an error.
@@ -102,12 +252,123 @@ pub fn plain_name(name: &str) -> String {
 /// The guest whose words a chat row bears; None for a row of this Fleet, and for one of a member in his project's own room.
 pub fn who(row: &Map<String, Value>) -> Option<String> { came_over(row).filter(|wish| !wish.member).map(|wish| wish.who) }
 
+/// Who asked in a marked turn, with the room and any `chat.members_may_ask` word that let a member in.
+/// Kept on a task row under [`ASKED`] so a later turn prints it and stands under the same mark.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asker {
+    pub who: String,
+    pub room: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Member>,
+}
+
+impl Asker {
+    /// A mark that did not read counts as a guest's.
+    pub fn unknown() -> Self {
+        Self { who: "somebody who cannot be told".into(), room: "a room that cannot be told".into(), member: false, let_in: None, attribution: None }
+    }
+
+    /// Whether this asker still stands as a member now ([`lets_in`]).
+    pub fn still_member(&self, setting: &dyn Fn(&str) -> Option<Value>) -> bool {
+        if !self.member { return false; }
+        match self.let_in.as_deref() {
+            Some(by) => lets_in(by, setting),
+            None => true,
+        }
+    }
+
+    /// One-line form for `fab task show` and helper briefs: `"asked for by Mia of kite-club, a member there"`.
+    pub fn line(&self, member_now: bool) -> String {
+        let who = plain_name(self.who.strip_suffix(", room").unwrap_or(&self.who));
+        let standing = if member_now { "member" } else { "guest" };
+        let room = self.room.trim();
+        if room.is_empty() {
+            format!("asked for by {who}, a {standing} there")
+        } else {
+            format!("asked for by {who} of {}, a {standing} there", plain_name(room))
+        }
+    }
+
+    /// The turn mark for working on task `row` under this asker's current standing.
+    pub fn handed(&self, row: &str, member_now: bool, opens: bool) -> Handed {
+        Handed {
+            row: row.to_owned(),
+            who: self.who.clone(),
+            room: self.room.clone(),
+            at: now_s(),
+            member: member_now,
+            let_in: member_now.then(|| self.let_in.clone()).flatten(),
+            live: true,
+            opens,
+            attribution: self.attribution.clone(), over_at: 0.0,
+        }
+    }
+
+    /// Read the asker mark off a task row (`asked_for`, or legacy `asked_outside`).
+    /// Absent/null is `None` (our own task); a present mark that does not read degrades to a guest (`Self::unknown`).
+    pub fn from_row(row: &Map<String, Value>) -> Option<Self> {
+        if let Some(val) = row.get(ASKED).filter(|v| !v.is_null()) {
+            let Some(obj) = val.as_object() else { return Some(Self::unknown()); };
+            let Some(who) = obj.get("who").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(Self::unknown());
+            };
+            let Some(room) = obj.get("room").and_then(Value::as_str) else {
+                return Some(Self::unknown());
+            };
+            let member = match obj.get("member") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Some(Self::unknown()),
+            };
+            let let_in = match obj.get("let_in") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() && s.lines().all(|l| !l.trim().is_empty()) => Some(s.clone()),
+                Some(_) => return Some(Self::unknown()),
+            };
+            return Some(Self { who: plain_name(who), room: if room.trim().is_empty() { String::new() } else { plain_name(room) }, member, let_in, attribution: obj.get("attribution").and_then(|v| serde_json::from_value(v.clone()).ok()) });
+        }
+        if let Some(val) = row.get(LABEL).filter(|v| !v.is_null()) {
+            return match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(who) => Some(Self { who: plain_name(who), room: String::new(), member: false, let_in: None, attribution: None }),
+                None => Some(Self::unknown()),
+            };
+        }
+        None
+    }
+}
+
+/// Whether every line of `by` ([`LET_IN`]) lets its member in now: a word of [`MEMBERS_MAY_ASK`] as it is written there, one of the
+/// owner's list by what that person's line says today.
+pub fn lets_in(by: &str, setting: &dyn Fn(&str) -> Option<Value>) -> bool {
+    let listed = |word: &str| people_list::stands(setting(people_list::KEY).as_ref(), word);
+    let named = |word: &str| matches!(setting(MEMBERS_MAY_ASK), Some(Value::Array(words)) if words.iter().any(|w| w.as_str() == Some(word)));
+    !by.is_empty() && by.lines().all(|word| if people_list::is_word(word) { listed(word) } else { named(word) })
+}
+
+/// The marks as they stand at this moment: whom the owner's list let in, and lets in no more, is a guest from here on, in a turn
+/// that runs too.
+fn as_they_stand(global: &Path, mut rows: Vec<Handed>) -> Vec<Handed> {
+    let by_list = |row: &Handed| row.member && row.let_in.as_deref().is_some_and(|by| by.lines().any(people_list::is_word));
+    if !rows.iter().any(by_list) { return rows; }
+    let list = people_list::now(global);
+    for row in rows.iter_mut().filter(|row| by_list(row)) {
+        if row.let_in.iter().flat_map(|by| by.lines()).any(|word| people_list::is_word(word) && !people_list::stands(list.as_ref(), word)) { (row.member, row.let_in) = (false, None); }
+    }
+    rows
+}
+
 /// For whom a row is, by whatever way his words came here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wish {
     pub who: String,
     /// [`MEMBER`]
     pub member: bool,
+    /// [`LET_IN`]
+    pub let_in: Option<String>,
 }
 
 /// Whose words from outside a chat row bears, a member's too.
@@ -115,13 +376,17 @@ fn came_over(row: &Map<String, Value>) -> Option<Wish> {
     let source = row.get("foreign").filter(|f| !f.is_null())?;
     let part = |key: &str| source.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let name = plain_name(part("author").or_else(|| part("name")).unwrap_or(""));
-    let member = part("service") == Some("room") && source.get(MEMBER) == Some(&Value::Bool(true));
+    let listed = part(LET_IN).is_some_and(|by| by.lines().all(people_list::is_word));
+    let member = source.get(MEMBER) == Some(&Value::Bool(true)) && (part("service") == Some("room") || part("service") == Some(PERSON) && listed);
     let who = match part("service").or_else(|| part("fleet")) {
+        Some(PERSON) => name,
         Some(service) => format!("{name}, {}", plain_name(service)),
         None => name,
     };
-    Some(Wish { who, member })
+    Some(Wish { who, member, let_in: word_of(source.get(LET_IN)) })
 }
+
+fn word_of(said: Option<&Value>) -> Option<String> { said.and_then(Value::as_str).map(str::to_owned) }
 
 /// Who asked, by the label of a row that an agent wrote in a marked turn.
 pub fn label(row: &Map<String, Value>) -> Option<String> { named(row, LABEL) }
@@ -133,8 +398,8 @@ fn named(row: &Map<String, Value>, key: &str) -> Option<String> {
 /// Whose wish a row is: another's by its writer, or by the label of ours that wrote it for them. A teammate it calls works for
 /// them too. A guest goes before a member.
 pub fn wished(row: &Map<String, Value>) -> Option<Wish> {
-    let wish = |member| move |who| Wish { who, member };
-    came_over(row).or_else(|| label(row).map(wish(false))).or_else(|| named(row, MEMBER_LABEL).map(wish(true)))
+    came_over(row).or_else(|| label(row).map(|who| Wish { who, member: false, let_in: None }))
+        .or_else(|| named(row, MEMBER_LABEL).map(|who| Wish { who, member: true, let_in: word_of(row.get(LET_IN)) }))
 }
 
 impl Wish {
@@ -193,6 +458,7 @@ fn change(path: &Path, what: For, edit: impl FnOnce(&mut Held)) -> Result<(), St
         held.rows.sort_by(|a, b| a.live.cmp(&b.live).then(a.at.total_cmp(&b.at)));
         let over = held.rows.len().saturating_sub(KEPT);
         held.rows.drain(..over);
+        held.offered.retain(|id| held.rows.iter().any(|r| r.row == *id));
         let bytes = serde_json::to_vec(&held).map_err(|e| e.to_string())?;
         replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))
     })();
@@ -211,19 +477,53 @@ pub fn hand(global: &Path, seat: &str, row: Handed, again: bool) -> Result<bool,
     let mut new = false;
     if seat.eq_ignore_ascii_case(ADMIN_NAME) { return Ok(new); }
     change(&path(global, seat, None), For::Mark, |held| {
+        let offered = held.offered.iter().position(|id| *id == row.row).map(|at| held.offered.remove(at)).is_some();
         match held.rows.iter_mut().find(|r| r.row == row.row) {
-            Some(had) if had.live => had.opens &= row.opens,
-            Some(_) if !again => {}
-            Some(had) => { *had = row; new = true; }
+            // Read again, it says what its writer may ask now.
+            Some(had) if had.live => { had.opens &= row.opens; had.member &= row.member; if !had.member { had.let_in = None; } }
+            Some(_) if !again && !offered => {}
+            // It counts from when its line left: a turn that began after that is the one it opened.
+            Some(had) => { *had = if offered { Handed { at: had.at, ..row } } else { row }; new = true; }
             None => { held.rows.push(row); new = true; }
         }
     })?;
     Ok(new)
 }
 
-/// The line that was to bring the row was not typed: its mark goes.
+/// The line of a row that calls the agent leaves for the waiter that prints it. The mark stands before that, for the line may open
+/// its turn before anybody hears that it was printed ([`hand`] says so). A prompt that somebody typed was not opened by it, so the
+/// mark rests then; a program's own report wakes it once ([`began`]). True: this mark is new.
+pub fn offer(global: &Path, seat: &str, row: Handed) -> Result<bool, String> {
+    let mut new = false;
+    if seat.eq_ignore_ascii_case(ADMIN_NAME) { return Ok(new); }
+    change(&path(global, seat, None), For::Mark, |held| {
+        let offered = held.offered.contains(&row.row);
+        match held.rows.iter_mut().find(|r| r.row == row.row) {
+            Some(had) if had.live => had.member &= row.member,
+            Some(had) => { *had = row; if !offered { held.offered.push(had.row.clone()); } }
+            None => { held.offered.push(row.row.clone()); held.rows.push(row); new = true; }
+        }
+    })?;
+    Ok(new)
+}
+
+/// The line that was to bring the row was not typed, or did not leave: its mark goes.
 pub fn take_back(global: &Path, seat: &str, row: &str) -> Result<(), String> {
     change(&path(global, seat, None), For::Standing, |held| held.rows.retain(|r| r.row != row))
+}
+
+/// Whether a turn of `seat` was opened by `row`, or read it.
+pub fn opened(global: &Path, seat: &str, row: &str) -> Result<bool, String> {
+    let held = load(&path(global, seat, None))?;
+    Ok(held.rows.iter().any(|r| r.row == row && !r.opens) && !held.offered.iter().any(|id| id == row))
+}
+
+/// The writer of `row` may ask as a member no more: where it waits to open a turn, that turn is a guest's.
+pub fn no_member(global: &Path, seat: &str, row: &str) -> Result<(), String> {
+    change(&path(global, seat, None), For::Standing, |held| {
+        let offered = held.offered.iter().any(|id| id == row);
+        held.rows.iter_mut().filter(|r| r.row == row && (r.opens || offered)).for_each(|r| { r.member = false; r.let_in = None; });
+    })
 }
 
 /// The marks an agent's turn stands under, or its helper's.
@@ -235,23 +535,103 @@ pub fn standing(global: &Path, seat: &str, helper: Option<&str>) -> Result<Vec<H
         return Err(format!("{}: the last mark could not be written", path.display()));
     }
     let over = if helper.is_some() { f64::MIN } else { now_s() - LASTS_S };
-    Ok(load(&path)?.rows.into_iter().filter(|r| r.live && r.at > over).collect())
+    Ok(as_they_stand(global, load(&path)?.rows.into_iter().filter(|r| r.live && r.at > over).collect()))
 }
 
-/// A turn begins with `prompt`. A new one ends every mark but those of the rows that waited to open it, and of a row whose
-/// line the prompt brings again; a prompt typed into the running turn (the same `id`) ends none.
-pub fn began(global: &Path, seat: &str, id: Option<&str>, prompt: &str) -> Result<(), String> {
+/// How the turns of an agent stand whose program tells them.
+pub struct Turn {
+    /// When the running one began; below 0 the same of the last one, which is over; 0 where none is known.
+    pub began: f64,
+    /// The rows from outside it was given.
+    pub given: BTreeSet<String>,
+    /// Those that wait, and it was told that they do.
+    pub told: BTreeSet<String>,
+    /// The session its hooks write their record by.
+    pub session: Option<String>,
+}
+
+impl Turn {
+    pub fn runs(&self) -> bool { self.began > 0.0 }
+}
+
+/// Whether the owner let the members of a joined home, or somebody of his list, ask here.
+pub fn members_may_ask(setting: &dyn Fn(&str) -> Option<Value>) -> bool {
+    people_list::Listed::standing(setting(people_list::KEY).as_ref()).iter().any(|one| one.grants.iter().any(|grant| grant.work)) || matches!(setting(MEMBERS_MAY_ASK), Some(Value::Array(homes)) if homes.iter().filter_map(Value::as_str).any(|home| !home.trim().is_empty()))
+}
+
+/// What a row from outside waits by, so that it opens a turn of its own and stops none of ours. None where today's way stays: no
+/// home is named in [`MEMBERS_MAY_ASK`] and nobody of the owner's list may ask, the program tells no begin and end of a turn, or the file does not read.
+pub fn turn(global: &Path, seat: &str, setting: &dyn Fn(&str) -> Option<Value>) -> Option<Turn> {
+    if !members_may_ask(setting) || seat.eq_ignore_ascii_case(ADMIN_NAME) { return None; }
+    let held = load(&path(global, seat, None)).ok()?;
+    let given = held.rows.into_iter().map(|r| r.row).filter(|id| !held.offered.contains(id)).collect();
+    Some(Turn { began: held.runs?, given, told: held.told.into_iter().collect(), session: held.session })
+}
+
+/// Whose question an agent has before it: what the next asker's waits behind.
+pub struct Asking {
+    /// The marks of the turn that is to come or runs.
+    pub marks: Vec<Handed>,
+    /// The rows from outside it was given, those too whose turn is over.
+    pub given: BTreeSet<String>,
+    /// The program tells when a turn is over: a mark stands until then. Else its answer is what ends it.
+    pub told: bool,
+}
+
+/// [`Asking`], with no regard to a setting. None: nobody from outside is before the next one. A mark counts from when its line was
+/// typed until its turn is over, and never longer than [`LATE_S`] after the last call seen under it: a dead agent holds nobody.
+pub fn asking(global: &Path, seat: &str) -> Option<Asking> {
+    if seat.eq_ignore_ascii_case(ADMIN_NAME) { return None; }
+    let held = load(&path(global, seat, None)).ok()?;
+    let since = now_s() - LATE_S as f64;
+    let given = held.rows.iter().map(|r| r.row.clone()).filter(|id| !held.offered.contains(id)).collect();
+    let marks: Vec<Handed> = held.rows.into_iter().filter(|r| r.live && r.over_at <= r.at && r.at.max(held.works) > since).collect();
+    (!marks.is_empty()).then_some(Asking { marks, given, told: held.runs.is_some() })
+}
+
+/// A call of `seat` was seen under a mark: its turn goes on.
+pub fn works(global: &Path, seat: &str) -> Result<(), String> {
+    change(&path(global, seat, None), For::Standing, |held| {
+        let now = now_s();
+        if now - held.works > NOTED_S && held.rows.iter().any(|r| r.live && !r.opens) { held.works = now; }
+    })
+}
+
+/// The agent was told that `row` waits for a turn of its own: said once for each.
+pub fn tell(global: &Path, seat: &str, row: &str) -> Result<(), String> {
+    change(&path(global, seat, None), For::Standing, |held| {
+        if held.told.iter().any(|told| told == row) { return; }
+        held.told.push(row.to_owned());
+        let over = held.told.len().saturating_sub(KEPT);
+        held.told.drain(..over);
+    })
+}
+
+/// A turn of the program's `session` begins with `prompt`. A new one ends every mark but those of the rows that waited to open it,
+/// and of a row whose line the prompt brings; a prompt typed into the running turn (the same `id`) ends none. A program's own report
+/// that names no row may be the end of a wait whose output holds one that nobody confirmed ([`offer`]): such a row counts, once.
+pub fn began(global: &Path, seat: &str, session: Option<&str>, id: Option<&str>, prompt: &str) -> Result<(), String> {
     let path = path(global, seat, None);
     // Marks that do not read end with a turn somebody opens by typing. One that a machine's line opens may be the guest's.
     if prompt.contains("[fleet chat") || prompt.trim_start().starts_with("<task-notification") { load(&path)?; }
     change(&path, For::Turn, |held| {
         let same = id.is_some() && held.turn.as_deref() == id;
+        let report = prompt.trim_start().starts_with("<task-notification") || prompt.contains("<event");
         for row in &mut held.rows {
-            let named = row.named_in(prompt);
-            row.live = row.live && (same || row.opens) || named;
+            let offered = held.offered.contains(&row.row);
+            let brought = row.named_in(prompt) || offered && report;
+            if brought { held.offered.retain(|id| *id != row.row); }
+            let opens = brought || row.opens && !offered;
+            row.live = brought || row.live && (same || opens);
             // It opens this turn, however long it lay there.
-            if named || row.opens { row.at = now_s(); }
+            if opens { row.at = now_s(); }
             row.opens = false;
+        }
+        held.session = session.map(str::to_owned);
+        if !same || !held.runs.is_some_and(|began| began > 0.0) {
+            let now = now_s();
+            held.runs = Some(now);
+            held.start_member(now);
         }
         held.turn = id.map(str::to_owned);
     })
@@ -259,20 +639,29 @@ pub fn began(global: &Path, seat: &str, id: Option<&str>, prompt: &str) -> Resul
 
 /// The turn is over.
 pub fn ended(global: &Path, seat: &str) -> Result<(), String> {
-    change(&path(global, seat, None), For::Standing, |held| held.rows.iter_mut().for_each(|r| r.live &= r.opens))
+    change(&path(global, seat, None), For::Standing, |held| {
+        held.rows.iter_mut().for_each(|r| r.live &= r.opens);
+        held.runs = Some(held.runs.map_or(0.0, |began| -began.abs()));
+    })
 }
 
 /// The same for a program that names no prompt but tells when its running turn began, and the one before: a row that waited is
 /// over when a turn began after it and then another.
 pub fn began_at(global: &Path, seat: &str, now: f64, before: Option<f64>) -> Result<(), String> {
-    change(&path(global, seat, None), For::Standing, |held| for row in &mut held.rows {
-        let over = if row.opens { before.is_some_and(|b| row.at <= b) } else { row.at < now };
-        row.live &= !over;
-        if row.opens && row.at <= now {
-            // It opened this turn: it stands until a later one begins.
-            row.opens = false;
-            row.at = now;
+    change(&path(global, seat, None), For::Standing, |held| {
+        held.runs = None;
+        let mut opened = false;
+        for row in &mut held.rows {
+            let over = if row.opens { before.is_some_and(|b| row.at <= b) } else { row.at < now };
+            row.live &= !over;
+            if row.opens && row.at <= now {
+                // It opened this turn: it stands until a later one begins.
+                row.opens = false;
+                row.at = now;
+                opened |= row.live;
+            }
         }
+        if opened { held.start_member(now); }
     })
 }
 
@@ -293,7 +682,10 @@ pub fn began_untold(global: &Path, seat: &str, session: Option<&str>, prompt: &s
         let line = line.strip_prefix("[from ").and_then(|l| l.split_once("] ")).map_or(line, |l| l.1);
         let woken = ["read room ", "read your ", "[fleet", "<event"].iter().any(|w| line.starts_with(w));
         if woken || held.rows.iter().any(|r| r.live && r.named_in(prompt)) { held.turn = session.map(str::to_owned); }
+        let opened = held.rows.iter().any(|r| r.live && r.opens);
         held.rows.iter_mut().for_each(|r| r.opens = false);
+        if opened { held.start_member(now_s()); }
+        held.runs = None;
     })
 }
 
@@ -313,7 +705,7 @@ impl Handed {
 
 /// The mark of rows that did not read: a guest may be among them.
 pub fn unknown(room: &str, opens: bool) -> Handed {
-    Handed { row: format!("unread-{}", now_s()), who: "somebody who cannot be told".into(), room: room.into(), at: now_s(), member: false, live: true, opens, over_at: 0.0 }
+    Handed { row: format!("unread-{}", now_s()), who: "somebody who cannot be told".into(), room: room.into(), at: now_s(), member: false, let_in: None, live: true, opens, attribution: None, over_at: 0.0 }
 }
 
 fn now_s() -> f64 { crate::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9) }
@@ -323,9 +715,33 @@ fn now_s() -> f64 { crate::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9
 pub fn inherit(global: &Path, seat: &str, helper: &str, marks: &[Handed], acts: bool) -> Result<(), String> {
     if marks.is_empty() { return Ok(()); }
     change(&path(global, seat, Some(helper)), For::Mark, |held| {
+        let starts = acts && held.helper_of.is_none();
         if acts { held.works_for = Some(seat.to_lowercase()); }
         for mark in marks {
-            if !held.rows.iter().any(|r| r.row == mark.row) { held.rows.push(Handed { opens: false, live: true, ..mark.clone() }); }
+            match held.rows.iter_mut().find(|r| r.row == mark.row) {
+                Some(had) => {
+                    had.live = true;
+                    had.opens = false;
+                    had.at = mark.at;
+                    had.member &= mark.member;
+                    if !had.member {
+                        had.let_in = None;
+                    } else {
+                        let words: BTreeSet<&str> = [had.let_in.as_deref(), mark.let_in.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(str::lines)
+                            .filter(|l| !l.trim().is_empty())
+                            .collect();
+                        had.let_in = (!words.is_empty()).then(|| words.into_iter().collect::<Vec<_>>().join("\n"));
+                    }
+                }
+                None => held.rows.push(Handed { opens: false, live: true, ..mark.clone() }),
+            }
+        }
+        if starts {
+            held.helper_of = Some(seat.to_lowercase());
+            held.start_member(now_s());
         }
     })
 }
@@ -360,30 +776,91 @@ pub fn admits(op: &str, words: &[String], verb: Option<&str>) -> bool {
     }
 }
 
-/// Whose helper works on under a mark, by the files of helpers that are not over: with the seat's key it cannot be told from the
-/// seat. A guest's before a member's.
-fn helper_at_work(global: &Path, seat: &str) -> Option<Handed> {
+/// Whose helper works on under a mark: a guest's before a member's.
+fn helper_at_work(global: &Path, seat: &str) -> Option<Handed> { helpers_at_work(global, seat).into_iter().min_by_key(|r| r.member) }
+
+/// The marks that helpers work on under, by the files of those that are not over: with the seat's key they cannot be told from the
+/// seat.
+fn helpers_at_work(global: &Path, seat: &str) -> Vec<Handed> {
     let (seat, over) = (seat.to_lowercase(), now_s() - LASTS_S);
     let helpers = std::fs::read_dir(folder(global)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json"));
     let shown = path(global, &seat, Some(""));
     let shown = shown.file_name().and_then(|n| n.to_str()).and_then(|n| n.rsplit_once('-')).map_or(String::new(), |(name, _)| format!("{name}-"));
     helpers.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&shown))).flat_map(|p| match load(&p) {
-        Ok(held) if held.works_for.as_deref() == Some(&seat) => held.rows.into_iter().filter(|r| r.live && r.at > over).collect(),
+        Ok(held) if held.works_for.as_deref() == Some(&seat) => as_they_stand(global, held.rows.into_iter().filter(|r| r.live && r.at > over).collect()),
         Ok(_) => Vec::new(),
         Err(_) => vec![unknown("a room that cannot be told", false)],
-    }).min_by_key(|r| r.member)
+    }).collect()
+}
+
+/// Who asked in the turn this seat (or its helper) writes from, with room and joined `let_in` (all lines, one per line).
+/// Guests go before members; an unreadable mark counts as a guest who cannot be told.
+pub fn asker(global: &Path, seat: &str, helper: Option<&str>) -> Option<Asker> {
+    if !folder(global).is_dir() { return None; }
+    let Ok(mut rows) = standing(global, seat, helper) else { return Some(Asker::unknown()); };
+    if helper.is_none() && rows.iter().all(|r| r.member) { rows.extend(helper_at_work(global, seat)); }
+    if rows.is_empty() { return None; }
+    let member = rows.iter().all(|r| r.member);
+    let mut names: Vec<&str> = Vec::new();
+    let mut room = "";
+    for row in rows.iter().filter(|r| r.member == member) {
+        if !names.contains(&row.who.as_str()) { names.push(&row.who); }
+        if room.is_empty() && !row.room.trim().is_empty() { room = &row.room; }
+    }
+    let words: BTreeSet<&str> = rows.iter().filter(|_| member).filter_map(|r| r.let_in.as_deref()).flat_map(str::lines).filter(|l| !l.trim().is_empty()).collect();
+    let let_in = (!words.is_empty()).then(|| words.into_iter().collect::<Vec<_>>().join("\n"));
+    (!names.is_empty()).then(|| Asker {
+        attribution: sole_member(rows.iter()).cloned(),
+        who: plain_name(&names.join(" and ")),
+        room: if room.is_empty() { String::new() } else { plain_name(room) },
+        member,
+        let_in,
+    })
+}
+
+/// The marks of the guests for whom this seat (or its helper) writes now, as [`asker`] tells them. Err: a mark does not read.
+pub fn guests(global: &Path, seat: &str, helper: Option<&str>) -> Result<Vec<Handed>, String> {
+    if !folder(global).is_dir() { return Ok(Vec::new()); }
+    let mut rows = standing(global, seat, helper)?;
+    if helper.is_none() { rows.extend(helper_at_work(global, seat)); }
+    rows.retain(|r| !r.member);
+    Ok(rows)
+}
+
+/// Which line the members for whom a turn works asked by.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LetInBy {
+    /// The one that this word names ([`LET_IN`]).
+    Word(String),
+    /// The one to the home this Fleet works for, whose members need no word.
+    OwnHome,
+}
+
+/// By what every member for whom this seat's turn works came in. None: a mark does not tell, the marks say more than one
+/// thing, or one of them is a guest's.
+pub fn let_in_by(global: &Path, seat: &str) -> Option<LetInBy> {
+    let mut rows = standing(global, seat, None).ok()?;
+    rows.extend(helpers_at_work(global, seat));
+    let by = rows.first()?.let_in.clone();
+    if !rows.iter().all(|r| r.member && r.let_in == by) { return None; }
+    match by {
+        None => Some(LetInBy::OwnHome),
+        Some(word) => (word.lines().count() == 1).then_some(LetInBy::Word(word)),
+    }
 }
 
 /// For whom somebody writes with `seat`'s key: who asked in its turn, or that of a helper of its that is at work. One that
 /// cannot be told counts. The guests alone where there is one.
 pub fn writes_for(global: &Path, seat: &str, helper: Option<&str>) -> Option<Wish> {
     if !folder(global).is_dir() { return None; }
-    let Ok(mut rows) = standing(global, seat, helper) else { return Some(Wish { who: "somebody who cannot be told".to_owned(), member: false }) };
+    let Ok(mut rows) = standing(global, seat, helper) else { return Some(Wish { who: "somebody who cannot be told".to_owned(), member: false, let_in: None }) };
     if helper.is_none() && rows.iter().all(|r| r.member) { rows.extend(helper_at_work(global, seat)); }
     let member = rows.iter().all(|r| r.member);
     let mut names: Vec<&str> = Vec::new();
     for row in rows.iter().filter(|r| r.member == member) { if !names.contains(&row.who.as_str()) { names.push(&row.who); } }
-    (!names.is_empty()).then(|| Wish { who: plain_name(&names.join(" and ")), member })
+    let words: BTreeSet<&str> = rows.iter().filter(|_| member).filter_map(|r| r.let_in.as_deref()).flat_map(str::lines).collect();
+    let let_in = (!words.is_empty()).then(|| words.into_iter().collect::<Vec<_>>().join("\n"));
+    (!names.is_empty()).then(|| Wish { who: plain_name(&names.join(" and ")), member, let_in })
 }
 
 /// Why the service refuses a call that writes, asked with `seat`'s key by whatever program: its turn is marked, or a helper of its
@@ -398,7 +875,7 @@ pub fn refused(global: &Path, seat: &str, op: &str, words: &[String], verb: Opti
     if member && matches!(op, "task.claim" | "task.close" | "task.update" | "work.release") { return None; }
     let what = if words.is_empty() { verb.unwrap_or(op).to_owned() } else { words.iter().take(3).cloned().collect::<Vec<_>>().join(" ") };
     let (may, left) = if member {
-        ("What comes over a room's line, from a member of the project too, lands nothing and changes no setting, no key and no agent.", format!("Nothing was done: {what}. Say in the room what you left undone: somebody does it in this Fleet itself"))
+        ("What comes over a room's line or from another person at this console, from a member of the project too, lands nothing and changes no setting, no key and no agent.", format!("Nothing was done: {what}. Say in the room what you left undone: somebody does it in this Fleet itself"))
     } else {
         (MAY, format!("Nothing was done: {what}. Say in the room what you left undone, and ask one of ours: a message of theirs frees your next turn"))
     };
@@ -417,7 +894,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str, at: f64, opens: bool) -> Handed {
-        Handed { row: id.into(), who: "Ann, mail".into(), room: "ops".into(), at: now_s() + at, member: false, live: true, opens, over_at: 0.0 }
+        Handed { row: id.into(), who: "Ann, mail".into(), room: "ops".into(), at: now_s() + at, member: false, let_in: None, live: true, opens, attribution: None, over_at: 0.0 }
     }
 
     fn live(root: &Path) -> Vec<String> {
@@ -437,20 +914,20 @@ mod tests {
         assert!(!hand(&root, "bob", row("aaaaaaaa1111", 2.0, false), false).unwrap() && live(&root).is_empty());
         assert!(hand(&root, "bob", row("aaaaaaaa1111", 3.0, false), true).unwrap());
         // The end was lost: a prompt typed into the same turn ends nothing, the next turn's does.
-        began(&root, "bob", Some("p1"), "go on").unwrap();
+        began(&root, "bob", None, Some("p1"), "go on").unwrap();
         assert!(live(&root).is_empty(), "an own prompt opens a turn: the old mark is over");
         hand(&root, "bob", row("aaaaaaaa1111", 3.0, false), true).unwrap();
-        began(&root, "bob", Some("p1"), "and this").unwrap();
+        began(&root, "bob", None, Some("p1"), "and this").unwrap();
         assert_eq!(live(&root).len(), 1, "typed into the running turn");
         // Rung while a turn ran: it stands through that end and through the turn it opens.
         hand(&root, "bob", row("bbbbbbbb2222", 4.0, true), false).unwrap();
         ended(&root, "bob").unwrap();
         assert_eq!(live(&root), ["bbbbbbbb2222"]);
-        began(&root, "bob", Some("p2"), "ours").unwrap();
+        began(&root, "bob", None, Some("p2"), "ours").unwrap();
         assert_eq!(live(&root), ["bbbbbbbb2222"], "both in one turn: the mark stands");
         ended(&root, "bob").unwrap();
         assert!(live(&root).is_empty());
-        began(&root, "bob", Some("p3"), "<event>[fleet chat #ops bbbbbbbb \u{2192} bob @t] x: y</event>").unwrap();
+        began(&root, "bob", None, Some("p3"), "<event>[fleet chat #ops bbbbbbbb \u{2192} bob @t] x: y</event>").unwrap();
         assert_eq!(live(&root), ["bbbbbbbb2222"], "a wake line that brings the row opens a marked turn");
         // By times, for a program with no prompt hook.
         let base = now_s();
@@ -494,6 +971,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // danger: refusal: a turn whose begin or end is not told is taken for one, and a question from outside waits for ever.
+    #[test]
+    fn a_row_waits_only_by_turns_that_are_told() {
+        let root = std::env::temp_dir().join(format!("outside-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let homes = |words: Value| move |key: &str| (key == MEMBERS_MAY_ASK).then(|| words.clone());
+        let on = homes(serde_json::json!(["shop=https://rooms.example"]));
+        let runs = || turn(&root, "bob", &on).map(|t| t.runs());
+        assert_eq!(runs(), None, "nothing told yet");
+        began(&root, "bob", None, Some("p1"), "go on").unwrap();
+        assert_eq!(runs(), Some(true));
+        for off in [serde_json::json!([]), serde_json::json!([" "]), serde_json::json!("shop"), Value::Null] { assert!(turn(&root, "bob", &homes(off)).is_none()); }
+        let at = turn(&root, "bob", &on).unwrap().began;
+        began(&root, "bob", None, Some("p1"), "typed into it").unwrap();
+        assert_eq!(turn(&root, "bob", &on).unwrap().began, at);
+        hand(&root, "bob", row("aaaaaaaa1111", 0.0, false), false).unwrap();
+        assert!(turn(&root, "bob", &on).unwrap().given.contains("aaaaaaaa1111"));
+        ended(&root, "bob").unwrap();
+        assert_eq!(runs(), Some(false));
+        for untold in [|root: &Path| began_untold(root, "bob", None, "x").unwrap(), |root: &Path| began_at(root, "bob", 1.0, None).unwrap()] {
+            began(&root, "bob", None, Some("p2"), "go on").unwrap();
+            untold(&root);
+            assert_eq!(runs(), None);
+        }
+        // What an older Fleet wrote, and what does not read.
+        for held in [&br#"{"rows":[],"turn":"p1","ours":0.0}"#[..], b"{"] {
+            std::fs::write(path(&root, "bob", None), held).unwrap();
+            assert_eq!(runs(), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_guests_row_marks_no_person() {
         let root = std::env::temp_dir().join(format!("outside-admin-{}", std::process::id()));
@@ -524,7 +1033,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let row_of = |f: Value| serde_json::json!({ "foreign": f }).as_object().unwrap().clone();
         let mia = row_of(serde_json::json!({"service": "room", "author": "Mia", "member": true}));
-        assert_eq!((who(&mia), wished(&mia)), (None, Some(Wish { who: "Mia, room".into(), member: true })));
+        assert_eq!((who(&mia), wished(&mia)), (None, Some(Wish { who: "Mia, room".into(), member: true, let_in: None })));
         let member = Handed { who: "Mia, room".into(), member: true, ..row("aaaaaaaa1111", 0.0, false) };
         let no = |op: &str| refused(&root, "bob", op, &[], None).unwrap_or_default();
         hand(&root, "bob", member.clone(), false).unwrap();
@@ -536,11 +1045,90 @@ mod tests {
         helper_over(&root, "bob", "a1").unwrap();
         hand(&root, "bob", row("cccccccc3333", 0.0, false), false).unwrap();
         assert!(no("task.close").starts_with("Ann, mail, who is not of this Fleet, asked in this turn (row cccccccc in ops and 1 more)"), "{}", no("task.close"));
-        assert_eq!(writes_for(&root, "bob", None).unwrap(), Wish { who: "Ann, mail".into(), member: false });
+        assert_eq!(writes_for(&root, "bob", None).unwrap(), Wish { who: "Ann, mail".into(), member: false, let_in: None });
         // What an agent writes in either turn bears it on to whom it calls; a word nobody wrote so is a guest's.
         for (label, member) in [(LABEL, false), (MEMBER_LABEL, true)] {
             assert_eq!(wished(serde_json::json!({ label: "Mia, room" }).as_object().unwrap()).map(|w| w.member), Some(member));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asker_formats_line_checks_let_in_and_degrades_corrupt_marks_to_guest() {
+        let root = std::env::temp_dir().join(format!("outside-asker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let let_in = "kite-club=https://rooms.example#proj:kite";
+        let member = Handed {
+            who: "Mia, room".into(),
+            room: "kite-club".into(),
+            member: true,
+            let_in: Some(let_in.into()),
+            ..row("aaaaaaaa1111", 0.0, false)
+        };
+        hand(&root, "bob", member, false).unwrap();
+        let a = asker(&root, "bob", None).unwrap();
+        assert_eq!(a.line(true), "asked for by Mia of kite-club, a member there");
+        assert_eq!(a.line(false), "asked for by Mia of kite-club, a guest there");
+        let on = |key: &str| (key == MEMBERS_MAY_ASK).then(|| serde_json::json!([let_in]));
+        let off = |key: &str| (key == MEMBERS_MAY_ASK).then(|| serde_json::json!([]));
+        assert!(a.still_member(&on));
+        assert!(!a.still_member(&off));
+        // Two members of two projects: joined multi-line let_in; revoking the second degrades to guest.
+        let let_in_b = "boat-club=https://rooms.example#proj:boat";
+        let member_b = Handed {
+            who: "Sam, room".into(),
+            room: "boat-club".into(),
+            member: true,
+            let_in: Some(let_in_b.into()),
+            ..row("bbbbbbbb2222", 1.0, false)
+        };
+        hand(&root, "bob", member_b, false).unwrap();
+        let both = asker(&root, "bob", None).unwrap();
+        assert_eq!(both.let_in.as_deref(), Some("boat-club=https://rooms.example#proj:boat\nkite-club=https://rooms.example#proj:kite"));
+        let both_on = |key: &str| (key == MEMBERS_MAY_ASK).then(|| serde_json::json!([let_in, let_in_b]));
+        let only_first = |key: &str| (key == MEMBERS_MAY_ASK).then(|| serde_json::json!([let_in]));
+        assert!(both.still_member(&both_on));
+        assert!(!both.still_member(&only_first), "revoking the second project's let_in must degrade to guest");
+        // Corrupt task mark degrades to guest, never None.
+        for bad in [serde_json::json!("bad"), serde_json::json!({}), serde_json::json!({"who": "Mia", "room": "r", "member": "yes"})] {
+            let mut m = Map::new();
+            m.insert(ASKED.into(), bad);
+            let parsed = Asker::from_row(&m).unwrap();
+            assert!(!parsed.member);
+        }
+        assert_eq!(Asker::from_row(&Map::new()), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: refusal: re-inheriting a task row on the same helper after it becomes a guest's must downgrade it, never keep member standing.
+    #[test]
+    fn inherit_downgrades_existing_row_from_member_to_guest_and_clears_let_in() {
+        let root = std::env::temp_dir().join(format!("outside-inherit-downgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let let_in = "kite-club=https://rooms.example#proj:kite";
+        let as_member = Handed {
+            row: "task/3".into(),
+            who: "Mia, room".into(),
+            room: "kite-club".into(),
+            at: now_s(),
+            member: true,
+            let_in: Some(let_in.into()),
+            live: true,
+            opens: false,
+            attribution: None, over_at: 0.0,
+        };
+        inherit(&root, "bob", "helper-bob-task-3", std::slice::from_ref(&as_member), true).unwrap();
+        let first = standing(&root, "bob", Some("helper-bob-task-3")).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].member && first[0].let_in.as_deref() == Some(let_in));
+
+        // Now task/3 is a guest's (e.g. owner said No or a guest commented) and helper starts again.
+        let as_guest = Handed { member: false, let_in: None, at: now_s() + 1.0, ..as_member };
+        inherit(&root, "bob", "helper-bob-task-3", &[as_guest], true).unwrap();
+        let after = standing(&root, "bob", Some("helper-bob-task-3")).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(!after[0].member, "re-inheriting as guest must downgrade existing member row");
+        assert_eq!(after[0].let_in, None, "downgraded row must clear let_in");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

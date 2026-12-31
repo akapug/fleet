@@ -589,8 +589,16 @@ impl HooksDuty {
     ) -> Option<String> {
         // The answer-commit records are written now; the after-work is staged, never run here: the front settles it once
         // it has written this answer, and drops it when the write fails (Duty::settled). A body that ends past its
-        // deadline was already answered hook_deadline, so it commits, observes, and stages nothing.
-        (!call.left().is_zero()).then(|| {
+        // deadline was already answered hook_deadline, so it commits, observes, and stages nothing — except rolling back
+        // any `answer_held` notes that `answer_limit::fit` already took or prepared for delivery on this call.
+        if call.left().is_zero() {
+            let env = self.record_env();
+            for effect in after.iter().filter(|e| e.op == crate::answer_limit::HELD) {
+                crate::answer_limit::settle(env.state_root, effect);
+            }
+            return None;
+        }
+        Some({
             let refused = if exit == 2 { Some(stderr.to_string()) } else { denied(action) };
             let seat = self.resolve_seat(call, &norm_payload, proved);
             // The seat's event goes to its observer (a hand-over: the memo writer runs on its own thread, after this answer).

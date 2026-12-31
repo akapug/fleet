@@ -2,6 +2,7 @@
 //! `tool_secrets.grant`; run `tool_secrets.use`. A refused gate writes nothing, its audit row included.
 use crate::secrets_notify::fleet_settings;
 use crate::Duty14Context;
+use fleetd_infra::assistant::is_executable_file;
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{HeldDirectory, LockGuard};
@@ -281,10 +282,6 @@ const AGE_MISSING: Refuse = Refuse::with_detail(
     "age or age-keygen is not installed; install age or set tool_secrets.age_path",
 );
 const POLICY: Refuse = Refuse::new("secret_policy_invalid");
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
-}
 
 pub fn resolve_age_exe_on(path_env: Option<&std::ffi::OsStr>, extra_dirs: &[PathBuf]) -> Option<(String, String)> {
     resolve_age_exe_by(path_env, extra_dirs, only_root_may_write)
@@ -1245,12 +1242,12 @@ impl<'a> RenderAsk<'a> {
     }
 }
 
-/// A model id the render may name: `[A-Za-z0-9]` then `[A-Za-z0-9._:/@+-]`, at most 128.
+/// A model id the render may name: `[A-Za-z0-9@]` then `[A-Za-z0-9._:/@+-]`, at most 128.
 fn is_model(text: &str) -> bool {
     let b = text.as_bytes();
     !b.is_empty()
         && b.len() <= 128
-        && b[0].is_ascii_alphanumeric()
+        && (b[0].is_ascii_alphanumeric() || b[0] == b'@')
         && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 

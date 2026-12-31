@@ -506,7 +506,10 @@ pub(crate) fn beacon_step(seat: &str, record: &Map<String, Value>, setting: &dyn
     if bridge_holds_waiter(record) { return String::new(); }
     match seat_arm(&shell_quote(seat), record, setting) {
         Some(arm) if arm.warm => format!("First make this call, it arms your inbox beacon: {}.", arm.first()),
-        Some(arm) => format!("First arm your inbox beacon: run `{}` with your native background tool, and again each time it ends.", arm.command),
+        // Antigravity 1.6.7 asks before `manage_task`, also a list and whatever the start words say: a turn stands there
+        // until somebody presses.
+        Some(arm) => format!("First arm your inbox beacon: run `{}` with your native background tool, and again each time it ends.{}", arm.command,
+            if crate::recipe::arm_names(record).iter().any(|name| name == "agy") { " Never call manage_task: your program stops at a question there. A background job tells its end by itself, and its output is a file." } else { "" }),
         None if crate::recipe::headless(record) => "You have no window: arm no inbox beacon and leave nothing running. A message that comes later starts your next turn, in this same session.".to_owned(),
         None => "Arm no inbox beacon: fleet wakes you through your pane.".to_owned(),
     }

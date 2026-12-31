@@ -580,7 +580,7 @@ impl Sensors {
         let bytes = fleetd_infra::pyjson::dumps_value(&doc, None, true);
         if fleetd_infra::fs::read_regular(&path).ok().as_deref() != Some(bytes.as_bytes()) {
             let _ = std::fs::create_dir_all(self.global_dir.join(".state"));
-            let _ = fleetd_infra::fs::replace_atomic(&path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+            let _ = fleetd_infra::fs::replace_unsynced(&path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
         }
     }
 }

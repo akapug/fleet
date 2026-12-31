@@ -8,6 +8,9 @@ pub const LISTENING: &str = "Listening";
 pub const NOT_LISTENING: &str = "Not listening";
 /// Its reason for one that no watch wakes and that is reached all the same.
 pub const TYPED_TO: &str = "normal for a program with no hooks: Fleet types a message into its window";
+pub const NOT_SIGNED_IN: &str = "not signed in";
+/// The word a person reads for a seat whose reason says [`NOT_SIGNED_IN`]: its CLI has no login, so it takes no turn.
+pub const SIGNED_OUT: &str = "Not signed in";
 pub const PAUSED: &str = "Paused";
 pub const STUCK: &str = "Stuck";
 pub const CUT_OFF: &str = "Cut off";
@@ -52,7 +55,9 @@ pub fn shown(state: &str) -> &str {
     }
 }
 
+/// [`shown`], where the seat's own reason is known.
 pub fn shown_with_reason<'a>(state: &'a str, reason: &str) -> &'a str {
+    if reason.trim_start().to_lowercase().starts_with(NOT_SIGNED_IN) { return SIGNED_OUT; }
     shown(if state == NOT_LISTENING && reason == TYPED_TO { LISTENING } else { state })
 }
 
@@ -495,6 +500,9 @@ impl Facts {
             return unresolved!("turn");
         }
         if is_word(&self.turn, TURN_JAMMED) {
+            if let Some(detail) = det.get("turn").filter(|d| d.trim_start().to_lowercase().starts_with(NOT_SIGNED_IN)) {
+                return at!(STUCK, detail.clone());
+            }
             return at!(STUCK, turn_detail("in a turn that is not moving", det));
         }
         if is_word(&self.turn, TURN_MID) {
@@ -618,12 +626,41 @@ pub fn interrupted_detail(harness: &str, turn: &Fact, turn_why: &str, tail: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{shown_with_reason, CRASHED, NOT_LISTENING, TYPED_TO};
+    use super::{shown_with_reason, CRASHED, Fact, Facts, NOT_LISTENING, NOT_SIGNED_IN, SIGNED_OUT, STUCK, TURN_JAMMED, TYPED_TO};
 
     #[test]
     fn a_typed_to_seat_reads_idle_and_every_other_reason_reads_deaf() {
         assert_eq!(shown_with_reason(NOT_LISTENING, TYPED_TO), "Idle");
         assert_eq!(shown_with_reason(NOT_LISTENING, CRASHED), "Deaf");
         assert_eq!(shown_with_reason(NOT_LISTENING, ""), "Deaf");
+    }
+
+    #[test]
+    fn a_jammed_turn_whose_reading_is_a_sign_in_page_reads_not_signed_in_not_stuck() {
+        let signed_out = format!("{NOT_SIGNED_IN}: codex stands at its own sign-in page, so nothing it is given reaches a model.");
+        let verdict = classify_jammed(&signed_out);
+        assert_eq!(verdict.state, STUCK, "the state word stays Stuck: {:?}", verdict);
+        assert_eq!(shown_with_reason(verdict.state, &verdict.reason), SIGNED_OUT, "the list must read Not signed in");
+        assert!(verdict.reason.starts_with(NOT_SIGNED_IN), "the reason leads with the sign-in sentence: {}", verdict.reason);
+        // A jam that is not a sign-in keeps its base reason.
+        let verdict = classify_jammed("its spinner timer is frozen");
+        assert_eq!(verdict.state, STUCK, "{:?}", verdict);
+        assert_eq!(shown_with_reason(verdict.state, &verdict.reason), STUCK, "{:?}", verdict);
+        assert_eq!(verdict.reason, "in a turn that is not moving: its spinner timer is frozen", "{}", verdict.reason);
+    }
+
+    /// The verdict [`Facts::classify`] reads for a seat whose turn is jammed with `why`: every fact before the turn
+    /// answered, as the walk reads it.
+    fn classify_jammed(why: &str) -> super::Verdict {
+        let mut facts = Facts::default();
+        for slot in [&mut facts.retired, &mut facts.archived, &mut facts.park, &mut facts.paused, &mut facts.frozen, &mut facts.coordinator, &mut facts.answered] {
+            *slot = Fact::Bool(false);
+        }
+        facts.program = Fact::word(crate::state::RUNNING);
+        facts.listener = Fact::word(crate::state::LISTENER_ARMED);
+        facts.line = Fact::word(crate::state::LINE_CLEAR);
+        facts.turn = Fact::word(TURN_JAMMED);
+        facts.details.insert("turn".into(), why.to_owned());
+        facts.classify()
     }
 }

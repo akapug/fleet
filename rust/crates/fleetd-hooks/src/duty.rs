@@ -351,11 +351,6 @@ impl HooksDuty {
         self
     }
 
-    pub fn with_mcp_use(mut self, usage: fleetd_seats::mcpuse::Usage) -> Self {
-        self.mcp_use = Some(Mutex::new(usage));
-        self
-    }
-
     pub fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
         self

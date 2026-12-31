@@ -41,6 +41,11 @@ if [ -n "$SWAP_TEXT" ] && [ "$as" != no ]; then
     printf 'said=vm.swappiness %s, in %s\n' "$(cat -- "$SWAP_NOW")" "$SWAP_FILE"
   else $as rm -f -- "$SWAP_FILE"; printf 'said=vm.swappiness as it was: %s could not be written\n' "$SWAP_FILE"; fi
 fi
+# What its SATA drives say of their wear only root can read: one small hourly timer (drive_wear_timer.sh).
+if [ -n "$WEAR_TIMER" ] && [ "$as" != no ]; then
+  if out=$(printf '%s\n' "$WEAR_TIMER" | $as sh -s -- "$FOLDER" 2>&1); then printf 'said=%s\n' "$(printf '%s' "$out" | tail -n 1)"
+  else printf 'said=NO reading of its SATA drives: %s\n' "$(printf '%s' "$out" | tail -n 1)"; fi
+fi
 K=$HOME/.ssh/authorized_keys
 [ -d "$HOME/.ssh" ] || { mkdir -m 700 -- "$HOME/.ssh" && echo made-ssh >> "$R/.fab-lent"; } || no "$HOME/.ssh could not be made"
 [ -e "$K" ] || { : > "$K" && chmod 600 "$K" && echo made-keys >> "$R/.fab-lent"; } || no "$K could not be made"

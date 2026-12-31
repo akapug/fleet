@@ -171,7 +171,7 @@ _own_give() { # $1 id, $2 the milliseconds of CPU it used, $3 of wall (what a st
   awk -v c="$l" -v n="${#_OE[@]}" -v t="$t" -v u="$2" 'BEGIN { i = n * t - u; if (i < 0) i = 0; printf "fabd-node: own cores: CPUs %s held %.3f s by one timing test, which used %.3f CPU-s: %.3f thread-s idle\n", c, t / 1000, u / 1000, i / 1000 }'
 }
 _own_did() { # $1 a step's kind, $2 its wall, $3 the CPU time it held for itself, $4 what it used, all milliseconds
-  [ "${_OWN_DID:=0}" -lt 4096 ] || return 0; _OWN_DID=$((_OWN_DID + 1)); printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >> "$_LOG/$ATT.kinds"
+  [ "${_OWN_DID:=0}" -lt 4096 ] || return 0; _OWN_DID=$((_OWN_DID + 1)); printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >> "${_RUN:-$_LOG}/$ATT.kinds"
 }
 # Past 30 s without the lock it goes on and says so: a look that waits for a stuck neighbour would leave cores held for nobody.
 _own_lock() { exec 9>>"$_LOG/gate-hold.lock"; "$_GH_LOCK" -w 30 9 2>/dev/null || echo "fabd-node: NOTE: own cores moved without gate-hold.lock"; }
@@ -259,10 +259,10 @@ _own_end() { # the payload is over: no door, and none of its holds
   exec {OFD}>&-; _own_lock; rm -f -- "$_LOG"/own-wait/"$ATT":*
   _own_apply "$ATT" || echo "fabd-node: NOTE: own cores: not every job here has back what this one held; the jobs here look again within $_OWN_LOOK s"
   exec 9>&-
-  [ -s "$_LOG/$ATT.kinds" ] || return 0  # one word, a kind at a time: kind:steps:wall:held:used
+  [ -s "${_RUN:-$_LOG}/$ATT.kinds" ] || return 0  # one word, a kind at a time: kind:steps:wall:held:used
   local s; s=$(awk 'NF == 4 && ($1 in n || k < 16) { if (!($1 in n)) o[++k] = $1; n[$1]++; w[$1] += $2; h[$1] += $3; u[$1] += $4 }
-    END { for (i = 1; i <= k; i++) printf "%s%s:%d:%.0f:%.0f:%.0f", (i > 1 ? "," : ""), o[i], n[o[i]], w[o[i]], h[o[i]], u[o[i]] }' "$_LOG/$ATT.kinds")
-  printf '%s\n' "$s" > "$_LOG/$ATT.kinds"
+    END { for (i = 1; i <= k; i++) printf "%s%s:%d:%.0f:%.0f:%.0f", (i > 1 ? "," : ""), o[i], n[o[i]], w[o[i]], h[o[i]], u[o[i]] }' "${_RUN:-$_LOG}/$ATT.kinds")
+  printf '%s\n' "$s" > "${_RUN:-$_LOG}/$ATT.kinds"
 }
 "#;
 

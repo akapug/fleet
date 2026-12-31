@@ -17,6 +17,13 @@ pub fn valid_registered_name(seat: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.'))
 }
 
+pub fn valid_model(model: &str) -> bool {
+    let body = model.strip_suffix("[1m]").unwrap_or(model).as_bytes();
+    body.len() <= 100
+        && body.first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'@')
+        && body.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
+}
+
 /// The restart door's list of a seat's helpers, `<seat>.helpers.json`: it stands beside the record and is none.
 pub const HELPERS_FILE: &str = ".helpers.json";
 
@@ -112,7 +119,17 @@ pub fn current_name_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{record_of, valid_name, valid_registered_name};
+    use super::{record_of, valid_model, valid_name, valid_registered_name};
+
+    #[test]
+    fn a_model_name_may_begin_with_an_at_sign_and_never_as_an_option_or_with_shell_words() {
+        for ok in ["qwenlocal", "claude-opus-5-5[1m]", "maker/name:7b", "@cf/google/gemma-4-26b-a4b-it"] {
+            assert!(valid_model(ok), "{ok:?}");
+        }
+        for bad in ["", "[1m]", "-x", "--model", ".x", "/etc/x", "a b", "@a;id", "@$(id)", "a\n", "é", &"x".repeat(101)] {
+            assert!(!valid_model(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_cut_owed_file_and_a_helper_list_are_no_seat_record() {

@@ -43,6 +43,15 @@ impl Known {
     }
 }
 
+/// A machine's key as two people compare it aloud: six groups of four digits, the same on every computer. They come from a
+/// hash of the key and are worth 79 bits, so nobody finds a second key with the same groups.
+pub fn spoken(key: &str) -> String {
+    let hash = crypto::sha256(&[b"fleet-room-machine/1\n", key.trim().to_lowercase().as_bytes()]);
+    let number = hash[..16].iter().fold(0u128, |number, byte| number << 8 | u128::from(*byte)) % 10u128.pow(24);
+    let digits = format!("{number:024}");
+    (0..6).map(|group| &digits[4 * group..4 * group + 4]).collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Seen {
     /// These words left that machine like this. `once` is the same for the same post: a second event with it is the

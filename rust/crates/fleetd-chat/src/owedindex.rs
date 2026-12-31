@@ -8,7 +8,7 @@ use crate::names::{canonical, names_match, recipient_matches};
 use crate::pending::{fold, get as row_get, AckMap, Fault, Owe};
 use crate::render::{py_str, truthy, Row};
 use crate::meld;
-use crate::store::{dm_room, ChatStore, DM_PREFIX, slug};
+use crate::store::{agent_lane, dm_room, ChatStore, DM_PREFIX, slug};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -481,6 +481,8 @@ impl AliasPolicySnapshot {
     }
 
     fn dm_allowed(&self, dm: &str, dm_canon: Option<&str>, room: &str, target: &str) -> bool {
+        // Whose a lane is among the agents: one it keeps with a person is its own.
+        let (room, target) = (agent_lane(room), agent_lane(target));
         let direct_same = target == room
             && (dm_room(dm) == room || dm_canon.is_some_and(|c| dm_room(c) == room));
         if direct_same {
@@ -581,6 +583,7 @@ impl FoldRow {
             let shown = self.dm_display.as_ref().filter(|v| truthy(Some(v))).map(py_str).unwrap_or(dm);
             to.insert(declared_canon.unwrap_or(shown));
         } else if is_dm {
+            let room = agent_lane(room);
             if room != dm_room(author.as_deref().unwrap_or("")) {
                 to.insert(format!("room:{room}"));
             }
@@ -1440,7 +1443,7 @@ pub(crate) struct RoomsSnapshot {
 /// if wake cannot admit one, the census cannot prove absence by omission.
 fn census_room(room: &str, fault: bool, room_keys: &[u32], ids: &[u32], keys: &BTreeSet<String>) -> bool {
     fault || (ids.iter().any(|id| room_keys.binary_search(id).is_ok())
-        && (!room.starts_with(DM_PREFIX) || keys.contains(&format!("room:{room}"))))
+        && (!room.starts_with(DM_PREFIX) || keys.contains(&format!("room:{}", agent_lane(room)))))
 }
 
 impl RoomsSnapshot {
@@ -1560,10 +1563,11 @@ fn resolve_slot_to(
     if withdrawn { return None; }
     let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
     if file_by.is_some() {
-        let dm_tag = format!("room:{room_name}");
+        let own = agent_lane(room_name);
+        let dm_tag = format!("room:{own}");
         let dm_matches_room = |tok: &str| {
             let lane = dm_room(tok);
-            lane == room_name || idx.alias_policy.links_lanes(&lane, room_name)
+            lane == own || idx.alias_policy.links_lanes(&lane, own)
         };
         let dm_acked = file_by.is_some_and(|b| {
             b.iter().any(|opt| opt.is_some_and(|tok| tok != "withdrawn:None" && dm_matches_room(tok)))

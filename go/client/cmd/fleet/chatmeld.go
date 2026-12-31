@@ -447,6 +447,46 @@ func chatMeldStandingSays(rest []string) bool {
 	return len(rest) > 0 && rest[0] == "standing" && slices.Contains(rest, "--say")
 }
 
+// chatMeldMarker reads the say line's --marker value, or "" when it carries none. --marker is a valued flag, so its
+// word and its value are skipped together; a marker is a word of the line, never the text.
+func chatMeldMarker(rest []string) string {
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case "--marker":
+			if i+1 < len(rest) {
+				return rest[i+1]
+			}
+			return ""
+		case "--seat", "--room", "--hold-why", "--hold-class", "--class", "--until":
+			i++
+			continue
+		case "--again":
+			continue
+		case "--":
+			continue
+		}
+	}
+	return ""
+}
+
+func chatMeldHoldRefusal(rest []string) {
+	if !chatMeldNoText(rest) {
+		return
+	}
+	if strings.ToUpper(chatMeldMarker(rest)) != "HOLD" {
+		return
+	}
+	room := "ROOM"
+	if i := slices.Index(rest, "--room"); i >= 0 && i+1 < len(rest) {
+		room = rest[i+1]
+	} else if len(rest) > 1 {
+		room = rest[1]
+	}
+	fmt.Fprintf(os.Stderr, "fleet chat meld say: a HOLD with no text stops the others and says nothing — nothing was sent.\n"+
+		"  Write the line: fleet chat meld say %s --marker HOLD --class <class> --hold-why <why> <<'EOF'\n<body>\nEOF\n", room)
+	os.Exit(2)
+}
+
 // chatMeldNoText says a `say` line ends before its text: then the text is on stdin. `standing ... --say` ends before
 // its text when nothing follows --say.
 func chatMeldNoText(rest []string) bool {
@@ -460,10 +500,12 @@ func chatMeldNoText(rest []string) bool {
 	words := 0
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
-		case "--marker", "--seat", "--room", "--hold-why", "--hold-class":
+		case "--marker", "--seat", "--room", "--hold-why", "--hold-class", "--class", "--until":
 			if i+1 < len(rest) {
 				i++
 			}
+			continue
+		case "--again":
 			continue
 		case "--":
 			continue
@@ -548,6 +590,9 @@ func runChatMeld(args []string) {
 		}
 		if body, given := chatBodyOrExit(probe, "post"); given {
 			fields["body"] = body
+		}
+		if t.rest[0] == "say" && !chatMeldStandingSays(t.rest) && fields["body"] == nil {
+			chatMeldHoldRefusal(t.rest)
 		}
 	}
 	chatMeasureShas(fields, t.rest)

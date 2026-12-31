@@ -80,6 +80,11 @@ fn alias_cache() -> &'static Mutex<AliasCache> {
     ALIAS_CACHE.get_or_init(Default::default)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ALIAS_MAP_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// own-stamp: a checked ns fold, settled past ROSTER_RACY_NS of its own
 fn settled_meta_stamp(meta: &fs::Metadata) -> Option<crate::statkey::Stamp> {
     use std::os::unix::fs::MetadataExt;
@@ -387,6 +392,21 @@ pub fn registered_names(rows: &Rows, now: i64) -> Vec<String> {
         known.extend(alias_names(key, rows, now));
     }
     known.into_iter().collect()
+}
+
+/// Select the whole register as `standing_seats_of` does. Never fill a hole in the front's register
+/// with an older family from the launch tree. A broken setting is not the shipped default.
+pub fn shared_plans(store: &ChatStore) -> impl Fn(&str) -> bool {
+    use fleetd_seats::record::{read_dir_names, record_read};
+    let root = &store.global_dir;
+    let front = root.join(crate::store::FRONT_STATE_DIR);
+    let register = read_dir_names(&front.join("seats")).ok().map(|names| if names.is_empty() { root.clone() } else { front });
+    let key = fleetd_infra::seatfamily::SHARED_FAMILIES;
+    let words = store.settings().try_foreign(key).ok().map(|own| fleetd_infra::seatfamily::shared_words(own.as_ref()));
+    move |seat| {
+        let (Some(root), Some(words)) = (&register, &words) else { return false };
+        record_read(root, seat).ok().flatten().is_some_and(|record| fleetd_infra::seatfamily::serves_others(seat, &record, words))
+    }
 }
 
 /// roster.py register_record: the seat register's record (duty 2's file, read through
@@ -768,6 +788,8 @@ fn load_alias_map_with_roster(
     store: &ChatStore,
     preloaded: Option<(&Rows, bool)>,
 ) -> Arc<BTreeMap<String, BTreeSet<String>>> {
+    #[cfg(test)]
+    ALIAS_MAP_ASKS.with(|c| c.set(c.get() + 1));
     let key = (store.chat_dir.clone(), store.global_dir.clone());
     let pre = alias_stamp(store);
     if let Some(stamp) = pre {

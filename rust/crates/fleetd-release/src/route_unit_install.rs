@@ -874,7 +874,7 @@ fn valid_seat(s: &str) -> Option<String> {
     .then(|| t.to_owned())
 }
 
-fn parse_commit_author(raw: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_commit_author(raw: &str) -> (Option<String>, Option<String>) {
     let mut lines = raw.lines();
     let sha = lines
         .next()

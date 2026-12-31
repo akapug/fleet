@@ -1,7 +1,7 @@
 //! The long command texts of old jobs, kept once.
 //!
 //! No setting ever bounded them. The retention round (retention.rs, job.spec_text_mode) takes each such argument
-//! out of a finished job's spec past retention.rs Pace::spec_text_days (14 days), keeps its text once in
+//! out of a finished job's spec past retention.rs Pace::spec_text_days (3 days), keeps its text once in
 //! job_spec_texts, and leaves a note with its sha256 and length in its place, all in one transaction. Every read of
 //! a job row puts the texts back (sqlite_store.rs read_job_rows), so job.get, a rerun of an old job and the learned
 //! kinds see the command as it was sent.

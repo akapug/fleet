@@ -61,6 +61,9 @@ pub trait FrontHealth: Send + Sync {
     fn faults(&self) -> Vec<String> { Vec::new() }
 }
 
+/// The hook p95 is judged against its bar only once the window holds at least this many calls.
+pub(crate) const HOOK_P95_MIN_SAMPLES: usize = 100;
+
 /// Compute percentile `q` in `[0.0, 1.0]` over finite samples (in ms), rounded to 2 decimals.
 pub fn percentile_ms(samples: &[f64], q: f64) -> Option<f64> {
     if !(0.0..=1.0).contains(&q) { return None; }
@@ -97,7 +100,9 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
         reasons.push("console.health_hook_p95_ms is non-finite".to_string());
     }
     match hook_p95 {
-        Some(p95) if hook_bar_ms.is_finite() && p95 > hook_bar_ms => reasons.push(format!("hook p95 {p95:.2} ms exceeds console.health_hook_p95_ms ({hook_bar_ms:.2} ms)")),
+        Some(p95) if hook_bar_ms.is_finite() && p95 > hook_bar_ms && snap.hook_samples_ms.len() >= HOOK_P95_MIN_SAMPLES => {
+            reasons.push(format!("hook p95 {p95:.2} ms exceeds console.health_hook_p95_ms ({hook_bar_ms:.2} ms)"))
+        }
         None => notes.push(no_sample("hook latency", window_s, snap.hook_newest_age_s, String::new())),
         _ => {}
     }
@@ -541,6 +546,40 @@ mod tests {
             page.facts
         );
         assert!(page.facts["gauges"]["hook_newest_age_s"].is_null(), "{:?}", page.facts);
+    }
+
+    #[test]
+    fn a_hook_p95_over_its_bar_is_a_reason_only_with_enough_calls_behind_it() {
+        let metrics = PageMetrics::new(32);
+        let started = metrics.started_at_s();
+        let settings = ConsoleSettings::default(); // health_hook_p95_ms = 100.0
+
+        // 20 calls whose p95 is 200 ms: under the 100-sample minimum, no reason (healthy).
+        let mut few = vec![10.0; 18];
+        few.extend([200.0; 2]);
+        let g_few = FixedHealth(FrontGaugesSnapshot {
+            hook_calls: 20, hook_samples_ms: few, ..Default::default()
+        });
+        let page_few = read_at(Some(&g_few), &metrics, &settings, started + 100.0);
+        assert_eq!(page_few.facts["gauges"]["hook_p95_ms"], json!(200.0), "{:?}", page_few.facts);
+        assert_eq!(page_few.facts["reasons"], json!([]), "20 calls with a 200 ms p95 give no reason: {:?}", page_few.facts);
+        assert_eq!(page_few.state, "ok", "{:?}", page_few.facts);
+
+        // 200 calls with the same 200 ms p95: over the minimum, the reason of today.
+        let mut many = vec![10.0; 189];
+        many.extend([200.0; 11]);
+        let g_many = FixedHealth(FrontGaugesSnapshot {
+            hook_calls: 200, hook_samples_ms: many, ..Default::default()
+        });
+        let page_many = read_at(Some(&g_many), &metrics, &settings, started + 100.0);
+        assert_eq!(page_many.facts["gauges"]["hook_p95_ms"], json!(200.0), "{:?}", page_many.facts);
+        assert_eq!(
+            page_many.facts["reasons"],
+            json!(["hook p95 200.00 ms exceeds console.health_hook_p95_ms (100.00 ms)"]),
+            "200 calls with a 200 ms p95 give the reason: {:?}",
+            page_many.facts
+        );
+        assert_eq!(page_many.state, "degraded", "{:?}", page_many.facts);
     }
 }
 

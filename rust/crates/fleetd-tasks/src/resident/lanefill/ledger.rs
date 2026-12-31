@@ -15,6 +15,17 @@ pub struct Ledger {
     pub(crate) global: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Attempt { First, Retry, Wait }
+
+pub(super) fn proved_empty(t: &Value) -> bool {
+    t["empty"] == true && t.get("trial").is_none() && t.get("unread").is_none() && t.get("retried").is_none()
+}
+
+fn retry_ready(t: &Value, rev: &str) -> bool {
+    proved_empty(t) && t["retry_rev"] == rev
+}
+
 impl Ledger {
     pub fn under(global: &Path) -> Ledger {
         Ledger { dir: global.join(".state").join("lanefill"), global: global.to_owned() }
@@ -118,19 +129,52 @@ impl Ledger {
     /// Write the helpers that run, and what `more` adds. Err: it is not on disk, so a restart could not know them.
     pub(crate) fn record_started(&self, seat: &str, helpers: &[Started], more: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
         let mut doc = self.doc(seat);
+        more(&mut doc);
+        self.write_started(seat, helpers, doc)
+    }
+
+    /// Recheck the permission on disk and spend it in the same write as the pending
+    /// handle. Even an interrupted or refused launch cannot spend it again.
+    pub(super) fn reserve_retry(&self, seat: &str, helpers: &[Started]) -> Result<(), String> {
+        let helper = helpers.last().ok_or("missing retry")?;
+        let mut doc = self.doc(seat);
+        if started_from_doc(&doc).iter().any(|h| h.row == helper.row) {
+            return Err("another helper has this row".into());
+        }
+        let t = doc.get_mut("tried").and_then(|rows| rows.get_mut(&helper.row))
+            .filter(|t| retry_ready(t, &helper.rev)).ok_or("retry no longer ready")?;
+        *t = json!({"rev": helper.rev, "at": helper.at, "retried": true});
+        self.write_started(seat, helpers, doc)
+    }
+
+    fn write_started(&self, seat: &str, helpers: &[Started], mut doc: Map<String, Value>) -> Result<(), String> {
         let line = |h: &Started| json!({"row": h.row, "at": h.at, "handle": h.handle, "rev": h.rev});
         match helpers {
             [] => doc.remove("started"),
             [only] => doc.insert("started".into(), line(only)),
             many => doc.insert("started".into(), many.iter().map(line).collect()),
         };
-        more(&mut doc);
         self.try_write(seat, &doc)
     }
 
-    /// Whether `row` was already started at this revision: it is not started again until it changes.
-    pub(crate) fn tried(&self, seat: &str, row: &str, rev: Option<&String>) -> bool {
-        rev.is_some_and(|rev| self.doc(seat).get("tried").and_then(|t| t.get(row)?.get("rev")?.as_str().map(|was| unmoved(was, rev))).unwrap_or(false))
+    /// A retry belongs to the exact sample that proved it safe. A later own comment can
+    /// invalidate that permission, but cannot reset the one-retry budget (`unmoved`).
+    pub(super) fn attempt(&self, seat: &str, id: &str, row: &LaneFillRow, standing: &StandingLanes) -> Attempt {
+        let doc = self.doc(seat);
+        let Some(t) = doc.get("tried").and_then(|rows| rows.get(id)) else { return Attempt::First };
+        let Some(rev) = row.revs.get(id) else { return Attempt::Wait };
+        let Some(was) = t["rev"].as_str() else { return Attempt::Wait };
+        if !unmoved(was, rev) {
+            return Attempt::First;
+        }
+        if row.headless_helpers && row.headless_per_look > 1 && row.far.is_none()
+            && row.startable.iter().flatten().any(|r| r == id)
+            && standing.empty_lane(id)
+            && retry_ready(t, rev)
+        {
+            return Attempt::Retry;
+        }
+        Attempt::Wait
     }
 
     /// When lane-fill last started a helper of this seat on `row`, as far back as its ledger keeps; None: it never did.
@@ -473,14 +517,14 @@ impl Ledger {
     }
 
     /// Those of `rows` a helper may start on: no helper runs on them (ledger, headless, in-agent brief, or in-flight),
-    /// no live lane of `seat` stands for them, they moved since their last one and do not rest.
+    /// no live lane of `seat` stands for them, they moved or earned one retry, and do not rest.
     pub(crate) fn fresh(&self, seat: &str, rows: &[String], row: &LaneFillRow, running: &[Started], standing: &StandingLanes) -> Vec<String> {
         rows.iter()
             .filter(|id| {
                 !running.iter().any(|h| h.row == **id)
                     && !standing.active.contains_key(*id)
                     && !standing.blocking.contains_key(*id)
-                    && !self.tried(seat, id, row.revs.get(*id))
+                    && self.attempt(seat, id, row, standing) != Attempt::Wait
                     && !self.rests(seat, id, row.revs.get(*id))
             })
             .cloned()
@@ -509,13 +553,20 @@ impl Ledger {
         });
         doc.get("tried").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, tried)| {
             let (was, now) = (tried.get("rev")?.as_str()?, row.revs.get(id)?);
-            if !unmoved(was, now) || running.iter().any(|h| h.row == *id) || self.rests(seat, id, Some(now)) {
+            if !unmoved(was, now) || retry_ready(tried, now) || running.iter().any(|h| h.row == *id) || self.rests(seat, id, Some(now)) {
                 return None;
             }
             let unread = tried.get("unread").and_then(Value::as_str);
-            let why = unread.map_or_else(
+            let mut why = unread.map_or_else(
                 || if was == now || !was.contains('/') { "last helper left nothing".to_owned() } else { "last helper only commented".to_owned() },
                 |why| format!("whether its last helper left work did not read ({why})"));
+            if tried["retried"] == true {
+                why = if tried["empty"] == true || unread.is_some() {
+                    format!("second attempt stopped: {why}")
+                } else {
+                    "second launch refused or interrupted".to_owned()
+                };
+            }
             Some((id.clone(), tried.get("at").and_then(Value::as_f64).unwrap_or(0.0), why, unread.is_some()))
         }).chain(resting).collect()
     }
@@ -669,7 +720,7 @@ pub(crate) fn keep(doc: &mut Map<String, Value>, key: &str, row: &str, entry: Va
 /// A launch that took: the cadence moves with it, the seat is being filled, and its row waits for a change. `empty`: the
 /// starts on the row in a row before this one that brought nothing. `trial`: time alone ended the row's block (`super::blockend`).
 /// `look`: what the row asked ([`asked_of`]) when its helper was told that it is on main.
-pub(crate) fn launched(doc: &mut Map<String, Value>, helper: &Started, many: bool, empty: u64, trial: bool, look: Option<&str>) {
+pub(super) fn launched(doc: &mut Map<String, Value>, helper: &Started, attempt: Option<Attempt>, empty: u64, trial: bool, look: Option<&str>) {
     doc.insert("at".into(), json!(helper.at));
     let said = |mut entry: Value| {
         if trial {
@@ -684,11 +735,13 @@ pub(crate) fn launched(doc: &mut Map<String, Value>, helper: &Started, many: boo
     keep(doc, "ran", &helper.row, ran);
     doc.remove("held");
     doc.remove("told");
-    if !many {
-        return;
-    }
+    let Some(attempt) = attempt else { return };
     doc.insert("filled_at".into(), json!(helper.at));
-    keep(doc, "tried", &helper.row, said(json!({"rev": helper.rev, "at": helper.at})));
+    let mut entry = said(json!({"rev": helper.rev, "at": helper.at}));
+    if attempt == Attempt::Retry {
+        entry["retried"] = json!(true);
+    }
+    keep(doc, "tried", &helper.row, entry);
 }
 
 pub(crate) fn seat_state(running: Option<i64>, queued_set: Option<&str>, rows: &[String]) -> Value {

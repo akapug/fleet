@@ -214,6 +214,25 @@ fn a_rest_with_no_end_is_asked_what_ends_it_and_one_with_ends_is_not() {
     assert!(!said.contains("what ends it?"), "an owner's pause is never asked of: {said}");
 }
 
+/// danger: reached-people: without this a hand's dated rest says nothing about who starts the agent, and the owner
+/// rests a seat that never comes back.
+#[test]
+fn a_timed_rest_says_who_starts_the_agent_at_its_date() {
+    let estate = Estate::new(json!({}));
+    // --until without --wall: nobody starts it at T; the answer says so and names --wall.
+    let (rc, said) = estate.rest(&["--until", "2h", "--because", "daily quota exhausted"]);
+    assert_eq!(rc, 0, "{said}");
+    let at = rest::epoch_ts(estate.record().until.expect("a dated rest"));
+    assert!(said.contains(&format!("nobody starts it at {at}: say it again with --wall, if a limit is the reason, and Fleet starts it then.")), "{said}");
+    // --until with --wall: the wall door holds it, and Fleet starts it at T.
+    let estate = Estate::new(json!({}));
+    let (rc, said) = estate.rest(&["--until", "2h", "--wall", "--because", "daily quota exhausted"]);
+    assert_eq!(rc, 0, "{said}");
+    let at = rest::epoch_ts(estate.record().until.expect("a dated rest"));
+    assert!(said.contains(&format!("Fleet starts it at {at}.")), "{said}");
+    assert!(estate.entry().is_some(), "the wall door holds it");
+}
+
 /// An end added to a standing rest writes only the end: its reason, setter and start stay. A date an agent adds to
 /// the owner's rest is refused: it would end it by itself. danger: lost-data: the recorded reason, setter and
 /// since-date are overwritten and nothing else holds them.
@@ -791,11 +810,11 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
     let (at, until) = (1_798_155_141.464147_f64, 1_798_358_700.0_f64);
     let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
     for (row, by, because, readings, back) in [
-        ("the live case", "fleet-demogd-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
-        ("one good reading, read twice", "fleet-demogd-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
-        ("an empty reading between two", "fleet-demogd-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
-        ("never seen at its end", "fleet-demogd-expert", DEVIN, vec![Some(first), Some(second)], false),
-        ("no reading", "fleet-demogd-expert", DEVIN, vec![Some(empty), None, None], false),
+        ("the live case", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("one good reading, read twice", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
+        ("an empty reading between two", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
+        ("never seen at its end", "fleet-demohd-expert", DEVIN, vec![Some(first), Some(second)], false),
+        ("no reading", "fleet-demohd-expert", DEVIN, vec![Some(empty), None, None], false),
         ("on the owner's word", "owner-a", DEVIN, vec![Some(empty), Some(first), Some(second)], false),
         ("another reason", "lead-a", "stand-down: quiet by order until the review is read", vec![Some(empty), Some(first), Some(second)], false),
     ] {
@@ -815,7 +834,7 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
         }
     }
     let estate = Estate::new(json!({"chat.owner_names": ["owner-a"]}));
-    let (rc, said) = estate.rest_as("fleet-demogd-expert", &["--until", "2h", "--because", DEVIN]);
+    let (rc, said) = estate.rest_as("fleet-demohd-expert", &["--until", "2h", "--because", DEVIN]);
     assert_eq!(rc, 0, "{said}");
     let rested = estate.record();
     let until = rested.until.expect("a dated rest");

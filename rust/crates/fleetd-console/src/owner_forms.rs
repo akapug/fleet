@@ -346,8 +346,8 @@ fn tray(ids: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> St
 fn session(sid: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let short: String = sid.chars().take(8).collect();
     format!(
-        r#"<h2>Session {}</h2><div class="presses">{}<h3>Open it in another folder</h3><p class="sub">Changes the folder it opens in. What was said is not moved.</p><label>Folder<input name="cwd" placeholder="/the/full/path" required autocapitalize="off" spellcheck="false"></label><button>Save</button><button name="cwd" value="null" data-as="json" formnovalidate>Back to its own folder</button>{END}{}<h3>Make a smaller copy</h3><p class="sub">A new session you can open; this one never changes.</p><label>Keep<select name="preset"><option value="lean">Lean</option><option value="window20k">The last 20,000 tokens</option><option value="window">As many tokens as I say</option></select></label><label>Tokens<input name="tokens" type="number" min="1" step="1" data-as="number" placeholder="Only for the last choice"></label><button name="dry" value="true" data-as="json" data-busy="Counting…">Show what it would drop</button><button name="dry" value="false" data-as="json" data-busy="Copying…">Make the copy</button>{END}</div>"#,
-        esc(&short), form("/api/owner/cwd", "session-folder", &json!({"sid": sid})), form("/api/owner/prune", "session-copy", &json!({"sid": sid})),
+        r#"<h2>Session {}</h2><div class="presses">{}<h3>Open it in another folder</h3><p class="sub">Changes the folder it opens in. What was said is not moved.</p><label>Folder<input name="cwd" placeholder="/the/full/path" required autocapitalize="off" spellcheck="false"></label><button>Save</button><button name="cwd" value="null" data-as="json" formnovalidate>Back to its own folder</button>{END}</div>"#,
+        esc(&short), form("/api/owner/cwd", "session-folder", &json!({"sid": sid})),
     )
 }
 

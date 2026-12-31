@@ -2510,7 +2510,8 @@ fn chat_rows(
     }
     let mut out = Vec::new();
     for (path, room) in files {
-        let mine = lanes.get(&room).or_else(|| lanes.get(&format!("dm-{room}"))).copied();
+        let lane = fleetd_infra::text::person_lane(&room).map_or(room.as_str(), |(agent, _)| agent);
+        let mine = lanes.get(lane).or_else(|| lanes.get(&format!("dm-{room}"))).copied();
         for row in tail_rows(&path, t0, t1, limits) {
             for &seat in seats {
                 let why = if row.from.as_str() == Some(seat) {

@@ -20,7 +20,7 @@
 //! answer: the cursor stays before that word and the next pass asks again, at most `ASK_PER_PASS` words a pass.
 
 use crate::atomic_write_bytes;
-use fleetd_infra::ownerwords::{private, record_path};
+use fleetd_infra::ownerwords::{of_another, private, record_path};
 use fleetd_tasks::record;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,8 @@ pub const FILE_NAME: &str = "his-asks.jsonl";
 pub const CURSOR_NAME: &str = "his-asks-cursor.json";
 /// What every judged word got, beside the cursor: one appended row per ask of the model — `ask`, `remark`, `same` or `no-answer` — with the route that answered.
 pub const VERDICTS_NAME: &str = "his-asks-verdicts.jsonl";
+/// What a row's `by` says when a hand filed it or read it onto a task, and not the clock.
+const HAND: &str = "read-by-hand";
 /// The journal dir this step begins with, under the fleet dir (`<global>`'s parent), and the name rule of the file in
 /// it: the newest `his-asks*.tsv`. The rule, not one day's file: a new census of his asks lands beside the old one and
 /// the step reads the newest.
@@ -93,7 +95,24 @@ pub fn token_gist(gist: &str) -> bool {
 /// NOT the reader's class: fleetd-console hides only what [`token_gist`] holds, so a placeholder is repaired by the
 /// clock where it stands rather than hidden from the page.
 fn placeholder_gist(gist: &str) -> bool {
-    gist.split_whitespace().next().is_some_and(|w| w.starts_with('<'))
+    // Match an angle-bracket placeholder (`<ID>`, `<at most ...>`, `the <...>`) anywhere in the gist: `<` at a
+    // token start immediately followed by an ASCII letter and closed by `>` with no nested `<`. Comparison
+    // operators (`p95 < 100ms`, `settings < 800`, `a < 5 and b > 10`, `<100ms`) and type names (`Vec<T>`) stand.
+    let bytes = gist.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'<' { continue; }
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_is_alpha = bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic);
+        if at_word_start && next_is_alpha {
+            let rest = &gist[i + 1..];
+            if let Some(close) = rest.find('>') {
+                if !rest[..close].contains('<') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The words of an ask, with the id a reader baked in front of them taken off.
@@ -154,6 +173,23 @@ pub struct Row {
     pub ts: f64,
     #[serde(default)]
     pub card: String,
+    #[serde(default)]
+    pub same: String,
+    /// What must be finished before all he ordered is done; empty where he asked for one thing ([`stand_whole`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// One part of an order: what it is in plain words, and the task that does it, empty while none does.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Part {
+    pub what: String,
+    #[serde(default)]
+    pub task: String,
+}
+
+impl Part {
+    fn new(what: String) -> Self { Self { what, task: String::new() } }
 }
 
 impl Row {
@@ -292,6 +328,7 @@ pub fn seed(global: &Path, now: f64) -> Result<(usize, Vec<String>), String> {
             by: format!("gc:{STEP}"),
             ts: now,
             card: String::new(),
+            same: String::new(),            parts: Vec::new(),
         });
     }
     let n = out.len();
@@ -363,6 +400,8 @@ pub struct Judged {
     pub gist: Option<String>,
     /// Which route answered, said once.
     pub by: String,
+    /// The parts of an order that is more than one thing ([`parse_parts`]), else empty.
+    pub parts: Vec<String>,
 }
 
 /// One word of his, as the record holds it.
@@ -375,7 +414,15 @@ pub struct Word {
     /// Where the word was said: `place` of the record's row, `{room, record}` for a word of his console, gone for any
     /// other. It names the card he answered: the room is the asker's DM lane, and the record is the row's own id.
     pub place: Option<(String, String)>,
+    /// A message of his to one agent alone ([`private`]): only a local reader is shown it.
+    pub private: bool,
 }
+
+/// Whose lane of his console holds what he says by voice: asks like any typed one, for whoever the voice hands them to.
+const VOICE: &str = "voice-front";
+
+/// A message that only he and the agent it went to read: its words, and any gist of them, stay out of this file.
+fn left_out(row: &Map<String, Value>) -> bool { of_another(row) || private(row) && record::s(row, "to") != VOICE }
 
 /// The routes of `JUDGE_KEY` the fleet holds, empty when none is named: no route means no word is judged.
 fn routes(settings: &crate::settings::Settings) -> Vec<String> {
@@ -406,7 +453,7 @@ fn route_is_local(route: &str, served: &[String], state_root: &Path) -> bool {
 fn parse_verdict(route: &str, open_gists: &[(String, String)], out: &str) -> Result<Judged, String> {
     let said = out.trim().to_string();
     if said.is_empty() || said.to_lowercase().starts_with("remark") {
-        return Ok(Judged { id: String::new(), gist: None, by: route.to_string() });
+        return Ok(Judged { id: String::new(), gist: None, by: route.to_string(), parts: Vec::new() });
     }
     let mut parts = said.splitn(2, ' ');
     // "ask:" and "**Ask**" are the same word to a small model.
@@ -417,7 +464,7 @@ fn parse_verdict(route: &str, open_gists: &[(String, String)], out: &str) -> Res
         if !open_gists.iter().any(|(open, _)| *open == id) {
             return Err("the reader named an ask that is not on the page".to_string());
         }
-        return Ok(Judged { id, gist: None, by: format!("{route}:same") });
+        return Ok(Judged { id, gist: None, by: format!("{route}:same"), parts: Vec::new() });
     }
     if head == "ask" && !tail.is_empty() {
         let gist = tail.split_whitespace().take(GIST_WORDS).collect::<Vec<_>>().join(" ");
@@ -431,10 +478,32 @@ fn parse_verdict(route: &str, open_gists: &[(String, String)], out: &str) -> Res
             // waits and the next route is asked, rather than a placeholder standing on the page as his ask.
             return Err(format!("{route} answered the prompt's own placeholder as the ask"));
         }
-        return Ok(Judged { id: String::new(), gist: Some(gist), by: route.to_string() });
+        return Ok(Judged { id: String::new(), gist: Some(gist), by: route.to_string(), parts: Vec::new() });
     }
     // A reading of no known shape is no answer: the word waits. What the model wrote may repeat him, so it is not quoted.
     Err("the reader's answer is neither 'same ID' nor 'ask <gist>' nor 'remark'".to_string())
+}
+
+/// At most this many parts are read out of one message.
+const PARTS_MAX: usize = 12;
+
+/// The third call's answer: the parts of an order, empty for one thing or none. `all: <the whole>` is one part that no
+/// task has yet. A single `part:` is one thing. Any other shape names no part: the ask stands as it was filed.
+fn parse_parts(out: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for line in out.lines() {
+        let line = line.trim().trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+        let line = line.strip_prefix("answer:").unwrap_or(line).trim();
+        let Some((head, what)) = line.split_once(':') else { continue };
+        let what = what.split_whitespace().take(GIST_WORDS).collect::<Vec<_>>().join(" ");
+        if what.is_empty() || says_nothing(&what) { continue; }
+        match head.trim().to_ascii_lowercase().as_str() {
+            "all" => return vec![what],
+            "part" if parts.len() < PARTS_MAX => parts.push(what),
+            _ => {}
+        }
+    }
+    if parts.len() > 1 { parts } else { Vec::new() }
 }
 
 /// Why a word got no judgement. `stop`: no route answered at all, so the next word would get none either. `kind` names
@@ -454,6 +523,15 @@ fn is_an_ask(out: &str) -> Result<bool, String> {
     match head.as_str() {
         "ask" | "same" => Ok(true),
         _ => Err("the reader's answer to 'is it an ask' is neither 'ask' nor 'remark'".to_string()),
+    }
+}
+
+/// `judged` with the parts the third call named. Without that answer a big order would stand as one thing, so the word
+/// waits like one nobody read.
+fn with_parts(judged: Judged, route: &str, said: Result<String, String>) -> Result<Judged, Unread> {
+    match said {
+        Ok(said) => Ok(Judged { parts: parse_parts(&said), ..judged }),
+        Err(why) => Err(Unread { stop: true, kind: "the route gave no answer", why: format!("{STEP}: {route}: {why}") }),
     }
 }
 
@@ -480,6 +558,7 @@ fn judge_with(
          often only hints. An ask of his is\n\
          - a question, also without a question mark\n\
          - a wish or a thought about what could be done (\"maybe we should\", \"i wonder\", \"how about\", \"would be nice\")\n\
+         - an order to go on, to build it, or to do all of something, also as one short line in a long message of praise\n\
          - a complaint, or news of something that is wrong, slow, missing, too much, old or not understood\n\
          - a correction, or an objection to what the agent said or did\n\
          - a yes, a no or a choice that lets the agent go on with something\n\
@@ -506,6 +585,23 @@ fn judge_with(
         asked.join("\n"),
         word
     );
+    let third = format!(
+        "The owner of a team of agents wrote the message below to one of them. Text in quotes at its start is what the agent \
+         had said; read what he says to it. What must be finished before everything he orders here is done?\n\
+         \n\
+         - He orders nothing and only asks, answers, corrects or tells: answer: none\n\
+         - He orders one thing: answer: one\n\
+         - He orders a whole plan, or all or everything of something, or that nothing of it is left out: answer: all: <at \
+         most {GIST_WORDS} plain words saying the whole of what must be done>\n\
+         - He orders two or more things that different people could do and finish apart from each other: answer one line for \
+         each, at most {PARTS_MAX} lines: part: <at most {GIST_WORDS} plain words saying that thing>\n\
+         \n\
+         How a thing should be done, why, and an example of it are no things of their own. A plain question is no order. \
+         Answer nothing else.\n\
+         \n\
+         {answered}His message:\n\
+         {word}"
+    );
     let mut reasons: Vec<String> = Vec::new();
     let (mut silent, mut misshaped) = (false, false);
     for route in routes {
@@ -522,7 +618,7 @@ fn judge_with(
             }
         };
         match is_an_ask(&out) {
-            Ok(false) => return Ok(Judged { id: String::new(), gist: None, by: route.to_string() }),
+            Ok(false) => return Ok(Judged { id: String::new(), gist: None, by: route.to_string(), parts: Vec::new() }),
             Err(why) => {
                 misshaped = true;
                 reasons.push(format!("{route}: {why}"));
@@ -530,7 +626,7 @@ fn judge_with(
             }
             // A yes with nothing to join it to: the reader already said the ask, so its own gist stands.
             Ok(true) if !joining => match parse_verdict(route, &[], &out) {
-                Ok(judged) => return Ok(judged),
+                Ok(judged) => return with_parts(judged, route, ask(route, &third)),
                 Err(why) => {
                     misshaped = true;
                     reasons.push(format!("{route}: {why}"));
@@ -548,7 +644,7 @@ fn judge_with(
             }
         };
         match parse_verdict(route, open_gists, &out) {
-            Ok(judged) => return Ok(judged),
+            Ok(judged) => return with_parts(judged, route, ask(route, &third)),
             Err(why) => {
                 misshaped = true;
                 reasons.push(format!("{route}: {why}"));
@@ -605,6 +701,7 @@ fn words_of(record: &Path, ids: &BTreeSet<&str>) -> BTreeMap<String, Word> {
             seat: row.get("seat").and_then(Value::as_str).unwrap_or("").to_string(),
             text: row.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
             place,
+            private: private(&row),
         });
         if found.len() == ids.len() {
             break;
@@ -681,6 +778,9 @@ pub struct Got {
     pub restated: usize,
     /// Rows whose bare-token gist a reader replaced with the ask's own words.
     pub registed: usize,
+    /// Orders whose last part has just ended, each a line for the agent that heard it, before it closes.
+    pub tell: Vec<String>,
+    pub folded: usize,
     pub errors: usize,
     /// Set when words waited and none was read: how many, and the kind of the last fault.
     pub unread: Option<String>,
@@ -693,13 +793,23 @@ pub fn follow(global: &Path, now: f64, apply: bool, settings: &crate::settings::
 }
 
 pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
+    follow_rows(global, state_root, read(global), now, apply, settings, ask)
+}
+
+fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
     let mut got = Got::default();
     let record = record_path(global, None, None);
     let meta = match std::fs::metadata(&record) {
         Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            got.lines.push(format!("{STEP}: no word of his is on record yet"));
+            got.rows = rows;
+            return got;
+        }
         Err(e) => {
             got.errors += 1;
             got.lines.push(format!("{STEP}: the record of his words does not read at {}: {e}", record.display()));
+            got.rows = rows;
             return got;
         }
     };
@@ -714,7 +824,6 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
     if meta.len() < cur.offset {
         cur.offset = 0; // the record was cut back
     }
-    let mut rows = read(global);
     let repair: BTreeSet<String> = rows.iter().filter(|r| says_nothing(&r.gist)).filter_map(|r| r.records.first().cloned()).collect();
     if meta.len() == cur.offset && cur.pending.is_empty() && repair.is_empty() {
         got.lines.push(format!("{STEP}: nothing new in the record of his words"));
@@ -729,7 +838,7 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
         Err(e) => {
             got.errors += 1;
             got.lines.push(format!("{STEP}: the record of his words does not open: {e}"));
-            got.rows = read(global);
+            got.rows = rows;
             return got;
         }
     };
@@ -737,7 +846,7 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
     if file.seek(std::io::SeekFrom::Start(cur.offset)).and_then(|_| file.read_to_end(&mut tail)).is_err() {
         got.errors += 1;
         got.lines.push(format!("{STEP}: the record of his words did not read from its cursor"));
-        got.rows = read(global);
+        got.rows = rows;
         return got;
     }
     let gone = match fleetd_chat::owner_words_withdrawn(&record) {
@@ -745,7 +854,7 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
         Err(why) => {
             got.errors += 1;
             got.lines.push(format!("{STEP}: {why}"));
-            got.rows = read(global);
+            got.rows = rows;
             return got;
         }
     };
@@ -762,7 +871,7 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             continue;
         }
         let Ok(row) = serde_json::from_str::<Map<String, Value>>(trimmed) else { continue };
-        if private(&row) {
+        if left_out(&row) {
             continue;
         }
         let Some(rid) = row.get("id").and_then(Value::as_str) else { continue };
@@ -824,10 +933,14 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             && rows.iter().any(|r| !(r.task.is_empty() && r.evidence.is_empty()) && r.records.iter().any(|x| joins(x, &rid)));
         let open_gists: Vec<(String, String)> = rows
             .iter()
-            .filter(|r| !stays && !r.gist.is_empty() && !says_nothing(&r.gist))
+            .filter(|r| !stays && r.same.is_empty() && !r.gist.is_empty() && !says_nothing(&r.gist))
             .map(|r| (r.id.clone(), r.gist.clone()))
             .collect();
-        let local_only = keeps_local(&kept, state_root, &word.seat);
+        let stands_for = |id: &str| -> String {
+            let twin = rows.iter().find(|r| !r.same.is_empty() && r.id == id).map(|t| t.same.clone());
+            twin.and_then(|t| rows.iter().find(|r| r.same.is_empty() && r.id == t).map(|r| r.id.clone())).unwrap_or_else(|| id.to_string())
+        };
+        let local_only = word.private || keeps_local(&kept, state_root, &word.seat);
         let hit = card_hit(&cards(global), &word.id, word.place.as_ref());
         let question = hit.as_ref().map(|(_, title)| title.as_str());
         let verdict = match judge(global, state_root, &routes, &served, local_only, &open_gists, &word.text, question, ask) {
@@ -843,18 +956,24 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
         // What every judged word became, said once beside the cursor: an ask that falls is named by its arm.
         let kind = if verdict.gist.is_some() { "ask" } else if verdict.id.is_empty() { "remark" } else { "same" };
         record_verdict(global, &rid, kind, &verdict.by, &word.at);
-        if verdict.gist.is_none() {
+        // An order of several parts is never folded into an ask for one thing: it gets a row of its own, by its first part.
+        let into_one = !verdict.id.is_empty() && !verdict.parts.is_empty() && !repair_ids.contains(&rid)
+            && !rows.iter().any(|r| r.id == stands_for(&verdict.id) && !r.parts.is_empty());
+        let gist = if into_one { verdict.parts.first().cloned() } else { verdict.gist.clone() };
+        if gist.is_none() {
             // A repair word the reader says is the same as another ask MOVES to that row, and the token row goes:
             // the word was filed there by mistake, so it is not filed a second time beside it, and the moved word
             // is no new speech, so it does not take a waits row back to work.
             let moved = repair_ids.contains(&rid) && !verdict.id.is_empty();
+            let asked = stands_for(&verdict.id);
             if moved {
-                if let Some(j) = rows.iter().position(|r| r.id != verdict.id && r.records.iter().any(|x| joins(x, &rid))) {
+                if let Some(j) = rows.iter().position(|r| r.id != asked && r.records.iter().any(|x| joins(x, &rid))) {
                     rows[j].records.retain(|x| !joins(x, &rid));
                     if rows[j].records.is_empty() { rows.remove(j); } else { rows[j].id = ask_id(&rows[j].records); }
                 }
             }
-            if let Some(i) = rows.iter().position(|r| !verdict.id.is_empty() && r.id == verdict.id) {
+            let asks_it = |r: &Row| !asked.is_empty() && r.same.is_empty() && r.id == asked;
+            if let Some(i) = rows.iter().position(asks_it) {
                 if !rows[i].records.iter().any(|r| joins(r, &rid)) {
                     got.lines.extend(join_word(&mut rows[i], &word, hit.as_ref(), !moved, now));
                     got.joined += 1;
@@ -862,17 +981,19 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             }
             continue; // a remark, or a word that is the same as an ask already there.
         }
-        let gist = verdict.gist.clone().unwrap_or_default();
-        if let Some(i) = rows.iter().position(|r| r.records.iter().any(|x| joins(x, &rid))) {
+        let gist = gist.unwrap_or_default();
+        if let Some(i) = rows.iter().position(|r| r.same.is_empty() && r.records.iter().any(|x| joins(x, &rid))) {
             rows[i].gist = gist;
+            if rows[i].parts.is_empty() { rows[i].parts = verdict.parts.into_iter().map(Part::new).collect(); }
             rows[i].by = verdict.by;
             rows[i].ts = now;
             got.registed += 1;
             continue;
         }
-        let shown = |r: &Row| gist_words(&r.gist) == gist_words(&gist) && open_gists.iter().any(|(id, _)| *id == r.id);
-        if let Some(i) = rows.iter().position(|r| shown(r) && !over(r)).or_else(|| rows.iter().position(shown)) {
+        let shown = |r: &Row| r.same.is_empty() && gist_words(&r.gist) == gist_words(&gist) && open_gists.iter().any(|(id, _)| *id == r.id);
+        if let Some(i) = rows.iter().position(|r| shown(r) && !over(r)).or_else(|| rows.iter().position(|r| shown(r))) {
             got.lines.extend(join_word(&mut rows[i], &word, hit.as_ref(), true, now));
+            if rows[i].parts.is_empty() { rows[i].parts = verdict.parts.into_iter().map(Part::new).collect(); }
             got.joined += 1;
             continue;
         }
@@ -892,11 +1013,15 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             by: verdict.by,
             ts: now,
             card: hit.map(|(id, _)| id).unwrap_or_default(),
+            same: String::new(),
+            parts: verdict.parts.into_iter().map(Part::new).collect(),
         });
         got.added += 1;
     }
     pending.append(&mut back);
-    if read == 0 && !fault.is_empty() {
+    if routes.is_empty() && !pending.is_empty() {
+        got.lines.push(format!("{STEP}: {} words wait: no reader is named (inject.aftlog_model)", pending.len()));
+    } else if read == 0 && !fault.is_empty() {
         got.unread = Some(format!("{} of his words waited and none was read: {fault}", pending.len()));
     }
     cur.pending = pending;
@@ -905,8 +1030,27 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
     got
 }
 
-/// Whether an ask is over: its page folds it away, and [`judged`] keeps the clock from looking at it again.
-fn over(row: &Row) -> bool { matches!(row.state.as_str(), "works" | "dropped") }
+/// Whether an ask is over: its page folds it away (or its task already closed), so a newer word of his opens it again.
+fn over(row: &Row) -> bool { matches!(row.state.as_str(), "works" | "built" | "dropped" | "answered") }
+
+/// Whether timestamp `a` is strictly later than `b` (by parsed UTC epoch, falling back to string order).
+fn later_at(a: &str, b: &str) -> bool {
+    if a.is_empty() { return false; }
+    if b.is_empty() { return true; }
+    match (epoch(a), epoch(b)) {
+        (Some(ea), Some(eb)) => ea > eb,
+        _ => a > b,
+    }
+}
+
+/// Whether timestamp `a` is strictly earlier than `b` (by parsed UTC epoch, falling back to string order).
+fn earlier_at(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() { return false; }
+    match (epoch(a), epoch(b)) {
+        (Some(ea), Some(eb)) => ea < eb,
+        _ => a < b,
+    }
+}
 
 /// A word of his joins the ask it repeats.
 fn join_word(row: &mut Row, word: &Word, card: Option<&(String, String)>, new: bool, now: f64) -> Option<String> {
@@ -917,20 +1061,113 @@ fn join_word(row: &mut Row, word: &Word, card: Option<&(String, String)>, new: b
         if let Some((id, _)) = card { row.card = id.clone(); }
     }
     if !new { return None; }
-    if row.state == "waits" { row.state = "work".to_string(); }
-    if !over(row) { return None; }
-    let line = format!("{STEP}: {} is asked again; it stood as {} {} {}", row.id, row.state, row.task, row.evidence);
-    row.state = "nobody".to_string();
-    row.at = word.at.clone();
-    row.task.clear();
-    row.evidence.clear();
-    Some(line)
+    // A delayed or retried word older than the row's own time neither regresses `at` nor reopens a resolved ask.
+    if earlier_at(&word.at, &row.at) { return None; }
+    if row.state == "waits" {
+        row.state = "work".to_string();
+        if later_at(&word.at, &row.at) { row.at = word.at.clone(); }
+        return None;
+    }
+    if over(row) {
+        // THE LINE NAMES WHAT THE ROW STOOD ON, so it is built before the row is opened again.
+        let line = format!("{STEP}: {} is asked again; it stood as {} {} {}", row.id, row.state, row.task, row.evidence);
+        row.state = "nobody".to_string();
+        if later_at(&word.at, &row.at) { row.at = word.at.clone(); }
+        row.task.clear();
+        row.evidence.clear();
+        // Every part had ended, and he says it again: what is still wanted is a part that no task has.
+        if !row.parts.is_empty() { row.parts.push(Part::new(format!("what he said again on {}", word.at.get(..10).unwrap_or("")))); }
+        return Some(line);
+    }
+    // Same-pass follow-up words on open or nobody asks advance `at` without wiping an active open task.
+    if later_at(&word.at, &row.at) { row.at = word.at.clone(); }
+    None
+}
+
+/// Whether the word that filed `b` is the word that filed `a`, so `b` is a twin of `a` and not a second ask of his:
+/// a gist that carries an id, an id that joins a record of the other, or an id one of them was shown and lost when a
+/// word joined it. Two rows whose gists only happen to hold the same words are NOT twins: the live record holds such
+/// rows on purpose, each the record of one word of his.
+fn twin_of(a: &Row, b: &Row) -> bool {
+    let head = |w: &str| w.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>();
+    let named = |w: &str| head(w).len() >= JOIN_PREFIX && w[head(w).len()..].chars().all(|c| ",:;-=–—".contains(c));
+    let leading = |r: &Row| r.gist.split_whitespace().next().unwrap_or("").to_string();
+    let ids = |r: &Row| r.records.iter().filter_map(|x| x.get(..JOIN_PREFIX).map(str::to_string)).collect::<Vec<String>>();
+    let prefix = |x: &str, y: &str| x.get(..JOIN_PREFIX).is_some_and(|p| y.get(..JOIN_PREFIX) == Some(p));
+    let (ah, bh) = (head(&leading(a)), head(&leading(b)));
+    let (a_ids, b_ids) = (ids(a), ids(b));
+    let (a_leads, b_leads) = (named(&leading(a)), named(&leading(b)));
+    (b_leads && prefix(&bh, &a.id)) || (a_leads && prefix(&ah, &b.id))
+        || a_ids.iter().any(|x| b_ids.iter().any(|y| prefix(x, y)))
+        || (b_leads && a_ids.iter().any(|x| prefix(x, &bh)))
+        || (a_leads && b_ids.iter().any(|x| prefix(x, &ah)))
+}
+
+/// THE FAULT, and what goes away: the reader is shown the open asks as "<ID>: <gist>" and answers `ask <ID>:
+/// <gist>` far more often than `same <ID>`, so every such word filed a row of its own beside the ask it repeated.
+/// The writer's own join ([`follow_at`]) stops that for what comes from now on; the twins already filed are folded
+/// here, and the fold is idempotent — a row that says `same` is never folded again.
+///
+/// THE TWIN'S OWN LINE IS KEPT AS IT STOOD: its gist, its state and its records are the record of what that word filed,
+/// and this fold takes nothing back out of it — it only says which ask it is.
+fn fold_twins(rows: &mut Vec<Row>) -> usize {
+    let mut firsts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut folded = 0;
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        // A row that already says `same` is a twin this fold wrote, or one filed by hand: it stands as it is.
+        if !row.same.is_empty() || says_nothing(&row.gist) {
+            out.push(row);
+            continue;
+        }
+        let words = gist_words(&row.gist);
+        // A row with no gist of its own is no ask to be the same as: an empty fold key would take every such row for one
+        // ask and take a distinct ask of his off his page.
+        if words.is_empty() { out.push(row); continue }
+        // TWO ROWS ARE ONE ASK WHEN THE WORD THAT FILED THEM TIES THEM ([`twin_of`]): the fold takes the twins a reader
+        // filed beside the ask it repeats, and does NOT take two rows whose gists only happen to hold the same words —
+        // the live record holds such rows on purpose, each the record of one word of his, and folding them would take
+        // one of his rows out of the file's own record.
+        let Some(head) = firsts.get(&words).copied().filter(|h| twin_of(&out[*h], &row)) else {
+            firsts.insert(words, out.len()); out.push(row); continue
+        };
+        // THE FIRST IS THE OLDEST OF HIS WORDS ON IT, and the twin the later one: that is what "a later twin folded
+        // into the first" means. The file is written in id order, so its order says nothing of either.
+        let later_is_newer = epoch(&out[head].at).zip(epoch(&row.at)).is_some_and(|(then, now)| now >= then);
+        let (keep, twin) = if later_is_newer { (out[head].clone(), row) } else { (row, out[head].clone()) };
+        let mut keep = keep;
+        // Its records join the first's, in the order he wrote them; an id already there is not filed twice.
+        for rid in &twin.records {
+            if !keep.records.iter().any(|x| joins(x, rid)) { keep.records.push(rid.clone()); }
+        }
+        keep.id = ask_id(&keep.records);
+        for part in &twin.parts {
+            if !keep.parts.contains(part) { keep.parts.push(part.clone()); }
+        }
+        // The newer state, and what it stood on, goes to the first; the older keeps what the first already has.
+        if twin.ts > keep.ts {
+            keep.at = twin.at.clone();
+            keep.state = twin.state.clone();
+            keep.task = twin.task.clone();
+            keep.evidence = twin.evidence.clone();
+            keep.missing = twin.missing.clone();
+            keep.card = twin.card.clone();
+            keep.by = twin.by.clone();
+        }
+        folded += 1;
+        // The twin is not thrown away: it stands in the file as it stood, and says the id of the ask it is.
+        let ask_id = keep.id.clone();
+        out[head] = keep;
+        out.push(Row { same: ask_id, ..twin });
+    }
+    *rows = out;
+    folded
 }
 
 /// Set each row's state from its task.
 pub fn restate(global: &Path, rows: &mut [Row], now: f64) -> usize {
     let wanted: BTreeSet<String> = rows.iter().filter(|r| !judged(r)).flat_map(|r| &r.records).filter_map(|r| r.get(..JOIN_PREFIX)).map(str::to_string).collect();
-    let held: BTreeSet<&str> = rows.iter().map(|r| r.task.as_str()).filter(|t| !t.is_empty()).collect();
+    let held: BTreeSet<&str> = rows.iter().flat_map(|r| std::iter::once(r.task.as_str()).chain(r.parts.iter().map(|p| p.task.as_str()))).filter(|t| !t.is_empty()).collect();
     let named: BTreeSet<&str> = rows.iter().filter(|r| waits_by_hand(r)).filter_map(|r| task_in(&r.evidence)).collect();
     if wanted.is_empty() && held.is_empty() && named.is_empty() {
         return 0;
@@ -955,7 +1192,7 @@ pub type AnsweredFn = dyn Fn(&Path, &str) -> BTreeMap<String, bool> + Send + Syn
 /// A row no task holds stands as `answered` while every word of it was answered in the session that heard it, and as
 /// `nobody` while one was not. A row with a word nothing can say that of stays as it is.
 fn answer(global: &Path, rows: &mut [Row], said: &AnsweredFn, now: f64) -> usize {
-    let free = |r: &Row| r.task.is_empty() && matches!(r.state.as_str(), "nobody" | "answered");
+    let free = |r: &Row| r.parts.is_empty() && r.task.is_empty() && matches!(r.state.as_str(), "nobody" | "answered");
     if !rows.iter().any(free) {
         return 0;
     }
@@ -989,10 +1226,27 @@ fn answer(global: &Path, rows: &mut [Row], said: &AnsweredFn, now: f64) -> usize
     changed
 }
 
-/// The records of `wanted` a task row names, by their first eight characters. Each task is written out once.
-fn names(t: &Map<String, Value>, wanted: &BTreeSet<String>) -> BTreeSet<String> {
-    let text = serde_json::to_string(t).unwrap_or_default();
+/// The keys a task carries that are CHATTER about a record, not the task's own word for what it is about.
+const CHATTER: [&str; 2] = ["comments", "comment_archives"];
+
+/// The records of `wanted` named in `text`, by their first eight characters.
+fn named_in(text: &str, wanted: &BTreeSet<String>) -> BTreeSet<String> {
     text.split(|c: char| !c.is_ascii_hexdigit()).filter(|w| wanted.contains(*w)).map(str::to_string).collect()
+}
+
+/// The records of `wanted` a task row names by its OWN words, by their first eight characters. Each task is written
+/// out once, less [`CHATTER`]: a record named only in a comment is a record the task talks about, not one it works on.
+fn names(t: &Map<String, Value>, wanted: &BTreeSet<String>) -> BTreeSet<String> {
+    let text = t.iter().filter(|(k, _)| !CHATTER.contains(&k.as_str())).fold(String::new(), |mut acc, (_, v)| {
+        acc.push_str(&v.to_string());
+        acc
+    });
+    named_in(&text, wanted)
+}
+
+/// The records of `wanted` a task row names anywhere, its [`CHATTER`] included.
+fn names_whole(t: &Map<String, Value>, wanted: &BTreeSet<String>) -> BTreeSet<String> {
+    named_in(&serde_json::to_string(t).unwrap_or_default(), wanted)
 }
 
 fn abandoned(t: &Map<String, Value>) -> bool {
@@ -1000,7 +1254,10 @@ fn abandoned(t: &Map<String, Value>) -> bool {
 }
 
 /// Whether somebody judged this row and gave it no task.
-fn judged(row: &Row) -> bool { row.task.is_empty() && !matches!(row.state.as_str(), "nobody" | "work" | "answered") }
+fn judged(row: &Row) -> bool {
+    if !row.parts.is_empty() { return row.state == "dropped"; }
+    row.task.is_empty() && !matches!(row.state.as_str(), "nobody" | "work" | "answered")
+}
 
 /// An ask that waits on him with no task on it: the state stands only while nothing looks at it again.
 fn waits_by_hand(row: &Row) -> bool { row.task.is_empty() && row.state == "waits" }
@@ -1149,16 +1406,131 @@ fn seen_working(t: &Map<String, Value>) -> bool {
 
 /// When a closed task ended, by its own stamp, else its last write. None when it says neither.
 fn ended_at(t: &Map<String, Value>) -> Option<f64> {
-    let at = t.get("closed").and_then(|c| c.get("at")).or_else(|| t.get("closed_at")).filter(|v| !v.is_null()).or_else(|| t.get("last_updated"))?;
-    at.as_f64().or_else(|| epoch(at.as_str()?))
+    let stamp = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(epoch));
+    let own = t.get("closed").and_then(|c| c.get("at")).filter(|v| !v.is_null()).and_then(stamp);
+    own.or_else(|| t.get("closed_at").filter(|v| !v.is_null()).and_then(stamp))
+        .or_else(|| t.get("last_updated").and_then(stamp))
+        .or_else(|| t.get("at").and_then(stamp))
 }
 
 fn epoch(text: &str) -> Option<f64> { fleetd_infra::time::UtcTimestamp::parse_iso_utc(text).map(|at| at.as_unix_f64()) }
 
+fn task_beats(cand: &str, cand_state: &str, prev: &str, prev_state: &str, ended: &BTreeMap<String, f64>) -> bool {
+    let cand_open = matches!(cand_state, "work" | "waits");
+    let prev_open = matches!(prev_state, "work" | "waits");
+    if cand_open != prev_open { return cand_open; }
+    if cand_open { return cand > prev; }
+    match (ended.get(cand), ended.get(prev)) {
+        (Some(c), Some(p)) if c != p => c > p,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => (cand_state == "works") > (prev_state == "works") || ((cand_state == "works") == (prev_state == "works") && cand > prev),
+    }
+}
+
+/// A row whose task holds it by CHATTER ALONE: the task speaks of the record in its comments, yet says nothing of it in its own words.
+///
+/// A task the reader did not bring, a task a hand linked that speaks of no record at all, a task whose own words do
+/// name the record, and a row whose evidence a hand wrote: each is left exactly as it stands.
+fn borrowed(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64) -> usize {
+    let held: BTreeMap<&str, &Map<String, Value>> = tasks.iter().filter_map(Value::as_object)
+        .filter_map(|t| Some((record::s(t, "id"), t))).collect();
+    let mut changed = 0;
+    for row in rows.iter_mut() {
+        let Some(t) = held.get(row.task.as_str()) else { continue };
+        // Only a row standing as `work` says an OPEN task is on it. Every other state was put there by a hand or by a
+        // closed task's own look, and a hand that filed `waits` on the task its evidence names must not be undone by
+        // clearing the evidence that names it.
+        if row.state != "work" || !row.parts.is_empty() || !row.evidence.starts_with(&format!("{},", row.task)) {
+            continue;
+        }
+        if names_whole(t, wanted).is_empty() || !names(t, wanted).is_empty() {
+            continue;
+        }
+        if row.by.contains(HAND) {
+            continue;
+        }
+        row.task.clear();
+        row.evidence.clear();
+        row.state = "nobody".to_string();
+        row.ts = now;
+        changed += 1;
+    }
+    changed
+}
+
+/// Which part of an order a task takes: one of the named ones by number (from 1), the whole, or a part of its own.
+#[derive(Debug, PartialEq)]
+enum Takes { Nth(usize), All, More }
+
+/// The tasks that take a part of an order, by the first eight characters of its record: id, title and which part.
+type Takers = BTreeMap<String, Vec<(String, String, Takes)>>;
+
+/// What a task's refs say it takes: `owner-words:ID`, `owner-words:ID/3`, `owner-words:ID/all`. Its refs alone: a task that
+/// only quotes an order in its words does no part of it.
+fn takes(t: &Map<String, Value>) -> Vec<(String, Takes)> {
+    t.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter_map(|r| {
+        let (id, part) = match r.strip_prefix("owner-words:")?.split_once('/') { Some((id, part)) => (id, part), None => (r.strip_prefix("owner-words:")?, "") };
+        let part = match part { "" => Takes::More, "all" => Takes::All, n => Takes::Nth(n.parse().ok().filter(|n| *n > 0)?) };
+        Some((id.get(..JOIN_PREFIX)?.to_string(), part))
+    }).collect()
+}
+
+/// What an order says while its last part has ended and somebody who knows the whole has not yet had a day to read it.
+const READ_FIRST: &str = "every part has ended; it closes a day after this unless a part is added";
+/// That day.
+const READ_FIRST_S: f64 = 86_400.0;
+
+/// Where an order of several parts stands, or None when nothing moved. One ended task never ends it: every part's task
+/// has, or the one task that took the whole.
+fn stand_whole(row: &Row, by_part: &Takers, by_id: &BTreeMap<String, &'static str>, given_up: &BTreeSet<String>, now: f64) -> Option<Row> {
+    let mut next = row.clone();
+    let state = |task: &str| by_id.get(task).copied();
+    let ended = |task: &str| matches!(state(task), Some("works" | "built"));
+    for part in next.parts.iter_mut().filter(|p| given_up.contains(&p.task)) { part.task.clear(); }
+    let mut all = None;
+    for (task, title, part) in row.records.iter().filter_map(|r| by_part.get(r.get(..JOIN_PREFIX)?)).flatten() {
+        match part {
+            Takes::All => all = Some(task).filter(|t| ended(t)).or(all),
+            Takes::Nth(n) if *n <= next.parts.len() => {
+                let held = &mut next.parts[n - 1].task;
+                if held.is_empty() || (ended(held) && !ended(task)) { held.clone_from(task); }
+            }
+            _ if next.parts.iter().any(|p| p.task == *task) => {}
+            _ => next.parts.push(Part { what: title.clone(), task: task.clone() }),
+        }
+    }
+    let open: Vec<&Part> = next.parts.iter().filter(|p| !ended(&p.task)).collect();
+    let done = next.parts.len() - open.len();
+    let last = next.parts.iter().rev().map(|p| p.task.clone()).find(|t| !t.is_empty()).unwrap_or_default();
+    let (task, now_state, evidence, missing) = if let Some(task) = all {
+        (task.clone(), state(task).unwrap_or("built"), format!("{task} took the whole of it and ended"), String::new())
+    } else if open.is_empty() {
+        let seen = if next.parts.iter().all(|p| state(&p.task) == Some("works")) { "works" } else { "built" };
+        let read = over(row) || (row.evidence == READ_FIRST && now - row.ts >= READ_FIRST_S);
+        if read { (last, seen, format!("all {done} parts ended"), String::new()) } else { (last, "work", READ_FIRST.to_string(), String::new()) }
+    } else {
+        let on: Vec<&&Part> = open.iter().filter(|p| !p.task.is_empty()).collect();
+        let first = on.iter().find(|p| state(&p.task) != Some("waits")).or(on.first()).map(|p| p.task.clone()).unwrap_or_default();
+        let word = if last.is_empty() { "nobody" } else if on.len() == open.len() && on.iter().all(|p| state(&p.task) == Some("waits")) { "waits" } else { "work" };
+        let left: Vec<String> = open.iter().map(|p| format!("{} ({})", p.what, if p.task.is_empty() { "no task" } else { &p.task })).collect();
+        (first, word, format!("{done} of {} parts ended", next.parts.len()), left.join("; "))
+    };
+    next.task = task;
+    next.state = now_state.to_string();
+    next.evidence = evidence;
+    next.missing = missing;
+    let same = next.parts == row.parts && next.task == row.task && next.state == row.state && next.evidence == row.evidence && next.missing == row.missing;
+    next.ts = now;
+    (!same).then_some(next)
+}
+
 fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64) -> usize {
+    borrowed(rows, tasks, wanted, now);
     let mut by_id: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut by_ev: BTreeMap<String, String> = BTreeMap::new();
     let mut by_record: BTreeMap<String, String> = BTreeMap::new();
+    let mut by_part: Takers = BTreeMap::new();
     let mut given_up: BTreeSet<String> = BTreeSet::new();
     let mut ended: BTreeMap<String, f64> = BTreeMap::new();
     for value in tasks {
@@ -1175,16 +1547,25 @@ fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64)
         // Where the task gives the row its state, the evidence is the task's own, so an old sentence cannot stand beside a new state.
         let sha = t.get("closed_commit").and_then(Value::as_object).and_then(|o| o.get("sha")).and_then(Value::as_str).unwrap_or("");
         let ev = if open { format!("{id}, open") } else if sha.is_empty() { format!("{id}, ended") } else { format!("{id}, ended {sha}") };
+        // An open task beats closed; among closed ones a timestamped newer task beats an older or dateless one,
+        // independent of task iteration order.
         for r in names(t, wanted) {
-            if open || !by_record.contains_key(&r) {
-                by_record.insert(r, id.clone());
-            }
+            let wins = by_record
+                .get(&r)
+                .is_none_or(|prev| by_id.get(prev.as_str()).is_none_or(|ps| task_beats(&id, state, prev, ps, &ended)));
+            if wins { by_record.insert(r, id.clone()); }
         }
+        for (r, part) in takes(t) { by_part.entry(r).or_default().push((id.clone(), record::s(t, "title").to_string(), part)); }
         by_id.insert(id.clone(), state);
         by_ev.insert(id, ev);
     }
     let mut changed = 0;
     for row in rows.iter_mut().filter(|row| !judged(row) || waits_by_hand(row)) {
+        if !row.parts.is_empty() {
+            let next = stand_whole(row, &by_part, &by_id, &given_up, now);
+            if let Some(next) = next { *row = next; changed += 1; }
+            continue;
+        }
         // A row whose task was given up is judged like one without a task.
         if given_up.contains(&row.task) {
             row.task.clear();
@@ -1198,7 +1579,16 @@ fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64)
             let asked = epoch(&row.at);
             let before = |t: &String| ended.get(t).zip(asked).is_some_and(|(end, asked)| *end < asked);
             let named = |r: &String| by_record.get(r.get(..JOIN_PREFIX)?);
-            row.records.iter().find_map(|r| named(r).filter(|t| !before(t) || row.records.last() == Some(r))).cloned()
+            let one = row.records.len() == 1;
+            let mut best: Option<&String> = None;
+            for r in &row.records {
+                let Some(t) = named(r).filter(|t| !before(t) || one) else { continue };
+                let Some(&st) = by_id.get(t.as_str()) else { continue };
+                if best.is_none_or(|prev| by_id.get(prev.as_str()).is_none_or(|ps| task_beats(t, st, prev, ps, &ended))) {
+                    best = Some(t);
+                }
+            }
+            best.cloned()
                 // The evidence an ask filed by hand carries names the task it waits on, so that task is read again.
                 .or_else(|| task_in(&row.evidence).filter(|t| by_id.contains_key(*t)).map(str::to_owned))
         } else {
@@ -1249,20 +1639,36 @@ pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings:
             Err(why) => seed_lines.push(why),
         }
     }
-    let mut got = follow_at(global, state_root, now, apply, settings, ask);
+    // Restate existing rows BEFORE reading new words so tasks that closed inside the hourly window move out of
+    // "work"/"waits" before join_word decides whether a new owner word reopens the ask.
+    let mut rows = read(global);
+    let told: BTreeSet<String> = rows.iter().filter(|r| r.evidence == READ_FIRST).filter_map(|r| r.records.first().cloned()).collect();
+    let pre_restated = restate(global, &mut rows, now);
+    let mut got = follow_rows(global, state_root, rows, now, apply, settings, ask);
     if !seed_lines.is_empty() {
         seed_lines.extend(got.lines);
         got.lines = seed_lines;
     }
     let mut rows = got.rows.clone();
-    let changed = restate(global, &mut rows, now);
-    got.restated = changed;
+    got.folded = fold_twins(&mut rows);
+    let post_restated = if got.added > 0 || got.joined > 0 || got.folded > 0 {
+        restate(global, &mut rows, now)
+    } else {
+        0
+    };
+    got.restated = pre_restated + post_restated;
     if apply {
         if let Some(said) = said {
             got.restated += answer(global, &mut rows, said, now);
         }
         backfill_cards(global, &mut rows);
     }
+    got.tell = rows.iter().filter(|r| r.evidence == READ_FIRST && !told.contains(&r.records[0])).map(|r| {
+        let id = r.records[0].get(..JOIN_PREFIX).unwrap_or(&r.records[0]);
+        let to = if r.seat.is_empty() { String::new() } else { format!("@{} ", r.seat) };
+        let parts: Vec<String> = r.parts.iter().map(|p| format!("{} ({})", p.what, p.task)).collect();
+        format!("{to}[ACT] The owner's order {id} closes in a day: each of its parts has ended: {}. Is the whole of it done? If not, `fab task add` what is missing with --ref owner-words:{id}, and it stays open.", parts.join("; "))
+    }).collect();
     if apply {
         if let Some(Err(why)) = (!rows.is_empty()).then(|| write(global, &rows)) {
             got.errors += 1;
@@ -1272,7 +1678,7 @@ pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings:
         got.lines.push(format!("{STEP}: report only; `fleet gc --step {STEP} --apply` writes the file"));
     }
     got.rows = rows;
-    got.lines.insert(0, format!("{STEP}: {} rows, {} new asks, {} joined, {} restated, {} registed", got.rows.len(), got.added, got.joined, got.restated, got.registed));
+    got.lines.insert(0, format!("{STEP}: {} rows, {} new asks, {} joined, {} restated, {} registed, {} folded", got.rows.len(), got.added, got.joined, got.restated, got.registed, got.folded));
     got
 }
 
@@ -1291,7 +1697,7 @@ mod tests {
     fn row(records: &[&str], state: &str, task: &str) -> Row {
         let records: Vec<String> = records.iter().map(|r| r.to_string()).collect();
         Row { v: V, id: ask_id(&records), at: "2026-12-23T10:00:00Z".into(), records, project: String::new(), seat: String::new(), gist: "mend the gate".into(),
-            state: state.into(), task: task.into(), evidence: String::new(), missing: String::new(), by: "a census".into(), ts: 1.0, card: String::new() }
+            state: state.into(), task: task.into(), evidence: String::new(), missing: String::new(), by: "a census".into(), ts: 1.0, card: String::new(), same: String::new(), parts: Vec::new() }
     }
 
     // danger: secret: a file filled by hand has no cursor; every word he ever wrote would go to a model of another house.
@@ -1380,6 +1786,91 @@ mod tests {
         assert_eq!(stand(&mut passing, &passing_tasks, &BTreeSet::new(), 5.0), 1, "only the task named twice moves its ask: {passing:?}");
         assert_eq!((passing[0].state.as_str(), passing[0].task.as_str(), passing[0].evidence.as_str()), ("waits", "", "task/3 ended; waits for him on task/9"), "an ask that waits on him stays his, however many tasks its evidence names");
         assert_eq!((passing[1].state.as_str(), passing[1].task.as_str()), ("works", "task/3"));
+    }
+
+    #[test]
+    fn a_task_about_the_record_does_not_become_the_task_of_its_asks() {
+        // The upkeep row: it speaks of a record only in its comments, and its own words name no record.
+        let upkeep = json!({"id": "task/25499", "state": "open", "next": "the record behind the page of what he asked",
+            "comments": [{"text": "record 4c50b834 and 5a44de51 read the wrong state"}]});
+        let wanted = ["4c50b834", "5a44de51"].map(String::from).into();
+        assert!(names(upkeep.as_object().unwrap(), &wanted).is_empty(), "a comment is chatter about a record, not the task's own word");
+        // A task that names a record in its own words still speaks for it.
+        let own_words = json!({"id": "task/7", "state": "open", "next": "record 4c50b834"});
+        assert_eq!(names(own_words.as_object().unwrap(), &wanted).into_iter().collect::<Vec<_>>(), ["4c50b834"]);
+        // The nine asks stood with the upkeep row as their task and its own evidence line beside it.
+        let mut rows = vec![row(&["4c50b834-0000"], "work", "task/25499"), row(&["5a44de51-0000"], "work", "task/25499")];
+        for r in &mut rows { r.evidence = "task/25499, open".into(); }
+        let all = vec![upkeep.clone(), own_words.clone()];
+        stand(&mut rows, &all[..1], &wanted, 6.0);
+        assert_eq!((rows[0].task.as_str(), rows[0].state.as_str(), rows[0].evidence.as_str()), ("", "nobody", ""),
+            "a task that took an ask by its comments leaves it with no task, to be read again");
+        assert_eq!(rows[1].state, "nobody");
+        // The task that DOES name the record then says where the ask stands.
+        let mut named = vec![row(&["4c50b834-0000"], "work", "task/25499")];
+        named[0].evidence = "task/25499, open".into();
+        stand(&mut named, &all, &wanted, 7.0);
+        assert_eq!((named[0].task.as_str(), named[0].state.as_str()), ("task/7", "work"));
+        // danger: reached-people: an ask a hand filed keeps the task and the state the hand gave it, whatever its
+        // comments say: the step puts its own task only where it put the other.
+        let mut by_hand = vec![row(&["4c50b834-0000"], "waits", "task/9")];
+        by_hand[0].evidence = "task/9 open, waits-for him talking the page over".into();
+        stand(&mut by_hand, &all[..1], &wanted, 8.0);
+        assert_eq!((by_hand[0].task.as_str(), by_hand[0].state.as_str()), ("task/9", "waits"), "a hand-filed task stands");
+    }
+
+    #[test]
+    fn an_order_of_several_parts_ends_only_when_each_part_has() {
+        let task = |id: &str, state: &str, refs: &str| json!({"id": id, "state": state, "title": format!("do {id}"), "next": "his order 0042e745", "refs": [refs]});
+        let mut rows = vec![row(&["0042e745-0000"], "nobody", "")];
+        rows[0].parts = vec![Part::new("build the front".into()), Part::new("take the old code out".into())];
+        let wanted: BTreeSet<String> = ["0042e745".to_string()].into();
+        let mut at = 1.0;
+        let mut now_is = |rows: &mut Vec<Row>, tasks: &[Value], later: f64| { at += later; stand(rows, tasks, &wanted, at); (rows[0].state.clone(), rows[0].missing.clone()) };
+        let quotes = task("task/1", "done", "docs/plan.md");
+        assert_eq!(now_is(&mut rows, std::slice::from_ref(&quotes), 1.0).0, "nobody", "a task that only quotes the order ended it");
+        let one = [quotes.clone(), task("task/2", "done", "owner-words:0042e745/1")];
+        assert_eq!(now_is(&mut rows, &one, 1.0), ("work".into(), "take the old code out (no task)".into()));
+        // A task with no number is one more part; with every part ended the order still waits a day for a reader.
+        let all = |last: &str| vec![quotes.clone(), one[1].clone(), task("task/3", "done", "owner-words:0042e745/2"), task("task/4", last, "owner-words:0042e745")];
+        assert_eq!(now_is(&mut rows, &all("open"), 1.0), ("work".into(), "do task/4 (task/4)".into()));
+        assert_eq!((now_is(&mut rows, &all("done"), 1.0).0, rows[0].evidence.as_str()), ("work".into(), READ_FIRST));
+        assert_eq!(now_is(&mut rows, &all("done"), READ_FIRST_S - 1.0).0, "work");
+        assert_eq!(now_is(&mut rows, &all("done"), 1.0).0, "built");
+        // The one task that took the whole ends it; a dropped order stays dropped.
+        let mut whole = vec![row(&["0042e745-0000"], "nobody", "")];
+        whole[0].parts = vec![Part::new("all of the plan".into())];
+        assert_eq!(now_is(&mut whole, &[task("task/5", "open", "owner-words:0042e745/all")], 1.0).0, "nobody");
+        assert_eq!(now_is(&mut whole, &[task("task/5", "done", "owner-words:0042e745/all")], 1.0).0, "built");
+        whole[0].state = "dropped".into();
+        assert_eq!(now_is(&mut whole, &all("open"), 1.0).0, "dropped");
+
+        assert_eq!(parse_parts("answer: all: the full plan, nothing left out"), ["the full plan, nothing left out"]);
+        assert_eq!(parse_parts("- part: mend the gate\n- part: move the page"), ["mend the gate", "move the page"]);
+        assert!(parse_parts("part: mend the gate").is_empty() && parse_parts("answer: one").is_empty() && parse_parts("none").is_empty());
+
+        // By voice: read like any typed word, by a local reader alone; a message to one agent alone stays unread.
+        let global = std::env::temp_dir().join(format!("his-asks-voice-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let said = |id: &str, to: &str| format!("{}\n", json!({"id": id, "at": "2999-01-01T00:00:00Z", "text": format!("the {to} word"), "to": to,
+            "speaker_by": "console", "place": {"room": format!("dm-{to}"), "event": id}}));
+        let other = format!("{}\n", json!({"id": "eeeeeee3-0000", "at": "2999-01-01T00:00:00Z", "text": "the member word", "speaker": "owner", "speaker_by": "console",
+            "device": "device", "place": {"room": "all"}, "person": {"id": "acct-7", "name": "owner", "role": "member", "by": "linked"}}));
+        std::fs::write(record_path(&global, None, None), said("eeeeeee1-0000", VOICE) + &said("eeeeeee2-0000", "keeper") + &other).unwrap();
+        let pass = |route: &str| {
+            std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: [route], fleetd_infra::localread::SERVED_KEY: ["node:qwen"]}).to_string()).unwrap();
+            follow(&global, 2.0, true, &crate::settings::Settings::load(&global), &|_, _, _, prompt| {
+                assert!(!prompt.contains("keeper word"), "a message to one agent alone was read: {prompt}");
+                assert!(!prompt.contains("member word"), "another person's words were read as an ask of his: {prompt}");
+                Ok(if prompt.contains("What must be finished") { "part: mend the gate\npart: move the page" } else { "ask mend the gate and move the page" }.into())
+            })
+        };
+        assert_eq!(pass("hosted:a").added, 0, "what he said by voice went to a reader outside");
+        let got = pass("qwen@http://127.0.0.1:1/v1");
+        assert_eq!(got.added, 1);
+        assert_eq!(got.rows[0].parts.iter().map(|p| p.what.as_str()).collect::<Vec<_>>(), ["mend the gate", "move the page"]);
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 
     // danger: lost-data: a yes of his on a card must become an ask with a state.
@@ -1585,7 +2076,7 @@ mod tests {
             (calls.load(Ordering::SeqCst), load_cursor(&global).pending, read(&global).len(), out.error.unwrap_or_default())
         };
         let (calls, waits, rows, why) = run("one-odd", |p| Ok(if p.ends_with("one") { "UNSHAPED" } else { "Ask: mend it" }.into()));
-        assert_eq!((calls, waits, rows, why.as_str()), (4, vec!["one".to_string()], 1, ""));
+        assert_eq!((calls, waits, rows, why.as_str()), (6, vec!["one".to_string()], 1, ""));
         let (calls, waits, _, why) = run("dead", |_| Err("down".into()));
         assert_eq!((calls, waits), (1, ["two", "six", "one"].map(String::from).to_vec()));
         assert!(why.contains("none was read: the route gave no answer"), "{why}");
@@ -1636,7 +2127,7 @@ mod tests {
             called.push(r.to_string());
             if r == "local:b" { Err("down".into()) } else { Ok("ask fix the gate".into()) }
         }).expect("fallback route answers");
-        assert_eq!(called, ["local:b", "local:c"]);
+        assert_eq!(called, ["local:b", "local:c", "local:c"], "the route that answers is asked for the parts too");
         assert_eq!(judged.gist.as_deref(), Some("fix the gate"));
         assert_eq!(judged.by, "local:c");
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
@@ -1649,9 +2140,21 @@ mod tests {
         assert!(judged.is_err(), "a bare token must not stand as a gist: {judged:?}");
         let judged = judge_with(&["local:a".into()], &[], "fix the ledger", None, |_| true, |_, _| Ok("ask mend the ledger status".into()));
         assert_eq!(judged.expect("a real gist answers").gist.as_deref(), Some("mend the ledger status"));
-        for answer in ["ask <ID>", "ask <at most 15 plain words saying the ask>"] {
+        for answer in ["ask <ID>", "ask <at most 15 plain words saying the ask>", "ask the <at most 15 plain words saying the ask>"] {
             let judged = judge_with(&["local:a".into()], &[], "fix the ledger", None, |_| true, |_, _| Ok(answer.into()));
             assert!(judged.is_err(), "the prompt's own placeholder stood as a gist: {answer} -> {judged:?}");
+        }
+        // Legitimate asks containing `<` comparisons or generic types must not be rejected as prompt placeholders.
+        for gist in [
+            "keep hook p95 < 100ms",
+            "cut settings < 800",
+            "keep a < 5 and b > 10",
+            "keep hook p95 <100ms",
+            "fix Vec<String> leak",
+        ] {
+            let answer = format!("ask {gist}");
+            let judged = judge_with(&["local:a".into()], &[], "keep it fast", None, |_| true, |_, _| Ok(answer.clone()));
+            assert_eq!(judged.unwrap_or_else(|e| panic!("comparison ask rejected as placeholder: {gist}: {e:?}")).gist.as_deref(), Some(gist));
         }
 
         // The same row already on the page goes back to a reader and its gist is replaced in place, keeping the task
@@ -1769,6 +2272,54 @@ mod tests {
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn a_word_of_his_joins_the_ask_that_stands_and_never_the_twin_beside_it() {
+        let global = std::env::temp_dir().join(format!("his-asks-twin-joins-{}", std::process::id())).join("_global");
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(&record, format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2999-01-01T00:00:00Z", "text": "and the ledger too?"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        // The ask that stands, over, and the twin a later reader filed beside it with an id of its own.
+        let mut first = row(&["aaaaaaaa-1"], "works", "");
+        first.at = "2026-12-29T10:00:00Z".into();
+        first.gist = "the ledger stands clean".into();
+        first.ts = 1.0;
+        let mut twin = row(&["bbbbbbbb-1"], "nobody", "");
+        twin.at = "2026-12-30T00:00:00Z".into();
+        twin.gist = format!("{}: the ledger stands clean", first.id);
+        twin.same = first.id.clone();
+        twin.ts = 2.0;
+        let oid = first.id.clone();
+        write(&global, &[first, twin]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = follow(&global, 2.0, true, &settings, &move |_, _, _, prompt| {
+            Ok(if prompt.contains(&oid) { format!("ask {oid}: the ledger stands clean") } else { "ask and the ledger?".into() })
+        });
+        let row = got.rows.iter().find(|r| r.same.is_empty()).expect("the ask that stands").clone();
+        assert_eq!(got.joined, 1, "the word did not join the ask that stands: {}", got.lines.join("\n"));
+        assert!(row.records.iter().any(|x| x == "eeeeeeee-1"), "the word joined the twin and the ask it is stayed over: {row:?}\n{}", got.lines.join("\n"));
+        assert_eq!(row.at, "2999-01-01T00:00:00Z", "the ask did not take the word's time: {row:?}");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_fold_takes_the_newer_word_s_time_with_the_newer_state() {
+        let mut first = row(&["aaaaaaaa-1"], "nobody", "");
+        first.at = "2026-12-29T10:00:00Z".into();
+        first.gist = "the ledger stands clean".into();
+        first.ts = 1.0;
+        let mut twin = row(&["bbbbbbbb-1"], "works", "task/1");
+        twin.at = "2026-12-30T00:00:00Z".into();
+        twin.gist = format!("{}: the ledger stands clean", first.id);
+        twin.ts = 2.0;
+        let mut rows = vec![first, twin];
+        assert_eq!(fold_twins(&mut rows), 1, "the twin was not folded");
+        let keep = rows.iter().find(|r| r.same.is_empty()).expect("the ask that stands");
+        assert_eq!(keep.at, "2026-12-30T00:00:00Z", "the ask kept the older word's time beside the newer state: {keep:?}");
+        assert_eq!(keep.state, "works", "the newer state did not go to the ask: {keep:?}");
+    }
+
     // danger: lost-data: the reader is shown the open asks as "<ID>: <gist>" and answers `ask <ID>: <gist>`, so the id
     // stands where the words belong; the gist it names is not the gist on the page, the join misses, and one ask of
     // his stands under two rows.
@@ -1794,6 +2345,69 @@ mod tests {
         assert!(row.records.iter().any(|x| x == "eeeeeeee-1"), "the word did not join the ask: {row:?}");
         assert_eq!(got.joined, 1, "the join was not counted: {}", got.lines.join("\n"));
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: reached-people: one ask of his stood under six rows on his page, because the reader answered `ask <ID>:
+    // <gist>` for a word that repeated an ask already standing, and every one of those words filed a row of its own.
+    // THE TEST THE LOOK NAMED: two rows, the second's gist beginning with the first's id — ONE IS DRAWN, BOTH STAND IN
+    // THE FILE. The join below stops the next one from being filed; the fold folds the twins already filed, and nothing
+    // is deleted. RED before the cure: the second row stood beside the first with no word that said it was the same.
+    #[test]
+    fn two_rows_the_second_of_which_begins_with_the_first_s_id_draw_one_both_stand_in_the_file() {
+        let global = std::env::temp_dir().join(format!("his-asks-twins-fold-{}", std::process::id())).join("_global");
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(&record, format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2026-12-30T00:00:00Z", "text": "and the ledger too?"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        // The ask as it stands, and the twin a reader filed beside it with the id it was shown in front of its words.
+        let mut first = row(&["aaaaaaaa-1"], "works", "task/1");
+        first.at = "2026-12-29T10:00:00Z".into();
+        first.gist = "the ledger stands clean".into();
+        first.evidence = "task/1, ended abcd1234".into();
+        first.ts = 1.0;
+        let mut twin = row(&["bbbbbbbb-1"], "work", "task/2");
+        twin.at = "2026-12-30T00:00:00Z".into();
+        // The gist carries the id the reader was shown, in front of the words of the ask it repeats.
+        twin.gist = format!("{}: the ledger stands clean", first.id);
+        twin.ts = 2.0;
+        let oid = first.id.clone();
+        write(&global, &[first.clone(), twin.clone()]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = run_at(&global, &global, 3.0, true, &settings, &move |_, _, _, prompt| {
+            Ok(if prompt.contains(&oid) { format!("ask {oid}: the ledger stands clean") } else { "ask and the ledger?".into() })
+        }, None);
+        // ONE IS DRAWN: the ask stands in one row, with the twin's newer state and the record of both words.
+        let says = |r: &Row| r.to_value()["same"].as_str().unwrap_or("").to_string();
+        assert_eq!(got.folded, 1, "the twin was not folded: {}", got.lines.join("\n"));
+        assert_eq!(got.rows.iter().filter(|r| says(r).is_empty()).count(), 1, "two asks stand where one is drawn: {:?}", got.rows);
+        let row = got.rows.iter().find(|r| says(r).is_empty()).expect("the ask stands").clone();
+        assert_eq!(row.state, "work", "the newer state did not go to the first: {row:?}");
+        assert!(row.records.iter().any(|x| x == "aaaaaaaa-1") && row.records.iter().any(|x| x == "bbbbbbbb-1"), "the records did not go to the first: {row:?}");
+        // BOTH STAND IN THE FILE: nothing was thrown away, and the twin says the id of the ask it is.
+        let held = read(&global);
+        assert_eq!(held.len(), 2, "a row of the record was thrown away: {:?}", held.iter().map(|r| &r.id).collect::<Vec<_>>());
+        let twin_row = held.iter().find(|r| r.id == twin.id).expect("the twin stands in the file");
+        assert_eq!(says(twin_row), row.id, "the twin does not say the id it is: {twin_row:?}");
+        assert_eq!(twin_row.records, ["bbbbbbbb-1"], "the twin lost the record of the word that filed it: {twin_row:?}");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: lost-data: a seeded row of the journal with no gist at all is no ask to be the same as. Every such row
+    // carried the same empty fold key, so the fold took each one for the ask before it and took a distinct ask of his
+    // off his page.
+    #[test]
+    fn two_rows_with_no_gist_at_all_are_two_asks_never_one_folded_away() {
+        let mut rows = vec![];
+        for (rid, gist) in [("aaaaaaaa-1", ""), ("bbbbbbbb-1", ""), ("cccccccc-1", "the ledger stands clean"), ("dddddddd-1", "")] {
+            let mut r = row(&[rid], "nobody", "");
+            r.gist = gist.into();
+            r.at = format!("2026-12-29T1{}:00:00Z", rows.len()).into();
+            rows.push(r);
+        }
+        assert_eq!(fold_twins(&mut rows), 0, "rows with no gist were folded into one another: {rows:?}");
+        assert_eq!(rows.len(), 4, "a row of the record was thrown away: {rows:?}");
+        assert!(rows.iter().all(|r| r.same.is_empty()), "a row says it is the same as another with no words of its own: {rows:?}");
     }
 
     // danger: lost-data: a new word of his on an ask that was over joined it and was folded away with it, seen by nobody.
@@ -1903,6 +2517,500 @@ mod tests {
         assert!(!seen[0].contains(&oid), "the first call carries the open asks: {}", seen[0]);
         assert!(seen[0].ends_with("the ccccccc1 word"), "the first call carries no word: {}", seen[0]);
         assert_eq!(got.added, 0, "a remark filed an ask: {:?}", got.lines);
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: lost-data: a task that closed with SEEN inside the same hourly pass leaves the row as "work" during
+    // follow_at, so join_word skips reopening and post-follow restate folds the owner's newer ask into "works".
+    #[test]
+    fn run_at_reopens_when_new_word_arrives_after_task_closed_within_hourly_pass() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let global = std::env::temp_dir().join(format!("his-asks-reopen-hourly-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let t_1000 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:00:00Z").unwrap();
+        let t_1015 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:15:00Z").unwrap();
+        let t_1030 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:30:00Z").unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({
+                JUDGE_KEY: ["local:x"],
+                "tasks.fab_home": global.parent().unwrap().display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = global.join("follow.jsonl");
+        let task = json!({
+            "id": "task/1", "kind": "task", "state": "done", "title": "record ffffffff",
+            "created": t_1000, "at": t_1015, "ev": "done", "by": "a",
+            "closed": {"why": "abcd1234abcd SEEN: I ran it", "by": "a", "at": t_1015},
+            "comments": []
+        });
+        std::fs::write(&ledger, format!("{task}\n")).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            &record,
+            format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2999-01-01T10:20:00Z", "text": "it broke again"})),
+        )
+        .unwrap();
+        let mut active = row(&["ffffffff-1"], "work", "task/1");
+        active.at = "2999-01-01T10:00:00Z".into();
+        let oid = active.id.clone();
+        write(&global, &[active]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = run_at(
+            &global,
+            &global,
+            t_1030,
+            true,
+            &settings,
+            &move |_, _, _, prompt| Ok(if prompt.contains(&oid) { format!("same {oid}") } else { "ask mend the gate".into() }),
+            None,
+        );
+        assert_eq!(got.rows.len(), 1, "one ask must stand in one row: {:?}", got.rows);
+        assert_eq!(
+            (got.rows[0].state.as_str(), got.rows[0].task.as_str(), got.rows[0].at.as_str()),
+            ("nobody", "", "2999-01-01T10:20:00Z"),
+            "word at 10:20 after task/1 closed at 10:15 must reopen the ask: {:?}",
+            got.rows[0]
+        );
+        assert_eq!(got.rows[0].records, ["ffffffff-1", "eeeeeeee-1"]);
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: lost-data: an answered row omits "answered" from over(), so a newer console/DM word with session=null
+    // stays folded away in "answered" because answer() skips words without a session.
+    #[test]
+    fn answered_row_reopens_when_new_console_or_dm_word_has_null_session() {
+        let global = std::env::temp_dir().join(format!("his-asks-reopen-answered-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(
+            &record,
+            [
+                format!("{}\n", json!({"id": "ffffffff-1", "at": "2026-12-23T10:00:00Z", "session": "s1", "text": "mend the gate"})),
+                format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2999-01-01T10:20:00Z", "session": null, "text": "still waiting on this"})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        let answered = row(&["ffffffff-1"], "answered", "");
+        let oid = answered.id.clone();
+        write(&global, &[answered]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let said = |_: &Path, session: &str| -> BTreeMap<String, bool> {
+            if session == "s1" { [("ffffffff-1".to_string(), true)].into() } else { BTreeMap::new() }
+        };
+        let got = run_at(
+            &global,
+            &global,
+            2.0,
+            true,
+            &settings,
+            &move |_, _, _, prompt| Ok(if prompt.contains(&oid) { format!("same {oid}") } else { "ask mend the gate".into() }),
+            Some(&said),
+        );
+        assert_eq!(got.rows.len(), 1, "one ask must stand in one row: {:?}", got.rows);
+        assert_eq!(
+            (got.rows[0].state.as_str(), got.rows[0].at.as_str()),
+            ("nobody", "2999-01-01T10:20:00Z"),
+            "new console/DM word with null session must reopen answered row: {:?}",
+            got.rows[0]
+        );
+        assert_eq!(got.rows[0].records, ["ffffffff-1", "eeeeeeee-1"]);
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: reached-people: when both an older pre-reopen closed task and a newer post-reopen closed task name the same
+    // record, by_record keeps whichever closed task came first instead of the newest closed task.
+    #[test]
+    fn by_record_prefers_newest_closed_task_over_older_pre_reopen_closed_task() {
+        let end = fleetd_infra::time::parse_ts_epoch("2999-01-01T00:00:00Z").unwrap();
+        let old_task = json!({"id": "task/1", "state": "done", "next": "record ffffffff", "closed": {"why": "SEEN: first fix", "at": end - 60.0}});
+        let new_task = json!({"id": "task/2", "state": "done", "next": "record ffffffff", "closed": {"why": "SEEN: second fix", "at": end + 60.0}});
+        let wanted: BTreeSet<String> = ["ffffffff", "eeeeeeee"].map(String::from).into();
+        for (order, tasks) in [("old-first", vec![old_task.clone(), new_task.clone()]), ("new-first", vec![new_task, old_task])] {
+            let mut rows = vec![row(&["ffffffff-1", "eeeeeeee-1"], "nobody", "")];
+            rows[0].at = "2999-01-01T00:00:00Z".into();
+            stand(&mut rows, &tasks, &wanted, end + 120.0);
+            assert_eq!(
+                (rows[0].task.as_str(), rows[0].state.as_str()),
+                ("task/2", "works"),
+                "{order}: newest closed task must win regardless of task order: {:?}",
+                rows[0]
+            );
+        }
+    }
+
+    // danger: lost-data: native closed tasks without closed.at/last_updated store their timestamp in top-level "at",
+    // and tasks with closed.at=null skip closed_at; returning None from ended_at lets pre-reopen tasks re-close asks.
+    #[test]
+    fn ended_at_uses_native_at_fallback_and_handles_null_closed_at() {
+        let end = fleetd_infra::time::parse_ts_epoch("2999-01-01T00:00:00Z").unwrap();
+        let wanted: BTreeSet<String> = ["ffffffff", "eeeeeeee"].map(String::from).into();
+        let cases = [
+            (
+                "native-at-fallback",
+                json!({"id": "task/1", "state": "done", "at": end - 60.0, "next": "record ffffffff", "closed": {"why": "SEEN: I ran it"}}),
+            ),
+            (
+                "null-closed-at-with-closed_at",
+                json!({"id": "task/2", "state": "done", "next": "record ffffffff", "closed": {"why": "SEEN: I ran it", "at": null}, "closed_at": end - 60.0}),
+            ),
+        ];
+        for (label, task) in cases {
+            assert_eq!(ended_at(task.as_object().unwrap()), Some(end - 60.0), "{label}: ended_at missed timestamp");
+            let mut rows = vec![row(&["ffffffff-1", "eeeeeeee-1"], "nobody", "")];
+            rows[0].at = "2999-01-01T00:00:00Z".into();
+            stand(&mut rows, &[task], &wanted, end + 60.0);
+            assert_eq!(
+                (rows[0].state.as_str(), rows[0].task.as_str()),
+                ("nobody", ""),
+                "{label}: pre-reopen closed task must not re-close reopened ask: {:?}",
+                rows[0]
+            );
+        }
+    }
+
+    // danger: lost-data: a delayed/retried older word appended to the tail of a reopened row's records must not bypass
+    // !before(t) via row.records.last() == Some(r) and re-close the reopened ask with an older task.
+    #[test]
+    fn delayed_retried_older_word_at_records_tail_does_not_reclose_reopened_ask() {
+        let t_1030 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:30:00Z").unwrap();
+        let t_1130 = fleetd_infra::time::parse_ts_epoch("2999-01-01T11:30:00Z").unwrap();
+        let mut reopened = row(&["aaaa1111-1", "cccc3333-1"], "nobody", "");
+        reopened.at = "2999-01-01T11:00:00Z".into();
+        let delayed = Word {
+            id: "bbbb2222-1".into(),
+            at: "2999-01-01T10:00:00Z".into(),
+            seat: String::new(),
+            text: "earlier ask retried late".into(),
+            place: None, private: false,
+        };
+        join_word(&mut reopened, &delayed, None, true, t_1130);
+        assert_eq!(reopened.records, ["aaaa1111-1", "cccc3333-1", "bbbb2222-1"]);
+        assert_eq!(reopened.at, "2999-01-01T11:00:00Z");
+        let old_task = json!({"id": "task/1", "state": "done", "next": "record bbbb2222", "closed": {"why": "SEEN: done earlier", "at": t_1030}});
+        let wanted: BTreeSet<String> = ["aaaa1111", "cccc3333", "bbbb2222"].map(String::from).into();
+        let mut rows = vec![reopened];
+        stand(&mut rows, &[old_task], &wanted, t_1130);
+        assert_eq!(
+            (rows[0].state.as_str(), rows[0].task.as_str()),
+            ("nobody", ""),
+            "older task for delayed tail word must not re-close ask reopened at 11:00: {:?}",
+            rows[0]
+        );
+    }
+
+    // danger: lost-data: a waits row whose task closed with SEEN within the hourly GC window must reopen when a new
+    // owner word arrives after close; running follow_at before restate hits the waits branch and folds it into works.
+    #[test]
+    fn run_at_reopens_waits_row_after_task_closed_within_hourly_pass() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let global = std::env::temp_dir().join(format!("his-asks-reopen-waits-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let t_1000 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:00:00Z").unwrap();
+        let t_1015 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:15:00Z").unwrap();
+        let t_1030 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:30:00Z").unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({
+                JUDGE_KEY: ["local:x"],
+                "tasks.fab_home": global.parent().unwrap().display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = global.join("follow.jsonl");
+        let task = json!({
+            "id": "task/1", "kind": "task", "state": "done", "title": "record ffffffff",
+            "created": t_1000, "at": t_1015, "ev": "done", "by": "a",
+            "closed": {"why": "abcd1234abcd SEEN: I ran it", "by": "a", "at": t_1015},
+            "comments": []
+        });
+        std::fs::write(&ledger, format!("{task}\n")).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            &record,
+            format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2999-01-01T10:20:00Z", "text": "it broke again"})),
+        )
+        .unwrap();
+        let mut waiting = row(&["ffffffff-1"], "waits", "task/1");
+        waiting.at = "2999-01-01T10:00:00Z".into();
+        let oid = waiting.id.clone();
+        write(&global, &[waiting]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = run_at(
+            &global,
+            &global,
+            t_1030,
+            true,
+            &settings,
+            &move |_, _, _, prompt| Ok(if prompt.contains(&oid) { format!("same {oid}") } else { "ask mend the gate".into() }),
+            None,
+        );
+        assert_eq!(got.rows.len(), 1, "one ask must stand in one row: {:?}", got.rows);
+        assert_eq!(
+            (got.rows[0].state.as_str(), got.rows[0].task.as_str(), got.rows[0].at.as_str()),
+            ("nobody", "", "2999-01-01T10:20:00Z"),
+            "waits row whose task closed at 10:15 must reopen on word at 10:20: {:?}",
+            got.rows[0]
+        );
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: lost-data: a follow-up word on an active open task must not clear the task, and fractional-second
+    // timestamps after a closed task must still compare later by epoch (not lexicographic string order).
+    #[test]
+    fn run_at_preserves_open_task_and_handles_fractional_second_reopen() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let global = std::env::temp_dir().join(format!("his-asks-open-and-frac-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let t_1000 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:00:00Z").unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({
+                JUDGE_KEY: ["local:x"],
+                "tasks.fab_home": global.parent().unwrap().display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = global.join("follow.jsonl");
+        let open_task = json!({
+            "id": "task/10", "kind": "task", "state": "open", "title": "hand-linked open task without record id",
+            "created": t_1000, "at": t_1000, "ev": "open", "by": "a", "comments": []
+        });
+        let closed_task = json!({
+            "id": "task/11", "kind": "task", "state": "done", "title": "record bbbb2222",
+            "created": t_1000, "at": t_1000 + 0.2, "ev": "done", "by": "a",
+            "closed": {"why": "abcd1234abcd SEEN: I ran it", "by": "a", "at": t_1000 + 0.2},
+            "comments": []
+        });
+        std::fs::write(&ledger, format!("{open_task}\n{closed_task}\n")).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            &record,
+            [
+                format!("{}\n", json!({"id": "cccc3333-1", "at": "2999-01-01T10:20:00Z", "text": "one more detail for open task"})),
+                format!("{}\n", json!({"id": "dddd4444-1", "at": "2999-01-01T10:00:00.500Z", "text": "still broken 500ms later"})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let mut active = row(&["aaaa1111-1"], "work", "task/10");
+        active.at = "2999-01-01T10:00:00Z".into();
+        active.gist = "open work ask".into();
+        active.evidence = "task/10, open".into();
+        let mut frac = row(&["bbbb2222-1"], "work", "task/11");
+        frac.at = "2999-01-01T10:00:00Z".into();
+        frac.gist = "fractional close ask".into();
+        let (oid_open, oid_frac) = (active.id.clone(), frac.id.clone());
+        write(&global, &[active, frac]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = run_at(
+            &global,
+            &global,
+            t_1000 + 1800.0,
+            true,
+            &settings,
+            &move |_, _, _, prompt| {
+                if prompt.contains("one more detail") {
+                    Ok(if prompt.contains(&oid_open) { format!("same {oid_open}") } else { "ask open work ask".into() })
+                } else {
+                    Ok(if prompt.contains(&oid_frac) { format!("same {oid_frac}") } else { "ask fractional close ask".into() })
+                }
+            },
+            None,
+        );
+        let open_row = got.rows.iter().find(|r| r.gist == "open work ask").expect("open row stands");
+        assert_eq!(
+            (open_row.state.as_str(), open_row.task.as_str()),
+            ("work", "task/10"),
+            "follow-up word on still-open task must not wipe task/10: {open_row:?}"
+        );
+        let frac_row = got.rows.iter().find(|r| r.gist == "fractional close ask").expect("frac row stands");
+        assert_eq!(
+            (frac_row.state.as_str(), frac_row.task.as_str(), frac_row.at.as_str()),
+            ("nobody", "", "2999-01-01T10:00:00.500Z"),
+            "word 500ms after row.at and 300ms after task close must reopen: {frac_row:?}"
+        );
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: lost-data: over() omits "answered", so a console/DM word (session: null) at the same or fractional-second
+    // timestamp stays folded away in "answered".
+    #[test]
+    fn over_includes_answered_and_reopens_on_same_or_fractional_timestamp() {
+        let mut answered = row(&["ffffffff-1"], "answered", "");
+        answered.at = "2999-01-01T10:00:00Z".into();
+        assert!(over(&answered), "answered row must be treated as over");
+        let global = std::env::temp_dir().join(format!("his-asks-answered-frac-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(
+            &record,
+            [
+                format!("{}\n", json!({"id": "ffffffff-1", "at": "2999-01-01T10:00:00Z", "session": "s1", "text": "mend the gate"})),
+                format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2999-01-01T10:00:00.500Z", "session": null, "text": "still waiting"})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        let oid = answered.id.clone();
+        write(&global, &[answered]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let said = |_: &Path, session: &str| -> BTreeMap<String, bool> {
+            if session == "s1" { [("ffffffff-1".to_string(), true)].into() } else { BTreeMap::new() }
+        };
+        let got = run_at(
+            &global,
+            &global,
+            2.0,
+            true,
+            &settings,
+            &move |_, _, _, prompt| Ok(if prompt.contains(&oid) { format!("same {oid}") } else { "ask mend the gate".into() }),
+            Some(&said),
+        );
+        assert_eq!(
+            (got.rows[0].state.as_str(), got.rows[0].at.as_str()),
+            ("nobody", "2999-01-01T10:00:00.500Z"),
+            "answered row must reopen on fractional-second console/DM word: {:?}",
+            got.rows[0]
+        );
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: reached-people: a dateless closed task must not shadow a timestamped post-reopen closed task in
+    // by_record, and an open task on a later record must beat a closed task on an earlier record.
+    #[test]
+    fn by_record_and_stand_prefer_timestamped_and_open_tasks_over_dateless_or_earlier_closed_tasks() {
+        let end = fleetd_infra::time::parse_ts_epoch("2999-01-01T00:00:00Z").unwrap();
+        let dateless = json!({"id": "task/1", "state": "done", "next": "record ffffffff", "closed": {"why": "fixed earlier"}});
+        let newer = json!({"id": "task/2", "state": "done", "next": "record ffffffff", "closed": {"why": "SEEN: fixed after", "at": end + 60.0}});
+        let wanted: BTreeSet<String> = ["ffffffff", "eeeeeeee"].map(String::from).into();
+        for (order, tasks) in [("dateless-first", vec![dateless.clone(), newer.clone()]), ("newer-first", vec![newer, dateless])] {
+            let mut rows = vec![row(&["ffffffff-1", "eeeeeeee-1"], "nobody", "")];
+            rows[0].at = "2999-01-01T00:00:00Z".into();
+            stand(&mut rows, &tasks, &wanted, end + 120.0);
+            assert_eq!(
+                (rows[0].task.as_str(), rows[0].state.as_str()),
+                ("task/2", "works"),
+                "{order}: timestamped post-reopen task must beat dateless closed task: {:?}",
+                rows[0]
+            );
+        }
+        let closed_first = json!({"id": "task/3", "state": "done", "next": "record aaaa1111", "closed": {"why": "built", "at": end + 60.0}});
+        let open_second = json!({"id": "task/4", "state": "open", "next": "record bbbb2222"});
+        let wanted2: BTreeSet<String> = ["aaaa1111", "bbbb2222"].map(String::from).into();
+        let mut rows2 = vec![row(&["aaaa1111-1", "bbbb2222-1"], "nobody", "")];
+        rows2[0].at = "2999-01-01T00:00:00Z".into();
+        stand(&mut rows2, &[closed_first, open_second], &wanted2, end + 120.0);
+        assert_eq!(
+            (rows2[0].task.as_str(), rows2[0].state.as_str()),
+            ("task/4", "work"),
+            "open task on second record must beat closed task on first record: {:?}",
+            rows2[0]
+        );
+    }
+
+    // danger: lost-data: a delayed/retried older word joining an already-resolved ask must not regress row.at
+    // backwards or falsely reopen the ask.
+    #[test]
+    fn delayed_older_word_joining_resolved_ask_does_not_regress_at_or_falsely_reopen() {
+        let mut solved = row(&["aaaa1111-1", "cccc3333-1"], "works", "task/2");
+        solved.at = "2999-01-01T11:00:00Z".into();
+        let delayed = Word {
+            id: "bbbb2222-1".into(),
+            at: "2999-01-01T10:00:00Z".into(),
+            seat: String::new(),
+            text: "earlier ask retried late".into(),
+            place: None, private: false,
+        };
+        let line = join_word(&mut solved, &delayed, None, true, 2.0);
+        assert!(line.is_none(), "delayed older word must not reopen resolved ask: {line:?}");
+        assert_eq!(
+            (solved.state.as_str(), solved.task.as_str(), solved.at.as_str()),
+            ("works", "task/2", "2999-01-01T11:00:00Z"),
+            "delayed older word regressed resolved ask: {solved:?}"
+        );
+        assert_eq!(solved.records, ["aaaa1111-1", "cccc3333-1", "bbbb2222-1"]);
+    }
+
+    // danger: lost-data: two words arriving in the same hourly pass (word 1 at 10:00, task/1 closing with SEEN at
+    // 10:15, word 2 re-asking at 10:20) must advance row.at to 10:20 so post-follow restate does not fold word 2 away.
+    #[test]
+    fn same_pass_two_word_reask_does_not_fold_away_into_earlier_closed_task() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let global = std::env::temp_dir().join(format!("his-asks-same-pass-two-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let t_1000 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:00:00Z").unwrap();
+        let t_1015 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:15:00Z").unwrap();
+        let t_1030 = fleetd_infra::time::parse_ts_epoch("2999-01-01T10:30:00Z").unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({
+                JUDGE_KEY: ["local:x"],
+                "tasks.fab_home": global.parent().unwrap().display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = global.join("follow.jsonl");
+        let task = json!({
+            "id": "task/1", "kind": "task", "state": "done", "title": "record aaaa1111",
+            "created": t_1000, "at": t_1015, "ev": "done", "by": "a",
+            "closed": {"why": "abcd1234abcd SEEN: fixed first ask", "by": "a", "at": t_1015},
+            "comments": []
+        });
+        std::fs::write(&ledger, format!("{task}\n")).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            &record,
+            [
+                format!("{}\n", json!({"id": "aaaa1111-1", "at": "2999-01-01T10:00:00Z", "text": "fix the gate"})),
+                format!("{}\n", json!({"id": "bbbb2222-1", "at": "2999-01-01T10:20:00Z", "text": "gate broke again"})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let first_id = ask_id(&["aaaa1111-1".to_string()]);
+        let settings = crate::settings::Settings::load(&global);
+        let got = run_at(
+            &global,
+            &global,
+            t_1030,
+            true,
+            &settings,
+            &move |_, _, _, prompt| Ok(if prompt.contains(&first_id) { format!("same {first_id}") } else { "ask fix the gate".into() }),
+            None,
+        );
+        assert_eq!(got.rows.len(), 1, "both words must share one row: {:?}", got.rows);
+        assert_eq!(
+            (got.rows[0].state.as_str(), got.rows[0].task.as_str(), got.rows[0].at.as_str()),
+            ("nobody", "", "2999-01-01T10:20:00Z"),
+            "same-pass second word at 10:20 must not be folded into task/1 closed at 10:15: {:?}",
+            got.rows[0]
+        );
+        assert_eq!(got.rows[0].records, ["aaaa1111-1", "bbbb2222-1"]);
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 

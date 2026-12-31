@@ -116,49 +116,120 @@ pub(crate) fn zero_reason(note: &str) -> bool {
     cites_chat(&reason) || reason.starts_with("duplicate-of ") || reason.starts_with("owner-withdrawn \"")
 }
 
-/// The ends of a row that no commit proves, said by each refusal that asks for one: a door that names one kind of proof only leaves dead rows open and gets a sha invented.
+/// Abandonment is not another close: keep the lead's way out beside the single Ready command.
+pub(super) fn abandon_hint(id: &str) -> String {
+    format!("No longer needed, so not done: the project's lead ends it with fleet step {id} --abandon 'WHY'.")
+}
+
 pub(super) fn other_ends(id: &str) -> String {
+    let abandon = abandon_hint(id);
     format!(
         "A criterion met by a chat row, not a commit: fab task close {id} 'met-by chat:ROW', which the project's lead confirms. \
-         No longer needed, so not done: the project's lead ends it with fleet step {id} --abandon 'WHY'. \
+         {abandon} \
          One of the four ends, each as one whole command: fab task close {id} '<trunk sha>', fab task close {id} 'duplicate-of task/N', fab task close {id} 'owner-withdrawn \"<quote>\"', fab task close {id} 'measured chat:ROW <job id or file>'"
     )
 }
 
-pub(super) fn owed_close(row: &Row, got: &Map<String, Value>, note: &str) -> Option<String> {
-    let probe = row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe");
-    let verdict_owed = probe && super::verdict_of(got).is_none();
-    // A close that cites no commit owes evidence: a scoped trunk commit (the sha beside the id), or an end no commit
-    // proves. A note already carrying a commit-shaped token, or one of the fixed zero-commit ends, owes none.
-    let own = own_words(row, note);
-    let cited = text::cited(&own);
-    let sha = cited.first().map(String::as_str);
-    let evidence_owed = sha.is_none() && !cites_chat(note);
-    if !verdict_owed && !evidence_owed {
-        return None;
+pub(super) fn refusal_tail(got: &Map<String, Value>, probe: bool) -> Option<String> {
+    let mut flags = Vec::new();
+    for super::Opt(name, key, ..) in super::fenced_opts("close").0 {
+        if *key == "because" || (*key == "cause" && super::close_cause_refusal(super::flag(got, key)).is_some()) {
+            continue;
+        }
+        match got.get(*key) {
+            Some(Value::Bool(true)) => flags.push((*name).to_owned()),
+            Some(Value::String(value)) if !value.trim().is_empty() => flags.push(format!("{name} {}", shlex_quote(value))),
+            _ if probe && *key == "learned" => flags.push("--learned WORDS".into()),
+            _ if probe && *key == "ended" => flags.push("--ended DATE".into()),
+            _ => {}
+        }
     }
-    let mut owed: Vec<String> = Vec::new();
-    if verdict_owed {
-        owed.push("its verdict: what it learned (--learned WORDS) and the end date it promised (--ended DATE), never product credit".into());
-    }
-    if evidence_owed {
-        owed.push("evidence: a scoped trunk commit (the sha beside the id), or an end no commit proves".into());
-    }
-    let tail = verdict_owed.then_some("--learned WORDS --ended DATE");
-    Some(format!(
-        "this close on {} owes {}. {} {}",
-        s(row, "id"),
-        owed.join("; and "),
-        other_ends(s(row, "id")),
-        ready_command(row, sha, Some(SEEN_BLANK), tail),
-    ))
+    (!flags.is_empty()).then(|| flags.join(" "))
 }
 
-pub(super) fn record_refusal(root: &std::path::Path, st: &Settings, verb: &str, id: &str, by: &str, why: &str) {
-    crate::places::log(
-        &root.join(&st.task_refusal_ledger_file),
-        &json!({"at": crate::clock::now(), "ok": false, "door": "task", "verb": verb, "row": id, "by": by, "why": why}),
-    );
+/// A rejected inline look is a hole to fill, not evidence to paste back. No claim about
+/// a missing inline look: the row may already have a proved look, or close without one.
+pub(super) fn refusal_note<'a>(row: &Row, note: &'a str, why: &mut String) -> &'a str {
+    if let Some(lack) = text::seen_tail(note).and_then(|tail| crate::resident::liveseen::seen_lack(row, tail)) {
+        if !why.contains(lack) {
+            why.push_str(&format!(" Also: {lack}."));
+        }
+        return "";
+    }
+    note
+}
+
+pub(super) fn owed_close(t: &Tasks, row: &Row, got: &Map<String, Value>, note: &str, extra: &str) -> String {
+    let mut why = PROBE_VERDICT_OWED.to_owned();
+    if let Some(Err((fault, _))) = parse_owner_withdrawn(&normalized(note)) {
+        why.push_str(&format!("; {fault}"));
+    }
+    let sha = first_close_sha(&t.chat_dir(), &own_words(row, note));
+    let zero = zero_reason(note);
+    if !zero && sha.is_none() {
+        why.push_str("; evidence: a scoped trunk commit (FULL-SHA), or an end no commit proves (met-by chat:ROW, measured, duplicate-of or owner-withdrawn)");
+    }
+    why.push('.');
+    why.push_str(extra);
+    let note = if zero { note } else { refusal_note(row, note, &mut why) };
+    let ready = ready_for_note(row, note, sha.as_deref(), refusal_tail(got, true).as_deref());
+    format!("{why} {ready}")
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Gate {
+    #[default]
+    Arguments,
+    Validation,
+    Probe,
+    NoCommit,
+    Proof,
+    Writer,
+}
+
+impl Gate {
+    pub(super) fn record(self, t: &Tasks, verb: &str, args: &[String], by: Option<&str>) {
+        let why = match self {
+            Self::Arguments => "arguments",
+            Self::Validation => "validation",
+            Self::Probe => "probe verdict",
+            Self::NoCommit => "no verified commit",
+            Self::Proof => "commit-citation proof",
+            Self::Writer => "writer",
+        };
+        // Only close expands its coverage. Observations keep their existing citation refusals.
+        let form = match verb {
+            "close" => close_form(args),
+            "observed" if matches!(self, Self::NoCommit | Self::Proof) => "observed",
+            _ => return,
+        };
+        let Some(by) = by else { return };
+        let Ok(st) = Settings::load(t.root()) else { return };
+        // Before parsing, even the first word may be private text. Only a canonical task/N survives.
+        let id = args.first().and_then(|id| super::task_number(id)).map(|n| format!("task/{n}"));
+        crate::places::log(
+            &t.root().join(&st.task_refusal_ledger_file),
+            &json!({"at": crate::clock::now(), "ok": false, "door": "task", "verb": verb, "row": id, "by": by, "why": why, "form": form}),
+        );
+    }
+}
+
+/// The first evidence spelling before close_words normalizes aliases. Never return an argument.
+fn close_form(args: &[String]) -> &'static str {
+    let mut form = if args.len() <= 1 { "bare" } else { "positional" };
+    for word in args.iter().take_while(|w| *w != "--") {
+        match word.split('=').next().unwrap_or_default() {
+            "--sha" => return "sha",
+            "--ref" => return "ref",
+            "--note" => return "note",
+            "--comment" => return "comment",
+            "--because" => return "because",
+            "--repo" | "--learned" | "--ended" | "--cause" | "--open-children-stay" => (),
+            flag if flag.starts_with('-') => form = "other-option",
+            _ => (),
+        }
+    }
+    form
 }
 
 /// Parse an `owner-withdrawn` close note.
@@ -222,7 +293,7 @@ pub(crate) fn ready_for_note(row: &Row, note: &str, sha: Option<&str>, tail: Opt
         }
         return format!("Ready: {}", words.join(" "));
     }
-    let seen = text::seen_tail(&reason).unwrap_or(SEEN_BLANK);
+    let seen = text::seen_tail(note).unwrap_or(SEEN_BLANK);
     ready_command(row, sha, Some(seen), tail)
 }
 
@@ -237,18 +308,18 @@ fn criterion_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str) 
 /// The SEEN a ready line leaves for the closer to fill. Run as printed it counts as no look (`liveseen::seen_lack`).
 pub(super) const SEEN_BLANK: &str = "SEEN: I ran \"...\", it said \"...\"";
 
-pub(super) fn citation_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str, note: &str, sha: Option<&str>, why: &str) -> Option<String> {
+pub(super) fn citation_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str, note: &str, sha: Option<&str>, why: &str, tail: Option<&str>) -> Option<String> {
     if why.contains(" is not on the trunk: ") {
-        return Some("Land it first (fleet land enter) and run the same close, or cite the commit that is on the trunk.".to_owned());
+        return Some(format!("Land it first (fleet land enter) and run the same close, or cite the commit that is on the trunk. {}", ready_for_note(row, note, None, tail)));
     }
     let changed = why.split_once("; it changed ")?.1;
     let first = &changed[..changed.find(", ").into_iter().chain(changed.find(". ")).min().unwrap_or(changed.len())];
     let other = "If the commit is the wrong one, cite the right one.";
     if first == "no file" {
-        return Some(other.to_owned());
+        return Some(format!("{other} {}", ready_for_note(row, note, None, tail)));
     }
     let who = if crate::update::may_correct(root, st, row, by) { "" } else { " (its owner, its project's lead or the integrator may correct it)" };
-    let again = ready_for_note(row, note, sha, None);
+    let again = ready_for_note(row, note, sha, tail);
     Some(format!(
         "If the row names the wrong path{who}: fab task update {} --ref {} --because 'WHY', then: {}. {other}",
         s(row, "id"), shlex_quote(first), again.strip_prefix("Ready: ").unwrap_or(&again)
@@ -263,8 +334,7 @@ pub(crate) fn ready_command(row: &Row, sha: Option<&str>, seen: Option<&str>, ta
     format!("Ready: {}", words.join(" "))
 }
 
-pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
-    let Ok(st) = Settings::load(global) else { return false };
+pub(crate) fn close_row_gates(t: &Tasks, global: &std::path::Path, st: &Settings, row: &Row) -> bool {
     if !st.seat_closes_own {
         return false;
     }
@@ -272,14 +342,14 @@ pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
     let complete = criteria.is_some_and(|items| !items.is_empty() && items.iter().all(|item| {
         item.as_str().is_some_and(|s| !s.trim().is_empty())
     }));
-    if !complete || !commitproof::has_close_scope(global, &st, row, None, None) {
+    if !complete || !commitproof::has_close_scope(global, st, row, None, None) {
         return false;
     }
     let label = crate::resident::ownerwait::Knobs::of(&crate::resident::values(global)).label;
     if crate::resident::ownerwait::is_owner_ask(row, &label) {
         return false;
     }
-    let owners = crate::owner::owner_names(&st);
+    let owners = crate::owner::owner_names(st);
     if crate::resident::lookrun::is_owner_row(row, &owners) || names_owner_words_record(row, &owners) {
         return false;
     }
@@ -289,6 +359,24 @@ pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
     if crate::secondtime::opened_here(row)
         || row.get(crate::secondtime::FIELD).and_then(Value::as_object).is_some_and(|m| !m.is_empty())
     {
+        return false;
+    }
+    // The close door's own restricted-wait gate: a restricted label/danger, a close proposal that asks a look first,
+    // or a landed commit carrying a money/login/deletion danger. The offer must mirror the door, so a row the door
+    // would hold out for any of these is never offered a close.
+    let project = custodyserve::project_key(global, tagged_project(row));
+    if restricted_wait_reason(t, st, row, project.as_deref(), &[], None, &crate::git::Git { timeout: st.git_timeout })
+        .is_some()
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
+    let Ok(st) = Settings::load(global) else { return false };
+    let t = Tasks::open(global);
+    if !close_row_gates(&t, global, &st, row) {
         return false;
     }
     let project = custodyserve::project_key(global, tagged_project(row));
@@ -323,7 +411,7 @@ fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), 
     if let Some(evidence) = reason.strip_prefix("met-by").filter(|_| cites_chat(reason)) {
         return met_by(t, row, evidence.trim_start());
     }
-    Err(format!("a close needs a scoped trunk commit, duplicate-of <other task id>, owner-withdrawn \"<quote>\", or measured <chat row id> <job id or file>. {}", other_ends(s(row, "id"))))
+    Err(format!("a close needs a scoped trunk commit, duplicate-of <other task id>, owner-withdrawn \"<quote>\", or measured <chat row id> <job id or file>. For a criterion met by a chat row, use met-by chat:ROW. {}", abandon_hint(s(row, "id"))))
 }
 
 fn normalized(text: &str) -> String {
@@ -338,7 +426,7 @@ fn cites(note: &str, criterion: &str) -> bool {
 }
 
 /// The row's done criteria as they read now, blank ones left out.
-fn criteria_of(row: &Row) -> Vec<String> {
+pub(super) fn criteria_of(row: &Row) -> Vec<String> {
     row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
         .map(normalized).filter(|c| !c.is_empty()).collect()
 }
@@ -453,12 +541,29 @@ pub(crate) fn way_out(root: &std::path::Path, row: &Row, project: Option<&str>, 
     }
 }
 
+pub(super) fn live_wait(root: &std::path::Path, row: &Row, proposal: &Value, chat_dir: &std::path::Path, git_timeout: std::time::Duration) -> Option<(String, String)> {
+    let flags = proposal["flags"].as_array();
+    let repo = flags.and_then(|flags| flags.iter().position(|f| f.as_str() == Some("--repo")).and_then(|at| flags.get(at + 1)).and_then(Value::as_str));
+    let sha = first_close_sha(chat_dir, &own_words(row, proposal["reason"].as_str().unwrap_or("")))?;
+    super::selfclose::waits_live(root, row, repo, &sha, git_timeout)
+}
+
 /// How the land meter words a trunk commit that reverts work and names a row: the evidence line's middle, after the commit
 /// and the branch it reached.
 pub const REVERT_WORDS: &str = " as a revert and its message names ";
 
 pub(crate) fn reverted(rank: &str, evidence: &str) -> bool {
     rank == "measured" && evidence.contains(REVERT_WORDS)
+}
+
+pub(super) fn dropped_by_shape(row: &Row, note: &str) -> Option<String> {
+    let target = normalized(note).strip_prefix("duplicate-of ")?.trim().to_owned();
+    let ids = crate::brief::stored_same_shape(row)?;
+    let named = ids
+        .split(',')
+        .map(|id| id.trim())
+        .any(|id| !id.is_empty() && id == target.as_str());
+    named.then(|| format!("same shape: {ids}"))
 }
 
 /// What a close that is written does to the row's proposal fields, in both ledgers: the pending proposal ends, and the word
@@ -1483,7 +1588,14 @@ fn try_expert_confirm(
             inline_seen: None,
             allow_not_seen_event: false,
         })
-        .map_err(|why| format!("cannot confirm close without live SHA: {why}"))?
+        .map_err(|why| {
+            let why = if crate::update::may_correct(t.root(), st, row, by) {
+                why
+            } else {
+                super::selfclose::stranger_not_live(&why)
+            };
+            format!("cannot confirm close without live SHA: {why}")
+        })?
     };
     let seen = if dup {
         None
@@ -1809,6 +1921,17 @@ pub(super) fn decide<'a>(
         if let Some(why) = super::selfclose::unfit(t.root(), row, got.get("repo").and_then(Value::as_str), &[&sha]) {
             let who = lead.as_deref().map_or(String::new(), |lead| format!(" ({lead})"));
             return Err(format!("{}: {}: {why}. Nothing was proposed. Cite the commit that did this work; if this one did it, the project's lead closes it{who}", s(row, "id"), super::selfclose::NO_COMMIT));
+        }
+    }
+    if let Some(tail) = text::seen_tail(note) {
+        if let Some(lack) = crate::resident::liveseen::seen_lack(row, tail) {
+            let pre_seen = &note[..note.len() - tail.len()];
+            let sha = text::cited(&words).into_iter().next();
+            return Err(format!(
+                "{} is not closed, missing: {lack}. {}",
+                s(row, "id"),
+                ready_for_note(row, pre_seen, sha.as_deref(), None),
+            ));
         }
     }
     let proposal = prior.cloned().unwrap_or_else(|| {

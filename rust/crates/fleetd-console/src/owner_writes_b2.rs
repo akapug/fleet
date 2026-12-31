@@ -4,14 +4,16 @@
 //! fail-closed), every rewrite uses `fleetd_infra::fs::replace_atomic` under `LockGuard`, and
 //! unknown fields in rewritten records round-trip untouched.
 
+use crate::registry::post;
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
     fleet_home_root, load_pieces_off, load_pieces_table, now_epoch, read_json_opt, read_regular, read_settings_map,
     read_skill, read_toggle, reboot_agents, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
+    UNREAD_SWITCHES, UNREAD_SWITCH_SAYS,
 };
 use crate::owner_writes::{
     append_jsonl, e400, e409, e503, lock_path_raw as lock_path, now_iso as now_ts, owner_admit, owner_task_verb, task_or_refusal,
-    plain_text as prose_arg, read_json_obj_or_empty, set_setting, settings_product, trim_s as trim_str, verb_refused,
+    plain_text as prose_arg, set_setting, settings_product, trim_s as trim_str, verb_refused,
     write_atomic_bytes, write_json_atomic, WriteRes,
 };
 use fleetd_infra::crypto::{hex_encode, random_bytes};
@@ -20,7 +22,7 @@ use fleetd_seats::wake::rest;
 use fleetd_store::registry_bindings::registry_paths;
 use fleetd_store::settings::products::Product;
 use fleetd_store::settings::products_write::SetOpts;
-use fleetd_store::settings::{cli::parse_cli_value, shipmode, val};
+use fleetd_store::settings::{cli::parse_cli_value_marked, shipmode, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -31,33 +33,32 @@ const OWNER_REST_LABEL: &str = "the owner door's rest";
 
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
     let res = match path {
-        "/api/owner/guard" => crate::guards_page::post(store, payload),
-        "/api/owner/outward" => crate::outward::post(store, payload),
-        "/api/owner/break-glass" => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
-        "/api/owner/land/keep" => crate::veto::post_keep(store, payload),
-        "/api/owner/land/take-out" => crate::veto::post_take_out(store, payload),
-        "/api/owner/modules/loo" => post_modules_loo(store, payload),
-        "/api/owner/modules/preset" => post_modules_preset(store, payload),
-        "/api/owner/modules/switch" => post_modules_switch(store, payload),
-        "/api/owner/piece" => post_piece(store, payload),
-        "/api/owner/projects/state" => post_projects_state(store, payload),
-        "/api/owner/projects/team" => post_projects_team(store, payload),
-        "/api/owner/projects/add" => post_projects_add(store, payload),
-        "/api/owner/projects/lead" => post_projects_lead(store, payload),
-        "/api/owner/projects/account" => post_projects_account(store, payload),
-        "/api/owner/prune" => post_prune(store, payload),
-        "/api/owner/reboot-plan" => post_reboot_plan(store, payload),
-        "/api/owner/seat" => post_seat(store, payload),
-        "/api/owner/agents" => crate::stop_press::post(store, payload),
-        "/api/owner/seat/rename" => post_seat_rename(store, payload),
-        "/api/owner/settings" => post_settings(store, payload),
-        "/api/owner/node" => post_node(store, payload),
-        "/api/owner/ship/mode" => post_ship_mode(store, payload),
-        "/api/owner/skill" => post_skill(store, payload),
-        "/api/owner/store/confirm" => post_store_review(store, payload, true),
-        "/api/owner/store/reject" => post_store_review(store, payload, false),
-        "/api/owner/task/comment" => post_task_comment(store, payload),
-        "/api/owner/toggle" => post_toggle(store, payload),
+        post::GUARD => crate::guards_page::post(store, payload),
+        post::OUTWARD => crate::outward::post(store, payload),
+        post::BREAK_GLASS => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
+        post::LAND_KEEP => crate::veto::post_keep(store, payload),
+        post::LAND_TAKE_OUT => crate::veto::post_take_out(store, payload),
+        post::MODULES_LOO => post_modules_loo(store, payload),
+        post::MODULES_PRESET => post_modules_preset(store, payload),
+        post::MODULES_SWITCH => post_modules_switch(store, payload),
+        post::PIECE => post_piece(store, payload),
+        post::PROJECTS_STATE => post_projects_state(store, payload),
+        post::PROJECTS_TEAM => post_projects_team(store, payload),
+        post::PROJECTS_ADD => post_projects_add(store, payload),
+        post::PROJECTS_LEAD => post_projects_lead(store, payload),
+        post::PROJECTS_ACCOUNT => post_projects_account(store, payload),
+        post::REBOOT_PLAN => post_reboot_plan(store, payload),
+        post::SEAT => post_seat(store, payload),
+        post::AGENTS => crate::stop_press::post(store, payload),
+        post::SEAT_RENAME => post_seat_rename(store, payload),
+        post::SETTINGS => post_settings(store, payload),
+        post::NODE => post_node(store, payload),
+        post::SHIP_MODE => post_ship_mode(store, payload),
+        post::SKILL => post_skill(store, payload),
+        post::STORE_CONFIRM => post_store_review(store, payload, true),
+        post::STORE_REJECT => post_store_review(store, payload, false),
+        post::TASK_COMMENT => post_task_comment(store, payload),
+        post::TOGGLE => post_toggle(store, payload),
         _ => return None,
     };
     Some(match res { Ok(v) => (200, v), Err(e) => e })
@@ -468,60 +469,6 @@ fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> Wr
     }
 }
 
-fn post_prune(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
-    let sid = trim_str(payload.get("sid"));
-    if sid.len() < 4 || sid.len() > 64 || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-        return Err(e400("sid is a session id"));
-    }
-    let preset = match opt_trim(payload, "preset") {
-        None => "lean",
-        Some(p) if matches!(p, "lean" | "window20k" | "window") => p,
-        Some(p) => return Err(e400(format!("preset must be lean, window20k or window, not {p:?}"))),
-    };
-    let tokens = match payload.get("tokens") {
-        None | Some(Value::Null) => None,
-        Some(v) if !v.is_boolean() => Some(v.as_u64().filter(|&n| n > 0).ok_or_else(|| e400("tokens must be a positive integer"))? as usize),
-        _ => return Err(e400("tokens must be a positive integer")),
-    };
-    if preset == "window" && tokens.is_none() { return Err(e400("tokens is required for window preset")); }
-    let dry = opt_bool(payload, "dry", "dry must be true or false")?.unwrap_or(false);
-    let cat = read_json_opt(&store.global_dir().join("session-catalog.json"), store.max_bytes()).map_err(e503)?
-        .ok_or_else(|| e400(format!("no such session: {sid}")))?.0;
-    let row = cat.get("rows").and_then(Value::as_array)
-        .and_then(|rows| rows.iter().find(|r| str_f(r, "sid") == Some(sid) || str_f(r, "id") == Some(sid)))
-        .or_else(|| cat.get("sessions").and_then(Value::as_object).and_then(|m| m.get(sid)))
-        .ok_or_else(|| e400(format!("no such session: {sid}")))?;
-    let src_path = str_f(row, "path").filter(|s| !s.is_empty()).ok_or_else(|| e400(format!("session {sid} has no transcript path")))?;
-    let src_bytes = read_regular(Path::new(src_path), store.max_bytes()).map_err(e503)?
-        .ok_or_else(|| e400(format!("transcript for {sid} does not exist")))?;
-    let src_text = String::from_utf8(src_bytes).map_err(|_| e503("transcript is not valid UTF-8"))?;
-    let all_lines: Vec<&str> = src_text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let (total_lines, est_tokens) = (all_lines.len(), src_text.len().div_ceil(4));
-    let token_budget = match preset { "window" => tokens.unwrap_or(20_000), "window20k" => 20_000, _ => (est_tokens / 2).max(1) };
-    let (mut kept_rev, mut used) = (Vec::new(), 0usize);
-    for line in all_lines.iter().rev() {
-        let lt = line.len().div_ceil(4);
-        if !kept_rev.is_empty() && used + lt > token_budget { break; }
-        kept_rev.push(*line);
-        used += lt;
-    }
-    kept_rev.reverse();
-    let kept_lines = kept_rev.len();
-    let estimate = json!({"lines": total_lines, "bytes": src_text.len(), "estimated_tokens": est_tokens, "kept_lines": kept_lines, "dropped_lines": total_lines.saturating_sub(kept_lines), "kept_tokens": used});
-    if dry { return Ok(json!({"ok": true, "dry": true, "sid": sid, "preset": preset, "estimate": estimate, "said": format!("Preview ready for {sid}.")})); }
-    let new_sid = format!("{sid}-pruned-{}", rand_hex4());
-    let copy_path = store.global_dir().join("pruned-sessions").join(format!("{new_sid}.jsonl"));
-    let mut out_body = kept_rev.join("\n");
-    if !out_body.is_empty() { out_body.push('\n'); }
-    let _guard = lock_rel(store, "pruned-sessions/.index.lock")?;
-    let idx_path = store.global_dir().join("pruned-sessions/index.json");
-    let mut idx = read_json_obj_or_empty(&idx_path, store.max_bytes(), "pruned-sessions/index.json is malformed")?;
-    idx.insert(new_sid.clone(), json!({"source_sid": sid, "preset": preset, "path": copy_path.display().to_string(), "ts": now_ts(), "by": store.owner_name()}));
-    write_atomic_bytes(&copy_path, out_body.as_bytes(), 0o600)?;
-    write_json_atomic(&idx_path, &Value::Object(idx))?;
-    Ok(json!({"ok": true, "dry": false, "sid": sid, "new_sid": new_sid, "copy_path": copy_path.display().to_string(), "preset": preset, "estimate": estimate, "said": format!("Created pruned copy {new_sid} from {sid}; original untouched.")}))
-}
-
 fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_str(payload.get("action"));
     let _guard = lock_rel(store, ".state/reboot-plan.lock")?;
@@ -897,7 +844,8 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
         return Err((400, json!({"error": format!("CLI-only: {key} is not on the owner-door list"), "code": "not_at_this_door"})));
     }
     let kind = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k)?.get("type")?.as_str()).unwrap_or("text");
-    let value = val::to_serde(&parse_cli_value(kind, &raw, false));
+    let spaced = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k)).is_some_and(|e| matches!(e.get("spaced"), Some(val::Value::Bool(true))));
+    let value = val::to_serde(&parse_cli_value_marked(kind, &raw, false, spaced));
     if kind == "words" && broken_list(&raw) {
         return Err(e400("That list does not read: a bracket or a straight quotation mark is missing. Nothing was changed."));
     }
@@ -1175,6 +1123,7 @@ fn node_free(verb: &crate::live::OwnerVerb, node: &str, reason: &str) -> WriteRe
 fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "on" | "off") { return Err(e400("name (an optional control) and action on|off are required")); }
+    if UNREAD_SWITCHES.contains(&name) { return Err(e400(UNREAD_SWITCH_SAYS.to_owned())); }
     let expected = opt_bool(payload, "expected", "expected must be true or false")?;
     let Some(spec) = TOGGLES.iter().find(|t| t.name == name) else { return Err(e400(format!("{name} is not an optional control"))) };
     // The writer takes the file's lock; the version refuses a write another settings write came before.

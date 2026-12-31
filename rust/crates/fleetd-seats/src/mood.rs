@@ -1122,10 +1122,6 @@ pub fn day_series(state_dir: &Path, seats: &[String], knobs: &Knobs, now: f64) -
     out
 }
 
-fn pad(text: &str, width: usize) -> String {
-    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
-}
-
 /// `mood.lines`: one line per seat, unhappiest first, then the fleet's count.
 fn rollup_lines(roll: &Value) -> Vec<String> {
     let s = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -1146,7 +1142,7 @@ fn rollup_lines(roll: &Value) -> Vec<String> {
         }
         let age = row["age_s"].as_f64().map(|a| format!(" {} ago{}", fleetd_infra::time::ago_words(a), if row["stale"] == true { ", stale" } else { "" })).unwrap_or_default();
         let tail = if tail.is_empty() { String::new() } else { format!(" - {tail}") };
-        out.push(format!("{} {} {} {said}{age}{tail}", row["face"].as_str().unwrap_or(""), pad(row["seat"].as_str().unwrap_or(""), 28), pad(row["mood"].as_str().unwrap_or(""), 12)));
+        out.push(format!("{} {:<28} {:<12} {said}{age}{tail}", row["face"].as_str().unwrap_or(""), row["seat"].as_str().unwrap_or(""), row["mood"].as_str().unwrap_or("")));
     }
     let counts = LEVELS.iter().map(|(l, word, _)| format!("{} {word}", roll["counts"][l.to_string()].as_i64().unwrap_or(0))).collect::<Vec<_>>().join(", ");
     let unread = roll["unread"].as_i64().unwrap_or(0);

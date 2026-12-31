@@ -126,8 +126,9 @@ pub(crate) struct Asked {
     pub tip: Oid,
     pub by: Option<String>,
     pub lane: Option<PathBuf>,
-    /// Every commit that Fleet itself pushed to the branch.
-    pub pushed: Vec<Oid>,
+    /// Every commit handed over on this branch and root: the one Fleet pushed, and the one an author put at the remote itself
+    /// before entering it. A commit in no row is nobody's handed over, and ends the watch.
+    pub handed: Vec<Oid>,
     /// Fleet opened the request: it has written its text.
     pub opened: bool,
 }
@@ -141,9 +142,11 @@ pub(crate) fn asked_of_people(fleet_home: &Path) -> Vec<Asked> {
             if found.iter().any(|a| a.project == project && a.repo == repo && a.number == number) {
                 continue;
             }
-            let pushed = rows.iter().filter(|r| r.branch == h.branch && r.root == h.root && r.pushed_to.is_some()).map(|r| r.tip.clone()).collect();
+            // What the watch holds is what its author handed over through the door, not what Fleet pushed: an author that had
+            // its tip at the remote already gets a row with pushed_to none, and its request is watched all the same.
+            let handed = rows.iter().filter(|r| r.branch == h.branch && r.root == h.root).map(|r| r.tip.clone()).collect();
             let opened = rows.iter().any(|r| r.request == h.request && r.written.is_some());
-            found.push(Asked { project: project.clone(), repo: repo.to_owned(), number, branch: h.branch.clone(), tip: h.tip.clone(), by: h.by.clone(), lane: h.lane.clone(), pushed, opened });
+            found.push(Asked { project: project.clone(), repo: repo.to_owned(), number, branch: h.branch.clone(), tip: h.tip.clone(), by: h.by.clone(), lane: h.lane.clone(), handed, opened });
         }
     }
     found

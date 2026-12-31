@@ -83,7 +83,7 @@ pub(super) fn append_triage_ledger(
         "look": look_json,
         "style": "talk",
         "answer": clip_chars(&single_line(answer), 600),
-        "cut_off": clip_chars(&single_line(cut_off), 400),
+        "cut_off": clip_chars(&single_line(cut_off), 1_200),
     });
     let mut line = entry.to_string();
     line.push('\n');

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::keeperasks::push_ask;
 use fleetd_infra::pyjson::dumps_value;
 use fleetd_infra::time::{epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Map, Value};
@@ -1590,13 +1591,6 @@ fn pass_lines(rep: &Map<String, Value>, bar: &Bar, verbose: bool) -> Vec<String>
         out.push(format!("friction autopilot: PROBLEM {problem}"));
     }
     out
-}
-
-fn push_ask(asks: &mut Vec<String>, ask: &str) {
-    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
-    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
-        asks.push(ask.to_owned());
-    }
 }
 
 fn cause_text(cause: &Cause) -> String {

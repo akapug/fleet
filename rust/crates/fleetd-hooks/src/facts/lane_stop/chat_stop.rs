@@ -140,6 +140,9 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     let primary = stop_room(ctx);
     let session = ctx.session_id();
     let read = fleetd_chat::stopread::pending(&store, &seat, session, &primary);
+    // A room whose unread tail was too long to count and whose owed record named nothing waiting for this seat has
+    // its position spent past that tail now, held or not: the record already proved no row there is owed.
+    fleetd_chat::stopread::advance(&store, &seat, session, &read.advance);
     let restarting = fleetd_chat::look::restarting(&store, &seat)
         || fleetd_seats::helperdoor::pauses(&ctx.front_state_root().join("seats"), &seat);
     let rows: Vec<(String, Map<String, Value>)> = if restarting {
@@ -149,7 +152,8 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
             .filter(|(_, row)| fleetd_chat::look::passes_restart(&store, &chat_settings, &seat, row, ctx.now_epoch))
             .collect()
     } else {
-        read.rows
+        // A row from outside comes in a turn of its own: this one ends without its words.
+        fleetd_chat::look::not_for_later(&store, &seat, read.rows)
     };
     let latch = fleetd_chat::stopread::latch_path(&store, &primary, &seat, session, fleetd_chat::stopread::INBOX_LATCH);
     let told = fleetd_chat::stopread::told(&store, &primary, &seat, session);

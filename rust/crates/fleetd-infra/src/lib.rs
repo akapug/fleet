@@ -113,6 +113,7 @@ pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod isolation;
 pub mod intent;
+pub mod keeperasks;
 pub mod launchflags;
 pub mod startmode;
 pub mod json;
@@ -163,10 +164,12 @@ pub mod outside;
 pub mod pair_room;
 pub mod panetyped;
 pub mod parts;
+pub mod plural;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod proc;
 pub mod programtext;
 pub mod proc_events;
+pub mod people_list;
 pub mod phoneline;
 pub mod pushproof;
 pub mod pyjson;
@@ -176,6 +179,7 @@ pub mod release_estate;
 pub mod seatkeeps;
 pub mod regex;
 pub mod release_flips;
+pub mod release_same;
 pub mod revlist_cache;
 pub mod routeread;
 pub mod same_address;

@@ -130,6 +130,28 @@ pub(crate) fn remove_hooks(home: &Path, backups: Option<&Path>) -> Result<usize,
     Ok(found)
 }
 
+/// Take the hooks Orca writes for Claude, those that run its script, out of one home's settings.json, every other hook and
+/// key kept. -> whether any stood there.
+// writes: <claude home>/settings.json; named door.hook_homes
+pub(crate) fn remove_orca_hooks(home: &Path, backups: &Path) -> Result<bool, String> {
+    let held = home.join("settings.json");
+    if !held.exists() { return Ok(false); }
+    let orcas = |hook: &Value| hook.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(".orca/agent-hooks/claude-hook.sh"));
+    update_json(&held, Some(backups), |doc, _| {
+        if handlers(doc.get("hooks"), orcas).is_empty() { return Ok(false); }
+        let Some(events) = doc.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(false) };
+        for groups in events.values_mut().filter_map(Value::as_array_mut) {
+            for group in groups.iter_mut() {
+                if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) { hooks.retain(|h| !orcas(h)); }
+            }
+            groups.retain(|g| !orcas(g) && g.get("hooks").and_then(Value::as_array).is_none_or(|h| !h.is_empty()));
+        }
+        events.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
+        if events.is_empty() { doc.remove("hooks"); }
+        Ok(true)
+    }).map_err(|e| e.to_string())
+}
+
 fn trimmed<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -149,7 +171,7 @@ pub fn require_prompt_hook(seat: &str, record: &Map<String, Value>) -> Result<&'
 /// actual `fleet_home` so isolated `agy` account `hooks.json` symlinks are classified through [`crate::home::agy_link_is_ours`].
 pub fn ensure_for_seat(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings: &Map<String, Value>) -> Result<(), String> {
     require_prompt_hook(seat, record)?;
-    install(seat, record, fleet_home, settings, true).map(|_| ())
+    install(seat, record, fleet_home, settings, true, true).map(|_| ())
 }
 
 /// What a seat's hook files are beside what fleet writes now ([`seat_hooks`]).
@@ -173,7 +195,7 @@ pub fn seat_hooks(seat: &str, record: &Map<String, Value>, seats_root: &Path, fl
         return opencode_hooks(record, seats_root, settings, apply).map(SeatHooks::of);
     }
     match program_row(record) {
-        Some(program) if program.hooks.is_some() => Ok(install(seat, record, fleet_home, settings, apply)?.map_or(SeatHooks::Unnamed, SeatHooks::of)),
+        Some(program) if program.hooks.is_some() => Ok(install(seat, record, fleet_home, settings, apply, false)?.map_or(SeatHooks::Unnamed, SeatHooks::of)),
         _ => Ok(SeatHooks::Hookless),
     }
 }
@@ -284,8 +306,8 @@ fn ensure_agy_account_hooks_link(link_path: &Path, shared_path: &Path, fleet_hom
 }
 
 /// The install itself. -> whether a file differed from what fleet writes now (and, when `apply`, was written); None when the
-/// record names no folder its hook file is in.
-fn install(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings: &Map<String, Value>, apply: bool) -> Result<Option<bool>, String> {
+/// record names no folder its hook file is in. `starts`: the seat is about to start on the file ([`as_it_runs`]).
+fn install(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings: &Map<String, Value>, apply: bool, starts: bool) -> Result<Option<bool>, String> {
     let program = require_prompt_hook(seat, record)?;
     let hook_home = program.hooks.unwrap_or("unknown");
     if hook_home == AGY_HOOK_HOME {
@@ -310,7 +332,7 @@ fn install(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings:
             .ok_or_else(|| fail(format!("{AGY_FILE_KEY} has no codex= word: codex's hooks file is unnamed; add `codex=~/.codex/hooks.json` to {AGY_FILE_KEY}")))?;
         return ensure_codex(Path::new(path), settings, apply).map(Some).map_err(fail);
     }
-    let mut stale = hook_file(hook_home, record).map(|path| ensure_hook_file(seat, program, hook_home, &path, settings, apply)).transpose()?;
+    let mut stale = hook_file(hook_home, record).map(|path| ensure_hook_file(seat, program, hook_home, &path, settings, apply, starts)).transpose()?;
     if hook_home == "devin-config" {
         let dir = trimmed(record, "config_home").map(PathBuf::from)
             .or_else(|| trimmed(record, "config_file").and_then(|p| Path::new(p).parent().map(Path::to_path_buf)));
@@ -388,6 +410,12 @@ fn hello_ms(_settings: &Map<String, Value>) -> u64 {
 /// only after the Go runtime has started, which by then has woken a thread for each idle processor; a cap in the
 /// environment is there before the runtime. The client starts no program on a hook call that could inherit it.
 const CLIENT_ENV: &str = "GOMAXPROCS=1";
+
+/// Whether a new start's per-call rows run `fleetc-hook` (rust/crates/fleetc-hook), one thread instead of the client's
+/// three, where the program stands beside the client; off, every row is the client's own line.
+pub const SMALL_CLIENT_KEY: &str = "seathooks.small_client";
+/// The events whose row may run it: the per-call ones it asks itself.
+const SMALL_CLIENT_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
 
 /// Claude Code's own switch (code.claude.com/docs/en/deep-links): without it an agent's first message makes its home's
 /// `claude` the program that opens `claude-cli://` links for the whole account, an app in ~/Applications on a Mac.
@@ -485,7 +513,7 @@ pub(crate) fn seed_claude_attribution(doc: &mut Map<String, Value>) -> bool {
 
 /// -> whether the file differed from what fleet writes now; written only when `apply`.
 // writes: <the agent's home>/settings.json, ~/.gemini/config/hooks.json: at a start, and again while the agent runs when fleet's hooks are not in it; shipped seats.dot_remedies
-fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
+fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, settings: &Map<String, Value>, apply: bool, starts: bool) -> Result<bool, String> {
     let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): cannot install UserPromptSubmit hook in {}: {why}", program.name, path.display());
     let shape = match hook_home {
         "claude-settings" => Some(Shape::Claude),
@@ -498,7 +526,8 @@ fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, 
             .as_object_mut().ok_or("hooks field is not an object")?;
         let before = hooks_obj.clone();
         match shape {
-            Some(shape) => fleet_rows(hooks_obj, settings, shape)?,
+            Some(shape) if starts => fleet_rows(hooks_obj, settings, shape)?,
+            Some(shape) => fleet_rows(hooks_obj, &as_it_runs(settings, &before), shape)?,
             // Every other hook home keeps its one prompt hook as it was: Claude's event set is Claude's.
             None if !hooks_obj.contains_key("UserPromptSubmit") => {
                 hooks_obj.insert("UserPromptSubmit".to_string(), json!([{"hooks": [{"type": "command", "command": "fleet hook UserPromptSubmit"}]}]));
@@ -629,11 +658,55 @@ fn with_vendor_names(matcher: &str, tools: &[(&str, &str)]) -> Result<String, St
 }
 
 struct HookLine {
+    estate: String,
     pins: Option<String>,
     live: String,
     sock: String,
     wait: u64,
     hello: u64,
+    small: bool,
+}
+
+fn default_global(estate: &str) -> Option<&Path> {
+    let fleet = Path::new(estate).parent()?;
+    if fleet.file_name().and_then(|n| n.to_str()) != Some("fleet") {
+        return None;
+    }
+    let artifacts = fleet.parent()?;
+    if artifacts.file_name().and_then(|n| n.to_str()) != Some("artifacts") {
+        return None;
+    }
+    artifacts.parent()
+}
+
+/// Shipped default `(patience_ms, stop_wait_ms)` built into `fleetc hook --event EVENT` (go/client/cmd/fleet/hook_short.go).
+/// When an event's computed timings match this table and the estate uses its default paths, the settings line needs no
+/// timeout/hello/sock/pins flags or env vars.
+fn default_timing(event: &str) -> Option<(u64, u64)> {
+    let canonical = if event == "agy:PreInvocation" {
+        "PreToolUse"
+    } else {
+        event
+            .strip_prefix("devin:")
+            .or_else(|| event.strip_prefix("agy:"))
+            .or_else(|| event.strip_prefix("opencode:"))
+            .unwrap_or(event)
+    };
+    Some(match canonical {
+        "UserPromptSubmit" => (10_000, 0),
+        "PostToolUse" => (8_000, 12_000),
+        "SubagentStop" => (3_000, 0),
+        "SubagentStart" => (6_000, 0),
+        "SessionStart" => (14_000, 0),
+        "Stop" => (20_000, 0),
+        "StopFailure" => (5_000, 0),
+        "PreToolUse" => (8_000, 48_000),
+        "PreCompact" => (6_000, 0),
+        "SessionEnd" => (5_000, 0),
+        "PostToolUseFailure" => (8_000, 0),
+        "PostCompact" => (5_000, 0),
+        _ => return None,
+    })
 }
 
 impl HookLine {
@@ -648,7 +721,9 @@ impl HookLine {
         let wait = RESTART_WAIT_MS;
         // An empty artifact root (the setting's own "adds nothing") has no pins to follow: the line runs the live client.
         let pins = path_of(ARTIFACT_ROOT_KEY).map(|artifacts| format!("{artifacts}/front-seats"));
-        Ok(HookLine { pins, live: format!("{estate}/live/bin/fleetc"), sock, wait, hello: hello_ms(settings) })
+        let small = settings.get(SMALL_CLIENT_KEY).or_else(|| crate::duty::shipped_defaults().get(SMALL_CLIENT_KEY)) != Some(&Value::Bool(false));
+        let live = format!("{estate}/live/bin/fleetc");
+        Ok(HookLine { estate, pins, live, sock, wait, hello: hello_ms(settings), small })
     }
 
     /// What the client reads from its environment. What the row's timeout leaves beside the call's patience and two hellos is
@@ -656,26 +731,45 @@ impl HookLine {
     /// that leaves less than the patience itself names none.
     fn env(&self, row: &HookEvent) -> String {
         let patience = row.patience_ms;
-        let room = row.timeout_s.saturating_mul(1000).saturating_sub(self.hello.saturating_mul(2)).saturating_sub(patience);
-        let stop = if room > patience { format!("FLEET_HOOK_STOP_WAIT_MS={room} ") } else { String::new() };
+        let stop_wait = self.stop_wait_ms(row);
+        let stop = if stop_wait > 0 { format!("FLEET_HOOK_STOP_WAIT_MS={stop_wait} ") } else { String::new() };
         format!("{stop}{CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience}", self.wait)
     }
 
-    /// A Claude settings (or Devin config) row's command, and OpenCode's plugin's: the pinned client when the seat has a pin,
-    /// else the live one. `named`: the event, for a CLI whose payload fleet reads by it. Only exit 2 refuses: a client
-    /// that got no answer ends with another status, and the call runs.
+    fn stop_wait_ms(&self, row: &HookEvent) -> u64 {
+        let patience = row.patience_ms;
+        let room = row.timeout_s.saturating_mul(1000).saturating_sub(self.hello.saturating_mul(2)).saturating_sub(patience);
+        if room > patience { room } else { 0 }
+    }
+
     fn claude(&self, row: &HookEvent, named: Option<&str>) -> String {
-        let (env, patience_ms) = (self.env(row), row.patience_ms);
-        let named = named.map(|event| format!(" --event {event}")).unwrap_or_default();
-        let client = |bin: &str| format!(
-            "{env} exec {bin} hook{named} --sock {} --timeout {patience_ms} --hello {}",
-            self.sock, self.hello
-        );
-        let pinned = self.pins.as_deref().map(|front_seats| format!(
-            "case \"${{FLEET_CHAT_NAME-}}\" in \"\"|*/*|.|..) ;; *) if [ -L {front_seats}/\"$FLEET_CHAT_NAME\" ]; then {}; fi ;; esac; ",
-            client(&format!("{front_seats}/\"$FLEET_CHAT_NAME\"/bin/fleetc"))
-        )).unwrap_or_default();
-        format!("{MARK} {pinned}{}", client(&self.live))
+        let event = named.unwrap_or(row.event.as_str());
+        // A named event is another CLI's line, which keeps its way.
+        let small = self.small && named.is_none() && SMALL_CLIENT_EVENTS.contains(&row.event.as_str());
+        let global = default_global(&self.estate);
+        let default_sock = global.map(|g| format!("{}/fleetd-front/run/fleetd-seat.sock", g.display()));
+        let default_pins = global.map(|g| format!("{}/artifacts/fleet/front-seats", g.display()));
+        let def = default_timing(event);
+        let patience = row.patience_ms;
+        let stop_wait = self.stop_wait_ms(row);
+        let sock_arg = if default_sock.as_deref() == Some(self.sock.as_str()) { String::new() } else { format!(" --sock {}", self.sock) };
+        let pins_arg = match self.pins.as_deref() {
+            Some(p) if default_pins.as_deref() != Some(p) => format!(" --pins {p}"),
+            _ => String::new(),
+        };
+        let timeout_arg = if def.is_some_and(|(p, _)| p == patience) { String::new() } else { format!(" --timeout {patience}") };
+        let hello_arg = if def.is_some() && self.hello == HELLO_MS { String::new() } else { format!(" --hello {}", self.hello) };
+        let stop_env = if def.is_some_and(|(_, s)| s == stop_wait) || (def.is_none() && stop_wait == 0) {
+            String::new()
+        } else {
+            format!("FLEET_HOOK_STOP_WAIT_MS={stop_wait} ")
+        };
+        let call = format!("{} hook --event {event}{sock_arg}{pins_arg}{timeout_arg}{hello_arg}", self.live);
+        if small {
+            format!("{MARK} if [ -x {}-hook ]; then {stop_env}exec {}-hook {call}; fi; {stop_env}exec {call}", self.live, self.live)
+        } else {
+            format!("{stop_env}{call}")
+        }
     }
 
     /// Codex's command for a shared `~/.codex/hooks.json`: exits 0 immediately when `FLEET_CHAT_NAME` is unset (so the
@@ -1002,13 +1096,30 @@ pub fn is_retired_fleet_command(command: &str) -> bool {
 
 fn is_fleet_command(command: &str) -> bool {
     command.starts_with(MARK)
-        || python(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?\S*/bin/fleetc'?\s+hook(?:\s|$)")
+        || python(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:\S*/bin/fleetc-hook'?\s+)?\S*/bin/fleetc'?\s+hook(?:\s|$)")
             .is_ok_and(|rx| rx.is_match(command))
 }
 
 fn fleet_rows(hooks_obj: &mut Map<String, Value>, settings: &Map<String, Value>, shape: Shape) -> Result<(), String> {
     place_rows(hooks_obj, wanted_rows(settings, shape)?);
     Ok(())
+}
+
+/// Whether fleet's rows of one hooks object already run the small client.
+fn runs_small_client(hooks: &Map<String, Value>) -> bool {
+    let runs_it = |hook: &Value| hook.get("command").and_then(Value::as_str).is_some_and(|c| is_fleet_command(c) && c.contains("/bin/fleetc-hook "));
+    !handlers(Some(&Value::Object(hooks.clone())), runs_it).is_empty()
+}
+
+/// The settings a file's rows are rendered by anywhere but at a seat's start. A seat that runs now reads its file at once,
+/// so only a start brings it the small client: a file that runs it keeps it (the setting off takes it out here too), and
+/// one that does not is not given it.
+fn as_it_runs(settings: &Map<String, Value>, hooks: &Map<String, Value>) -> Map<String, Value> {
+    let mut by = settings.clone();
+    if !runs_small_client(hooks) {
+        by.insert(SMALL_CLIENT_KEY.to_owned(), Value::Bool(false));
+    }
+    by
 }
 
 /// The row fleet wants for each event fleetd answers, in one CLI's shape.
@@ -1096,6 +1207,8 @@ pub struct Differences {
 #[derive(Debug, Clone)]
 pub struct HookRows {
     claude: Result<Map<String, Value>, String>,
+    /// Claude's rows for a file that does not run the small client ([`as_it_runs`]).
+    claude_plain: Result<Map<String, Value>, String>,
     devin: Result<Map<String, Value>, String>,
     codex: Result<Map<String, Value>, String>,
     agy: Result<Map<String, Value>, String>,
@@ -1107,6 +1220,7 @@ impl HookRows {
     pub fn read(settings: &Map<String, Value>) -> Self {
         Self {
             claude: wanted_rows(settings, Shape::Claude),
+            claude_plain: wanted_rows(&as_it_runs(settings, &Map::new()), Shape::Claude),
             devin: wanted_rows(settings, Shape::Devin),
             codex: wanted_rows(settings, Shape::Codex),
             agy: agy_hooks(settings),
@@ -1133,8 +1247,10 @@ impl HookRows {
     /// `doc`, a whole hook file of the kind `hook_home` names ([`crate::recipe`]), as the writer would leave it.
     /// None for a kind fleet writes no rows into.
     pub fn written(&self, hook_home: &str, doc: &Map<String, Value>) -> Option<Result<Map<String, Value>, String>> {
+        let runs = doc.get("hooks").and_then(Value::as_object).is_some_and(runs_small_client);
         let rows = match hook_home {
-            "claude-settings" => &self.claude,
+            "claude-settings" if runs => &self.claude,
+            "claude-settings" => &self.claude_plain,
             "devin-config" => &self.devin,
             CODEX_HOOK_HOME => &self.codex,
             AGY_HOOK_HOME => &self.agy,
@@ -1357,7 +1473,7 @@ pub(crate) fn converge_homes_with_code_mode(
                 let hooks_obj = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new()))
                     .as_object_mut().ok_or("hooks field is not an object")?;
                 let before = hooks_obj.clone();
-                fleet_rows(hooks_obj, settings, Shape::Claude)?;
+                fleet_rows(hooks_obj, &as_it_runs(settings, &before), Shape::Claude)?;
                 changed = *hooks_obj != before;
                 changed |= place_statusline(doc, settings, home);
             }
@@ -1496,9 +1612,8 @@ mod hardening_audit_tests {
 
 
     /// A claude-settings home with no hooks gets fleet's real hook set, never the dead stub
-    /// `fleet hook UserPromptSubmit` ("unknown command hook"). Each Claude event runs the
-    /// `: fleet move_seat front-seats; ... exec <front-seats/$FLEET_CHAT_NAME or live>/bin/fleetc hook` line,
-    /// and a hook already present is kept, never doubled.
+    /// `fleet hook UserPromptSubmit` ("unknown command hook"). Each Claude event runs `<live>/bin/fleetc hook --event EVENT`
+    /// (with `fleetc-hook` ahead on per-tool-call events), and a hook already present is kept, never doubled.
     #[test]
     fn a_claude_settings_home_gets_the_real_hook_set_and_keeps_what_is_there() {
         let dir = std::env::temp_dir().join(format!("sav-hooks-{}-{}", std::process::id(), line!()));
@@ -1520,16 +1635,15 @@ mod hardening_audit_tests {
         for ev in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart", "PreCompact"] {
             let row = hooks.get(ev).unwrap_or_else(|| panic!("{ev} is installed: {doc}"));
             let cmd = row[0]["hooks"][0]["command"].as_str().unwrap();
-            assert!(cmd.starts_with(": fleet move_seat front-seats;"), "{ev}: {cmd}");
-            assert!(cmd.contains("/bin/fleetc hook"), "{ev}: {cmd}");
+            assert!(is_fleet_command(cmd), "{ev}: {cmd}");
+            assert!(cmd.contains(&format!("/bin/fleetc hook --event {ev}")), "{ev}: {cmd}");
             assert!(cmd.contains("/run/fleetd-seat.sock"), "{ev}: {cmd}");
             assert!(!cmd.contains("fleet hook UserPromptSubmit"), "{ev}: the dead stub: {cmd}");
             assert!(row[0]["hooks"][0]["timeout"].is_number(), "{ev} carries its timeout");
         }
+        // Custom non-default sock/pins paths are passed as explicit flags; default timings stay inside fleetc.
         let ups = hooks["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert!(ups.contains("[ -L /artifacts/front-seats/\"$FLEET_CHAT_NAME\" ]"), "the pin: {ups}");
-        assert!(ups.contains("exec /estate/live/bin/fleetc hook --sock /run/fleetd-seat.sock --timeout 10000 "), "the live client: {ups}");
-        assert!(ups.contains("FLEET_HOOK_PATIENCE_MS=10000 "), "the client's patience is milliseconds: {ups}");
+        assert_eq!(ups, "/estate/live/bin/fleetc hook --event UserPromptSubmit --sock /run/fleetd-seat.sock --pins /artifacts/front-seats");
         assert_eq!(hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"], json!(15));
         let pre = hooks["PreToolUse"][0]["matcher"].as_str().unwrap();
         assert_eq!(pre, ".*", "a tool no row names is a call no guard is asked about");
@@ -1540,11 +1654,66 @@ mod hardening_audit_tests {
         for (ev, rows) in doc2["hooks"].as_object().unwrap() {
             assert_eq!(rows.as_array().unwrap().len(), 1, "{ev} is doubled: {rows}");
             let cmd = rows[0]["hooks"][0]["command"].as_str().unwrap();
-            assert_eq!(cmd.matches("/bin/fleetc hook").count(), 2, "{ev}'s command is doubled: {cmd}");
+            // Live client once, and once more behind the small client on a per-call row.
+            let lines = if SMALL_CLIENT_EVENTS.contains(&ev.as_str()) { 2 } else { 1 };
+            assert_eq!(cmd.matches("/bin/fleetc hook").count(), lines, "{ev}'s command is doubled: {cmd}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_small_client_enters_at_a_start_and_leaves_with_the_setting() {
+        let dir = std::env::temp_dir().join(format!("sav-hooks-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
+        settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
+        settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
+        settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
+        let mut off = settings.clone();
+        off.insert(SMALL_CLIENT_KEY.into(), json!(false));
+        let command = |rows: &Map<String, Value>, event: &str| rows[event]["hooks"][0]["command"].as_str().unwrap().to_owned();
+        let on = wanted_rows(&settings, Shape::Claude).unwrap();
+        let old = wanted_rows(&off, Shape::Claude).unwrap();
+        for event in SMALL_CLIENT_EVENTS {
+            let line = command(&on, event);
+            assert!(line.contains("if [ -x /estate/live/bin/fleetc-hook ]; then "), "{line}");
+            assert!(line.contains(&format!(" exec /estate/live/bin/fleetc-hook /estate/live/bin/fleetc hook --event {event} ")), "{line}");
+            assert!(!command(&old, event).contains("fleetc-hook"), "off is the client's own line");
+        }
+        assert_eq!(command(&on, "UserPromptSubmit"), command(&old, "UserPromptSubmit"));
+        for shape in [Shape::Devin, Shape::Codex] {
+            assert!(!serde_json::to_string(&wanted_rows(&settings, shape).unwrap()).unwrap().contains("fleetc-hook"));
+        }
+        assert!(is_fleet_command("A=1 exec /e/bin/fleetc-hook /e/bin/fleetc hook --sock /s"));
+        let path = dir.join("settings.json");
+        let pre = || fs::read_to_string(&path).unwrap().matches("/bin/fleetc-hook ").count();
+        fs::write(&path, serde_json::to_vec(&json!({"hooks": old})).unwrap()).unwrap();
+        converge_homes(std::slice::from_ref(&dir), &settings);
+        assert_eq!(pre(), 0, "a running seat keeps its line across a release");
+        let mut record = Map::new();
+        record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
+        record.insert("config_home".into(), json!(dir.to_str().unwrap()));
+        // Only a start brings it: the dot's mend and a rerender render the file as it runs, and call it current.
+        seat_hooks("seat-a", &record, &dir, &dir, &settings, true).expect("mend");
+        assert_eq!(pre(), 0, "a mend is no start");
+        let doc: Map<String, Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let differs = HookRows::read(&settings).differences("claude-settings", &doc).unwrap().unwrap();
+        assert_eq!(differs, Differences::default(), "a seat that runs the old line is not stale");
+        ensure_for_seat("seat-a", &record, &dir, &settings).expect("start");
+        let started = pre();
+        assert!(started > 0, "a start brings it");
+        converge_homes(std::slice::from_ref(&dir), &settings);
+        assert_eq!(pre(), started, "a home that runs it keeps it");
+        converge_homes(std::slice::from_ref(&dir), &off);
+        assert_eq!(pre(), 0, "the setting off puts the old line back");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stale line rendered by an older writer (old front/bin path, 682-char shell wrapper) converges onto the
+    /// shortened `<live>/bin/fleetc hook --event EVENT` line on the live estate layout: the owner's own rows are
+    /// untouched, seathooks.events matchers and timeouts apply, and a second launch writes nothing.
     #[test]
     fn a_stale_fleet_hook_line_converges_on_the_restart_wait_setting() {
         let dir = std::env::temp_dir().join(format!("sav-hooks-{}-{}", std::process::id(), line!()));
@@ -1577,18 +1746,16 @@ mod hardening_audit_tests {
         let ups = &doc["hooks"]["UserPromptSubmit"];
         assert_eq!(ups[0]["hooks"][0]["command"], json!(owner), "the owner's own row is untouched: {ups}");
         let cmd = ups[1]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(cmd.matches(" GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=10000 exec ").count(), 2, "both clients wait, on one processor: {cmd}");
+        assert_eq!(cmd, format!("{g}/artifacts/fleet/runtime/live/bin/fleetc hook --event UserPromptSubmit"));
         assert!(!cmd.contains("/front/bin/fleetc"), "the old path is gone: {cmd}");
         assert_eq!(ups.as_array().unwrap().len(), 2, "never doubled: {ups}");
         let ptu = &doc["hooks"]["PreToolUse"][0];
         assert_eq!(ptu["matcher"], json!(".*"), "the row fires for what seathooks.events lists: {ptu}");
         assert_eq!(ptu["hooks"][0]["timeout"], json!(60), "seathooks.events' timeout");
-        assert!(ptu["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_STOP_WAIT_MS=48000 GOMAXPROCS=1 "), "a planned stop has the rest of it: {ptu}");
-        // A row whose timeout left no room for the client's patience gets the setting's, and so its patience.
+        assert!(ptu["hooks"][0]["command"].as_str().unwrap().contains(&format!("{g}/artifacts/fleet/runtime/live/bin/fleetc hook --event PreToolUse")), "{ptu}");
         assert_eq!(doc["hooks"]["PreCompact"][0]["hooks"][0]["timeout"], json!(10));
-        assert!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=6000 exec "));
-        let bridged = stale(3000, "runtime/live").replace("FLEET_HOOK_PATIENCE_MS=", "GOMAXPROCS=1 FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=");
-        assert_eq!(doc["hooks"]["SubagentStop"][0]["hooks"][0]["command"], json!(bridged));
+        assert_eq!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"], json!(format!("{g}/artifacts/fleet/runtime/live/bin/fleetc hook --event PreCompact")));
+        assert_eq!(doc["hooks"]["SubagentStop"][0]["hooks"][0]["command"], json!(format!("{g}/artifacts/fleet/runtime/live/bin/fleetc hook --event SubagentStop")));
         // A launch that finds the file already converged writes nothing.
         let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
@@ -1597,7 +1764,7 @@ mod hardening_audit_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The built-in 2000 ms `--hello` is rendered and sizes the patience calc cleanly.
+    /// The built-in 2000 ms `--hello` sizes the patience calc cleanly; a custom event timeout renders explicit --timeout.
     #[test]
     fn the_hello_setting_renders_the_client_hello_and_sizes_the_patience() {
         let mut settings = Map::new();
@@ -1606,9 +1773,13 @@ mod hardening_audit_tests {
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
         let rows = wanted_rows(&settings, Shape::Claude).expect("rows at the default");
         let ups = rows.get("UserPromptSubmit").and_then(|r| r["hooks"][0]["command"].as_str()).expect("the row");
-        assert!(ups.contains("--hello 2000"), "{ups}");
-        assert!(ups.contains("--timeout 10000 "), "{ups}");
+        assert_eq!(ups, "/estate/live/bin/fleetc hook --event UserPromptSubmit --sock /run/fleetd-seat.sock --pins /artifacts/front-seats");
         assert!(rows.get("PreCompact").is_some(), "the default hello leaves it room: {rows:?}");
+        // A non-default event timeout (e.g. UserPromptSubmit 12 s -> patience 8000 instead of 10000) renders --timeout explicitly.
+        settings.insert(EVENTS_KEY.into(), json!(["UserPromptSubmit - 12"]));
+        let custom = wanted_rows(&settings, Shape::Claude).expect("custom rows");
+        let custom_ups = custom["UserPromptSubmit"]["hooks"][0]["command"].as_str().unwrap();
+        assert!(custom_ups.contains("--timeout 8000"), "{custom_ups}");
     }
 
     #[test]
@@ -1649,9 +1820,9 @@ mod hardening_audit_tests {
         assert_eq!(ups.len(), 2, "never doubled: {ups:?}");
         assert_eq!(ups[0]["hooks"][0]["command"], json!(owner), "the owner's row is untouched");
         let cmd = ups[1]["hooks"][0]["command"].as_str().unwrap();
-        assert!(cmd.contains("FLEET_HOOK_RESTART_WAIT_MS=3000 FLEET_HOOK_PATIENCE_MS=10000 exec /estate/live/bin/fleetc hook --sock /run/fleetd-seat.sock"), "{cmd}");
+        assert_eq!(cmd, "/estate/live/bin/fleetc hook --event UserPromptSubmit --sock /run/fleetd-seat.sock --pins /artifacts/front-seats");
         assert!(!cmd.contains("/old/"), "the stale path is gone: {cmd}");
-        assert!(doc["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().starts_with(MARK), "an event with no fleet row gets one");
+        assert!(is_fleet_command(doc["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap()), "an event with no fleet row gets one");
         assert_eq!(fs::metadata(done.join("settings.json")).unwrap().modified().unwrap(), stamp, "an unchanged home is not rewritten");
         assert!(!bare.join("settings.json").exists(), "a home with no settings.json is not given one");
         assert_eq!(fs::read(broken.join("settings.json")).unwrap(), b"{not json", "a refused file is left as it was");
@@ -1703,7 +1874,7 @@ mod hardening_audit_tests {
         assert!(commands.contains(&execs_other), "another binary's exec is not ours: {commands:?}");
         assert!(!commands.contains(&legacy) && !commands.contains(&marked) && !commands.contains(&retired), "fleet's own rows converge: {commands:?}");
         assert_eq!(groups.iter().filter(|g| g["hooks"].as_array().unwrap().iter()
-            .any(|h| h["command"].as_str().is_some_and(|c| c.starts_with(MARK)))).count(), 1,
+            .any(|h| h["command"].as_str().is_some_and(is_fleet_command))).count(), 1,
             "one fleet row stands where the first fleet command did: {groups:?}");
         assert_eq!(groups[0]["matcher"], json!("Bash"), "the stranger's matcher and place are kept: {groups:?}");
         let _ = fs::remove_dir_all(&dir);
@@ -1777,6 +1948,32 @@ mod hardening_audit_tests {
         std::os::unix::fs::symlink(&shared_hooks, acct1.join(".gemini/config/hooks.json")).unwrap();
         assert!(holds_guard(&rec1, &settings), "linked acct1 must report guarded");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_homes_stop_line_is_one_short_program_call_under_120_letters() {
+        let dir = std::env::temp_dir().join(format!("sav-hooks-short-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let g = "/srv/newcomer/.fleet/_global";
+        let home = dir.join("c");
+        fs::create_dir_all(&home).unwrap();
+        let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
+        settings.insert(ESTATE_ROOT_KEY.into(), json!(format!("{g}/artifacts/fleet/runtime")));
+        settings.insert(ARTIFACT_ROOT_KEY.into(), json!(format!("{g}/artifacts/fleet")));
+        settings.insert(HOOK_SOCK_KEY.into(), json!(format!("{g}/fleetd-front/run/fleetd-seat.sock")));
+        let mut record = Map::new();
+        record.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
+        record.insert("config_home".into(), json!(home.to_str().unwrap()));
+        ensure_for_seat("newcomer-claude", &record, &dir.join(".fleet"), &settings).expect("install");
+        let doc: Value = serde_json::from_str(&fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
+        let stop = doc["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        let want = format!("{g}/artifacts/fleet/runtime/live/bin/fleetc hook --event Stop");
+        assert_eq!(stop, want, "Stop line must be one short program call: {stop}");
+        assert!(stop.chars().count() < 120, "Stop line ({} letters) must be under 120 letters: {stop}", stop.chars().count());
+        assert!(is_fleet_command(stop), "short Stop line must be recognized as fleet's own: {stop}");
+        assert!(!stop.contains("case ") && !stop.contains("FLEET_CHAT_NAME"), "no shell wrapper in Stop line: {stop}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

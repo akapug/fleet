@@ -286,6 +286,22 @@ pub fn read_append_delta(
     Ok(AppendDelta::Delta { buf, probe_len, stamp, settled })
 }
 
+/// [`read_append_delta`] that answers a `Fallback` with one immediate retry: an append landing while
+/// the first attempt read leaves the file changed under it — the transient `Fallback` a busy ledger
+/// hits constantly — and the second try verifies the same committed prefix over the now-stable tail.
+/// A `Fallback` that survives the retry is the real one (rotation, truncation, prefix rewrite).
+pub fn read_append_delta_retry(
+    path: &Path,
+    prev_stamp: FileStamp,
+    prev_end: u64,
+    prev_probe: &[u8],
+) -> io::Result<AppendDelta> {
+    match read_append_delta(path, prev_stamp, prev_end, prev_probe)? {
+        AppendDelta::Fallback => read_append_delta(path, prev_stamp, prev_end, prev_probe),
+        delta => Ok(delta),
+    }
+}
+
 pub fn json_value_heap_bytes(v: &Value) -> usize {
     match v {
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
@@ -640,6 +656,13 @@ fn cache() -> &'static Mutex<Cache> {
 pub fn meta_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
     let stamp = FileStamp::from_meta(meta);
     (stamp, stamp.settled())
+}
+
+/// The settled stamp of `meta`, or `None` while it is inside the racy-clean window. The caller keeps its own
+/// reading of the metadata (`symlink_metadata` or `metadata`) and any regular-file test it needs.
+pub fn settled_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
+    let (stamp, settled) = meta_stamp(meta);
+    settled.then_some(stamp)
 }
 
 /// The stamp of the regular file at `path` itself (never through a link) and whether it has settled.

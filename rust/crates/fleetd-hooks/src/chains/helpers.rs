@@ -180,7 +180,7 @@ impl ProductionRuleHost {
         let mut facts = self.call_facts(call);
         let mut look = crate::outside_turn::Look {
             seat, settings, kinds, cwd: payload.get("cwd").and_then(Value::as_str).filter(|c| c.starts_with('/')),
-            environ: call.peer_environ().unwrap_or(&self.config.environ), facts: facts.as_deref_mut(),
+            environ: call.peer_environ().unwrap_or(&self.config.environ), facts: facts.as_deref_mut(), instead: None,
         };
         let refusal = crate::outside_turn::refusal(marks, &mut look, tool, input.unwrap_or(&Map::new()));
         if refusal.is_some() || tool != "SendMessage" { return refusal; }
@@ -216,7 +216,7 @@ impl ProductionRuleHost {
     pub(super) fn outside_left_running(&self, call: &Call) {
         let Some(answer) = call.payload().get("tool_response").and_then(Value::as_object) else { return };
         let ids: Vec<&str> = crate::settle::workingset::BG_KEYS.iter().filter_map(|key| answer.get(*key)?.as_str()).filter(|id| !id.trim().is_empty()).collect();
-        if ids.is_empty() { return; }
+        if ids.is_empty() || crate::outside_turn::waits_for_our_chat(call.payload()) { return; }
         let Some(seat) = self.outside_seat(call) else { return };
         for id in ids { crate::outside_turn::hand_on(&self.config.global_dir, &seat, id.trim(), false); }
     }
@@ -228,6 +228,15 @@ impl ProductionRuleHost {
         let Some(seat) = self.judged_seat(call) else { return };
         if starts { crate::outside_turn::hand_on(&self.config.global_dir, &seat, helper, true); }
         else if let Err(why) = fleetd_infra::outside::helper_over(&self.config.global_dir, &seat, helper) { eprintln!("fleetd: a helper of {seat} ended, and its mark still says it works ({why})"); }
+    }
+
+    /// A headless helper's session ends (`FLEET_HELPER_AGENT`): clear its `works_for` mark right away.
+    pub(super) fn outside_helper_session_end(&self, call: &Call) {
+        let Some(helper) = self.helper_of(call) else { return };
+        let Some(seat) = self.judged_seat(call) else { return };
+        if let Err(why) = fleetd_infra::outside::helper_over(&self.config.global_dir, &seat, &helper) {
+            eprintln!("fleetd: a headless helper {helper} of {seat} ended, and its mark still says it works ({why})");
+        }
     }
 
     /// A `compaction.*_chars` setting as this call's seat has it.

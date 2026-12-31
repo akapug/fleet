@@ -30,7 +30,7 @@ impl Main {
     fn new(reds: std::ops::Range<usize>, more: std::ops::Range<usize>) -> Self {
         let main = Self { more, ..Self::default() };
         for n in 0..3 {
-            let landed = Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+            let landed = Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None };
             main.log.append(NOW, Event::Landed(landed)).unwrap();
             main.log.append(NOW, Event::Answered(main.proof(Check::Types(["app".into()].into()), &place(n), Answer::Passed))).unwrap();
         }

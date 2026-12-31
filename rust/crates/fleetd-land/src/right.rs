@@ -173,6 +173,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     // fail-open-allow: rows that do not read name nobody, and then two folders stay two claims
     let rows = settings.lookup("land.next.projects", None).and_then(|(v, _)| val::as_list(&v).map(|l| l.iter().filter_map(|w| Some(w.as_str()?.split_once('=')?.0.trim().to_owned())).collect()));
     let claim = one_claim(claims, &rows.unwrap_or_default()).map_err(|names| no(format!("{} projects claim it ({}). Next: fleet projects forget the wrong ones", names.len(), names.join(", "))))?;
+    let walled = settings.lookup("seats.sandbox_projects", None).and_then(|(v, _)| val::as_list(&v).map(|l| l.iter().filter_map(|w| Some(w.as_str()?.split('=').next()?.trim().to_lowercase())).collect::<BTreeSet<_>>())).unwrap_or_default();
     // The key's own checkout is its own only while the list gives this repository to no other folder. A setting names no checkout.
     let elsewhere = own.is_some();
     let is_own = own.filter(|root| to != To::Asks && repository(root).as_ref() == Some(&common) && claim.as_ref().is_none_or(|(_, p)| p == root));
@@ -221,6 +222,11 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     };
     proven(linked(&root, &common, &root))?;
     proven(linked(top, &common, &lane))?;
+    // An agent that is walled off can have made this lane: the git of what follows runs outside, on the lane's own config.
+    if root.file_name().into_iter().chain(project.as_deref().map(OsStr::new)).any(|name| walled.contains(&name.to_string_lossy().to_lowercase())) {
+        let admin = git_answer(top, &["rev-parse", "--absolute-git-dir"]).map_err(|why| no(format!("Git itself could not answer ({why}). Next: ask again")))?;
+        fleetd_seats::recipe::plain_lane_config(Path::new(OsStr::from_bytes(admin.trim_ascii_end()))).map_err(|why| no(format!("{why}. Next: the same change from a new lane, fab work claim LANE")))?;
+    }
 
     // The key may; what is wrong from here on is the project's. Where the key lands helps only when that is another checkout.
     let no = |why: String| if elsewhere && !own_one { no(why) } else { format!("{}: {why}", folder.display()) };

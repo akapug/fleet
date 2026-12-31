@@ -147,7 +147,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     }
 }
 
-fn denied(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "set", seat) }
+fn denied(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "set", seat, false) }
 
 const CONFIG_YAML_MAX_BYTES: u64 = 1 << 20;
 

@@ -1,5 +1,6 @@
 //! 1. Past the bar (10 GB or 8 dead conversations) ONE line goes to the store's seat lead once per episode.
-//! 2. **Monthly clean with verified copy** (`devin.stores.clean_every_days`, default 30; `0` = off): once a month
+//! 2. **Monthly clean with verified copy** (`devin.stores.clean_every_days`, default 30; `0` = off), only where a
+//!    person made the backup folder: a conversation is a person's too, and a new install deletes none. Once a month
 //!    per store, list conversations that are BOTH unnamed by any live or archived seat record AND untouched for at
 //!    least 30 days; if any exist, copy the store to a non-overwriting dated folder under
 //!    `/work/<uid>/backups/devin-sessions`, verify the copy byte-for-byte and via SQLite integrity + full row
@@ -13,7 +14,7 @@
 //!    sessions); anything else stays shut and alerts both seats loudly. - A dry look (`apply` off) names every
 //!    conversation the next real clean would take, store by store. - After an unfinished run that made a backup
 //!    copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed check, alerts
-//!    `demodc` and `fleet-demogd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
+//!    `demofc` and `fleet-demohd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
 //!    whether the store remains shut). No backup copy is ever removed.
 
 use crate::devin_clean::{self, CleanFailure, CleanOutcome};
@@ -39,7 +40,7 @@ const CLEAN_IDLE_DAYS: f64 = 30.0;
 pub const CLEAN_EVERY_DAYS: &str = "devin.stores.clean_every_days";
 
 /// Seats paged when any check fails during the monthly clean.
-const FAIL_TELL_SEATS: [&str; 2] = ["demodc", "fleet-demogd-expert"];
+const FAIL_TELL_SEATS: [&str; 2] = ["demofc", "fleet-demohd-expert"];
 /// Decimal bytes in the GB the bar and the lines read.
 const GB: f64 = 1_000_000_000.0;
 /// Seconds in a day.
@@ -238,7 +239,15 @@ pub fn run(
     let alarm_gb = ALARM_GB;
     let dead_alarm = DEAD_ALARM;
     let notify = true;
-    let clean_every_days = settings.int(CLEAN_EVERY_DAYS);
+    if devincensus::record_files(seats_dir).is_ok_and(|files| files.is_empty()) {
+        got.lines.push(format!("{STEP}: no agent is on record; nothing to count"));
+        got.doc = prev.cloned().unwrap_or(Value::Null);
+        return got;
+    }
+    let clean_every_days = if clean_env.asked { settings.int(CLEAN_EVERY_DAYS) } else { 0 };
+    if !clean_env.asked {
+        got.lines.push(format!("{STEP}: counts only, deletes nothing: the clean runs once {} is there for its copies", clean_env.backup_root.display()));
+    }
     let clean_every_s = if clean_every_days > 0 { clean_every_days as f64 * DAY_S } else { 0.0 };
     let clean_idle_days = CLEAN_IDLE_DAYS;
 
@@ -655,7 +664,7 @@ fn fail_mentions() -> String {
     FAIL_TELL_SEATS.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Tell both `demodc` and `fleet-demogd-expert` truthfully on any failed monthly-clean check
+/// Tell both `demofc` and `fleet-demohd-expert` truthfully on any failed monthly-clean check
 /// (distinguishing pre-COMMIT vs post-COMMIT and whether the store remains shut).
 #[allow(clippy::too_many_arguments)]
 fn tell_clean_failure(

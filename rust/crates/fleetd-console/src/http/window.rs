@@ -15,7 +15,7 @@ const CHAT: &[&str] = &["/api/owner/chat", "/api/owner/reply", DM, "/api/owner/r
 /// lane alone, and all of it stands only while no agent of the roster has the voice front's name ([`ChatPage::front_seat`]).
 const CALL_WRITES: &[&str] = &[DM, VOICE_WARM_PATH, VOICE_CALL_PATH, VOICE_STT_PATH, VOICE_EOT_PATH, VOICE_TTS_PATH];
 /// All that it reads is one address ([`Console::call_reads`]), asked with these alone; any other is answered as to a visitor.
-const CALL_QUERY: &[&str] = &["stream", "said", "max_events"];
+const CALL_QUERY: &[&str] = &["stream", "said", "max_events", "call"];
 /// What of that page's facts it is drawn: the lane and the voice, never the list of rooms and lanes or the agents' names.
 const CALL_FACTS: &[&str] = &["room", "write", "voice", "window", "status"];
 
@@ -58,7 +58,7 @@ impl Door {
         match device::look_up(&self.lookup, &*self.fills.upgrade()?, self.timeout, saved.peer)? {
             DeviceMatch::Verified(current) if current.binding == saved.binding => {}
             // The daemon and the lists both read: another device is at that address, or this one is not the owner's.
-            DeviceMatch::Verified(_) | DeviceMatch::NotEnrolled => {
+            DeviceMatch::Verified(_) | DeviceMatch::NotEnrolled | DeviceMatch::Listed(_) => {
                 let _ = self.windows.sign_out(&saved.binding, now()?);
                 return None;
             }
@@ -250,7 +250,9 @@ impl Console {
             let Ok(_serial) = self.window_changes.lock() else {
                 return unavailable();
             };
-            let Some(cookie) = self.device_write(request, d, listener) else {
+            // Letting a window in, or a phone call, is signing it in.
+            let right = if matches!(action, Some("list" | "call")) { To::ReadPage } else { To::SignIn };
+            let Some(cookie) = self.device_write(request, d, listener, Some(right)) else {
                 return denied();
             };
             let id = fields.get("id").and_then(Value::as_str).unwrap_or("");

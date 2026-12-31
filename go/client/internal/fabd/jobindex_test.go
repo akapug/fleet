@@ -7,6 +7,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 func fileInode(t *testing.T, path string) uint64 {
@@ -23,6 +26,9 @@ func fileInode(t *testing.T, path string) uint64 {
 }
 
 func TestRecordJobRootSkipsNoOpRewriteAndCrossClientPingPong(t *testing.T) {
+	// What the index file itself holds after a write: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	dir := t.TempDir()
 	idxPath := filepath.Join(dir, "job-roots.json")
 	root := filepath.Join(dir, "fabd-client")
@@ -68,6 +74,9 @@ func TestRecordJobRootSkipsNoOpRewriteAndCrossClientPingPong(t *testing.T) {
 }
 
 func TestRecordJobRootPromotesOldestHalfEntryAndEvictsPastMax(t *testing.T) {
+	// What the index file itself holds after a write: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	dir := t.TempDir()
 	idxPath := filepath.Join(dir, "job-roots.json")
 	root := filepath.Join(dir, "fabd-client")

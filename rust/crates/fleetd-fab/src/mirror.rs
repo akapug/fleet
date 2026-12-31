@@ -106,6 +106,14 @@ pub fn mirror_name(url: &str) -> String {
     format!("{base}-{}", &digest[..10])
 }
 
+/// Make or refresh the mirror of `url`, as `fab mirror ensure` does for a checkout's.
+pub(crate) fn keep(cfg: &MirrorConfig, url: &str) -> Result<(), String> {
+    let name = mirror_name(url);
+    let path = cfg.root.join(format!("{name}{SUFFIX}"));
+    let (rc, lines, _) = ensure_at(cfg, &ResolvedMirror { name, path, url: url.to_owned(), repo: None, ensure: String::new() }, None);
+    if rc == 0 { Ok(()) } else { Err(lines.join("; ")) }
+}
+
 /// The newest commits of `branch` along its first parents, newest first, as the mirror of `url` last read them from its origin.
 /// Only the origin writes that ref here (LANE_PREFIX), so no caller of fab can say what main is.
 pub(crate) fn newest_of(cfg: &MirrorConfig, url: &str, branch: &str, most: usize) -> Result<Vec<String>, String> {

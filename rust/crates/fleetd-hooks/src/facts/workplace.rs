@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use super::git::{branch_lease, cached_registry, file_sig, find_git_dir, git_common_dir, head_branch, run_git_bounded, shared_opted_in, shared_top_of};
 use super::{catalog_default, read_json_opt, realpath, LiveFactContext, LiveReader};
 
-pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("shared.tracked", read_shared_tracked), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("lane.own", read_lane_own), ("copy.old", read_old_copies)];
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("shared.tracked", read_shared_tracked), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("lane.own", read_lane_own), ("project.own", read_project_own), ("copy.old", read_old_copies)];
 
 /// The projects whose seat homes are no workplace, each named by its main checkout's folder, its registry key or its
 /// registry name; "*" is every project. Empty turns the whole rule off.
@@ -110,8 +110,13 @@ impl Checkout {
 /// One seat record as last read: its file's stat, and the home it names.
 type Home = (FileSig, Option<String>);
 
-/// The seat whose record names top as its folder. Each record is parsed again only when its file moved.
+/// The seat whose record names top as its folder.
 fn seat_at(ctx: &LiveFactContext, top: &str) -> Option<String> {
+    homes(ctx, |seats| seats.iter().find(|(_, (_, home))| home.as_deref() == Some(top)).map(|(seat, _)| seat.clone()))?
+}
+
+/// What `ask` finds among the seats' homes. Each record is parsed again only when its file moved.
+fn homes<T>(ctx: &LiveFactContext, ask: impl FnOnce(&BTreeMap<String, Home>) -> T) -> Option<T> {
     static HELD: OnceLock<Mutex<(PathBuf, BTreeMap<String, Home>)>> = OnceLock::new();
     let dir = ctx.front_state_root().join("seats");
     let mut guard = HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -134,7 +139,7 @@ fn seat_at(ctx: &LiveFactContext, top: &str) -> Option<String> {
         seen.insert(seat, (sig, home));
     }
     guard.1 = seen;
-    guard.1.iter().find(|(_, (_, home))| home.as_deref() == Some(top)).map(|(seat, _)| seat.clone())
+    Some(ask(&guard.1))
 }
 
 /// seat.home {path, act, word, verb} or {act: edit, paths}: the registered home path stands in and whose it is, when the act is one its
@@ -312,6 +317,32 @@ fn read_lane_own(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         holder.eq_ignore_ascii_case(seat).then_some(())
     })();
     Ok(Value::Bool(own.is_some()))
+}
+
+/// project.own {seat, path, rev}: for a `path` in the very checkout this seat's record names as its home, by its real folder:
+/// {top, file: its place there, kind: what HEAD holds of it, blob, tree or null}. With `rev` instead of file and kind the
+/// commit that names: "branch" when a branch or HEAD holds it, "loose" when none does (a stash is one), null when there is none.
+/// null for every other folder: a lane, another agent's or another project's checkout, a repository inside this one.
+fn read_project_own(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let word = |key: &str| args.get(key).and_then(Value::as_str).ok_or("project.own wants {seat, path, rev}");
+    let (seat, path) = (word("seat")?, word("path")?);
+    let home = homes(ctx, |seats| seats.iter().find(|(s, _)| s.eq_ignore_ascii_case(seat)).and_then(|(_, (_, home))| home.clone())).flatten();
+    let Some(home) = home.filter(|home| Checkout::at(ctx, path).is_some_and(|here| here.top == *home)) else { return Ok(Value::Null) };
+    let Some(file) = Path::new(path).strip_prefix(&home).ok().and_then(Path::to_str) else { return Ok(Value::Null) };
+    let git = |args: &[&str]| run_git_bounded(&home, args, GIT_S).ok_or("git did not answer");
+    if let Some(rev) = args.get("rev").and_then(Value::as_str) {
+        let (found, commit) = git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{rev}^{{commit}}")])?;
+        let commit = match (found, commit.trim()) {
+            (0, commit) if !commit.is_empty() => commit,
+            (1, _) => return Ok(json!({ "top": home, "commit": null })),
+            _ => return Err(format!("git cannot tell what {rev} is")),
+        };
+        let held = git(&["merge-base", "--is-ancestor", commit, "HEAD"])?.0 == 0
+            || matches!(git(&["for-each-ref", "--count=1", "--format=%(refname)", "--contains", commit, "refs/heads", "refs/remotes"])?, (0, refs) if !refs.trim().is_empty());
+        return Ok(json!({ "top": home, "commit": if held { "branch" } else { "loose" } }));
+    }
+    let (found, kind) = git(&["cat-file", "-t", &format!("HEAD:{file}")])?;
+    Ok(json!({ "top": home, "file": file, "kind": (found == 0).then(|| kind.trim().to_owned()) }))
 }
 
 /// copy.old paths: each old copy one of `paths` stands in, once, by its real folder ([`oldcopy::Known`]). `today` is the

@@ -191,7 +191,7 @@ impl Console {
         let (cap, walk) = (self.settings.chat_unread_cap, Walking(Arc::clone(&self.unread_cache)));
         let _ = self.fills.submit(Box::new(move || {
             fleetd_infra::dutyio::spent("console:fill:unread", || {
-                chat.unread_summary(cap, &walk.0);
+                chat.unread_summary(&chat.eyes(&local_owner()), cap, &walk.0);
             });
         }));
     }

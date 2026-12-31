@@ -23,9 +23,9 @@ async function read() {
   if (stage && stage.dataset && stage.dataset.noBoxmap === '1') {
     try {
       const w = await getJSON('/api/world');
-      return { boxes: fromWorld(w), banner: null, generated: w.generated };
+      return { boxes: fromWorld(w), banner: null, generated: null };
     } catch (e2) {
-      return { boxes: [], banner: bannerFor(null, `/api/world did not answer (${e2.message})`), generated: null };
+      return { boxes: [], banner: bannerFor(null, `machines did not answer (${e2.message})`), generated: null };
     }
   }
   try {
@@ -47,29 +47,30 @@ function mount() {
   const board = document.createElement('aside');
   board.id = 'land';
   board.className = 'board';
-  board.setAttribute('aria-label', 'the land: every box, its state, serving, booking, now and projected');
-  board.innerHTML = '<div class="board-head"><span>the land · box map</span>'
-    + '<button class="board-x" id="land-close" aria-label="hide the land">×</button></div><div id="land-body">…</div>';
+  board.setAttribute('aria-label', 'machines in the village');
+  board.innerHTML = '<div class="board-head"><span>machines</span>'
+    + '<button class="board-x" id="land-close" aria-label="hide machines">×</button></div><div id="land-body">…</div>';
   const toggle = document.createElement('button');
   toggle.id = 'land-toggle';
-  toggle.title = 'the land: every box from the box map (2D)';
+  toggle.title = 'machines in the village';
   toggle.textContent = '▦ land';
   const show = (open) => {
     board.classList.toggle('hidden', !open);
+    if (open && typeof window !== 'undefined' && window.innerWidth <= 560) {
+      const sq = document.getElementById('square');
+      if (sq) { sq.classList.add('shut'); sq.classList.remove('feed-open'); }
+    }
     try { localStorage.setItem(LAND_OPEN_KEY, open ? '1' : '0'); } catch (e) { /* private mode: just toggle */ }
   };
   toggle.addEventListener('click', () => show(board.classList.contains('hidden')));
   board.querySelector('#land-close').addEventListener('click', () => show(false));
   (document.getElementById('hud') || stage).appendChild(toggle);
   stage.appendChild(board);
-  let open = true;
+  // Start CLOSED on initial load so the houses stay unobstructed; clicking ▦ land opens it.
+  let open = false;
   try {
-    const stored = localStorage.getItem(LAND_OPEN_KEY);
-    open = stored !== '0';
-    if (open && stored !== '1' && (stage.clientWidth || window.innerWidth) < 560) open = false;
-  } catch (e) { /* default open */ }
-  // Mount reflects the state WITHOUT persisting it — a phone-width default-close must not
-  // stick as an explicit '0' for the viewer's next wide visit (only real toggles write).
+    open = localStorage.getItem(LAND_OPEN_KEY) === '1';
+  } catch (e) { /* default closed */ }
   board.classList.toggle('hidden', !open);
   return board.querySelector('#land-body');
 }

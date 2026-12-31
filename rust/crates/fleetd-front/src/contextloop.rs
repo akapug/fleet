@@ -92,7 +92,7 @@ const BUDGETS: &[(&str, i64, &str, &str, i64, i64)] = &[
 ];
 /// Fixed per-turn entry caps.
 const JIT_CAP: i64 = 8;
-const TURN_ENTRY_BUDGET: i64 = 8;
+const TURN_ENTRY_BUDGET: i64 = fleetd_hooks::inject::DEFAULT_TURN_ENTRY_BUDGET as i64;
 /// The fixed caps `budgets()` lists after the settings: (limit, what, unit).
 const CAPS: &[(i64, &str, &str)] = &[
     (3200, "entries matched to the prompt, per turn", "B"),
@@ -294,6 +294,11 @@ mod tests {
     use super::*;
     use super::fold::consume;
     use super::say::knobs;
+
+    #[test]
+    fn the_turn_entry_cap_is_the_injectors_own() {
+        assert_eq!(TURN_ENTRY_BUDGET, fleetd_hooks::inject::DEFAULT_TURN_ENTRY_BUDGET as i64);
+    }
 
     #[test]
     fn float_formats_round_as_the_percent_formats_do() {

@@ -87,12 +87,12 @@ pub struct ProofAsk<'a> {
     pub fast: &'a str,
 }
 
-/// What a proof run answered: its job id (empty when none was made), its exit (None: no verdict) and Fab's words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proved {
     pub job: String,
     pub exit: Option<i32>,
     pub said: String,
+    pub ended_unsure: bool,
 }
 
 /// A commit whose build the landing engine is asked about: it is on no lane, and nothing of it lands.
@@ -352,11 +352,12 @@ impl FabCli {
                 if !is_terminal_job_state(&state) {
                     cancel(&job);
                 }
-                Proved { job, exit, said: state }
+                let ended_unsure = state == "FAILED" && rec.get("failure_class").and_then(Value::as_str) == Some("infra");
+                Proved { job, exit, said: state, ended_unsure }
             }
             None => {
                 cancel(&job);
-                Proved { job, exit: None, said: "its record did not read after the wait".into() }
+                Proved { job, exit: None, said: "its record did not read after the wait".into(), ended_unsure: false }
             }
         }
     }
@@ -910,7 +911,7 @@ const NO_ON_MAIN: &str = "3) A line starting NO: then one word for why no change
 flake), box (an infrastructure fault), person (somebody has to decide first: say what) or run (only a real run can write what is missing). This red is on \
 main: no other lane is there to cure it, so what the change behind it forgot or broke is yours to cure, in whatever file that is. ";
 
-/// Which words a cure was asked with: what fleet-demokc-expert judges is counted by them.
+/// Which words a cure was asked with: what fleet-demolc-expert judges is counted by them.
 const WORDS: u32 = 2;
 /// What a green patch gets wrong on main. The right ones added what the change had forgotten.
 const FORGOT: &str = "The change behind this red was made on purpose, and it stays: never take out, narrow or put back a line of it. Look for what it forgot: \
@@ -1846,7 +1847,7 @@ fn in_a_room(red: &LandRed, repo: &Path, commit: &str, env: &CureEnv<'_>, left: 
     let project = env.stores.iter().find(has).and_then(|s| s.file_name()?.to_str()).ok_or("no landing engine judged this tree")?;
     let tried = env.fab.try_out(&TryAsk { project, from: repo, commit, by: &red.seat, wait: Duration::from_secs(left.min(TRY_S)) })?;
     let builds = tried.builds.ok_or_else(|| tried.line.clone())?;
-    Ok(Proved { job: tried.file, exit: Some(i32::from(!builds)), said: tried.line })
+    Ok(Proved { job: tried.file, exit: Some(i32::from(!builds)), said: tried.line, ended_unsure: false })
 }
 
 /// A run by the name its reader can look it up with: a room's is the file that holds what it printed.
@@ -2386,9 +2387,9 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     } else {
         or_late(left(0), env.late, || std::thread::scope(|s| {
             let a = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-alone", || match (red.there, sure || beyond) {
-                (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
+                (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into(), ended_unsure: false },
                 _ if alone_there.is_some() => alone_there.clone().map(|r| r.unwrap_or_else(|why| unproven(Some(&why)))).unwrap_or_default(),
-                (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into() },
+                (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into(), ended_unsure: false },
                 _ => env.fab.prove(&alone),
             }));
             let b = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-cured", || roomed.clone().unwrap_or_else(|| env.fab.prove(&cured))));
@@ -2432,8 +2433,11 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             if judged.is_some() { "a flake or the node's" } else { "the merge's red or a flake" }
         )),
         (_, None) => Verdict::No(format!(
-            "a patch was written, but its proof gave no verdict in the time this cure has ({}: {}), so it is UNPROVEN: {}. {reason}",
-            run_name(&cure_run.job), cure_run.said, patch_file.display()
+            "a patch was written, but its proof gave no verdict in the time this cure has ({}: {}), so it is UNPROVEN: {}{}. {reason}",
+            run_name(&cure_run.job), cure_run.said, patch_file.display(),
+            // The note carries its own leading space and no trailing period: the format's ". " supplies that. `on` is
+            // "main at <sha>", so the bare sha is handed to the note, which names main once.
+            if on.is_empty() || !cure_run.ended_unsure { String::new() } else { format!(" {}", main_run_note(on.strip_prefix("main at ").unwrap_or(&on))) }
         )),
         (None, _) => Verdict::No(format!("the tip-alone run gave no verdict ({}: {})", run_name(&red_run.job), red_run.said)),
         _ if green => Verdict::Patch {
@@ -2450,9 +2454,13 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             "the model's patch did not turn the red green: {what} exits {exit} on {with} ({}; the tip alone was red in {}).{} {reason}",
             run_name(&cure_run.job),
             run_name(&red_run.job),
-            if on.is_empty() { "" } else { " Something main has now may be what is red there: the patch was not run on your tip alone." }
+            if on.is_empty() { String::new() } else { " Something main has now may be what is red there: the patch was not run on your tip alone.".to_owned() }
         )),
     }
+}
+
+pub fn main_run_note(sha: &str) -> String {
+    format!("main ({sha}): not known, the run there timed out")
 }
 
 /// The red a row to its author is about: its lane, its tip and what was red.

@@ -20,9 +20,10 @@ const doorUsage = "usage: fleet door\nPrints a private sign-in link for the owne
 
 func ownerSeatUsage(action string) string {
 	if action == "rest" {
-		return "usage: fleet seat rest SEAT --because TEXT [--until DURATION|ISO] [--owner-page]\n" +
+		return "usage: fleet seat rest SEAT --because TEXT [--until T [--wall]] [--owner-page]\n" +
 			"       fleet seat rest SEAT --end [--owner-page]\n" +
 			"       fleet seat rest SEAT --ends TEXT   (needs a seat key; what ends it, e.g. --ends \"when the review lands\")\n" +
+			"  --wall: the seat walled; at T the wall door resumes it with a first line once its pool's meter no longer reads it spent (seats.wall_rest_resume)\n" +
 			"Without a seat key, prints a link to the owner's confirmation page; nothing changes in the terminal. " +
 			"--owner-page requests that page even with a seat key. Without it, a keyed caller keeps the existing seat-rest route."
 	}
@@ -106,6 +107,14 @@ func ownerSeatHandoff(product string, args []string, table *routeTable) routeOut
 				}
 				end = end || name == "--end"
 				continue
+			case "--wall":
+				// The owner's page walls nothing (its Rest press reads no wall), so a wall asked here
+				// would be silently dropped. Name the form that works: a seat key, whose CLI route
+				// passes --wall to fleetd, where the wall door holds the seat (seats.wall_rest_resume).
+				if action != "rest" {
+					return refuse("unsupported option; " + ownerSeatUsage(action))
+				}
+				return refuse("--wall is taken by the seat-rest route, not the owner's page: run it with a seat key (fleet seat rest SEAT --because TEXT --until T --wall), which passes it to fleetd where the wall door holds the seat")
 			case "--because", "--until":
 				if action != "rest" {
 					return refuse("unsupported option; " + ownerSeatUsage(action))
@@ -154,7 +163,11 @@ func ownerSeatHandoff(product string, args []string, table *routeTable) routeOut
 	}
 	link, err := ownerSeatURL(table, query)
 	if err != nil {
-		return refuse("owner page address unavailable: " + err.Error() + "; open the console's Seats page")
+		advice := "; open the console's Seats page"
+		if strings.Contains(err.Error(), "no console is served") {
+			advice = ""
+		}
+		return refuse("owner page address unavailable: " + err.Error() + advice)
 	}
 	fmt.Printf("Nothing changed. Open this link in the owner's browser and confirm %s for %s:\n%s\n", action, seat, link)
 	return routeOutcome{served: true}
@@ -184,11 +197,15 @@ func ownerSeatURL(table *routeTable, query url.Values) (string, error) {
 		return "", fmt.Errorf("ownerweb.json did not read")
 	}
 	var address struct {
-		Port int    `json:"port"`
-		Host string `json:"host"`
+		Port             int    `json:"port"`
+		Host             string `json:"host"`
+		ConsoleBindError string `json:"console_bind_error"`
 	}
 	if json.Unmarshal(raw, &address) != nil || address.Port < 1 || address.Port > 65535 {
 		return "", fmt.Errorf("ownerweb.json names no valid port")
+	}
+	if address.ConsoleBindError != "" {
+		return "", consoleNotServed(address.ConsoleBindError)
 	}
 	link := url.URL{Scheme: "http", Host: net.JoinHostPort(ownerLoopbackHost(address.Host), strconv.Itoa(address.Port)), Path: "/", RawQuery: query.Encode()}
 	return link.String(), nil
@@ -215,12 +232,37 @@ func ownerDoorURL(table *routeTable) (string, error) {
 		Port  int    `json:"port"`
 		Host  string `json:"host"`
 		Token string `json:"bootstrap_token"`
+		ConsoleBindError string `json:"console_bind_error"`
 	}
 	if json.Unmarshal(raw, &address) != nil || address.Port < 1 || address.Port > 65535 || address.Token == "" {
 		return "", fmt.Errorf("ownerweb.json has no sign-in address; restart the owner's door")
 	}
+	if address.ConsoleBindError != "" {
+		return "", consoleNotServed(address.ConsoleBindError)
+	}
 	link := url.URL{Scheme: "http", Host: net.JoinHostPort(ownerLoopbackHost(address.Host), strconv.Itoa(address.Port)), Path: "/auth", RawQuery: url.Values{"token": {address.Token}}.Encode()}
 	return link.String(), nil
+}
+
+// The one answer for both links to a console nobody serves. Another port cures only a taken port; any other bind
+// failure (an address this host does not hold) would fail the same way on every port.
+func consoleNotServed(why string) error {
+	if !strings.HasSuffix(why, " is taken") {
+		return fmt.Errorf("%s; no console is served. Check settings web.bind and console.port, then start fleetd again", why)
+	}
+	return fmt.Errorf("%s; no console is served. Change the port and start fleetd again:\nfleet settings set console.port %d --because %q",
+		why, freeConsolePort(), why)
+}
+
+// A free loopback port for the settings line, the way the release walks pick one (scripts/public-release-walk).
+// The kernel answers with a port nothing holds; the probe closing before the write is the same trade those walks take.
+func freeConsolePort() int {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 7434
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
 }
 
 // Only a validated .localhost name or a loopback literal may carry a browser handoff.

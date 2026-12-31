@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
+
+	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 // fakeRouteFabd starts a minimal unix-socket fabd stub speaking the length-prefixed JSON wire protocol.
@@ -683,6 +685,9 @@ func TestComputeRouteOnboardEdgeCasesAndCollision(t *testing.T) {
 // The job lives under a box-root project past routewrap.job_root_bound_max, and the job-roots index either misses
 // it or holds fabd's canonical prj_ id, which no discovered variant spells. Every job read resolves it.
 func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *testing.T) {
+	// The test clears the index by removing its file: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	home := t.TempDir()
 	clearFabdEnv(t, home)
 	origFast, origPatience := probeFast, probePatience

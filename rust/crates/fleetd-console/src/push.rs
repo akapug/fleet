@@ -10,9 +10,9 @@
 //! apps leave rows that still answer 201). `console.push_enabled` (default off) gates card sends
 //! only — an explicit `test` press is the owner's own diagnostic and answers regardless.
 
-use crate::sessions;
+use crate::sessions::{self, write_private};
 use fleetd_infra::curlcfg::curl_quote;
-use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, LockGuard, ReplaceOptions, ReplaceError};
+use fleetd_infra::fs::{create_private_dirs, read_no_follow, LockGuard};
 use fleetd_infra::json::{decode, encode};
 use fleetd_infra::pushproof;
 use fleetd_infra::time::UtcTimestamp;
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 /// The one write route push subscriptions use; it is in `console.write_routes`' shipped default,
 /// so the owner-device write gate admits it exactly like every other page write.
-pub const PATH: &str = "/api/owner/push";
+pub use crate::registry::post::PUSH as PATH;
 /// The worker's "I showed it" and "he tapped it": actions on [`PATH`] that leave no owner-write receipt or session renewal.
 pub const SHOWN: &str = "shown";
 pub const OPENED: &str = "opened";
@@ -235,7 +235,7 @@ impl PushHub {
         let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
         let endpoint = fields.get("endpoint").and_then(Value::as_str).unwrap_or("");
         if action == SHOWN || action == OPENED {
-            return self.receipt(device, phone, action == OPENED, fields.get("id").and_then(Value::as_str).unwrap_or(""));
+            return self.receipt(device, phone, action == OPENED, fields.get("id").and_then(Value::as_str).unwrap_or(""), fields.get("at").and_then(Value::as_f64));
         }
         if !matches!(action, "subscribe" | "renew" | "test" | "remove") {
             return (400, json!({"error": "action is subscribe, renew, test or remove"}));
@@ -329,12 +329,26 @@ impl PushHub {
         }
     }
 
-    /// The device's worker showed or opened the push `id`. Never renews the session; "opened" proves nothing about `notify.phone`.
-    fn receipt(&self, device: &str, phone: bool, opened: bool, id: &str) -> (u16, Value) {
-        let res = if opened {
-            pushproof::note_opened(&self.global, id, device, phone, self.now_s())
+    /// The device's worker showed or opened the push `id`.
+    fn receipt(&self, device: &str, phone: bool, opened: bool, id: &str, at_ms: Option<f64>) -> (u16, Value) {
+        let now = self.now_s();
+        let hour = if opened {
+            now
         } else {
-            pushproof::note_shown(&self.global, id, device, phone, self.now_s())
+            let arrival = pushproof::read(&self.global).ok().and_then(|book| book.sent.iter().find(|r| r.id == id).map(|row| row.at));
+            match at_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map(|ms| ms / 1000.0) {
+                // The phone's hour, while it is neither in the future nor older than two days.
+                Some(shown) if shown <= now && shown >= now - 2.0 * 86_400.0 => shown,
+                // In the future or older than two days: the hour of arrival.
+                Some(_) => arrival.unwrap_or(now),
+                // No hour said: the hour of the word.
+                None => now,
+            }
+        };
+        let res = if opened {
+            pushproof::note_opened(&self.global, id, device, phone, hour)
+        } else {
+            pushproof::note_shown(&self.global, id, device, phone, hour)
         };
         match res {
             Ok(known) => (200, json!({"ok": true, "known": known})),
@@ -701,17 +715,6 @@ fn load_or_make_vapid(state_root: &Path) -> io::Result<Vapid> {
     let key = Vapid::generate()?;
     write_private(&path, key.pkcs8())?;
     Ok(key)
-}
-
-/// `bytes` as the whole of `path` (mode 0600, atomic), its directory made private first — the
-/// sessions table's own writer.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        create_private_dirs(dir)?;
-    }
-    replace_atomic(path, bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| match e {
-        ReplaceError::NotPublished(err) | ReplaceError::PublishedButNotSynced(err) => err,
-    })
 }
 
 #[cfg(test)]

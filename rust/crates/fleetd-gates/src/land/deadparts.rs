@@ -195,7 +195,7 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "before"]);
         let before = git(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["rm", "-q", "scripts/old-lander"]);
-        git(&repo, &["commit", "-q", "-m", "refactor(land): the old lander's scripts are gone\n\nFleet-Seat: fleet-demokc-expert"]);
+        git(&repo, &["commit", "-q", "-m", "refactor(land): the old lander's scripts are gone\n\nFleet-Seat: fleet-demolc-expert"]);
         let after = git(&repo, &["rev-parse", "HEAD"]);
 
         let part = Part { name: "mac-check-gate".into(), file: "scripts/mac-check-gate".into(), kind: "script".into(), lines: 205 };
@@ -207,9 +207,9 @@ mod tests {
         let change = change_of(&repo, &part, &before, &after).expect("the change that took its last caller");
         assert_eq!(change, after, "the change that deleted the last caller");
         let (author, _) = author_of(&repo, &change).expect("author from the Fleet-Seat trailer");
-        assert_eq!(author, "fleet-demokc-expert");
+        assert_eq!(author, "fleet-demolc-expert");
         let text = row_text(&before, &after, &[(part, Some((change, author, String::new())))], 1, &estate.join("dead-parts.json"));
-        assert!(text.starts_with("@fleet-demokc-expert "), "{text}");
+        assert!(text.starts_with("@fleet-demolc-expert "), "{text}");
         assert!(text.contains("mac-check-gate") && text.contains(&after[..12]), "{text}");
         assert!(text.contains("COMMIT took its last caller: who does this work now?"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
@@ -229,10 +229,10 @@ mod tests {
 
         git(&repo, &["checkout", "-q", "-b", "lane/two-commits"]);
         git(&repo, &["rm", "-q", "scripts/old-lander"]);
-        git(&repo, &["commit", "-q", "-m", "drop caller\n\nFleet-Seat: fleet-demokc-expert"]);
+        git(&repo, &["commit", "-q", "-m", "drop caller\n\nFleet-Seat: fleet-demolc-expert"]);
         std::fs::write(repo.join("scripts/followup"), "note\n").unwrap();
         git(&repo, &["add", "scripts/followup"]);
-        git(&repo, &["commit", "-q", "-m", "follow-up cleanup\n\nFleet-Seat: fleet-demokc-expert"]);
+        git(&repo, &["commit", "-q", "-m", "follow-up cleanup\n\nFleet-Seat: fleet-demolc-expert"]);
 
         git(&repo, &["checkout", "-q", "main"]);
         git(&repo, &["merge", "-q", "--no-ff", "lane/two-commits", "-m", "land lane/two-commits"]);
@@ -242,7 +242,7 @@ mod tests {
         let change = change_of(&repo, &part, &before, &after).expect("the merge commit that touched its name");
         assert_eq!(change, after);
         let (author, lane) = author_of(&repo, &change).expect("author and lane");
-        assert_eq!(author, "fleet-demokc-expert");
+        assert_eq!(author, "fleet-demolc-expert");
         assert_eq!(lane, "lane/two-commits");
         let _ = std::fs::remove_dir_all(&root);
     }

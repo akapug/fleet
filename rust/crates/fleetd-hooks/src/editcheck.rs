@@ -27,6 +27,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use fleetd_infra::assistant::is_executable_file;
 use fleetd_infra::filecache::StatCache;
 use fleetd_infra::shell::quote;
 use fleetd_infra::time::now_epoch;
@@ -777,23 +778,6 @@ fn marker_dirs(path: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// `path` is an executable file (a `node_modules/.bin` entry resolves through its symlink).
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// `name` is an executable file on `path_env` — the seat's own PATH, never the daemon's.
 fn on_path(name: &str, path_env: Option<&str>) -> bool {
     let Some(path_env) = path_env else { return false };
@@ -908,4 +892,5 @@ pub use sweep::{flush, note_tool_failure, note_tool_start, observe, sweep};
 pub(crate) use sweep::{observe_with, sweep_with};
 
 #[cfg(test)]
+#[path = "../tests/unit/editcheck/tests.rs"]
 mod tests;

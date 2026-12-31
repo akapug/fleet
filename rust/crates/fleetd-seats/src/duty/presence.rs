@@ -310,7 +310,7 @@ pub(super) fn seat_agent_mint(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]
     let seats = if seats.is_empty() { others.iter().cloned().collect() } else { seats };
     for seat in &seats {
         if !record::valid_name(seat) { return CliAnswer::refuse(2, format!("fleet seat agent-mint: {seat:?} is not a seat name")); }
-        if let Some(denied) = may_act(duty, call, "agent-mint", seat) { return denied; }
+        if let Some(denied) = may_act(duty, call, "agent-mint", seat, false) { return denied; }
     }
     let mut records = Vec::new();
     for seat in &seats {

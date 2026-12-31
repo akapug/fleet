@@ -1,11 +1,14 @@
 
 use super::*;
 
+/// The record of the press "Declare a budget", under the state root; the board looks at its time too (board/budget.rs).
+pub(crate) const DECLARED: &str = ".state/burn-declarations.json";
+
 /// The owner's colours in force, one line each (Capacity, "Declare a budget": "Agents read your colour for a family beside the measured one, until it ends").
 pub(crate) fn declared_lines(state_root: &Path, settings: &Settings, now: f64) -> Vec<String> {
     let zone = BurnCfg::load(settings).map_or_else(|_| Zone::utc(), |cfg| cfg.clock_zone);
     let unread = |why: String| vec![format!("  DECLARED BY THE OWNER: UNKNOWN: burn-declarations.json {why}")];
-    let doc = match read_text(state_root.join(".state/burn-declarations.json")) {
+    let doc = match read_text(state_root.join(DECLARED)) {
         Ok(text) => py_loads(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => return unread(format!("did not read: {e}")),

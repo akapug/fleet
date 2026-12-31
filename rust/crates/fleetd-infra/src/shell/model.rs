@@ -42,7 +42,7 @@ pub(super) const KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "case", "esac", "function",
     "time", "!", "{", "}", "coproc",
 ];
-pub(super) const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+pub const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
 /// A shell's long options that take the next word as their value (`bash --rcfile FILE`).
 pub(super) const SHELL_VALUED_LONG: &[&str] = &["--rcfile", "--init-file"];
 pub(super) const INTERPRETERS: &[&str] = &[
@@ -263,7 +263,7 @@ pub(super) fn shell_reads_stdin(args: &[Word]) -> bool {
 /// The word a shell or `source` (`.`) runs as its script file: the first past the options (`bash -x FILE`,
 /// `source -p PATH FILE`), or None when `-c` or `-s` makes the words something else. A dynamic word may be an option
 /// or the operand: it is returned as it is.
-pub(super) fn script_operand<'w>(program: &str, args: &'w [Word]) -> Option<&'w Word> {
+pub fn script_operand<'w>(program: &str, args: &'w [Word]) -> Option<&'w Word> {
     let shell = SHELLS.contains(&program);
     let (mut stdin, mut k) = (false, 0);
     while let Some(w) = args.get(k) {

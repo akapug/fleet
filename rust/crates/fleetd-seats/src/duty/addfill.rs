@@ -7,7 +7,8 @@ type Flags = BTreeMap<String, String>;
 const ROUTE_FLAGS: [&str; 5] = ["--endpoint", "--token-file", "--proxy-port", "--proxy-dir", "--directory"];
 
 /// An agent program this host may run: the word `--cli` takes, and where it was found (`None`: nowhere yet).
-struct Program { cli: String, found: Option<PathBuf> }
+/// `off_path`: found in [`usual_places`] while a PATH holds another program.
+struct Program { cli: String, found: Option<PathBuf>, off_path: bool }
 
 pub(super) fn applies(flags: &Flags) -> bool {
     !flags.contains_key("--harness") && !ROUTE_FLAGS.iter().any(|f| flags.contains_key(*f))
@@ -32,11 +33,16 @@ fn word_of<'a>(settings: &'a Map<String, Value>, key: &'a str, name: &str) -> Op
     words_of(settings, key).filter(|(k, _)| *k == name).last().map(|(_, v)| v)
 }
 
-/// The folders an install drops an agent program in that no shell profile puts on PATH: the user's own `bin`, Homebrew
-/// (both prefixes, so an Intel and an Apple Mac both read), and npm's global `bin`. Looked in only after the caller's and
-/// the server's PATHs come up empty, so a program already on either is found where it is.
+/// The folders an install drops an agent program in that no shell profile puts on PATH: the makers' own folders
+/// ([`crate::recipe::maker_bin_dirs`], the ONE list every reader shares: `~/.local/bin`, `~/.opencode/bin`), npm's
+/// global `bin`, Homebrew (both prefixes, so an Intel and an Apple Mac both read), and the system bins. Looked in
+/// only after the caller's and the server's PATHs come up empty, so a program already on either is found where it is.
 fn usual_places(user_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = user_home.map(|home| vec![home.join(".local/bin"), home.join(".npm-global/bin")]).unwrap_or_default();
+    let mut out: Vec<PathBuf> = user_home.map(|home| {
+        let mut dirs = crate::recipe::maker_bin_dirs(home);
+        dirs.push(home.join(".npm-global/bin"));
+        dirs
+    }).unwrap_or_default();
     out.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/sbin"].iter().map(PathBuf::from));
     out
 }
@@ -47,28 +53,39 @@ fn programs(global_dir: &Path, settings: &Map<String, Value>, caller_path: Optio
     let claude = settings.get("seats.claude_exe").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("claude");
     let words: Vec<String> = words_of(settings, "seats.vendor_cli_cmd").map(|(cli, _)| cli.to_owned()).collect();
     let named = |cli: &str| word_of(settings, crate::recipe::VENDOR_BIN_KEY, cli).map(|bin| fleetd_infra::fs::configwrite::expand_path(bin, user_home));
+    let pinned = |bin: &Path| bin.is_absolute() || bin.as_os_str().to_string_lossy().contains('/');
     // The same `executable` rule at every place: a file, executable to us, found against this process's folder.
     let here = || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let on = |path: &str, cli: &str| match named(cli) {
-        Some(bin) => bin.is_file().then_some(bin),
+        Some(bin) if pinned(&bin) => bin.is_file().then_some(bin),
+        Some(bin) => crate::recipe::executable_on_path(&bin.to_string_lossy(), std::ffi::OsStr::new(path), &here()),
         None => crate::recipe::executable_on_path(cli, std::ffi::OsStr::new(path), &here()),
     };
     let gather = |seek: &dyn Fn(&str) -> Option<PathBuf>| -> Vec<Program> {
-        let mut out = vec![Program { cli: "claude".to_owned(), found: seek(claude) }];
+        let mut out = vec![Program { cli: "claude".to_owned(), found: seek(claude), off_path: false }];
         for cli in &words {
             if out.iter().any(|p| p.cli == *cli) { continue }
-            out.push(Program { cli: cli.clone(), found: seek(cli) });
+            out.push(Program { cli: cli.clone(), found: seek(cli), off_path: false });
         }
         out
     };
     // The caller's own PATH first, then the server's: each read now, neither one carried from the server's start.
-    for path in [caller_path, std::env::var_os("PATH").and_then(|p| p.into_string().ok()).as_deref()].into_iter().flatten() {
-        if path.is_empty() { continue }
-        let out = gather(&|cli| on(path, cli));
-        if out.iter().any(|p| p.found.is_some()) { return out }
+    let held = [caller_path, std::env::var_os("PATH").and_then(|p| p.into_string().ok()).as_deref()].into_iter().flatten()
+        .filter(|path| !path.is_empty()).map(|path| gather(&|cli| on(path, cli))).find(|out| out.iter().any(|p| p.found.is_some()));
+    // A program that PATH lacks, or all of them where neither holds one: the folders an install uses that no shell profile puts on PATH. The file a cli's
+    // install names: its bare `seats.vendor_cli_bin` word when there is one, else the cli's own name.
+    let usual = gather(&|cli| {
+        let file = match named(cli) {
+            Some(bin) if !pinned(&bin) => bin,
+            _ => PathBuf::from(cli),
+        };
+        usual_places(user_home).into_iter().map(|dir| dir.join(&file)).find(|p| p.is_file())
+    });
+    let Some(mut out) = held else { return usual };
+    for (p, other) in out.iter_mut().zip(usual) {
+        if p.found.is_none() && other.found.is_some() { (p.found, p.off_path) = (other.found, true); }
     }
-    // Neither PATH holds one: the folders an install uses that no shell profile puts on PATH.
-    gather(&|cli| usual_places(user_home).into_iter().find(|dir| dir.join(cli).is_file()))
+    out
 }
 
 pub fn agent_programs(global_dir: &Path) -> Result<Vec<(String, bool)>, String> {
@@ -127,7 +144,9 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
             let all = programs(&duty.global_dir, settings, caller_path);
             let named: Vec<&Program> = all.iter().filter(|p| answers(settings, &table, &p.cli, word)).collect();
             let pool: Vec<&Program> = if named.is_empty() { all.iter().collect() } else { named.clone() };
-            let found: Vec<&Program> = pool.into_iter().filter(|p| p.found.is_some()).collect();
+            let mut found: Vec<&Program> = pool.into_iter().filter(|p| p.found.is_some()).collect();
+            // What a PATH holds is taken before what only a maker's folder holds.
+            if found.iter().any(|p| !p.off_path) { found.retain(|p| !p.off_path); }
             let line = |p: &Program| format!("`fleet seat add {seat} --cli {}`", p.cli);
             match found.as_slice() {
                 [only] => {
@@ -140,7 +159,7 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
                 }
                 [] if !named.is_empty() => return Err(format!("the name ends in {word}, which runs on {}, and that is not installed; install it, or name another program with {}",
                     named.iter().map(|p| p.cli.as_str()).collect::<Vec<_>>().join(" or "),
-                    line(&Program { cli: "PROGRAM".into(), found: None }))),
+                    line(&Program { cli: "PROGRAM".into(), found: None, off_path: false }))),
                 [] => {
                     let user_home = duty.global_dir.parent().and_then(Path::parent);
                     if let Some(at) = find_on_any_path(user_home, caller_path, "gemini") {
@@ -301,6 +320,33 @@ mod tests {
         assert_eq!(flags.get("--cli").map(String::as_str), Some("codex"));
         assert_eq!(flags.get("--harness").map(String::as_str), Some(crate::recipe::VENDOR_CLI));
         assert_eq!(flags.get("--family").map(String::as_str), Some("codex"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bare_vendor_cli_bin_word_is_found_in_the_makers_folders() {
+        let dir = std::env::temp_dir().join(format!("addfill-oc-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, global, empty) = (dir.join("home"), dir.join("home/.fleet/_global"), dir.join("empty"));
+        let bin = home.join(".opencode/bin");
+        for d in [&bin, &empty, &global] { std::fs::create_dir_all(d).unwrap(); }
+        let exe = bin.join("ocfixture");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let duty = SeatsDuty::new(&global, &dir.join("state"), None);
+        let mut settings = start_settings_map(&global).unwrap();
+        // Keep the test isolated from any host-installed claude on the test machine's PATH.
+        settings.insert("seats.claude_exe".into(), Value::String("no-such-claude-binary-for-test".into()));
+        settings.insert("seats.vendor_cli_cmd".into(), serde_json::json!(["ocfixture=cd {repo} && exec {bin} --auto"]));
+        settings.insert("seats.vendor_cli_bin".into(), serde_json::json!(["ocfixture=ocfixture"]));
+        let caller = empty.to_str().unwrap();
+        let mut flags = BTreeMap::new();
+        program(&duty, &settings, Some(caller), "demo-ocfixture", &mut flags, &mut Vec::new()).unwrap();
+        assert_eq!(flags.get("--cli").map(String::as_str), Some("ocfixture"));
+        std::fs::remove_file(&exe).unwrap();
+        let mut flags = BTreeMap::new();
+        let err = program(&duty, &settings, Some(caller), "demo-ocfixture", &mut flags, &mut Vec::new()).unwrap_err();
+        assert!(err.contains("not installed"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

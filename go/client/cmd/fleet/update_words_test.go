@@ -111,3 +111,43 @@ func TestAJobVerbTypedWithoutJobIsNamedWhole(t *testing.T) {
 		}
 	}
 }
+
+func TestAConfigSpellingNamesASettingCallThatExists(t *testing.T) {
+	if words := os.Getenv("CONFIG_WORDS"); words != "" {
+		f := strings.Fields(words)
+		diagnose(&routeTable{Routes: map[string]string{"fleet settings": "new", "fleet chat read": "new", "fab test": "new"}}, t.TempDir(), f[0], f[1:])
+		return
+	}
+	for words, want := range map[string]string{
+		"fleet config show inject.prompt_budget": "fleet settings get inject.prompt_budget",
+		"fleet config get inject.prompt_budget":  "fleet settings get inject.prompt_budget",
+		"fleet config read inject.prompt_budget": "fleet settings get inject.prompt_budget",
+		// The key is the word after the verb, never the last one: a flag or a value after it is not the key.
+		"fleet config get inject.prompt_budget --json": "fleet settings get inject.prompt_budget",
+		// A flag right after the verb is not the key either: the key is the first word that is not one.
+		"fleet config get --json inject.prompt_budget": "fleet settings get inject.prompt_budget",
+		// With no key at all, the answer names KEY, never a flag and never nothing.
+		"fleet config get --json": "fleet settings get KEY",
+		// `set` is a write, so it is told the write that exists, never the read.
+		"fleet config set inject.prompt_budget 5000": "fleet settings set KEY VALUE --because TEXT",
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAConfigSpellingNamesASettingCallThatExists$")
+		cmd.Env = append(os.Environ(), "CONFIG_WORDS="+words)
+		out, _ := cmd.CombinedOutput()
+		if cmd.ProcessState.ExitCode() != 3 || !strings.Contains(string(out), want) || !strings.Contains(string(out), "Nothing changed") {
+			t.Errorf("%s: want %s in %s", words, want, out)
+		}
+		// The answer never names a verb the two products do not have.
+		if strings.Contains(string(out), "fab config show") || strings.Contains(string(out), "fleet config show") {
+			t.Errorf("%s: named a verb that does not exist: %s", words, out)
+		}
+		// A flag is never named as a setting key.
+		if strings.Contains(string(out), "settings get --") || strings.Contains(string(out), "settings set --") {
+			t.Errorf("%s: named a flag as a key: %s", words, out)
+		}
+		// A read is never answered with the write, and a write never with the read.
+		if strings.HasPrefix(want, "fleet settings get") && strings.Contains(string(out), "fleet settings set") {
+			t.Errorf("%s: a read was answered with the write: %s", words, out)
+		}
+	}
+}

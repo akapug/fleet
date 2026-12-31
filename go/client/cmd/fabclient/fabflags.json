@@ -118,6 +118,7 @@
         "--mine",
         "--running",
         "--seat",
+        "--since",
         "--submitted-by",
         "--tree",
         "--waiting"

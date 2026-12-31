@@ -165,6 +165,126 @@ func TestPatchedRefusesWithGitsWordsEmptyAndNoChange(t *testing.T) {
 	}
 }
 
+func TestPatchedRefusalNamesTheHeaderAPathRefusedPatchNeeds(t *testing.T) {
+	repo, base, _ := patchRepo(t)
+	nested := filepath.Join(repo, "sub")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A file the tree holds under another folder, so a patch naming it from the top can be told which was meant.
+	if err := os.WriteFile(filepath.Join(nested, "c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchGit(t, repo, "add", "sub/c.txt")
+	patchGit(t, repo, "commit", "-qm", "nested")
+	base = patchGit(t, repo, "rev-parse", "HEAD")
+
+	// The case itself: a diff made on two copies, whose paths are the copies' own.
+	copies := t.TempDir()
+	old, fresh := filepath.Join(copies, "c1.txt"), filepath.Join(copies, "c2.txt")
+	if err := os.WriteFile(old, []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fresh, []byte("a changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "--no-pager", "diff", "--no-index", old, fresh)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+	onCopies, _ := cmd.Output() // git diff --no-index exits 1 when the files differ
+	if len(bytes.TrimSpace(onCopies)) == 0 {
+		t.Fatal("git diff --no-index made no patch")
+	}
+	for name, p := range map[string][]byte{
+		"made on copies":     onCopies,
+		"a path not in tree": patchDiff("nowhere/c.txt", "c", "c changed"),
+	} {
+		_, _, _, err := Patched(repo, base, p)
+		if err == nil {
+			t.Fatalf("%s: the patch applied", name)
+		}
+		said := err.Error()
+		if !strings.Contains(said, "diff --git a/PATH b/PATH") || !strings.Contains(said, "--- a/PATH") ||
+			!strings.Contains(said, "+++ b/PATH") || !strings.Contains(said, "from the top of the repository") {
+			t.Errorf("%s: the refusal says nothing of what a patch needs: %v", name, err)
+		}
+	}
+	// One file of the tree ends with the name the patch gave: it is named, and nothing else is.
+	if _, _, _, err := Patched(repo, base, patchDiff("c.txt", "zzz", "b")); err == nil ||
+		!strings.Contains(err.Error(), "did you mean sub/c.txt?") {
+		t.Errorf("the file the tree holds: %v", err)
+	}
+	// A patch that applies says nothing new.
+	if _, _, _, err := Patched(repo, base, patchDiff("b.txt", "b", "patched")); err != nil {
+		t.Fatalf("a patch that applies: %v", err)
+	}
+	// One whose paths are right but whose lines are not is a content mismatch, not a path: git's own words stay.
+	if _, _, _, err := Patched(repo, base, patchDiff("a.txt", "zzz", "b")); err == nil ||
+		strings.Contains(err.Error(), "from the top of the repository") {
+		t.Errorf("a content mismatch is not a path: %v", err)
+	}
+}
+
+// A content mismatch is git already naming the path, so the "paths from the top" line is noise there — whether the file
+// whose name carries a space (a `diff --git` split on the first space would garble it) or a new file sits beside the
+// mismatch in the same patch.
+func TestPatchedRefusalSaysNothingNewOnAContentMismatch(t *testing.T) {
+	repo, base, _ := patchRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "my file.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchGit(t, repo, "add", "my file.txt")
+	patchGit(t, repo, "commit", "-qm", "space file")
+	base = patchGit(t, repo, "rev-parse", "HEAD")
+	for name, p := range map[string][]byte{
+		"a file whose name carries a space": []byte("diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\n+++ b/my file.txt\n@@ -1 +1 @@\n-zzz\n-b\n"),
+		"a new file beside the mismatch":    append(patchDiff("a.txt", "zzz", "b"), []byte("diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n")...),
+	} {
+		if _, _, _, err := Patched(repo, base, p); err == nil || strings.Contains(err.Error(), "from the top of the repository") {
+			t.Errorf("%s: a content mismatch says nothing new: %v", name, err)
+		}
+	}
+}
+
+// The "did you mean" hint names a file only when exactly one of the tree's files ends with the name the patch gave:
+// two or more (src/lib.rs in a crate of many) name none, rather than a wrong one.
+func TestPatchedDidYouMeanNamesAFileOnlyWhenExactlyOneEndsWithTheName(t *testing.T) {
+	repo := t.TempDir()
+	patchGit(t, repo, "init", "-q")
+	patchGit(t, repo, "config", "user.name", "t")
+	patchGit(t, repo, "config", "user.email", "t@example.invalid")
+	// One folder holds deep.txt, so the tree's only file ending with the name is x/deep.txt.
+	if err := os.MkdirAll(filepath.Join(repo, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "x", "deep.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchGit(t, repo, "add", "x/deep.txt")
+	patchGit(t, repo, "commit", "-qm", "one ending")
+	oneBase := patchGit(t, repo, "rev-parse", "HEAD")
+	if _, _, _, err := Patched(repo, oneBase, patchDiff("deep.txt", "zzz", "b")); err == nil ||
+		!strings.Contains(err.Error(), "did you mean x/deep.txt?") {
+		t.Errorf("one ending: %v", err)
+	}
+	// Three files end with the name: none is named, and the cure line still says what a patch needs.
+	for _, dir := range []string{"y", "z"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, dir, "deep.txt"), []byte(dir+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		patchGit(t, repo, "add", dir+"/deep.txt")
+	}
+	patchGit(t, repo, "commit", "-qm", "three endings")
+	manyBase := patchGit(t, repo, "rev-parse", "HEAD")
+	if _, _, _, err := Patched(repo, manyBase, patchDiff("deep.txt", "zzz", "b")); err == nil ||
+		strings.Contains(err.Error(), "did you mean") ||
+		!strings.Contains(err.Error(), "from the top of the repository") {
+		t.Errorf("three endings: %v", err)
+	}
+}
+
 func TestReadPatchUnreadableRefusesAndDashReadsStdin(t *testing.T) {
 	if _, err := ReadPatch(filepath.Join(t.TempDir(), "missing.patch"), nil); err == nil ||
 		!strings.Contains(err.Error(), "cannot be read") {

@@ -531,7 +531,7 @@ impl ResidentState {
 
                 if cur_sample.own_cpu.is_some() {
                     let own = unbroken_proc_series(&self.ring, unit, |s| s.own_cpu.as_ref());
-                    let (ticks, span) = rate_of_procs(&own, read_since, |(t, _)| t);
+                    let (ticks, span) = rate_of_procs(&own, read_since.max(now - settings.read_window_s), |(t, _)| t);
                     cpu.insert(unit.clone(), (ticks.map(|t| t / CLK_TCK), None, span));
                 }
 
@@ -851,29 +851,33 @@ impl ResidentState {
     pub fn items(&self, settings: &ResidentSettings) -> Vec<StackItem> {
         let mut out = Vec::new();
         let need = settings.read_window_s / 2.0;
-        let io_items = [
-            ("resident read rate", &self.resident_read, settings.read_mbps, false, "MB/s"),
-            ("resident write rate", &self.resident_write, settings.write_mbps, true, "MB/s"),
-            ("resident processor time", &self.resident_cpu, settings.cores, false, "cores"),
+        let io_items: [(&str, &Option<ResidentRateMap>, f64, bool, &str, Option<f64>); 3] = [
+            ("resident read rate", &self.resident_read, settings.read_mbps, false, "MB/s", Some(need)),
+            ("resident write rate", &self.resident_write, settings.write_mbps, true, "MB/s", Some(need)),
+            ("resident processor time", &self.resident_cpu, settings.cores, false, "cores", None),
         ];
-        for (name, table, bar_mbps, write, of) in io_items {
+        for (name, table, bar_mbps, write, of, need) in io_items {
             let Some(table) = table else { continue };
             let measured: Vec<(&String, f64, f64)> = table
                 .iter()
-                .filter_map(|(u, (mbps, _, span))| (*span >= need).then_some((u, (*mbps)?, *span)))
+                .filter_map(|(u, (mbps, _, span))| {
+                    need.map_or(true, |need| *span >= need).then_some((u, (*mbps)?, *span))
+                })
                 .collect();
             let bar = format!("< {} {of}", fmt_g(bar_mbps));
             let worst = measured.iter().copied().reduce(|best, row| if row.1 > best.1 { row } else { best });
             let Some((unit, mbps, span)) = worst else {
-                let msg = if !write && settings.read_warmup_s > 0.0 {
-                    format!(
+                let msg = match (need, !write && settings.read_warmup_s > 0.0) {
+                    (Some(need), true) => format!(
                         "{} resident(s), under {}s of counters yet (past {}s start warm-up)",
                         table.len(),
                         need as i64,
                         settings.read_warmup_s as i64
-                    )
-                } else {
-                    format!("{} resident(s), under {}s of counters yet", table.len(), need as i64)
+                    ),
+                    (Some(need), false) => {
+                        format!("{} resident(s), under {}s of counters yet", table.len(), need as i64)
+                    }
+                    (None, _) => format!("{} resident(s), no two looks of its own counters yet", table.len()),
                 };
                 out.push(StackItem::new(name, LayerState::Unmeasured, msg, bar));
                 continue;

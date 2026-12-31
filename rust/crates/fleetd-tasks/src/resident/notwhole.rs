@@ -169,7 +169,10 @@ fn began_stale_rows_inner(
         let row_started = std::time::Instant::now();
         let judged = match (&pass_index, index.as_ref()) {
             (Some(ix), Some(ixg)) => ix.judge(root, row, Some(cutoff), ixg, &mut standing),
-            _ => super::rowclock::started_with_grants(root, None, row, Some(cutoff), index.as_ref()),
+            _ => match super::rowclock::next_step_holds(row, cutoff) {
+                Some(b) => Ok(b),
+                None => super::rowclock::started_with_grants(root, None, row, Some(cutoff), index.as_ref()),
+            },
         };
         if std::env::var("NOTWHOLE_ROW_TIMING").is_ok() {
             let took = row_started.elapsed().as_secs_f64();

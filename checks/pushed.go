@@ -134,7 +134,7 @@ func pushedChecks(args []string, w io.Writer) int {
 	if _, err := git(*root, "cat-file", "-e", *tip); err != nil {
 		return unjudged(err)
 	}
-	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "--raw", "-p", "-U0", "--text", "--find-renames", "--no-textconv",
+	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "--raw", "-p", "-U0", "--text", "--find-renames", "--irreversible-delete", "--no-textconv",
 		"--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--format=%x01%H", "--ignore-missing", "--stdin", "--")
 	log.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	var logSaid strings.Builder
@@ -144,6 +144,10 @@ func pushedChecks(args []string, w io.Writer) int {
 		return unjudged(fmt.Sprintf("git log: %v: %s", err, strings.TrimSpace(logSaid.String())))
 	}
 	out := string(read)
+	outgoing := strings.Count(out, "\n\x01")
+	if strings.HasPrefix(out, "\x01") {
+		outgoing++
+	}
 	words, err := pushedWords(*root, out, *tip)
 	if err != nil {
 		return unjudged(err)
@@ -264,6 +268,7 @@ func pushedChecks(args []string, w io.Writer) int {
 	ownRead, ownLines, ownExtraLines := false, 0, 0
 	notedHostPaths, notedProjectNames, notedWords, notedLocal := 0, 0, 0, 0
 	var refusedLines, refusedChecks, notedChecks, notedDetails []string
+	nameHolders := map[string]bool{}
 	addCheck := func(list *[]string, check string) {
 		if !slices.Contains(*list, check) {
 			*list = append(*list, check)
@@ -279,7 +284,8 @@ func pushedChecks(args []string, w io.Writer) int {
 	published := map[string]bool{} // Those of them with a finding.
 	undone := takeOuts(*root, words)
 	unquote(*root, words, undone)
-	files := parseAdded(out)
+	files, large := withoutLargeTakeOuts(parseAdded(out), undone)
+	extraNotes = append(extraNotes, large...)
 	readPictures(*root, files)
 	fullBlobs := readBlockStateBlobs(*root, files, s.UnscannedDirs, l, prefilters)
 	for i, f := range files {
@@ -459,12 +465,33 @@ func pushedChecks(args []string, w io.Writer) int {
 			if refusedN > 0 {
 				refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added in %s, replace with a generic word", f.commit, refusedN, shown))
 				addCheck(&refusedChecks, "export-private-names")
+				nameHolders[f.commit] = true
 				first := strings.FieldsFunc(*commit, func(r rune) bool { return r == ',' }) // None at a push.
 				refusedLines = append(refusedLines, whereHeld(f, shown, func(line string) []string {
 					return nameKinds(line, policy, byName, first)
 				})...)
-				if nameInTrackedPath(at, byName) {
-					refusedLines = append(refusedLines, "it is in the name of a tracked file: git mv it to a generic name and change its mentions in the same commit")
+				if tracked := nameInTrackedPath(at, byName); len(tracked) > 0 {
+					low := strings.ToLower(f.path)
+					own := false
+					for name := range byName {
+						if strings.Contains(low, strings.ToLower(name)) {
+							own = true
+							break
+						}
+					}
+					if own {
+						refusedLines = append(refusedLines, "it is in the name of a tracked file: git mv it to a generic name and change its mentions in the same commit")
+					} else {
+						kind := "file "
+						if len(tracked) > 1 {
+							kind = "files "
+						}
+						named := make([]string, len(tracked))
+						for i, path := range tracked {
+							named[i] = hide.shown(path)
+						}
+						refusedLines = append(refusedLines, "a refused name is in the name of tracked "+kind+strings.Join(named, ", "))
+					}
 				}
 			}
 			if notedProjN > 0 {
@@ -522,6 +549,9 @@ func pushedChecks(args []string, w io.Writer) int {
 			} else {
 				refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: EXPORT_PRIVATE_NAMES: %d private name(s) in its %s, %s", one.object, n, one.field, one.cure()))
 				addCheck(&refusedChecks, "export-private-names")
+				if !strings.HasPrefix(one.field, "tag ") {
+					nameHolders[one.object] = true
+				}
 			}
 		}
 	}
@@ -531,6 +561,14 @@ func pushedChecks(args []string, w io.Writer) int {
 	// Print refusing lines FIRST, then what was only noted, then extra notes, then footer.
 	for _, line := range refusedLines {
 		fmt.Fprintln(w, line)
+	}
+	if outgoing > 1 && len(nameHolders) > 0 {
+		ids := make([]string, 0, len(nameHolders))
+		for id := range nameHolders {
+			ids = append(ids, fmt.Sprintf("%.12s", id))
+		}
+		slices.Sort(ids)
+		fmt.Fprintf(w, "outgoing commits that still add a refused name: %s — a later commit that only removes it does not help; rewrite each of them without it\n", strings.Join(ids, ", "))
 	}
 	if behind != "" && len(refusedLines) > 0 {
 		fmt.Fprintln(w, behind)
@@ -1271,9 +1309,6 @@ func packageScope(name string) string {
 	return strings.ToLower(scope)
 }
 
-// sharedPackageScope is the one @scope shared by every sub-package down to two folders (*/package.json, */*/package.json)
-// in base (and matching topScope when top package.json is scoped). Only top-level JSON "name" strings count; any unscoped
-// or unparseable sub-package, or two different scopes, returns "". rail_private_name.rs shared_package_scope asks the same.
 func sharedPackageScope(base Tree, topScope string) string {
 	files, err := base.Files("")
 	if err != nil {
@@ -1290,6 +1325,7 @@ func sharedPackageScope(base Tree, topScope string) string {
 	if topScope != "" {
 		scopes = append(scopes, topScope)
 	}
+	scoped, without := 0, 0
 	for _, path := range pkgs {
 		raw, err := base.Read(path)
 		if err != nil {
@@ -1302,8 +1338,10 @@ func sharedPackageScope(base Tree, topScope string) string {
 		}
 		scope := packageScope(name)
 		if scope == "" {
-			return ""
+			without++
+			continue
 		}
+		scoped++
 		if !slices.Contains(scopes, scope) {
 			scopes = append(scopes, scope)
 			if len(scopes) > 1 {
@@ -1311,7 +1349,7 @@ func sharedPackageScope(base Tree, topScope string) string {
 			}
 		}
 	}
-	if len(scopes) == 1 {
+	if len(scopes) == 1 && (without == 0 || scoped > without) {
 		return scopes[0]
 	}
 	return ""
@@ -1467,20 +1505,22 @@ func entryKind(entry int, first []string) string {
 	}
 }
 
-func nameInTrackedPath(tree Tree, refused map[string]int) bool {
+func nameInTrackedPath(tree Tree, refused map[string]int) []string {
 	files, err := tree.Files("")
 	if err != nil {
-		return false
+		return nil
 	}
+	var out []string
 	for _, path := range files {
 		low := strings.ToLower(path)
 		for name := range refused {
 			if strings.Contains(low, strings.ToLower(name)) {
-				return true
+				out = append(out, path)
+				break
 			}
 		}
 	}
-	return false
+	return out
 }
 
 // needleKinds is the shape of each needle in a line that is not the repository's own name.
@@ -1741,6 +1781,8 @@ func parseAdded(log string) []addedFile {
 					break
 				}
 			}
+		case width == 0 && strings.HasPrefix(text, "deleted file mode ") && cur == &files[len(files)-1]:
+			files, cur = files[:len(files)-1], nil
 		case width == 0:
 			cur.created = cur.created || strings.HasPrefix(text, "new file mode ")
 			// With rename detection a pure move has no patch lines, so "rename to" is the only

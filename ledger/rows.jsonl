@@ -12801,5 +12801,4 @@
 {"id":"test_module:tests/test_workclone.py","current_duty":"08-tasks-custody-lanes","class":"test_module","source":"ledger/tests/inventory.jsonl#tests/test_workclone.py","status":"mine"}
 {"id":"test_module:tests/treescreen.py","current_duty":"15-dead-staging","class":"test_module","source":"ledger/tests/inventory.jsonl#tests/treescreen.py","status":"drop"}
 {"id":"test_module:tests/workflow_fixture.py","current_duty":"15-dead-staging","class":"test_module","source":"ledger/tests/inventory.jsonl#tests/workflow_fixture.py","status":"drop"}
-{"id":"invocation:routes:fleet chat read-marks","current_duty":"09-chat-melds","class":"invocation","source":"routes.json#routes.fleet chat read-marks","status":"pending"}
 {"id":"invocation:routes:fleet chat machine-key","current_duty":"09-chat-melds","class":"invocation","source":"routes.json#routes.fleet chat machine-key","status":"pending"}

@@ -4569,6 +4569,7 @@ function nativeTrapPlan(
   setting: (key: string) => Json,
   walk = false,
   holdsWait = false,
+  scopeOnly = false,
 ): TrapPlan | null {
   if (!toolUseId || !trapEnv.state_root) return null;
   const folder = trapEnv.state_root.replace(/\/+$/, "") + "/.state/hub-cost";
@@ -4589,7 +4590,7 @@ function nativeTrapPlan(
     const poll = 0.005;
     const nonce = crc32Utf8(toolUseId) & 0xfffffff;
     const pause = tick ? "[ -p " + tick + " ] && read -t " + poll + " <>" + tick + ";" : ":;";
-    const callMax = 86400;
+    const callMax = scopeOnly ? 0 : 86400;
     const loopMax = LOOP_MAX_S;
     const bounds = loop ? [callMax, loopMax] : [callMax];
     const pos = bounds.filter((b) => b > 0);
@@ -4608,17 +4609,17 @@ function nativeTrapPlan(
     }
     const props: string[] = ["PIDs au 1 $$", "Slice s $__fleet_s", "CollectMode s inactive-or-failed"];
     if (boundS > 0) props.push("RuntimeMaxUSec t " + (boundS * 1000000));
-    const cores = SCOPE_CPU_CORES;
+    const cores = scopeOnly ? 0 : SCOPE_CPU_CORES;
     if (cores > 0) {
       props.push("CPUQuotaPerSecUSec t " + Math.max(1000, Math.trunc(cores * 1000000)));
       const periodMs = SCOPE_CPU_PERIOD_MS;
       if (periodMs > 0) props.push("CPUQuotaPeriodUSec t " + (periodMs * 1000));
     }
-    const highMb = Math.trunc(Number(setting("box_weight.tool_memory_high_mb")));
+    const highMb = scopeOnly ? 0 : Math.trunc(Number(setting("box_weight.tool_memory_high_mb")));
     if (highMb > 0) props.push("MemoryHigh t " + (highMb * 1048576));
-    const tasksMax = SCOPE_TASKS_MAX;
+    const tasksMax = scopeOnly ? 0 : SCOPE_TASKS_MAX;
     if (tasksMax > 0) props.push("TasksMax t " + tasksMax);
-    const ioWeight = Math.trunc(Number(setting("box_weight.tool_io_weight")));
+    const ioWeight = scopeOnly ? 0 : Math.trunc(Number(setting("box_weight.tool_io_weight")));
     if (ioWeight > 0) props.push("IOWeight t " + ioWeight);
     const propsStr = props.length + " " + props.join(" ");   // every word is [A-Za-z0-9_.:-] once expanded: no quoting
     const seat = SCOPE_SEAT_SLICE
@@ -4661,9 +4662,12 @@ function nativeTrapPlan(
   const hit = (file: string, event: string, said: string): string =>
     "[ -r " + cg + "$__fleet_c/" + file + " ] && while read -r __fleet_k __fleet_v; do [ \"$__fleet_k\" = " + event + " ] && (( __fleet_v )) && echo \"fleet: "
     + said + "\" >&2; done <" + cg + "$__fleet_c/" + file + "; ";
-  const limits = "case ${__fleet_c##*/} in fleet-call-*) "
+  const limits = scopeOnly
+    ? "case ${__fleet_c##*/} in fleet-call-*) " + hit("memory.events", "oom_kill", "the computer ended $__fleet_v program(s) of this command, and only of this one: one command may not "
+      + "hold more memory here (fab init-local says what stands). Run it in smaller parts, or with fewer workers") + ";; esac; "
+    : "case ${__fleet_c##*/} in fleet-call-*) "
     + hit("memory.events", "high", "MemoryHigh events for this call: $__fleet_v (box_weight.tool_memory_high_mb)")
-    + hit("pids.events", "max", "this call reached its task bound (TasksMax=" + SCOPE_TASKS_MAX + ") $__fleet_v times: a new process or thread was refused")
+    + hit("pids.events", "max", "this call reached its task bound (TasksMax=" + SCOPE_TASKS_MAX + ") $__fleet_v times: a new process or thread was refused. Run it with fewer workers, or on a build machine: fab test -- CMD (a browser: fab test --require browser=chromium_headless_shell-1217 -- CMD)")
     + ";; esac; ";
   const exitBody = "{ times; echo \"$__fleet_t0 $EPOCHREALTIME\"; " + usage("u") + "; } 2>/dev/null >>\"$__fleet_f\"; " + limits
     + "[ -s \"$__fleet_f.stop\" ] && cat \"$__fleet_f.stop\" >&2";
@@ -8668,6 +8672,7 @@ export function judge(facts: Facts, host: Host): Verdict {
 
   const env = host.fact("hubcost.env");
   if (("on_the_hub" in env && !env.on_the_hub) || host.fact("hubcost.owner_lifted")) return { kind: "abstain" };
+  if ("on_the_hub" in env && env.limits_only === true) return ownScope(facts, host, toolUseId, env.as_typed === true);
   // Uncertain location is not evidence of being off the hub. Keep checking and charging.
   const location = "not_moved" in env ? "the node registry is unreadable or ambiguous" : null;
   const verdict = judgePreTool(facts, host, toolUseId, location ? [["location", location, "hubcost.env", "not-moved"]] : []);
@@ -8676,6 +8681,21 @@ export function judge(facts: Facts, host: Host): Verdict {
     return { ...verdict, reason: verdict.reason + " Hub limits apply because " + location + " (nodes.toml)." };
   }
   return verdict;
+}
+
+/** `hub_compute.scope` limits: the command runs as it is, in a scope of its own, so that one which takes too much memory ends
+ *  alone and the agent beside it works on (fab init-local --as hub or both). Nothing is judged, moved, refused or stopped. */
+function ownScope(facts: Facts, host: Host, toolUseId: string | null, asTyped: boolean): Verdict {
+  if (facts.tool !== "Bash" || asTyped || !facts.command) return { kind: "abstain" };
+  const plan = nativeTrapPlan(toolUseId, false, 0, host.fact("hubcost.trap_env"), (key) => host.fact("setting", key), false, false, true);
+  if (plan === null) return { kind: "abstain" };
+  return {
+    kind: "rewrite",
+    fields: {},
+    prefix: plan.prefix,
+    prefix_takes_arg: true,
+    effects: [{ op: "hubcost_trap", args: { folder: plan.folder, script: plan.script, text: plan.text } }],
+  };
 }
 
 function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsettled: Unsettled[]): Verdict {

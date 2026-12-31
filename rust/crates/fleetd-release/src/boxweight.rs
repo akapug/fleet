@@ -136,7 +136,7 @@ impl Default for Config {
             dropin: "10-agent-weight.conf".to_owned(),
             reload_timeout_s: RELOAD_TIMEOUT_S,
             pane_slices: words(&["orca_ptys_*.slice=1"]),
-            pane_memory_high_gb: 32,
+            pane_memory_high_gb: fleetd_bones::stack_pass::look::pane_memory_high_gb(),
         }
     }
 }

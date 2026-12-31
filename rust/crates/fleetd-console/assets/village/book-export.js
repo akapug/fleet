@@ -5,6 +5,7 @@
 // No Three.js here — this is the paper-and-ink layer over the 3D village.
 
 import { writeFetch, withPass } from './auth.js';
+import { classifyResident } from './land.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -314,6 +315,17 @@ function _applyFeedState() {
   });
   const stage = document.getElementById('village-stage') || document.body;
   if (stage) stage.classList.toggle('feed-narrow', _feedNarrow);
+  if (_feedNarrow && _feedOpen === 'square') {
+    const land = document.getElementById('land');
+    if (land) land.classList.add('hidden');
+  }
+}
+
+export function closeSquarePanel() {
+  if (_feedNarrow && _feedOpen === 'square') {
+    _feedOpen = null;
+    _applyFeedState();
+  }
 }
 
 function _feedButton(which, text, title, css) {
@@ -337,8 +349,10 @@ function _feedButton(which, text, title, css) {
 
 export function wireFeedBoards() {
   if (typeof document === 'undefined' || !document.body || !_feedBoard('square')) return;
-  _feedButton('square', '▤ the square', 'the square — notices + weather', 'left:16px;bottom:16px;');
-  _feedButton('ticker', '≋ live', 'live · tool-calls', 'right:18px;bottom:18px;');
+  const stage = document.getElementById('village-stage') || document.body;
+  const noStream = !!(stage && stage.dataset && stage.dataset.noStream === '1');
+  _feedButton('square', '▤ the square', 'the square — live residents & notices', 'left:16px;bottom:16px;');
+  if (!noStream) _feedButton('ticker', '≋ live', 'live · tool-calls', 'right:18px;bottom:18px;');
   const mq = (typeof window !== 'undefined' && window.matchMedia) ? window.matchMedia(FEED_NARROW) : null;
   const onMq = () => {
     _feedNarrow = !!(mq && mq.matches);
@@ -350,16 +364,142 @@ export function wireFeedBoards() {
   _applyFeedState();
 }
 
-// ---- the square: notice board + weather ambient line ----
-export function renderSquare(square) {
+// ---- the square: scrollable living roster + live search + tap-to-walk ----
+let _onSquareSelect = null;
+let _squareSelected = null;
+let _lastSquareArgs = null;
+
+export function setSquareSelectHandler(fn) {
+  _onSquareSelect = typeof fn === 'function' ? fn : null;
+}
+
+export function setSquareSelectedAgent(name) {
+  _squareSelected = name ? String(name) : null;
+  if (_lastSquareArgs) renderSquare(_lastSquareArgs[0], _lastSquareArgs[1], _lastSquareArgs[2]);
+}
+
+function _ensureSquareSearch(board) {
+  let inp = $('#square-find') || (typeof document !== 'undefined' && document.getElementById ? document.getElementById('square-find') : null);
+  if (!inp && board && typeof document !== 'undefined' && document.createElement) {
+    const wrap = document.createElement('div');
+    wrap.className = 'sq-find-wrap';
+    inp = document.createElement('input');
+    inp.id = 'square-find';
+    inp.type = 'search';
+    inp.placeholder = 'Find an agent…';
+    inp.setAttribute('aria-label', 'Find an agent');
+    wrap.appendChild(inp);
+    board.appendChild(wrap);
+  }
+  if (inp && !inp._sqWired && inp.addEventListener) {
+    inp._sqWired = true;
+    inp.addEventListener('input', () => {
+      if (_lastSquareArgs) renderSquare(_lastSquareArgs[0], _lastSquareArgs[1], _lastSquareArgs[2]);
+    });
+  }
+  return inp;
+}
+
+export function renderSquare(square, agents, meta) {
+  _lastSquareArgs = [square, agents, meta];
   const board = $('#square');
   const list = $('#square-notices');
   const weather = $('#square-weather');
+  if (!board || !list) return;
+  const searchInput = _ensureSquareSearch(board);
   list.innerHTML = '';
 
   const notices = (square && square.notices) || [];
+  const roster = Array.isArray(agents) ? agents : [];
+  if (!notices.length && roster.length) {
+    board.classList.remove('hidden');
+    _applyFeedState();
+    const counts = (meta && meta.counts) || null;
+    const isHelp = (a) => a.needs_help === true || classifyResident(a) === 'blocked';
+    const isRest = (a) => a.resting === true || (!isHelp(a) && classifyResident(a) === 'asleep');
+    const isAct = (a) => a.active === true || (!isHelp(a) && !isRest(a));
+
+    const helpCount = counts && counts.needs_help != null ? Number(counts.needs_help) : roster.filter(isHelp).length;
+    const activeCount = counts && counts.active != null ? Number(counts.active) : roster.filter(isAct).length;
+    const restingCount = counts && counts.resting != null ? Number(counts.resting) : roster.filter(isRest).length;
+    const totalCount = counts && counts.all != null ? Number(counts.all) : roster.length;
+
+    const q = String((searchInput && searchInput.value) || '').trim().toLowerCase();
+    const filtered = q
+      ? roster.filter((a) => {
+          const hay = `${a.label || ''} ${a.agent || ''} ${a.project || ''} ${a.workspace || ''} ${a.box || ''} ${a.state || a.status || ''}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : roster;
+
+    const summaryBits = [`${totalCount} agent${totalCount === 1 ? '' : 's'}`];
+    if (helpCount) summaryBits.push(`${helpCount} needs help`);
+    if (activeCount) summaryBits.push(`${activeCount} active`);
+    if (restingCount) summaryBits.push(`${restingCount} at rest`);
+    if (q) summaryBits.push(`${filtered.length} shown`);
+
+    const summary = document.createElement('li');
+    summary.className = 'square-summary';
+    summary.textContent = summaryBits.join(' · ');
+    list.appendChild(summary);
+
+    const rank = (a) => {
+      if (isHelp(a)) return 0;
+      if (isAct(a)) return (a.working === true || String(a.state || a.status || '').toLowerCase() === 'burning') ? 1 : 2;
+      return 3;
+    };
+    const ordered = filtered.slice().sort((a, b) => {
+      const dr = rank(a) - rank(b);
+      if (dr !== 0) return dr;
+      const na = String(a.label || a.agent || '').toLowerCase();
+      const nb = String(b.label || b.agent || '').toLowerCase();
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    });
+
+    if (!ordered.length) {
+      const none = document.createElement('li');
+      none.className = 'quiet';
+      none.textContent = 'no matching agents';
+      list.appendChild(none);
+    }
+
+    ordered.forEach((a) => {
+      const li = document.createElement('li');
+      const name = String(a.label || a.agent || '');
+      const help = isHelp(a);
+      const rest = isRest(a);
+      const act = isAct(a);
+      const working = act && (a.working === true || String(a.state || a.status || '').trim().toLowerCase() === 'burning' || String(a.status || '').trim().toLowerCase() === 'working');
+      const stateWord = String(a.state || a.status || (help ? 'Down' : rest ? 'At rest' : working ? 'Burning' : 'Idle'));
+      const face = a.face ? `<span class="sq-face">${esc(a.face)}</span> ` : '';
+      const proj = String(a.project || a.workspace || '').trim();
+      const where = rest ? (a.box ? `in ${a.box}` : 'in house') : 'on square';
+      const metaBits = [stateWord];
+      if (proj) metaBits.push(proj);
+      metaBits.push(where);
+      const selected = _squareSelected && _squareSelected === name;
+      li.className = `square-agent ${help ? 'sq-blocked' : rest ? 'sq-asleep' : working ? 'sq-working' : 'sq-awake'}${selected ? ' sq-selected' : ''}`;
+      li.dataset.agent = name;
+      li.tabIndex = 0;
+      li.setAttribute('role', 'button');
+      li.innerHTML = `<span class="sq-dot"></span>${face}<span class="notice-sender">${esc(name)}</span>`
+        + `<span class="sq-meta"> ${esc(metaBits.join(' · '))}</span>`;
+      const pick = () => {
+        _squareSelected = name;
+        if (_onSquareSelect) _onSquareSelect(a);
+      };
+      li.addEventListener('click', pick);
+      li.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+      });
+      list.appendChild(li);
+    });
+    if (weather) weather.textContent = '';
+    return;
+  }
+
   if (!square || (!notices.length && !(square.weather && square.weather.recent_flips))) {
-    // Absent square => "the village is quiet".
+    // Absent square & no live residents => "the village is quiet".
     board.classList.remove('hidden');
     _applyFeedState(); // narrow mode may still keep it shut behind its button
     list.innerHTML = '<li class="quiet">the village is quiet</li>';

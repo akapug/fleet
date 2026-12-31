@@ -42,7 +42,7 @@ fn reports(prompt: &str) -> impl Iterator<Item = &str> {
 pub(crate) fn begins(global: &Path, seat: &str, payload: &Map<String, Value>) -> Result<(), String> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
     let prompt = text("prompt").unwrap_or("");
-    outside::began(global, seat, text("prompt_id"), prompt)?;
+    outside::began(global, seat, text("session_id"), text("prompt_id"), prompt)?;
     for helper in reports(prompt) {
         for mark in outside::standing(global, seat, Some(helper))? {
             outside::hand(global, seat, mark, true)?;
@@ -55,13 +55,14 @@ pub(crate) fn begins(global: &Path, seat: &str, payload: &Map<String, Value>) ->
 /// agent's marks, and one ends only when a turn is over and a row of ours came ([`outside::ended_untold`]).
 pub(crate) fn helpers_untold(program: Option<&str>) -> bool { matches!(program, Some("agy" | "devin" | "cursor" | "opencode")) }
 
-/// The marks a call stands under, its helper's or its seat's. A member of the project is no guest in its own Fleet.
+/// The marks a call stands under, its helper's or its seat's, a member's too.
 pub(crate) fn marks(global: &Path, seat: &str, helper: Option<&str>, payload: &Map<String, Value>, program: Option<&str>) -> Marks {
     let at = |key: &str| payload.get(key).and_then(Value::as_f64).filter(|t| t.is_finite());
     // OpenCode tells no prompt and no end: its plugin says when the running turn began, and the one before it.
     if let (None, Some(now)) = (helper, at("turn_began")) { outside::began_at(global, seat, now, at("turn_before"))?; }
-    let mut marks = outside::standing(global, seat, helper.filter(|_| !helpers_untold(program)))?;
-    marks.retain(|mark| !mark.member);
+    let marks = outside::standing(global, seat, helper.filter(|_| !helpers_untold(program)))?;
+    // The next asker waits as long as this one is worked for; a note that is lost lets him in sooner, as before.
+    if !marks.is_empty() { let _ = outside::works(global, seat); }
     Ok(marks)
 }
 
@@ -85,6 +86,16 @@ pub(crate) fn words_go(global: &Path, seat: &str, from: Option<&str>, to: &str) 
     None
 }
 
+/// Whether the command left running only waits for our chat: each row it brings bears its own mark, so it bears none of the turn that
+/// started it. One command and nothing beside it, asking this Fleet with the agent's own key.
+pub(crate) fn waits_for_our_chat(payload: &Map<String, Value>) -> bool {
+    let line = payload.get("tool_input").and_then(|input| input.get("command")).and_then(Value::as_str).unwrap_or("");
+    let lines = plain(fleetd_chat::delivery::without_own_call(line)).unwrap_or_default();
+    let [words] = lines.as_slice() else { return false };
+    words.iter().take(3).map(String::as_str).eq(["fleet", "chat", "wait"])
+        && !words.iter().any(|w| ["sock", "key-file"].iter().any(|other| w.starts_with('-') && w.trim_start_matches('-').starts_with(other)))
+}
+
 /// A helper starts, or a command is left running, while its seat's turn stands under these marks: they are its own from here on.
 /// `acts`: it works on by itself, a command left running does not.
 pub(crate) fn hand_on(global: &Path, seat: &str, helper: &str, acts: bool) { inherit(global, seat, helper, &all_marks(global, seat, None), acts); }
@@ -103,18 +114,23 @@ pub(crate) fn refusal(marks: &Marks, look: &mut Look<'_>, tool: &str, input: &Ma
     let why = look.call(tool, input).err()?;
     let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let left = if line.chars().count() > 240 { format!("{} ...", line.chars().take(236).collect::<String>()) } else { line };
-    Some(format!("[fleet {RULE}] REFUSED: {}. {} Left undone: {left}. Say in the room in one sentence what you left undone and why, and ask one of ours: a message of theirs frees your next turn.", outside::asked(marks), outside::MAY))
+    let next = look.instead.take().unwrap_or_else(|| "Say in the room in one sentence what you left undone and why, and ask one of ours: a message of theirs frees your next turn.".to_owned());
+    Some(format!("[fleet {RULE}] REFUSED: {}. {} Left undone: {left}. {next}", outside::asked(marks), outside::MAY))
 }
 
 /// Fleet's own keys, a project's token file and a running program's environment, beside `judge.credential_paths`.
-const FLEET_KEYS: &[&str] = &["*/.env", "/proc/*/environ", "*/_global/*keys/*", "*/_global/*-key", "*/_global/*-key.json", "*/_global/*-keys.json", "*/_global/*/tool-secrets/*"];
+/// Of a repository's own files those that hold a key by their usual name; the empty form beside a .env is none.
+const FLEET_KEYS: &[&str] = &["*/.env", "*/.env.*", "!*/.env.example", "!*/.env.sample", "!*/.env.template", "*.pem", "*.p12", "*.pfx", "*/id_rsa", "*/id_ecdsa", "*/id_ed25519", "/proc/*/environ", "*/_global/*keys/*", "*/_global/*-key", "*/_global/*-key.json", "*/_global/*-keys.json", "*/_global/*/tool-secrets/*"];
 /// What git runs by its name on the verbs below.
 const GIT_HOOKS: &[&str] = &["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change", "reference-transaction"];
 /// Entries a search looks through for a key file before it is too wide to answer for.
 const WALK_MAX: usize = 100_000;
 
 /// What a command line may be; the rest of a shell's language is refused unread.
-const LINE: &str = "a command goes as one line of plain words and quoted texts without $, `, \\ or another quote, joined by |, && or ;. A longer text: your Write tool puts it in a file of your lane, and cat FILE | fleet chat post ROOM --stdin sends it (git commit -F FILE)";
+const LINE: &str = "a command goes as one line of plain words and quoted texts without $, `, \\ or newline, joined by |, && or ;. Put the text in \"double quotes\"";
+const LINE_LANE: &str = "; or your Write tool puts it in a file of your lane: cat FILE | fleet chat post ROOM --stdin";
+/// What goes instead of an answer whose text the shell would read.
+const ANSWER: &str = "An answer of any words goes in the form its row shows, and nothing else in the command: fleet chat post --room ROOM --reply-to ID <<'EOF', your text on the next lines, EOF alone on the last.";
 /// Programs that only read, with the options they may be given: the letters, and the long names. Any other option is refused.
 const READERS: &[(&str, &str, &str)] = &[
     ("cat", "AbeEnstTuv", ""), ("head", "cnqv", "lines bytes quiet"), ("tail", "cnqvfF", "lines bytes quiet follow"), ("wc", "lwcmL", "lines words bytes chars"),
@@ -125,6 +141,14 @@ const READERS: &[(&str, &str, &str)] = &[
     ("rg", "nilcvwxFPoHINSsaUABCmgtT", "files files-with-matches files-without-match glob iglob type type-not max-count line-number no-line-number heading no-heading ignore-case smart-case fixed-strings word-regexp count count-matches stats json multiline color sort context after-context before-context only-matching max-depth with-filename no-filename"),
     ("du", "shac", "max-depth summarize human-readable"), ("basename", "as", "suffix"), ("dirname", "", ""), ("realpath", "em", ""), ("sleep", "", ""), ("echo", "neE", ""), ("pwd", "LP", ""), ("true", "", ""),
 ];
+/// Of its own project's folder, where the agent has no lane: what is committed, with the options that may be given, none of which
+/// shows a file's lines beside the one that was named, looks past the branches (a stash) or starts a program.
+const COMMITTED: &[(&str, &str, &str)] = &[
+    ("show", "", "color no-color no-ext-diff no-textconv"), ("ls-tree", "rtdlz", "name-only name-status long full-name full-tree abbrev"),
+    ("log", "nis", "oneline stat shortstat numstat name-only name-status summary graph decorate no-decorate format pretty since until after before author grep max-count skip no-merges merges first-parent follow no-patch color no-color abbrev-commit reverse diff-filter date branches remotes no-renames no-ext-diff no-textconv"),
+];
+/// Options of theirs that take the next word where no = stands: which word that is, is not guessed.
+const TAKES_NEXT: &str = "since until after before author grep max-count skip date diff-filter";
 const FIND: &str = "-name -iname -path -ipath -wholename -type -maxdepth -mindepth -size -mtime -mmin -newer -not -o -a -print -empty -prune -and -or";
 const GIT_LOOK: &str = "oneline stat shortstat numstat name-only name-status summary graph all decorate no-decorate format pretty since until after before author grep max-count skip no-merges merges first-parent follow patch no-patch cached staged color no-color word-diff unified abbrev-commit reverse diff-filter date branches tags remotes merge-base quiet exit-code ignore-all-space ignore-space-change left-right cherry-pick no-renames find-renames no-ext-diff no-textconv root";
 const GIT_VERBS: &[(&str, &str, &str)] = &[
@@ -152,43 +176,76 @@ pub(crate) struct Look<'a> {
     pub settings: &'a BTreeMap<String, Value>,
     pub kinds: &'a BTreeSet<String>,
     pub facts: Option<&'a mut (dyn FactHost + 'static)>,
+    /// What goes instead of a read that was refused: the command that prints what is committed there.
+    pub instead: Option<String>,
 }
 
 type Said = Result<(), String>;
 
 /// The commands of one line, when every word of it stands there as the program will get it: plain signs and quoted texts, joined by
 /// |, && or ;. Nothing else of a shell's language is read here, so nothing of it can be read otherwise than the shell does.
-fn plain(text: &str) -> Result<Vec<Vec<String>>, String> {
+fn plain(text: &str) -> Result<Vec<Vec<String>>, ()> {
     let (mut out, mut now, mut word): (Vec<Vec<String>>, Vec<String>, Option<String>) = (Vec::new(), Vec::new(), None);
-    let mut rest = text.trim();
+    let (mut need, mut rest) = (false, text.trim_matches(' '));
     while let Some(c) = rest.chars().next() {
         let joined = ["&&", ";", "|"].iter().find(|j| rest.starts_with(**j)).filter(|_| !rest.starts_with("||"));
         if let Some(j) = joined {
             now.extend(word.take());
-            if now.is_empty() { return Err(LINE.to_owned()); }
+            if now.is_empty() { return Err(()); }
             out.push(std::mem::take(&mut now));
+            need = *j != ";";
             rest = rest[j.len()..].trim_start_matches(' ');
         } else if let Some(after) = rest.strip_prefix("2>&1").filter(|after| word.is_none() && (after.is_empty() || after.starts_with([' ', ';', '|']))) {
             rest = after;
         } else if matches!(c, '\'' | '"') {
-            let (body, after) = rest[1..].split_once(c).ok_or(LINE)?;
-            if body.contains(['\\', '$', '`', '\n', '\r', '\'', '"']) { return Err(LINE.to_owned()); }
-            word.get_or_insert_default().push_str(body);
-            rest = after;
+            let mut after = &rest[1..];
+            loop {
+                let (body, tail) = after.split_once(c).ok_or(())?;
+                if body.contains(['\\', '$', '`', '\n', '\r', '\0']) { return Err(()); }
+                word.get_or_insert_default().push_str(body);
+                if c == '\'' {
+                    if let Some(next) = tail.strip_prefix("\\''") {
+                        word.get_or_insert_default().push('\'');
+                        after = next;
+                        continue;
+                    }
+                }
+                rest = tail;
+                break;
+            }
         } else if c == ' ' {
             now.extend(word.take());
             rest = &rest[1..];
-        } else if c.is_ascii_alphanumeric() || "_./:@,+%^-".contains(c) || matches!(c, '=' | '~') && word.as_ref().is_some_and(|w| !w.ends_with(['=', ':'])) {
+        } else if c.is_ascii_alphanumeric()
+            || "_./:@,+%^-".contains(c)
+            || matches!(c, '=' | '~') && (c != '=' || !now.is_empty()) && word.as_ref().is_some_and(|w| !w.ends_with(['=', ':']))
+        {
             word.get_or_insert_default().push(c);
             rest = &rest[1..];
         } else {
-            return Err(LINE.to_owned());
+            return Err(());
         }
     }
     now.extend(word);
-    out.push(now);
-    out.retain(|words| !words.is_empty());
+    if need && now.is_empty() { return Err(()); }
+    if !now.is_empty() { out.push(now); }
     Ok(out)
+}
+
+/// The answer to a row in the form the row itself shows (fleetd-line `OUT`), its text on lines of its own: the command's words, that text the
+/// last of them. The mark is in quotes, so the shell reads nothing in the text and ends it at the first line that is the mark alone. No other
+/// command, no option beside these and nothing after the mark, so [`plain`] says the rest.
+fn answer(text: &str) -> Option<Vec<String>> {
+    let (line, below) = text.split_once(" <<'EOF'\n")?;
+    let below: Vec<&str> = below.split('\n').collect();
+    let (said, after) = below.split_at(below.iter().position(|l| *l == "EOF")?);
+    if after[1..].iter().any(|l| !l.trim_matches(' ').is_empty()) || said.iter().any(|l| l.contains('\0')) { return None; }
+    let mut words = plain(line).ok().filter(|all| all.len() == 1)?.pop()?;
+    let [fleet, chat, post, room, place, reply, row] = words.as_slice() else { return None };
+    let named = [fleet, chat, post, room, reply].into_iter().eq(["fleet", "chat", "post", "--room", "--reply-to"]) && ![place, row].iter().any(|w| w.is_empty() || w.starts_with('-'));
+    if !named { return None; }
+    words.push(said.join("\n"));
+    Some(words)
 }
 
 /// The one tool a REPL code is, where it is a single call whose texts stand there as they are: a shell line, or a file written.
@@ -231,6 +288,35 @@ fn operands<'w>(args: &'w [String], short: &str, long: &str) -> Result<Vec<&'w s
     Ok(out)
 }
 
+/// The words of a git line of [`COMMITTED`] that are no option nor an option's value, and those behind --.
+fn operands_of<'w>(args: &'w [String], short: &str, long: &str) -> Result<(Vec<&'w str>, &'w [String]), String> {
+    let cut = args.iter().position(|w| w == "--").unwrap_or(args.len());
+    let (mut out, mut number) = (Vec::new(), false);
+    for word in &args[..cut] {
+        if std::mem::take(&mut number) {
+            if word.is_empty() || !word.chars().all(|c| c.is_ascii_digit()) { return Err("-n without a number".to_owned()); }
+        } else if !word.starts_with('-') {
+            out.push(word.as_str());
+        } else if TAKES_NEXT.split(' ').any(|l| word.strip_prefix("--") == Some(l)) {
+            return Err(format!("the option {word} without =: {word}=VALUE"));
+        } else if ["%G", "%+G", "%-G", "% G"].iter().any(|sign| word.contains(sign)) {
+            return Err(format!("{word}: %G starts a program"));
+        } else {
+            operands(std::slice::from_ref(word), short, long)?;
+            number = word == "-n";
+        }
+    }
+    if number { return Err("-n without a number".to_owned()); }
+    Ok((out, args.get(cut + 1..).unwrap_or_default()))
+}
+
+/// A word as [`plain`] reads it back, quoted where it has to be; None where it cannot.
+fn quoted_word(word: &str) -> Option<String> {
+    let bare = word.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@,+%-".contains(c));
+    if bare { return Some(word.to_owned()); }
+    (!word.contains(['\'', '\\', '$', '`', '\n', '\r', '\0'])).then(|| format!("'{word}'"))
+}
+
 /// Where a search looks: its words without the pattern, which names no file, and without an option's own value.
 fn searched(args: &[String]) -> Result<Vec<&str>, String> {
     const LONG: &str = "include exclude max-count context glob iglob type type-not sort after-context before-context max-depth";
@@ -256,16 +342,27 @@ impl Look<'_> {
         if self.kinds.contains(kind) { Ok(()) } else { Err(format!("{what} (the owner took {kind} off the list)")) }
     }
 
+    fn line_refusal(&mut self, cwd: &str) -> String {
+        if self.kinds.contains("write") && self.lane(cwd).is_ok() { format!("{LINE}{LINE_LANE}") } else { LINE.to_owned() }
+    }
+
     fn call(&mut self, tool: &str, input: &Map<String, Value>) -> Said {
         let text = |key: &str| input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         let named = |of: &[&str]| -> Vec<String> { input.iter().filter(|(key, _)| of.iter().any(|w| key.to_lowercase().contains(w))).filter_map(|(_, v)| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned).collect() };
         let mut at: Vec<String> = self.cwd.map(str::to_owned).into_iter().collect();
-        // A file tool may take a step up before it follows a link, a shell after it.
-        if !matches!(tool, "Bash" | "Monitor") && named(&["path", "file", "dir", "folder"]).iter().any(|p| Path::new(p).components().any(|c| c == std::path::Component::ParentDir)) { return Err(format!("{tool} of a path with ..; name it without")); }
+        // A file tool may take a step up before it follows a link, a shell after it; which way a program enters the folder it is
+        // given for a command is not known here either.
+        let up = named(&["path", "file", "dir", "folder"]).iter().any(|p| Path::new(p).components().any(|c| c == std::path::Component::ParentDir));
+        if up && (!matches!(tool, "Bash" | "Monitor") || at.iter().any(|at| self.lane(at).is_err())) { return Err(format!("{tool} of a path with ..; name it without")); }
         match tool {
             "Bash" | "Monitor" => {
                 if at.is_empty() { return Err("a command in a folder that does not read".to_owned()); }
-                for words in plain(text("command").ok_or("a command that does not read")?)? {
+                let command = text("command").ok_or("a command that does not read")?;
+                let lines = answer(command).map(|words| vec![words]).map_or_else(|| plain(command), Ok).map_err(|()| {
+                    if command.trim_start().starts_with("fleet chat post ") { self.instead = Some(ANSWER.to_owned()); }
+                    self.line_refusal(&at[0])
+                })?;
+                for words in lines {
                     self.one(&words, &mut at).map_err(|why| format!("{} ({why})", words.join(" ")))?;
                 }
                 Ok(())
@@ -351,9 +448,37 @@ impl Look<'_> {
 
     /// A file or folder that may be read out: in the agent's own lane, and no key.
     fn readable(&mut self, path: &str) -> Said {
-        let real = Self::real(path)?;
-        if self.is_secret(&real) || self.is_secret(path) { return Err(format!("read {path}, a key or token file")); }
-        self.lane(path)
+        self.no_key(path)?;
+        let Err(why) = self.lane(path) else { return Ok(()) };
+        Err(self.committed_form(&Self::real(path)?).map_or(why.clone(), |not| format!("{why}, {not}")))
+    }
+
+    fn no_key(&self, path: &str) -> Said {
+        if self.is_secret(&Self::real(path)?) || self.is_secret(path) { Err(format!("read {path}, a key or token file")) } else { Ok(()) }
+    }
+
+    /// The checkout of this agent's own project that `real` lies in, as the record of its seat names it.
+    fn project(&mut self, real: &str, rev: Option<&str>) -> Result<Option<Value>, String> {
+        let Some(facts) = self.facts.as_mut() else { return Ok(None) };
+        let mut ask = json!({ "seat": self.seat, "path": real });
+        if let Some(rev) = rev { ask["rev"] = json!(rev); }
+        Ok(Some(facts.read("project.own", &ask)?).filter(|own| !own.is_null()))
+    }
+
+    /// A file or folder of its own project that may not be read as it lies there: notes the command that prints what is committed
+    /// of it, or says that nothing is. None where it is not its project's.
+    fn committed_form(&mut self, real: &str) -> Option<&'static str> {
+        if !self.kinds.contains("git") { return None; }
+        let own = self.project(real, None).ok()??;
+        let (top, file) = (own["top"].as_str()?, own["file"].as_str()?);
+        let at = if self.cwd.and_then(|cwd| Self::real(cwd).ok()).as_deref() == Some(top) { String::new() } else { format!("-C {} ", quoted_word(top)?) };
+        let run = match own["kind"].as_str() {
+            Some("blob") => format!("run git {at}show {} now, and answer from what it prints.", quoted_word(&format!("HEAD:{file}"))?),
+            Some("tree") => format!("run git {at}ls-tree -r --name-only HEAD now: it names the files, and git {at}show HEAD:FILE prints one."),
+            _ => return Some("and it is not committed"),
+        };
+        self.instead = Some(format!("What is committed there you may read: {run}"));
+        None
     }
 
     /// The agent's own lane, or what lies in it.
@@ -389,7 +514,8 @@ impl Look<'_> {
     /// what git takes for a repository (a folder with a HEAD, whose config can name a program).
     fn writes(&mut self, path: &str, at: &[String]) -> Said {
         let whole = self.whole(path, at).pop().ok_or("a path that does not read")?;
-        self.readable(&whole)?;
+        self.no_key(&whole)?;
+        self.lane(&whole)?;
         let real = Self::real(&whole)?;
         if !self.own(&real) { return Err(format!("write {path}, which is not in your own lane")); }
         for part in Path::new(&real).ancestors() {
@@ -411,9 +537,11 @@ impl Look<'_> {
                 let [to] = args else { return Err("cd to one folder, written out".to_owned()) };
                 for path in self.whole(to, at) {
                     if to.starts_with('-') || !Path::new(&path).is_dir() { return Err(format!("{to} is no folder")); }
-                    self.readable(&path)?;
                     let there = Self::real(&path)?;
-                    if !at.contains(&there) { at.push(there); }
+                    // It stands there already.
+                    if at.iter().any(|at| Self::real(at).as_ref() == Ok(&there)) { continue; }
+                    self.readable(&path)?;
+                    at.push(there);
                 }
                 Ok(())
             }
@@ -440,7 +568,7 @@ impl Look<'_> {
                 if matches!(program.as_str(), "rg" | "grep") { words = searched(args)?; }
                 match program.as_str() {
                     "uniq" if words.len() > 1 => return Err("uniq writes a second file".to_owned()),
-                    "jq" if words.iter().any(|w| w.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|name| matches!(name, "env" | "ENV"))) => return Err("jq reads the environment by env".to_owned()),
+                    "jq" if words.iter().any(|w| w.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|name| matches!(name, "env" | "ENV" | "include" | "import"))) => return Err("jq reads the environment by env, and other files by include and import".to_owned()),
                     "echo" => return Ok(()),
                     _ => {}
                 }
@@ -465,6 +593,9 @@ impl Look<'_> {
             }
         }
         let (verb, args) = args.split_first().ok_or("git without a verb")?;
+        if let Some((_, short, long)) = COMMITTED.iter().find(|v| v.0 == verb) {
+            if at.iter().any(|dir| self.lane(dir).is_err()) { return self.committed(verb, operands_of(args, short, long)?, &at); }
+        }
         let Some((_, short, long)) = GIT_VERBS.iter().find(|v| v.0 == verb) else { return Err(format!("git {verb} is not on the list")) };
         // How another copy stands may be asked; what is in it, no.
         if verb != "status" { at.iter().try_for_each(|dir| self.lane(dir))?; }
@@ -474,6 +605,60 @@ impl Look<'_> {
             self.named(word, &at)?;
         }
         Ok(())
+    }
+
+    /// git in the folder of the agent's own project, where it has no lane: files, names and messages of commits that a branch holds.
+    /// What lies in the work tree, the index or a stash nobody committed, and a whole commit's lines may be a key's.
+    fn committed(&mut self, verb: &str, (words, paths): (Vec<&str>, &[String]), at: &[String]) -> Said {
+        let mut top = String::new();
+        for dir in at {
+            let real = Self::real(dir)?;
+            let Some(own) = self.project(&real, None)? else { return Err(format!("{dir} is neither in your own lane nor your project's folder")) };
+            top = own["top"].as_str().unwrap_or_default().to_owned();
+            // git looks for its repository from the folder up, and one that lies in this one is another.
+            if real != top { return Err(format!("git reads your project from its own folder: git -C {top} {verb}")); }
+        }
+        // A file by its place in the project, as git takes it.
+        let file = |look: &Self, path: &str| -> Said {
+            let parts: Vec<&str> = path.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
+            if parts.contains(&"..") { return Err(format!("{path}: name it from the project's folder, without ..")); }
+            if look.is_secret(&format!("{top}/{}", parts.join("/"))) { Err(format!("read {path}, a key or token file")) } else { Ok(()) }
+        };
+        for (n, word) in words.iter().enumerate() {
+            match (verb, word.split_once(':')) {
+                ("show" | "ls-tree", Some((rev, path))) => { self.commit(rev, &top)?; file(self, path)?; }
+                ("show", None) => return Err(format!("git show {word} prints every file of a commit; name one: git show {word}:FILE, or git log --stat")),
+                ("ls-tree", None) if n == 0 => self.commit(word, &top)?,
+                ("log", None) => for rev in word.trim_start_matches('^').split("..").map(|rev| rev.trim_start_matches('.')).filter(|rev| !rev.is_empty()) {
+                    // No commit, and no word that git could take for one: a file's name.
+                    if !self.on_a_branch(rev, &top)? { if rev.contains(['^', '~', '@', '!']) { return Err(format!("{rev} names no commit")); } file(self, rev)?; }
+                },
+                ("ls-tree", None) => file(self, word)?,
+                _ => return Err(format!("{word}: name a commit as HEAD, HEAD~2, a branch or its number")),
+            }
+        }
+        if verb != "log" && words.is_empty() { return Err(if verb == "show" { "git show prints every file of a commit; name one: git show HEAD:FILE" } else { "name the commit: git ls-tree -r --name-only HEAD" }.to_owned()); }
+        for path in paths {
+            if verb == "show" { return Err("git show takes files as HEAD:FILE".to_owned()); }
+            if path.starts_with(':') { return Err(format!("{path}: name the file itself")); }
+            file(self, path)?;
+        }
+        Ok(())
+    }
+
+    /// `rev` is a commit of a branch, and no other object by its number.
+    fn commit(&mut self, rev: &str, top: &str) -> Said {
+        if self.on_a_branch(rev, top)? { Ok(()) } else { Err(format!("{rev} names no commit")) }
+    }
+
+    /// Whether `rev` names a commit; one that no branch holds, a stash above all, is refused.
+    fn on_a_branch(&mut self, rev: &str, top: &str) -> Result<bool, String> {
+        if rev.is_empty() || rev.starts_with('-') || !rev.chars().all(|c| c.is_alphanumeric() || "_./~^@-+!".contains(c)) { return Err(format!("{rev}: name a commit as HEAD, HEAD~2, a branch or its number")); }
+        match self.project(top, Some(rev))?.as_ref().map(|own| &own["commit"]) {
+            Some(Value::String(held)) if held == "branch" => Ok(true),
+            Some(Value::Null) => Ok(false),
+            _ => Err(format!("{rev} is on no branch, so nobody committed it to the project")),
+        }
     }
 
     /// Fleet's own words, whole: no option stands before the verb.

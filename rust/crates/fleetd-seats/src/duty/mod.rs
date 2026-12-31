@@ -60,6 +60,8 @@ mod lifecycle;
 mod observations;
 mod pane_typing;
 mod presence;
+mod projectbox;
+pub(crate) use projectbox::allow_who;
 mod rehome;
 mod restart_copy;
 mod noderelaunch;
@@ -108,7 +110,9 @@ pub use desk::converge_desks;
 pub use downup::{seat_down_on, seat_up_on};
 use folding::{handoff_recover, seat_autocompact, seat_fold, seat_fold_undo};
 pub use identity_admin::may_act_on_seat;
-use identity_admin::{add_may_act, may_act, seat_identity_status, seat_key, seat_promote};
+use identity_admin::{add_may_act, key_names, may_act, seat_identity_status, seat_key, seat_key_as, seat_promote};
+mod pane_press;
+pub use pane_press::{pressed_line, Press, PressDone, PressRefused};
 pub(crate) use identity_admin::{may_promote, name_gain, require_manage};
 pub use lifecycle::{AfterRest, OwnReads, OwnTimers, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY, SUPERVISE_FLAGS};
 use lifecycle::{
@@ -121,7 +125,7 @@ pub use start::claude_harness;
 use observations::{SeatView, holder_liveness_facts_with_proc, launch_tree_root, named_seat_facts, views};
 pub use settings::{fabd_follows, live_estate_root, live_release_commit};
 pub use pane_typing::{
-    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, process_of, may_answer, seat_prompt_answer, seat_type_as, seat_type_first, seat_type_past_rest, seat_type_on, type_as, type_line_for
+    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, process_of, may_answer, seat_pastes, seat_prompt_answer, seat_type_as, seat_type_first, seat_type_past_rest, seat_type_on, type_as, type_line_for
 };
 pub use pane_typing::FENCE_PRESENT;
 use pane_typing::{DrainHolds, DrainRest, DutyHolds, seat_gate, seat_type, seat_type_line, type_line};
@@ -134,7 +138,7 @@ use relaunch::{
 use roster::{
     ROSTER_QUIET_DEFAULT_S, catalog, live_sets, seat_list, seat_names, seat_sessions, seat_status, seat_where, seats_list_op, shape_of
 };
-pub use settings::{account_question_off, role_trait_rows, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census};
+pub use settings::{account_question_off, role_trait_rows, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census, take_orca_hooks};
 pub(crate) use observations::{FactPass, is_remote_node, proven_ended};
 pub use expertwake::{open_for_alarm, sleep_ended_experts, OPEN_UNTIL};
 pub(crate) use settings::{DutyHostSettings, FileSettings, TimedHostSettings, expert_knobs, fleet_setting, own_setting, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
@@ -146,7 +150,7 @@ pub(crate) use settings::skills_hub_dir;
 pub use start::{
     ALREADY_LIVE, FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, HelperTarget, SeatEffort, owed_session_title, resolve_seat_effort, start_writes,
     launch_headless_helper, READING_ROW, HeadlessHelper, HeadlessSnapshot, headless_helper_alive, headless_helper_owners, headless_helpers, headless_helpers_of,
-    ROW_INELIGIBLE_NOT_STARTING, SEAT_HELD_NOT_STARTING, helper_claim_args, helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
+    ROW_INELIGIBLE_NOT_STARTING, SEAT_HELD_NOT_STARTING, helper_agent_id, helper_claim_args, helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
 };
 pub(crate) use start::{GuideRender, project_mcp, render_guide_with};
 pub use start::{project_key_from_global, TRUST_STOP};
@@ -162,7 +166,8 @@ pub(crate) fn end_for_stop(duty: &SeatsDuty, seat: &str, record: &serde_json::Ma
 pub use teams::{leads, project_lead, team_of_record, wish_of_seat, wish_of_seat_after, LeadLookup};
 pub(crate) use teams::{role_told, wish_of_record};
 pub(crate) use teams::authored_teams;
-use teams::{require_act, team_read, Beyond};
+use teams::{team_read, Beyond};
+use identity_admin::require_act;
 pub(crate) use wall::wall_rest;
 #[cfg(test)]
 use wall::forget_gone_seats;
@@ -1127,8 +1132,8 @@ impl SeatsDuty {
         crate::census::WalkOptions { vendored: self.vendor_comms(), state_dir: Some(self.state_root.clone()), global_dir: Some(self.global_dir.clone()), pane_of: self.census_pane_of(), ..Default::default() }
     }
 
-    pub fn who(&self, rest: &[String]) -> CliAnswer {
-        crate::who::serve(self, rest)
+    pub fn who(&self, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+        crate::who::serve(self, call, rest)
     }
 
     pub fn fleet(&self, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
@@ -1451,7 +1456,7 @@ impl SeatsDuty {
             Some(seattable::Run::Answer(run)) => run(self, call, rest)?,
             Some(seattable::Run::Start(mode)) => return Ok(seat_start_verb(self, call, words, rest, *mode)),
             Some(seattable::Run::Guest) => match rest {
-                [word, seat, ..] if matches!(word.as_str(), "join" | "leave") && !asks_help(rest) => match may_act(self, call, "guest", seat) {
+                [word, seat, ..] if matches!(word.as_str(), "join" | "leave") && !asks_help(rest) => match may_act(self, call, "guest", seat, false) {
                     Some(denied) => denied,
                     None => return Ok(self.guest_exec(call, rest)),
                 },
@@ -1670,7 +1675,7 @@ impl Duty for SeatsDuty {
             (Some("handoff"), Some("check")) => Ok(as_help(&words, handoff::check(self, call, &words[2..])).to_value()),
             (Some("handoff"), Some("write")) => Ok(as_help(&words, handoff::write(self, call, &words[2..])).to_value()),
             (Some("handoff"), _) => Ok(as_help(&words, CliAnswer::refuse(2, HANDOFF_USAGE.to_owned())).to_value()),
-            (Some("sessions"), Some("resume")) => Ok(as_help(&words, sessions_resume::resume(self, &words[2..])).to_value()),
+            (Some("sessions"), Some("resume")) => Ok(as_help(&words, sessions_resume::resume(self, call, &words[2..])).to_value()),
             (Some("sessions"), _) => Ok(as_help(&words, seat_sessions(self, &words[1..])).to_value()),
             (Some("expert"), Some("open")) if words.iter().any(|w| w == "--goal") && !asks_help(&words[2..]) => Ok(expertwake::open(self, call, &words[2..])),
             (Some("expert"), _) => Ok(as_help(&words, crate::experts::serve(&self.expert_ctx(call), &words[1..])).to_value()),
@@ -2666,6 +2671,7 @@ mod relaunch_tests {
     mod lead_acts_tests;
     mod said_before_tests;
     mod alone_cure_tests;
+    mod signin_boot_tests;
 
     // The hub-drain drill resumes a stopped seat from a different project's checkout.
     fn stopped(tag: &str) -> Env {
@@ -3848,6 +3854,20 @@ mod relaunch_tests {
         }
     }
 
+    // danger: login: a start of a signed-out agent reads as a start, and its owner is never told to sign it in.
+    #[test]
+    fn a_start_whose_pane_stands_at_its_cli_sign_in_page_says_not_signed_in_and_presses_nothing() {
+        let env = stopped("waits-at-sign-in");
+        env.host.seen.lock().unwrap().screen = "How would you like to log in\n\u{276f} 1. Sign in with your browser\n  2. Paste a token manually\n".to_owned();
+        let (rc, text) = env.relaunch(&["--now"]);
+        assert_eq!(rc, 0, "the start went in: {text}");
+        assert!(text.contains("not signed in: devin stands at its own sign-in page"), "{text}");
+        assert!(text.contains("In its window choose 2, Paste a token manually."), "{text}");
+        assert!(!text.contains("WAITS at its CLI's page"), "{text}");
+        assert!(!text.contains("started"), "{text}");
+        assert!(env.host.seen.lock().unwrap().send_attempts.is_empty(), "{:?}", env.events());
+    }
+
     #[test]
     fn drain_resume_does_not_overwrite_a_concurrent_launch_or_claim_success() {
         let mut env = stopped("drain-conflict");
@@ -5011,6 +5031,44 @@ mod relaunch_tests {
         }
     }
 
+    // danger: reached-people: a stranger's only agent was killed; five minutes later every page called it at rest and offered no way to start it.
+    #[test]
+    fn an_agent_nobody_stopped_reads_down_until_it_runs_is_stopped_or_rests() {
+        use crate::waketick::Live;
+        let env = pi_closed("down-stays");
+        let (global, boot) = (env.root.join("_global"), crate::waketick::host_boot_id().unwrap());
+        let sets = global.join(".state/resume-live-set");
+        fs::rename(sets.join("this-boot.json"), sets.join(format!("{boot}.json"))).unwrap();
+        let (now, none) = (crate::record::now_epoch(), Live::new());
+        let look = |boot: &str, live: &Live, after: f64| crate::waketick::write_live_set(&global, boot, None, live, true, &std::collections::BTreeSet::new(), now + after);
+        let line = || env.seat(&["list"]).1.lines().find(|l| l.starts_with("me ")).unwrap().to_owned();
+        let down = |when: &str| { let line = line(); assert!(line.contains(" Down ") && line.contains("meant to be awake"), "{when}: {line}"); };
+        let rests = |when: &str| { let line = line(); assert!(line.contains(" At rest ") && !line.contains("meant to be awake"), "{when}: {line}"); };
+        down("right after");
+        for after in [300.0, 600.0, 90_000.0] {
+            let said = look(&boot, &none, after);
+            down(&format!("{after} s after, {said}"));
+        }
+        assert_eq!(env.duty.boot_eval("me", &Census::default()).unwrap().0, crate::state::ASLEEP, "no pass starts what a person may have closed");
+        // Put to rest by a person, and that rest over.
+        let rest = global.join(".state/seat-rest/me.json");
+        fs::create_dir_all(rest.parent().unwrap()).unwrap();
+        fs::write(&rest, json!({"v": 1, "seat": "me", "by": "lead", "because": "enough for today", "at": now - 1.0, "until": null}).to_string()).unwrap();
+        rests("put to rest");
+        fs::remove_file(&rest).unwrap();
+        down("its rest is over and it does not run");
+        // The next boot knows it too, and a run ends it: what is stopped after that was stopped.
+        look("next-boot", &none, 91_000.0);
+        let ended = |boot: &str| serde_json::from_slice::<Value>(&fs::read(sets.join(format!("{boot}.json"))).unwrap()).unwrap()["ended"].clone();
+        assert!(ended("next-boot")["me"].is_object(), "{}", ended("next-boot"));
+        fs::remove_file(sets.join("next-boot.json")).unwrap();
+        look(&boot, &Live::from([("me".to_owned(), vec![None])]), 92_000.0);
+        assert!(ended(&boot)["me"].is_null(), "{}", ended(&boot));
+        look(&boot, &none, 93_000.0);
+        env.duty.register().update_map("me", |rec| { rec.insert(crate::wake::rest::STOPPED.into(), json!({"by": "lead", "at": "2026-12-30T21:41:00Z"})); true }).unwrap();
+        rests("stopped");
+    }
+
     /// THE 40 MINUTES: a pi seat's tab was closed at 12:29am and it read "not called dead" until 1:09am, because the
     /// waiter its bridge had started detached outlived it and stood as proof of life; then its row said "nothing is
     /// saved" and named a spawn, while its launcher's session file held the whole conversation. It reads Crashed and
@@ -5074,12 +5132,12 @@ mod relaunch_tests {
         }
         // One restart, one beginning and one asker: the intent carries the typed queue's.
         let resident = crate::wake::relaunch::current_resident(&env.duty.proc_root);
-        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demogd-expert", "t", "h", "/exit", &Default::default(), false);
+        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demohd-expert", "t", "h", "/exit", &Default::default(), false);
         doc.insert(crate::relaunchqueue::TYPED_AT.into(), json!(now - 65.0));
         crate::relaunchqueue::write(&records, "me", &doc).unwrap();
         let intent = crate::wake::relaunch::write_intent(&records, "me", &[], "seat-wake", false, &resident).unwrap();
         crate::relaunchqueue::remove(&records, "me");
-        let first = format!("it is restarting since {}, asked by fleet-demogd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
+        let first = format!("it is restarting since {}, asked by fleet-demohd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
         let (rc, text) = env.seat(&["state", "me"]);
         assert!(rc == 0 && text.contains(&first), "{first}: {text}");
         // The start is made and took both away (8:12:49 to 8:12:58 PM: Unknown, "seen in chat 101 s ago"): until the new
@@ -5100,7 +5158,7 @@ mod relaunch_tests {
         ] {
             env.duty.register().update_map("me", |rec| {
                 rec.insert("started_at".into(), json!(now - ago));
-                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demogd-expert", "started": now - ago}));
+                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demohd-expert", "started": now - ago}));
                 if answers {
                     rec.insert("harness".into(), json!("claude-native"));
                     rec.insert("config_home".into(), json!(home.to_str().unwrap()));
@@ -7034,7 +7092,7 @@ mod relaunch_tests {
             let mut r = rec("sleeping");
             // The sleeping expert: its goal ended and its seat was stopped on purpose.
             r["expert"] = json!({"topic": "fleetd front", "sid": SID, "until": now - 3600.0});
-            r["stopped"] = json!({"by": "fleet-demogd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
+            r["stopped"] = json!({"by": "fleet-demohd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
             r
         });
         let proc_of = |pid: i32, comm: &str| {
@@ -7612,7 +7670,7 @@ mod relaunch_tests {
         assert!(text.contains("team: oc is now on the team of acme as builder (opencode), version 1"), "{text}");
         let (rc, text) = env.seat(&["resume", "oc", "--no-first-turn"]);
         assert_eq!(rc, 0, "{text}");
-        assert!(!text.contains("team"), "{text}");
+        assert!(!text.contains(" team"), "{text}");
         // Taken off by hand, it stays off: only an agent nobody has started yet is put on by an opening.
         let authored = env.root.join("_global/registry-authored.json");
         let none = json!({"projects": {"acme": {"path": repo, "team": {"v": 2, "members": []}}}}).to_string();

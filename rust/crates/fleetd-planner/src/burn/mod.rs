@@ -15,7 +15,7 @@ mod runway;
 mod read;
 
 use accounts::*;
-pub(crate) use lines::declared_lines;
+pub(crate) use lines::{declared_lines, DECLARED};
 use lines::*;
 use runway::*;
 
@@ -466,38 +466,70 @@ impl NativeFold {
     }
 }
 
-fn board_pool_lines(settings: &Settings, root: &Path, now: f64) -> Result<(Vec<String>, bool), String> {
-    let room = crate::reading::Room::load(root, &Ok(settings.clone()), now);
+struct BoardPiece {
+    /// The piece's pool lines, each shown, lined pool with its head and the board's fold's one line.
+    lines: Vec<String>,
+    /// Every pool the board shows (`crate::board::shown`), in the record's order: the piece's lines name them in this order.
+    shown: Vec<crate::pools::Pool>,
+    /// Whether anything is known: one pool shown at least has a headroom the board's head draws as a percent
+    /// (crate::rooms `head`: a number under `left_pct`, and the pool not aged).
+    known: bool,
+}
+
+fn board_piece(call: &Verb, root: &Path, now: f64) -> Result<BoardPiece, String> {
+    let (inputs, shared) = crate::capacity::Inputs::load_for_modetell(root, now);
+    let mut room = crate::reading::Room::load_with_shared(root, &inputs.settings, now, shared);
+    let s = inputs.settings.as_ref().map_err(|why| why.clone())?;
+    // A chat roster that does not read refuses the board whole (board.rs `board`: "the seat roster did not read"), so no
+    // board answer stands for these lines to differ from; the burn asks the census about no rostered seat then.
+    let rostered = crate::reading::roster_rows(&crate::reading::chat_dir(call.sources.chat_dir.as_deref(), root), crate::reading::roster_max(s))
+        .unwrap_or_default();
+    if let Some(gone) = crate::board::proven_gone_of(call.sources.program.as_ref(), &inputs, &room, rostered.keys().cloned(), s) {
+        room.gone = gone;
+    }
     let pools = room.pools.as_deref().unwrap_or_default();
-    let shown: Vec<&crate::pools::Pool> = pools.iter().filter(|p| crate::board::shown(p)).collect();
+    // No mode judged, no sensor said: the piece folds and lines the pools as the board does and names no mode line.
+    let no_modes = BTreeMap::new();
+    let piece = crate::board::pool_piece(pools, &no_modes, inputs.register.as_ref().ok(), &room.gone, false, s, now, |_| Vec::new());
     match &room.pools {
         Ok(_) => {
             let aged = |p: &crate::pools::Pool| p.room.get("aged").is_some_and(|a| !a.is_null() && a != &Value::Bool(false));
-            let known = shown.iter().any(|p| !aged(p) && p.room.get("left_pct").and_then(Value::as_f64).is_some_and(|v| v.is_finite()));
-            Ok((crate::rooms::pool_lines(&shown, pools.len() - shown.len(), settings, now, |_| Vec::new()), known))
+            let known = piece.shown.iter().any(|p| !aged(p) && p.room.get("left_pct").and_then(Value::as_f64).is_some_and(|v| v.is_finite()));
+            Ok(BoardPiece { lines: piece.lines, shown: piece.shown.iter().copied().cloned().collect(), known })
         }
         Err(why) => Err(why.clone()),
     }
 }
 
-/// The board's own line for one family's shared pool (the record's canonical pool of that family), read as
-/// [`board_pool_lines`] reads the pools; `Err` when no pool read or the record names no shared pool of the family.
-fn family_pool_line(settings: &Settings, root: &Path, family: &str, now: f64) -> Result<String, String> {
-    let room = crate::reading::Room::load(root, &Ok(settings.clone()), now);
-    let pools = room.pools.as_deref().unwrap_or_default();
-    pools
-        .iter()
-        .find(|p| p.family == family && p.scope.as_deref() == Some("shared"))
-        .or_else(|| pools.iter().find(|p| p.family == family))
-        .map(|p| crate::rooms::pool_text(&p.room))
-        .ok_or_else(|| match &room.pools {
-            Err(why) => why.clone(),
-            Ok(ps) => format!("no shared {family} pool in the capacity record (it names {})", match ps.len() {
-                0 => "no pool".to_string(),
-                1 => "one pool".to_string(),
-                n => format!("{n} pools"),
-            }),
+fn board_pool_lines(call: &Verb, root: &Path, now: f64) -> Result<(Vec<String>, bool), String> {
+    let piece = board_piece(call, root, now)?;
+    Ok((piece.lines, piece.known))
+}
+
+fn family_pool_line(call: &Verb, root: &Path, family: &str, now: f64) -> Result<String, String> {
+    let piece = board_piece(call, root, now)?;
+    // A shared pool of the family first, else any pool of the family the board shows, exactly as before; only a pool the
+    // board shows (`crate::board::shown`) reaches this line, so a pool the board folds does not name one here.
+    let chosen = piece.shown.iter()
+        .find(|p| p.family == family && p.scope.as_deref() == Some(crate::board::SHARED))
+        .or_else(|| piece.shown.iter().find(|p| p.family == family));
+    chosen
+        .map(|p| {
+            // The board's own line for this pool: it begins `  pool <name> ` (crate::rooms `pool_lines`). The board folds a
+            // pool whose reading did not read into its one `retired/stale pools` line, so the pool has no line of its own;
+            // the runway then says the board's fold line, whose words name the pool and its why, never an empty line (keep:
+            // "a record that does not read is still said as unread").
+            piece.lines.iter()
+                .find(|l| l.starts_with(&format!("  pool {} ", p.name)))
+                .cloned()
+                .or_else(|| piece.lines.iter().find(|l| l.starts_with("  retired/stale pools: ")).cloned())
+                .unwrap_or_default()
         })
+        .ok_or_else(|| format!("no shared {family} pool in the capacity record (it names {})", match piece.shown.len() {
+            0 => "no pool".to_string(),
+            1 => "one pool".to_string(),
+            n => format!("{n} pools"),
+        }))
 }
 
 /// `fleet burn ...` for the duty: `words` are the verb's words after `burn`.
@@ -546,11 +578,11 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn: UNKNOWN: {why}")], rc: 1 }),
     };
     if sub == Some("runway") {
-        return serve_runway(call.state_root, &state_dir, &cfg, &settings, &args[1..], now);
+        return serve_runway(call, &state_dir, &cfg, &args[1..], now);
     }
     // The bare verb: `--json` and `--fleet` (the caller's own pool among the lines, as every pool is) are its only flags.
     let as_json = args.iter().any(|a| a == "--json");
-    let pools = board_pool_lines(&settings, call.state_root, now);
+    let pools = board_pool_lines(call, call.state_root, now);
     let declared = declared_lines(call.state_root, &settings, now);
     // Exit 0 only when something is known; 3 when no pool read or none shown has a reading (the answer's lines are the
     // board's either way).

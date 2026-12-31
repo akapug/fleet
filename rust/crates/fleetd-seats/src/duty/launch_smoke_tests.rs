@@ -479,8 +479,7 @@ fn a_plain_start_that_knows_its_next_page_is_the_trust_page_refuses_before_openi
     }
 }
 
-/// `fleet seat launch` execs the seat in the caller's shell, so its answer is an exec spec: the warning rides the answer's
-/// notes (printed before the exec, go/client/cmd/fleet/seat.go cliFinishEnd), and nothing is printed for a trusted folder.
+/// `fleet seat launch` execs the seat in the caller's shell, so its answer is an exec spec: the warning rides the answer's notes (printed before the exec, go/client/cmd/fleet/seat.go cliFinishEnd).
 #[test]
 fn seat_launch_says_when_it_will_stop_at_the_folder_trust_page() {
     const SEAT: &str = "demo-expert";
@@ -496,6 +495,8 @@ fn seat_launch_says_when_it_will_stop_at_the_folder_trust_page() {
         let words = untrusted_words(&e.wt);
         assert_eq!(text.contains(&words), !trusted, "{case}");
         assert_eq!(text.contains("trust"), !trusted, "{case}");
+        let said = ans["notes"].as_array().and_then(|notes| notes.first()).and_then(Value::as_str).unwrap_or("");
+        assert!(said.contains("takes over this terminal") && said.contains(SEAT) && said.contains("fleet seat start"), "the launch must say it takes over this terminal before the exec: {case}");
     }
 }
 
@@ -656,7 +657,10 @@ fn spawn_looks_up_the_agent_a_shell_start_runs() {
     for line in &lines {
         let mut s = start(&["/bin/sh", "-c", line]);
         pin(&mut s).unwrap();
-        assert_eq!(&s.argv[2], line, "the line runs as it was written");
+        // Only the program word changes, to the file that was checked.
+        let mut wanted = crate::recipe::split_words(line).unwrap();
+        *wanted.iter_mut().find(|w| *w == name).unwrap() = base.join(name).to_string_lossy().into_owned();
+        assert_eq!(crate::recipe::split_words(&s.argv[2]).unwrap(), wanted, "{line} -> {}", s.argv[2]);
     }
     let mut s = start(&proxied);
     pin(&mut s).unwrap();
@@ -707,6 +711,33 @@ fn spawn_finds_a_program_installed_into_local_bin_after_the_front_started() {
 }
 
 #[test]
+fn spawn_finds_a_program_installed_into_opencode_bin_after_the_front_started() {
+    let e = Estate::new("arc");
+    let name = "agent-fixture";
+    let home = e.user.join("home");
+    let bin = home.join(".opencode/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(name);
+    fs::write(&exe, "not executable yet").unwrap();
+    let host_path = std::ffi::OsStr::new("/bin:/usr/bin");
+    let mut start = crate::recipe::Start { argv: vec![name.into()], cwd: e.wt.to_string_lossy().into_owned(),
+        env: BTreeMap::from([("HOME".into(), home.to_string_lossy().into_owned())]), ..Default::default() };
+    let err = start.pin_pane_program(Some(host_path)).unwrap_err();
+    for word in [name, "is not installed on this computer", "start fleetd again", "no session was started"] {
+        assert!(err.contains(word), "the refusal must name {word}: {err}");
+    }
+    for word in ["pane host", "Fleet service", "PATH"] {
+        assert!(!err.contains(word), "the refusal must not name {word}: {err}");
+    }
+    start.argv[0] = format!("./{name}");
+    assert!(start.pin_pane_program(Some(host_path)).is_err());
+    stub_agent(&exe);
+    start.argv[0] = name.into();
+    start.pin_pane_program(Some(host_path)).unwrap();
+    assert_eq!(start.argv[0], exe.to_str().unwrap());
+}
+
+#[test]
 fn spawn_of_a_seat_whose_program_is_only_in_local_bin_starts_it_by_full_path() {
     let mut e = Estate::new("arc");
     e.duty.program_path = Some("/bin:/usr/bin".into());
@@ -725,6 +756,114 @@ fn spawn_of_a_seat_whose_program_is_only_in_local_bin_starts_it_by_full_path() {
     let starts = e.host.starts.lock().unwrap();
     assert_eq!(starts.len(), 1, "{text}");
     assert!(starts[0].line.contains(exe.to_str().unwrap()), "the pane runs the full path it was found at: {}", starts[0].line);
+}
+
+/// A seat of an estate run by a service whose PATH holds no agent program: `program` lies only in HOME/.local/bin.
+fn line_of_a_stopped_seat(seat: &str, program: &str, rec: Value, verb: &[&str], settings: Value) -> (PathBuf, String) {
+    let mut e = Estate::new("arc");
+    e.duty.program_path = Some("/bin:/usr/bin".into());
+    let home = e.user.join("home");
+    let exe = home.join(".local/bin").join(program);
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    stub_agent(&exe);
+    // A vendor start takes its HOME from the process, not from the record's launch_env, so its program is put where the
+    // lookup of this test reaches it: at the end of the PATH the lookup is given (the recorder runs no pane).
+    if rec.get("harness").is_some() { e.duty.program_path = Some(format!("/bin:/usr/bin:{}", exe.parent().unwrap().display()).into()); }
+    let settings_path = e.global.join("settings.json");
+    let mut held: Map<String, Value> = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    held.extend(settings.as_object().unwrap().clone());
+    fs::write(&settings_path, serde_json::to_string(&held).unwrap()).unwrap();
+    let register = e.duty.register();
+    let mut held = register.get_map(seat).unwrap().unwrap_or_default();
+    held.extend(rec.as_object().unwrap().clone());
+    for (k, v) in [("v", json!(2)), ("seat", json!(seat)), ("worktree", json!(e.wt.to_string_lossy())), ("pane_host", json!("orca")),
+        ("launch_env", json!({"HOME": home.to_string_lossy()})), ("session", json!("11111111-2222-3333-4444-555555555555"))] {
+        held.insert(k.into(), v);
+    }
+    record::put_map(&register, seat, &mut held).unwrap();
+    let mut words = vec!["seat", verb[0], seat, "--no-first-turn"];
+    words.extend(&verb[1..]);
+    let (rc, text) = e.words(&words);
+    assert_eq!(rc, 0, "{text}");
+    let starts = e.host.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1, "{text}");
+    (exe, starts[0].line.clone())
+}
+
+// danger: reached-people: the window of a seat whose line says the bare word closes at once and it does not come back.
+#[test]
+fn resume_and_relaunch_name_a_program_only_in_local_bin_by_full_path() {
+    for verb in [&["resume"][..], &["relaunch", "--now"][..]] {
+        let (exe, line) = line_of_a_stopped_seat(PREFLIGHT_SEAT, "claude", json!({"claude_exe": "claude"}), verb, json!({}));
+        assert!(line.contains(exe.to_str().unwrap()), "{verb:?} runs the full path it was found at: {line}");
+    }
+}
+
+// danger: reached-people: /bin/sh runs a vendor CLI's line and finds no bare word off the service's PATH.
+#[test]
+fn a_vendor_line_names_the_found_program_with_the_resume_words_beside_it() {
+    for verb in ["spawn", "resume"] {
+        let (exe, line) = line_of_a_stopped_seat("cx-seat", "codex", json!({"harness": "vendor-cli", "cli": "codex", "model": "codex-m1"}), &[verb], json!({
+            "seats.vendor_cli_cmd": ["codex=cd {worktree} && exec env FX=codex codex --auto"],
+            "seats.vendor_cli_model": ["codex=codex-m1"], "seats.key_dir": ""}));
+        let beside = if verb == "resume" { format!("{} resume 11111111-2222-3333-4444-555555555555", exe.display()) } else { format!("{} --auto", exe.display()) };
+        assert!(line.contains(&beside), "{verb}: {line}");
+        assert!(line.contains("FX=codex"), "only the program word changes: {line}");
+    }
+}
+
+/// Only a spawn refuses a program found nowhere: the others keep the bare word, which the pane's own PATH may hold.
+// danger: refusal: without it a resume could begin to refuse a program only the pane's own PATH holds.
+#[test]
+fn resume_of_a_program_found_nowhere_still_starts_with_the_bare_word() {
+    let missing = format!("agent-nowhere-{}", std::process::id());
+    let (_, line) = line_of_a_stopped_seat(PREFLIGHT_SEAT, "claude", json!({"claude_exe": missing}), &["resume"], json!({}));
+    assert!(line.contains(&format!(" {missing} ")), "{line}");
+}
+
+// danger: reached-people: `seat add` refuses an installed OpenCode as not installed.
+#[test]
+fn a_program_on_the_path_does_not_hide_one_only_in_its_makers_folder() {
+    let e = Estate::new("arc");
+    let exe = e.user.join(".opencode/bin/ocfixture");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    stub_agent(&exe);
+    fs::write(e.global.join("settings.json"), json!({"seats.vendor_cli_cmd": ["shfixture=exec {bin}", "ocfixture=exec {bin}"],
+        "seats.vendor_cli_bin": ["shfixture=sh", "ocfixture=ocfixture"]}).to_string()).unwrap();
+    let found: BTreeMap<String, bool> = crate::duty::agent_programs(&e.global).unwrap().into_iter().collect();
+    assert_eq!((found.get("shfixture"), found.get("ocfixture")), (Some(&true), Some(&true)), "{found:?}");
+}
+
+// danger: refusal: without the makers' folder in the lookup, this spawn refuses a program that is installed.
+#[test]
+fn spawn_of_a_vendor_cli_whose_program_is_only_in_opencode_bin_starts_it_by_full_path() {
+    let mut e = Estate::new("arc");
+    e.duty.program_path = Some("/bin:/usr/bin".into());
+    let exe = e.user.join(".opencode/bin/ocfixture");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    stub_agent(&exe);
+    // The catalog words the public export gives opencode, under a name no real PATH holds.
+    let settings_path = e.global.join("settings.json");
+    let mut settings: Map<String, Value> = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    settings.insert("seats.vendor_cli_cmd".into(), json!(["ocfixture=cd {worktree} && exec {bin} --auto"]));
+    settings.insert("seats.vendor_cli_bin".into(), json!(["ocfixture=ocfixture"]));
+    settings.insert("seats.vendor_cli_model".into(), json!(["ocfixture=m1"]));
+    // A hookless harness's spawn wants a key file of its own; the fixture enrols none, so the key dir is off.
+    settings.insert("seats.key_dir".into(), json!(""));
+    fs::write(&settings_path, serde_json::to_string(&settings).unwrap()).unwrap();
+    let config_home = e.global.join("seats/oc-seat");
+    fs::create_dir_all(&config_home).unwrap();
+    let register = e.duty.register();
+    let mut rec = json!({"harness": "vendor-cli", "cli": "ocfixture", "model": "m1", "config_home": config_home.to_string_lossy()});
+    for (k, v) in [("v", json!(2)), ("seat", json!("oc-seat")), ("worktree", json!(e.wt.to_string_lossy())), ("pane_host", json!("orca"))] {
+        rec[k] = v;
+    }
+    record::put_map(&register, "oc-seat", rec.as_object_mut().unwrap()).unwrap();
+    let (rc, text) = e.words(&["seat", "spawn", "oc-seat", "--no-first-turn"]);
+    assert_eq!(rc, 0, "{text}");
+    let starts = e.host.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1, "{text}");
+    assert!(starts[0].line.contains(exe.to_str().unwrap()), "the pane runs the full path the catalog resolved: {}", starts[0].line);
 }
 
 /// A seat whose pane is on another node is not judged by the programs of this one.

@@ -7,6 +7,7 @@ use crate::look_home::Going;
 use crate::render::{ago_words, esc};
 use crate::roster::epoch_secs;
 use crate::settings::ConsoleSettings;
+use fleetd_infra::plural::plural;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,7 +194,7 @@ fn release_fact() -> Value {
 fn answers(r: &Value) -> bool { fleetd_seats::wake::rest::says_answers(str_of(r, "reason")) }
 
 /// Each seat is in one count, by the word the Agents page shows for it.
-fn seat_bucket(global: &Path, row: &Value, now: f64) -> Option<&'static str> {
+pub(crate) fn seat_bucket(global: &Path, row: &Value, now: f64) -> Option<&'static str> {
     let said = match str_of(row, "state") {
         state @ (fleetd_seats::state::CRASHED | fleetd_seats::state::CUT_OFF) => fleetd_seats::seatwords::availability(global, str_of(row, "seat"), state, now).word,
         state => state.to_owned(),
@@ -239,6 +240,7 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
     let total = crate::pages_people_trace::agents_of(rows).count();
     counts.insert("total".into(), json!(total));
     counts.insert("left".into(), json!(rows.len() - total));
+    counts.insert("own_servers".into(), json!(own_servers(seats)));
     let pick = |r: &Value| json!({"seat": str_of(r, "seat"), "state": str_of(r, "state"), "reason": str_of(r, "reason")});
     // The paused are listed beside the down; one that rests for pace answers what is asked of it, and has nothing to end.
     let down: Vec<Value> = rows.iter().filter(|r| match seat_bucket(global, r, now) {
@@ -328,7 +330,7 @@ fn unread_fact(why: &str, said: String) -> Value {
     if absent { json!({"state": "unknown", "why": said, "absent": true}) } else { unknown_fact(said) }
 }
 
-fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &ConsoleSettings, key: &str, fold: impl FnOnce(Value) -> Value) -> Value {
+pub(crate) fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &ConsoleSettings, key: &str, fold: impl FnOnce(Value) -> Value) -> Value {
     let Some(page) = crate::registry::served_page(key) else { return unknown_fact(format!("unknown page {key}")); };
     // These three pages hold the read itself, with nothing added, so Home shares their hold both ways: its own refill every
     // 15 s does not read their files again before their own TTL.
@@ -357,6 +359,18 @@ fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &C
 
 const NO_AI_ACCOUNT: &str = "no AI account read yet";
 
+pub(crate) fn own_servers(seats: &PageData) -> bool {
+    let rows = seats.facts.get("records").and_then(Value::as_array).filter(|_| seats.state == "ok").map_or(&[][..], Vec::as_slice);
+    let mut here = crate::pages_people_trace::agents_of(rows).filter_map(Value::as_object).peekable();
+    here.peek().is_some() && here.all(|r| fleetd_seats::proxytriple::direct_endpoint(r).is_some())
+}
+
+/// Whether the accounts document that read names no account and no pool.
+pub(crate) fn no_account(doc: &Value) -> bool {
+    let empty = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+    doc["state"] == "ok" && empty(&doc["pools"]) && empty(&doc["accounts"]) && empty(&doc["accounts"]["rows"])
+}
+
 fn reboot_fact(store: &BackingStore) -> Value {
     match read_json_document(&store.global_path("reboot-plan.json"), store.limits().max_json_document_bytes) {
         Err(ReadError::NotFound) => json!({"state": "ok", "saved": false, "next": "no plan saved; every agent that was up comes back as it was"}),
@@ -365,7 +379,7 @@ fn reboot_fact(store: &BackingStore) -> Value {
             let (used, preset) = (obj.get("used_at").is_some_and(|v| !v.is_null()), obj.get("preset").and_then(Value::as_str).unwrap_or("custom"));
             let label = crate::owner_reads::reboot_plan_label(preset);
             let listed = obj.get("seats").and_then(Value::as_object).map_or(0, Map::len);
-            let next = if used { format!("the last plan ({label}) already ran; your agents come back as they were") } else { format!("{label}: {listed} agent{} listed", plural(listed as u64)) };
+            let next = if used { format!("the last plan ({label}) already ran; your agents come back as they were") } else { format!("{label}: {listed} agent{} listed", plural(listed)) };
             json!({"state": "ok", "saved": !used, "next": next})
         }
         Ok(_) => unknown_fact("reboot plan is not a JSON object"),
@@ -404,7 +418,10 @@ fn supply_tile(store: &BackingStore, settings: &ConsoleSettings, cache: &crate::
     // exists, missing accounts.json is no longer an innocent fresh-install absence: strip `absent`
     // so Home reports "not read: supply".
     let has_seats = facts.get("seats").is_none_or(|s| s["state"] != "ok" || n(&s["total"]) > 0);
-    if has_seats {
+    // An account that is set up, or a file of them that does not read, is said whatever the agents use.
+    if (supply["absent"] == true || supply["no_account"] == true) && facts.get("seats").is_some_and(|s| s["own_servers"] == true) {
+        supply = json!({"state": "ok", "own_servers": true});
+    } else if has_seats {
         if let Some(obj) = supply.as_object_mut() {
             obj.remove("absent");
         }
@@ -459,7 +476,7 @@ fn supply_counts(d: &Value) -> Value {
     let budgets = crate::live::budgets(pools);
     let spent = budgets.iter().filter(|b| b.iter().all(|p| crate::capacity_page::pool_empty(p))).count();
     let unread = budgets.iter().filter(|b| b.iter().any(|p| crate::capacity_page::Outlook::of(p).left.is_none())).count();
-    json!({"state": "ok", "families": families, "pools": budgets.len(), "spent": spent, "unread": unread, "shared": shared, "lowest": lowest, "claude": claude})
+    json!({"state": "ok", "families": families, "pools": budgets.len(), "spent": spent, "unread": unread, "shared": shared, "lowest": lowest, "claude": claude, "no_account": no_account(d)})
 }
 
 /// Home's count of open work, the rows Work lists.
@@ -651,6 +668,11 @@ fn later_tile(href: &str, label: &str, fact: &Value, words: &str, draw: impl FnO
     else { opt_tile(href, label, fact, draw) }
 }
 
+/// What is left of the AI accounts; no tile where every agent has a model server of its own and no account is there.
+fn budget_tile(supply: &Value, draw: impl FnOnce(&Value) -> (String, String, bool)) -> String {
+    if supply["own_servers"] == true { String::new() } else { later_tile("/capacity", "AI budget left", supply, NO_AI_ACCOUNT, draw) }
+}
+
 fn opt_tile(href: &str, label: &str, fact: &Value, draw: impl FnOnce(&Value) -> (String, String, bool)) -> String {
     if fact["state"] == "ok" { let (big, sub, warn) = draw(fact); tile(href, label, &big, &sub, warn) } else { unread_tile(href, label, fact) }
 }
@@ -716,8 +738,6 @@ fn words_tab() -> String {
     format!("<h2>What fleet's words mean</h2><ul class=\"lines\">{lines}</ul>")
 }
 
-fn plural(n: u64) -> &'static str { if n == 1 { "" } else { "s" } }
-
 /// "; read 15m ago" when the number is older than a minute, else nothing.
 fn read_age(at: &Value, now: f64) -> String {
     match at.as_f64().map(|at| now - at) {
@@ -729,7 +749,7 @@ fn read_age(at: &Value, now: f64) -> String {
 /// Health's count, a link to it; "nothing is wrong" is said only over a count that read as zero.
 fn verdict(health: &Value, troubles: &[String]) -> String {
     let link = |words: String| format!("<a href=\"/health\">{words}</a>.");
-    let things = |k: u64, what: &str| format!("{k} thing{} {} {what}", plural(k), if k == 1 { "is" } else { "are" });
+    let things = |k: u64, what: &str| format!("{k} thing{} {} {what}", plural(k as usize), if k == 1 { "is" } else { "are" });
     match (health["wrong"].as_u64(), health["dark"].as_u64()) {
         (Some(0), Some(0)) if troubles.is_empty() => "Nothing here reads as wrong.".to_owned(),
         (Some(0), Some(0)) => String::new(),
@@ -756,13 +776,14 @@ fn look_owed_note(w: &Value) -> String {
 /// Home for him: what waits, how it is going with the agents he talks to, what is left, what landed and what is wrong.
 fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going], now: f64) -> String {
     let fact = |key: &str| f.get(key).unwrap_or(&Value::Null);
-    let mut out = on_you_line(fact("on_you"), settings, now, fact("asks_late"));
+    let troubles = troubles(f);
+    let mut out = on_you_line(fact("on_you"), settings, now, fact("asks_late"), !troubles.is_empty());
     out.push_str(&crate::look_home::going(going, fact("seats")));
-    let mut facts_row: Vec<(&str, Vec<String>)> = vec![
-        ("AI left", ai_left(fact("supply"), settings, now)),
+    let mut facts_row: Vec<(&str, Vec<String>)> = if fact("supply")["own_servers"] == true { Vec::new() } else { vec![("AI left", ai_left(fact("supply"), settings, now))] };
+    facts_row.extend([
         ("Landed", vec![landed_words(fact("lands"), fact("read_at"), now)]),
         ("Climbs", vec![r#"<a href="/climbs">each goal, its number and the next step</a>"#.to_owned()]),
-    ];
+    ]);
     let w = fact("work");
     if w["state"] == "ok" && (n(&w["ends_look_owed"]) > 0 || n(&w["ends_waiting_for_event"]) > 0) {
         facts_row.push((
@@ -776,7 +797,6 @@ fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going
     }
     out.push_str(&crate::look_home::facts(&facts_row));
     out.push_str(&crate::ops_readings::old_red_sentence(fact("main"), now, &fleetd_infra::time::Zone::local()));
-    let troubles = troubles(f);
     let health = fact("health");
     out.push_str(&format!("<p id=\"fleet-state\">{}{}</p>", verdict(health, &troubles), small_age(fact("read_at"), now)));
     // Health's count says these too; where it counts nothing they are named here.
@@ -822,8 +842,8 @@ fn landed_words(lands: &Value, read_at: &Value, now: f64) -> String {
 /// Home for a reader who is not signed in.
 fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> String {
     let fact = |key: &str| f.get(key).unwrap_or(&Value::Null);
-    let mut out = on_you_line(fact("on_you"), settings, now, &Value::Null);
     let troubles = troubles(f);
+    let mut out = on_you_line(fact("on_you"), settings, now, &Value::Null, !troubles.is_empty());
     let health = fact("health");
     let (verdict, age) = (verdict(health, &troubles), small_age(fact("read_at"), now));
     let (word, who) = if fact("seats")["state"] != "ok" { ("Not known.", "The agents were not read.".to_owned()) } else {
@@ -868,7 +888,7 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
         let age = match read_age(&nd["at"], now) { own if own.is_empty() => held.clone(), own => own };
         (format!("{up} up"), format!("{away} in maintenance, {} down; {}{age}", down.len(), free_cores_words(nd)), !down.is_empty())
     }));
-    tiles.push_str(&later_tile("/capacity", "AI budget left", fact("supply"), NO_AI_ACCOUNT, |s| {
+    tiles.push_str(&budget_tile(fact("supply"), |s| {
         if n(&s["pools"]) == 0 { return ("none yet".into(), format!("{NO_AI_ACCOUNT}{held}"), false); }
         let share = |p: &Value| p["share_pct"].as_f64();
         // The pool that carries the work first; the lowest one in use only when it is another and lower.
@@ -917,7 +937,7 @@ fn mood_line(mood: &Value) -> String {
     let here = n(&mood["here"]).max(said);
     let unread = n(&mood["unread"]);
     let tail = if unread > 0 { format!(" ({unread} did not read)") } else { String::new() };
-    format!("<p class=\"moods\"><a href=\"/seats\">{}</a> <small>Moods that {said} of {here} agent{} last reported.{tail}</small></p>", mood_counts(&mood["counts"]), plural(here))
+    format!("<p class=\"moods\"><a href=\"/seats\">{}</a> <small>Moods that {said} of {here} agent{} last reported.{tail}</small></p>", mood_counts(&mood["counts"]), plural(here as usize))
 }
 
 fn listed(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
@@ -946,7 +966,7 @@ fn asked_words(a: &Value) -> (String, String, bool) {
 }
 
 /// What waits for him, first on the page: how many, the first of them and its date; then how many of his own asks are late.
-fn on_you_line(on_you: &Value, settings: &ConsoleSettings, now: f64, asked: &Value) -> String {
+fn on_you_line(on_you: &Value, settings: &ConsoleSettings, now: f64, asked: &Value, wrong: bool) -> String {
     let late = n(&asked["late"]);
     let mut late = if late == 0 { String::new() } else { format!(" <a href=\"/on-you?tab=asked\">{late} late</a> of what you asked for.") };
     // A part taken from an earlier reading says when that was.
@@ -963,8 +983,9 @@ fn on_you_line(on_you: &Value, settings: &ConsoleSettings, now: f64, asked: &Val
     }
     if waiting == 0 {
         let vague = n(&on_you["vague_asks"]);
-        let rest = if vague == 0 { String::new() } else { format!("<a href=\"/on-you?tab=unclear\">{}: {vague} ask{}</a>", crate::decisions::UNCLEAR, plural(vague)) };
-        return crate::look_home::headline("needs-you", "Nothing needs you.", &(rest + &late), false);
+        let rest = if vague == 0 { String::new() } else { format!("<a href=\"/on-you?tab=unclear\">{}: {vague} ask{}</a>", crate::decisions::UNCLEAR, plural(vague as usize)) };
+        let lead = if wrong { "Nothing is asked of you." } else { "Nothing needs you." };
+        return crate::look_home::headline("needs-you", lead, &(rest + &late), false);
     }
     let first = &on_you["first"];
     if str_of(first, "title").is_empty() {
@@ -1067,7 +1088,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
         (n(&m["regions"]).to_string(), format!("sources to search; {tail}"), !unread.is_empty())
     }));
     tiles.push_str(&opt_tile("/health", "Next restart", &f["reboot"], |r| (if r["saved"].as_bool() == Some(true) { "planned" } else { "nothing planned" }.to_owned(), r["next"].as_str().unwrap_or("").to_owned(), false)));
-    tiles.push_str(&later_tile("/capacity", "AI budget left", &f["supply"], NO_AI_ACCOUNT, |s| {
+    tiles.push_str(&budget_tile(&f["supply"], |s| {
         let sh = s["shared"].as_object();
         let big = sh.and_then(|o| o.get("share_pct")).and_then(Value::as_f64).map_or_else(|| "not read".to_owned(), |v| format!("{v:.0}%"));
         let name = sh.and_then(|o| o.get("name")).and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or("no pool read");

@@ -1,0 +1,10 @@
+/* The web page an agent has open (console_agent_page.js), loaded with it when "Show the page" is pressed. The line and
+   the keys under it are a form as under "Its window" (console_agent.css). */
+.webpage .view{overflow:auto;max-height:70vh;margin:6px 0;border:1px solid var(--mut);border-radius:6px}
+.webpage .view img{display:block;width:100%;max-width:1280px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
+.webpage .closer img{width:1280px;max-width:none;touch-action:manipulation}
+.webpage .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}
+.webpage .press{margin-top:6px;max-width:46rem}.webpage .press :is(button,label input),.webpage :is(.again,.row>*){min-height:44px}.webpage .press button{min-width:44px}
+.webpage .press label:has(.hide){display:flex;align-items:center;gap:8px;min-height:44px;width:max-content}.webpage .press .hide{width:22px;height:22px;min-height:0;margin:0;flex:none}
+.webpage .sub{overflow-wrap:anywhere;margin:4px 0}
+.webpage [hidden]{display:none}

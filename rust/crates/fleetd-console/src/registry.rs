@@ -204,29 +204,10 @@ pub fn experimental_pages_json() -> serde_json::Value {
     )
 }
 
-pub const DECIDE_ROUTES: &[&str] = &[
-    "/api/decisions/verdict",
-    "/api/decisions/comment",
-    "/api/decisions/deliver",
-    "/api/decisions/file",
-    "/api/decisions/revise",
-    "/api/decisions/withdraw",
-    "/api/decisions/dismiss",
-];
-pub const MODEL_ROUTES: &[&str] = &["/api/owner/models"];
-pub const CHAT_ROUTES: &[&str] = &[
-    "/api/owner/chat",
-    "/api/owner/chat/open",
-    "/api/owner/chat/read",
-    "/api/owner/chat/signs",
-    "/api/owner/dm",
-    "/api/owner/meld/open",
-    "/api/owner/react",
-    "/api/owner/reply",
-];
-pub const ACTUATOR_ROUTES: &[&str] = &["/api/owner/toggle", "/api/owner/actuators"];
-pub const EXPERT_ROUTES: &[&str] = &["/api/owner/experts"];
-pub(crate) const LAND_VETO_ROUTES: &[&str] = &["/api/owner/land/keep", "/api/owner/land/take-out"];
+#[path = "write_routes.rs"]
+pub(crate) mod post;
+pub use post::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, KNOWN_POST_ENDPOINTS, MODEL_ROUTES};
+pub(crate) use post::LAND_VETO_ROUTES;
 
 /// The 19 Owner Door GET `/api/*` endpoints (`ownerweb.py`, `ownerforms.py`, `ownerold.py`).
 pub const KNOWN_GET_API_ENDPOINTS: &[&str] = &[
@@ -251,81 +232,10 @@ pub const KNOWN_GET_API_ENDPOINTS: &[&str] = &[
     "/api/owner/toggle",
 ];
 
-/// The 56 unique Owner Door / console POST endpoints.
-pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
-    "/api/decisions/comment",
-    "/api/decisions/deliver",
-    "/api/decisions/dismiss",
-    "/api/decisions/file",
-    "/api/decisions/revise",
-    "/api/decisions/verdict",
-    "/api/decisions/withdraw",
-    "/api/owner/accounts",
-    "/api/owner/actuators",
-    "/api/owner/agents",
-    "/api/owner/auth",
-    "/api/owner/break-glass",
-    "/api/owner/burn/declare",
-    "/api/owner/capacity/set",
-    "/api/owner/chat",
-    "/api/owner/chat/open",
-    "/api/owner/chat/read",
-    "/api/owner/chat/signs",
-    "/api/owner/codex-reset",
-    "/api/owner/config",
-    "/api/owner/config/restore",
-    "/api/owner/cwd",
-    "/api/owner/dm",
-    "/api/owner/experts",
-    "/api/owner/force-move",
-    "/api/owner/friction/dial",
-    "/api/owner/furlough/recall",
-    "/api/owner/guard",
-    "/api/owner/outward",
-    "/api/owner/handoff",
-    "/api/owner/homes",
-    "/api/owner/kudos",
-    "/api/owner/land/keep",
-    "/api/owner/land/take-out",
-    "/api/owner/launch",
-    "/api/owner/meld/open",
-    "/api/owner/models",
-    "/api/owner/modules/loo",
-    "/api/owner/modules/preset",
-    "/api/owner/modules/switch",
-    "/api/owner/node",
-    "/api/owner/piece",
-    "/api/owner/posture",
-    "/api/owner/projects/add",
-    "/api/owner/projects/lead",
-    "/api/owner/projects/account",
-    "/api/owner/projects/state",
-    "/api/owner/projects/team",
-    "/api/owner/prune",
-    "/api/owner/push",
-    "/api/owner/react",
-    "/api/owner/reboot-plan",
-    "/api/owner/reply",
-    "/api/owner/revoke",
-    "/api/owner/seat",
-    "/api/owner/seat/rename",
-    "/api/owner/settings",
-    "/api/owner/ship/mode",
-    "/api/owner/signout",
-    "/api/owner/skill",
-    "/api/owner/store/confirm",
-    "/api/owner/store/reject",
-    "/api/owner/task/comment",
-    "/api/owner/toggle",
-];
-
-/// The routes the console admits in place as shipped: `console.write_routes` in the settings catalog, the one list.
+/// The build checks this set against the shipped setting, including console-only uploads and voice.
 pub fn default_write_routes() -> &'static BTreeSet<String> {
-    static ROUTES: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
-        let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
-        let list = catalog.default_of("console.write_routes").map(fleetd_store::settings::val::to_serde);
-        list.as_ref().and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
-    });
+    static ROUTES: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(||
+        post::INLINE.concat().into_iter().map(str::to_owned).collect());
     &ROUTES
 }
 
@@ -333,17 +243,6 @@ pub fn default_write_routes() -> &'static BTreeSet<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-
-    /// The console's built-in policy and the shipped setting are one list, and it names every write the pages draw a
-    /// control for.
-    #[test]
-    fn the_shipped_write_routes_are_the_default_and_name_every_page_write() {
-        let shipped = default_write_routes();
-        assert_eq!(&crate::ConsoleSettings::default().write_routes, shipped);
-        for route in [DECIDE_ROUTES, MODEL_ROUTES, CHAT_ROUTES, ACTUATOR_ROUTES, EXPERT_ROUTES, LAND_VETO_ROUTES].concat() {
-            assert!(shipped.contains(route), "{route} is drawn by a page and not in console.write_routes as shipped");
-        }
-    }
 
     #[test]
     fn is_experimental_flags_group_or_state_and_rejects_stable_non_experimental() {

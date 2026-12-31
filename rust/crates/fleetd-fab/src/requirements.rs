@@ -751,10 +751,9 @@ const LEAN_TOOLCHAINS_SH: &str = r#"  T=; N=0
 pub(crate) const JOB_ASK_KINDS: [&str; 5] = ["sandbox", "root", "userns", "os", "docker"];
 /// The most bytes those lines hold.
 pub(crate) const JOB_ASK_LINES_LIMIT: usize = 112;
-/// $H, $P: capability_probes_sh and HOST_FACTS_SH, which come before it in one shell.
-const JOB_ASKS_SH: &str = r#"  A=-; O="$HOME/.cache/fleet/fab-ask-overlay"
-  if command -v bwrap >/dev/null 2>&1 && mkdir -p "$O" 2>/dev/null && bwrap --dev-bind / / --overlay-src "$O" --tmp-overlay /tmp --die-with-parent -- true </dev/null >/dev/null 2>&1; then A=bwrap; fi
-  printf 'sandbox %s\n' "$A"
+/// $H, $P: capability_probes_sh and HOST_FACTS_SH, which come before it in one shell. Its `sandbox` line asks OVERLAY_SH,
+/// the one text crate::lent::LOOK_SH asks beside: one ask of the overlay, not a second one.
+pub(crate) const JOB_ASKS_SH: &str = concat!(include_str!("ask_overlay.sh"), r#"  printf 'sandbox %s\n' "$A"
   A=-; if [ "$(stat -c %u /usr/bin/env 2>/dev/null)" = 0 ]; then A=uid0; fi
   printf 'root %s\n' "$A"
   A=-; if [[ -x $P/usr/local/libexec/fab-userns ]] && "$P/usr/local/libexec/fab-userns" -Urn true </dev/null >/dev/null 2>&1; then A=1; fi
@@ -763,7 +762,7 @@ const JOB_ASKS_SH: &str = r#"  A=-; O="$HOME/.cache/fleet/fab-ask-overlay"
   printf 'os %s\n' "${A:--}"
   A=-; if [[ -S $P/var/run/docker.sock && -w $P/var/run/docker.sock ]] && command -v docker >/dev/null 2>&1; then A=socket; fi
   printf 'docker %s\n' "$A"
-"#;
+"#);
 const MAX_CAPABILITY_PROBES: usize = 64;
 // The tag and newline plus one space and at most 128 literal bytes per name.
 pub(crate) const PROBE_LINE_LIMIT: usize = PROBE.len() + 1 + MAX_CAPABILITY_PROBES * 129;
@@ -964,7 +963,7 @@ mod hardening_tests {
         let one: BTreeMap<String, Value> = BTreeMap::from([("requires".to_owned(), serde_json::json!([OWN_KERNEL_ASK]))]);
         let refused = |command: &[&str], extra| own_kernel_docker_refusal(&command.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), extra).is_some();
         assert!(refused(&["bash", "-c", "make; own-kernel -r -- walk"], &asks));
-        // fleet-demojc-grok's read: without -r the machine has no root either.
+        // fleet-demokc-grok's read: without -r the machine has no root either.
         assert!(refused(&["own-kernel", "--", "sh", "-c", "make; contrib/box/in-machine true"], &asks));
         assert!(refused(&["own-kernel", "-n", "walk", "-r"], &asks));
         assert!(!refused(&["own-kernel", "-r", "--", "walk"], &asks));

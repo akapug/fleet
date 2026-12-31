@@ -672,8 +672,15 @@ pub fn seathealth_page_text(
         );
     }
     if sensor == "api" && reading.contains("content refusal (") {
+        let stood = reading
+            .split("the seat's context; ")
+            .nth(1)
+            .and_then(|rest| rest.split(" (").next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("a retry did not pass");
         return format!(
-            "{head} The provider refused the seat's context itself, so no retry of it can pass: fold it dropping the refused turn (`fleet seat fold {seat}`; a fold drops the turn a provider refused) and resume it on the fold. A provider refusal reroutes the work rather than holding it: the same turn hands the refused work to a seat or subagent of another family, pointed at the material on disk, never re-sent to the refusing provider. `fleet q seat-health` names every broken seat."
+            "{head} The provider refused the seat's context itself, {stood}: fold it dropping the refused turn (`fleet seat fold {seat}`; a fold drops the turn a provider refused) and resume it on the fold. A provider refusal reroutes the work rather than holding it: the same turn hands the refused work to a seat or subagent of another family, pointed at the material on disk, never re-sent to the refusing provider. `fleet q seat-health` names every broken seat."
         );
     }
     if sensor == "api" && reading.contains("upstream overload (") {
@@ -747,7 +754,7 @@ mod tests {
     fn seathealth_page_text_agy_signin_refusal_tells_person_and_advises_no_fold_or_relaunch() {
         let reading = "needs a sign-in: Error: Please sign in to view account usage.";
         for sensor in ["pane", "api"] {
-            let msg = seathealth_page_text("fleet-demomc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
+            let msg = seathealth_page_text("fleet-demonc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
             assert!(msg.contains("needs a sign-in"), "{msg}");
             assert!(msg.contains("Google sign-in was refused by agy"), "{msg}");
             assert!(!msg.contains("fleet seat relaunch"), "must not advise relaunch: {msg}");

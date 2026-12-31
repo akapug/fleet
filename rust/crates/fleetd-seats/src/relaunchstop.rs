@@ -337,7 +337,26 @@ pub const TURN_STARTED: &str = "a turn started, or its turn did not read, at its
 pub(crate) const LEFT_RUNNING: &str = "still running, started under it";
 
 /// Programs that serve more than one agent, by `comm`: never ended for one, whosever words they carry.
-const SHARED: [&str; 4] = ["fleetd", "fabd", "sccache", "tmux: server"];
+const SHARED: [&str; 5] = ["fleetd", "fabd", "sccache", "tmux: server", "gpg-agent"];
+
+/// Whether `proc_dir` (`/proc/<pid>`) is an OpenSSH ControlMaster mux process.
+/// OpenSSH rewrites `argv[0]` via `setproctitle("ssh: %s [mux]", ...)` while leaving `/proc/<pid>/comm` as `"ssh"`,
+/// so checking `cmdline` spares a shared mux master while still ending an ordinary `ssh` command a seat ran.
+pub(crate) fn is_ssh_control_master(proc_dir: &Path) -> bool {
+    // fail-open-allow: an unread comm cannot prove a ControlMaster; cmdline check or caller's fail-open comm check decides.
+    if std::fs::read_to_string(proc_dir.join("comm")).is_ok_and(|c| c.trim_end().starts_with("ssh:")) {
+        return true;
+    }
+    // fail-open-allow: an unread cmdline (process already exited or permission denied) proves no ControlMaster.
+    std::fs::read(proc_dir.join("cmdline")).is_ok_and(|raw| raw.starts_with(b"ssh:"))
+}
+
+/// Whether `proc_dir` (`/proc/<pid>`) is a shared server that serves more than one agent and must not be ended for one.
+pub(crate) fn is_shared_server(proc_dir: &Path) -> bool {
+    // fail-open-allow: a name that does not read counts as shared, so its process is left alone.
+    let Ok(comm) = std::fs::read_to_string(proc_dir.join("comm")) else { return true };
+    SHARED.contains(&comm.trim_end()) || is_ssh_control_master(proc_dir)
+}
 
 /// What runs below a seat's processes, each with its birth, noted while they live: one that outlives its parent is under
 /// process 1, and nothing then says whose it was. What the census names another seat's or a stranger's is never signalled,
@@ -391,8 +410,7 @@ impl<'a> Below<'a> {
                 continue;
             }
             let Ok((_, born)) = crate::wake::relaunch::stat_info(self.proc_root, pid) else { continue };
-            // fail-open-allow: a name that does not read counts as shared, so its process is left alone.
-            let shared = std::fs::read_to_string(at.join("comm")).map_or(true, |c| SHARED.contains(&c.trim_end()));
+            let shared = is_shared_server(&at);
             if shared || self.another_s(pid) { &mut self.theirs } else { &mut self.own }.insert(pid, Some(born));
         }
     }
@@ -782,6 +800,30 @@ mod left_behind_tests {
         assert!(outcome.iter().all(|(_, runs)| *runs), "ended what was not proven the seat's: {outcome:?}");
         let said = said.expect("the shared server is named");
         assert!(said.contains(&format!("pid {} (not its own", kept[3].1)), "{said}");
+    }
+
+    #[test]
+    fn shared_server_spares_gpg_agent_and_ssh_control_master_but_not_plain_ssh() {
+        let root = std::env::temp_dir().join(format!("shared-server-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str, comm: Option<&str>, cmdline: Option<&[u8]>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(c) = comm { std::fs::write(dir.join("comm"), format!("{c}\n")).unwrap(); }
+            if let Some(cmd) = cmdline { std::fs::write(dir.join("cmdline"), cmd).unwrap(); }
+            dir
+        };
+        assert!(is_shared_server(&mk("fleetd", Some("fleetd"), Some(b"fleetd\0"))));
+        assert!(is_shared_server(&mk("fabd", Some("fabd"), Some(b"fabd\0"))));
+        assert!(is_shared_server(&mk("sccache", Some("sccache"), Some(b"sccache\0"))));
+        assert!(is_shared_server(&mk("tmux", Some("tmux: server"), Some(b"tmux\0"))));
+        assert!(is_shared_server(&mk("gpg", Some("gpg-agent"), Some(b"gpg-agent\0--daemon\0"))));
+        assert!(is_shared_server(&mk("ssh-mux", Some("ssh"), Some(b"ssh: /tmp/cm-sock [mux]\0"))));
+        assert!(is_shared_server(&mk("ssh-comm", Some("ssh: /tmp/cm"), Some(b"ssh\0"))));
+        assert!(is_shared_server(&mk("unreadable", None, None)));
+        assert!(!is_shared_server(&mk("plain-ssh", Some("ssh"), Some(b"ssh\0host\0sleep\x0060\0"))));
+        assert!(!is_shared_server(&mk("sleep", Some("sleep"), Some(b"sleep\x0060\0"))));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

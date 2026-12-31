@@ -411,15 +411,18 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         tone: if !notary.altered.is_empty() || notary.why.is_some() || !notary.unproved.is_empty() { "warn" } else { "" },
     }));
     let notes = strings(&data.facts, "notes");
-    let gauge = |lab: &str, p95: &str, n: &str, bar: &str, note: &str| {
-        let (p, limit) = (fopt(g, p95), fopt(bars, bar));
-        let sub = if p.is_some() { format!("19 of 20 are faster; limit {}; {}", ms(limit), uopt(g, n).map_or_else(|| "samples not counted".into(), |n| count(n as usize, "sample", "samples"))) }
+    let gauge = |lab: &str, p95: &str, n: &str, bar: &str, note: &str, min_samples: usize| {
+        let (p, limit, samples) = (fopt(g, p95), fopt(bars, bar), uopt(g, n));
+        let sub = if p.is_some() { format!("19 of 20 are faster; limit {}; {}", ms(limit), samples.map_or_else(|| "samples not counted".into(), |n| count(n as usize, "sample", "samples"))) }
             else { notes.iter().find(|s| s.starts_with(note)).map_or_else(|| front_why.unwrap_or(if ops.hidden && !data.facts.contains_key("notes") { SIGN_IN_WHY } else { "nothing yet" }).to_owned(), |s| (*s).to_owned()) };
-        let over = p.zip(limit).is_none_or(|(p, l)| p > l);
+        let over = match (p, limit) {
+            (Some(p), Some(l)) => p > l && samples.is_none_or(|n| n >= min_samples as u64),
+            _ => true,
+        };
         tile(&Tile { id: "", href: &speed_tab, lab, big: ms(p), sub, tone: if over { "warn" } else { "" } })
     };
-    tiles.push_str(&gauge("Agent check speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency"));
-    tiles.push_str(&gauge("Chat page speed", "chat_page_p95_ms", "chat_page_samples", "chat_p95_ms", "chat page latency"));
+    tiles.push_str(&gauge("Agent check speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency", crate::health::HOOK_P95_MIN_SAMPLES));
+    tiles.push_str(&gauge("Chat page speed", "chat_page_p95_ms", "chat_page_samples", "chat_p95_ms", "chat page latency", 0));
     let lost = uopt(g, "unanswered_calls");
     let up = uopt(g, "uptime_s");
     if !above(NO_ANSWER) { tiles.push_str(&tile(&Tile {
@@ -817,5 +820,64 @@ mod tests {
         assert_eq!(reason_line("unanswered calls 1 exceeds console.health_unanswered_max (0): work.list at 10:51:36Z"), "calls that got no answer: 1, over the limit of 0: work.list at 10:51:36Z");
         let many = format!("unanswered calls 256 exceeds console.health_unanswered_max (0): {}", "hello at 15:23:01Z; ".repeat(9));
         assert!(reason_line(&many).starts_with("calls that got no answer: 256, over the limit of 0<details><summary>Which</summary>hello at"), "{}", reason_line(&many));
+    }
+
+    struct FixedHealth(crate::health::FrontGaugesSnapshot);
+    impl crate::health::FrontHealth for FixedHealth {
+        fn snapshot(&self) -> crate::health::FrontGaugesSnapshot { self.0.clone() }
+    }
+
+    #[test]
+    fn agent_check_speed_tile_waits_for_hook_p95_min_samples() {
+        let metrics = crate::cache::PageMetrics::new(32);
+        let started = metrics.started_at_s();
+        let settings = crate::settings::ConsoleSettings::default(); // health_hook_p95_ms = 100.0
+
+        // 20 hook calls with p95 = 200.24 ms (< 100 samples): tile must not warn, matching health::read_at.
+        let mut few = vec![10.0; 18];
+        few.extend([200.24; 2]);
+        let g_few = FixedHealth(crate::health::FrontGaugesSnapshot {
+            hook_calls: 20, hook_samples_ms: few, ..Default::default()
+        });
+        let page_few = crate::health::read_at(Some(&g_few), &metrics, &settings, started + 100.0);
+        let html_few = draw(&page_few, &Map::new());
+        assert_eq!(page_few.state, "ok", "{:?}", page_few.facts);
+        assert!(
+            html_few.contains(r#"<a class="tile " href="/health?tab=speed"><span class="lab">Agent check speed</span>"#),
+            "under HOOK_P95_MIN_SAMPLES the Agent check speed tile must not warn: {html_few}"
+        );
+
+        // 100 hook calls with p95 = 200.24 ms (== 100 samples): tile must warn.
+        let mut many = vec![10.0; 94];
+        many.extend([200.24; 6]);
+        let g_many = FixedHealth(crate::health::FrontGaugesSnapshot {
+            hook_calls: 100, hook_samples_ms: many, ..Default::default()
+        });
+        let page_many = crate::health::read_at(Some(&g_many), &metrics, &settings, started + 100.0);
+        let html_many = draw(&page_many, &Map::new());
+        assert_eq!(page_many.state, "degraded", "{:?}", page_many.facts);
+        assert!(
+            html_many.contains(r#"<a class="tile warn" href="/health?tab=speed"><span class="lab">Agent check speed</span>"#),
+            "at HOOK_P95_MIN_SAMPLES the Agent check speed tile must warn: {html_many}"
+        );
+
+        // Missing hook_samples with p95 over bar must fail closed (still warn).
+        let mut missing_samples = page_few.clone();
+        missing_samples.facts["gauges"].as_object_mut().unwrap().remove("hook_samples");
+        let html_missing = draw(&missing_samples, &Map::new());
+        assert!(
+            html_missing.contains(r#"<a class="tile warn" href="/health?tab=speed"><span class="lab">Agent check speed</span>"#),
+            "missing hook_samples must fail closed and warn: {html_missing}"
+        );
+
+        // Chat page speed keeps its own rule (warns over bar regardless of sample count).
+        let mut chat_slow = page_few;
+        chat_slow.facts["gauges"]["chat_page_samples"] = serde_json::json!(2);
+        chat_slow.facts["gauges"]["chat_page_p95_ms"] = serde_json::json!(300.0);
+        let html_chat = draw(&chat_slow, &Map::new());
+        assert!(
+            html_chat.contains(r#"<a class="tile warn" href="/health?tab=speed"><span class="lab">Chat page speed</span>"#),
+            "Chat page speed must still warn over its bar: {html_chat}"
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// row already leaves alone, an older process too, and this beginning of its words.
 pub(crate) const WITHDRAWN: &str = "withdrawn by ";
 
-pub(crate) fn is_withdrawal(by: &str, why: &str) -> bool {
+pub fn is_withdrawal(by: &str, why: &str) -> bool {
     by == crate::engine::FALL_WORD && why.starts_with(WITHDRAWN)
 }
 

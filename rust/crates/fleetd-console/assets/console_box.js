@@ -219,12 +219,6 @@ function below(words) {
   b.setSelectionRange(b.value.length, b.value.length);
   b.scrollTop = b.scrollHeight;
 }
-// The agent's lane is not drawn again under his finger: a line made anew between press and release gives no click. The room's
-// script draws what waited when the selection changes, so the release says that it did. The browser's menu keeps the release.
-for (const kind of ["pointerdown", "pointerup", "pointercancel", "contextmenu"]) document.addEventListener(kind, () => {
-  window.finger = kind === "pointerdown";
-  if (!window.finger) document.dispatchEvent(new Event("selectionchange"));
-}, true);
 let marked = "", typing = false;
 document.addEventListener("pointerdown", ev => {
   const element = ev.target.closest?.(SAID), held = getSelection();
@@ -274,7 +268,8 @@ mark();
 const seenRows=new Set();
 let watch;
 const signs=()=>{
-  const room=document.querySelector(".room[data-dm]"),scroller=document.querySelector("#rows");
+  // What another person saw is no sign of the owner's (chat.rs note_signs), so their page asks nothing.
+  const room=document.querySelector(".room[data-dm]:not([data-only])"),scroller=document.querySelector("#rows");
   if(!document.body.dataset.key||!room?.dataset.room||!scroller||!IntersectionObserver)return;
   // One watcher for the page, not one per draw: the live draw adds rows to a page that is already open.
   if(!watch)watch=new IntersectionObserver(es=>{

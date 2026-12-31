@@ -1213,7 +1213,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         let age = item["age_s"].as_f64().unwrap_or(0.0) as i64;
         let how = item["mechanism"].as_str().unwrap_or("");
         let line = format!("{REACH} row {id} in #{room} from {from}, {age}s past chat.reach_s and not yet seen: {} -- stay reachable with {how}", reach_body(text, id, from_is_owner(from, &owners)));
-        let why = match crate::delivery::typing_row(store, seat, id, || seams.type_wake(seat, &line), |t| matches!(t, TypeAs::Sent(_))) {
+        let why = match crate::delivery::typing_row(store, seat, id, || seams.type_wake(seat, &line)) {
             TypeAs::Sent(_) => {
                 latch.remove(&format!("{REFUSED}{key}"));
                 // An [ACT] typed in is watched for the turn it should open ([`no_turn_notes`]): its latch row names the row.
@@ -1272,7 +1272,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         let key = format!("{id}:{}", fold(seat));
         let age = item["age_s"].as_f64().unwrap_or(0.0) as i64;
         let line = format!("{REACH} row {id} in #{room} from {from}, {age}s old, seen and not answered: {} -- answer it (a reply, or `fleet chat ack {id} done --reply ROWID|--sha SHA|--task ID`, `blocked --note WHY` if not done); this is said once", reach_body(text, id, from_is_owner(from, &owners)));
-        match crate::delivery::typing_row(store, seat, id, || seams.type_wake(seat, &line), |t| matches!(t, TypeAs::Sent(_))) {
+        match crate::delivery::typing_row(store, seat, id, || seams.type_wake(seat, &line)) {
             TypeAs::Sent(_) => {
                 latch.remove(&format!("{REFUSED}{key}"));
                 mark(&mut latch, key, "reminded")?;
@@ -1808,10 +1808,10 @@ mod tests {
         let now = crate::readop::parse_ts_epoch("2026-12-10T00:30:00Z").unwrap() as f64;
         let rows = [
             json!({"id":"r-ask-close","from":"ask-close","dm":"bob","ts":"2026-12-10T00:01:00Z",
-                   "text":"fleet-democc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-democc-devin chose this proof"}),
+                   "text":"fleet-demodc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demodc-devin chose this proof"}),
             // The same text from an agent is a review ask today: the DM leg counts for a non-service.
             json!({"id":"r-agent-dm","from":"dave","dm":"bob","ts":"2026-12-10T00:01:30Z",
-                   "text":"fleet-democc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-democc-devin chose this proof"}),
+                   "text":"fleet-demodc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demodc-devin chose this proof"}),
             // The auto-land first-rank read ask (stand.rs:3178, next.rs:458), copied as it is posted: it opens "[ACT]".
             json!({"id":"r-auto-land","from":"auto-land","dm":"bob","ts":"2026-12-10T00:02:00Z",
                    "text":"[ACT] @bob first-rank read (pair), shop: lane/x (abc123def456) (lane tip abc123def456, landed abc123def456) by ann landed flagged unread (guard) — run: fleet land read abc123def456 WORDS — readers elsewhere: none found in 0 projects"}),

@@ -296,10 +296,19 @@ fn public_address(address: &str) -> Option<String> {
 /// Only live, anonymous heads and tags of a named GitHub upstream count. Never consult
 /// tracking refs or the destination cache here: this answer can exempt published history.
 pub fn public_github_tips(address: &str, timeout: std::time::Duration) -> Option<Vec<String>> {
+    public_refs(address, &["--heads", "--tags"], timeout)
+}
+
+/// [`public_github_tips`] of the branches alone.
+pub fn public_github_heads(address: &str, timeout: std::time::Duration) -> Option<Vec<String>> {
+    public_refs(address, &["--heads"], timeout)
+}
+
+fn public_refs(address: &str, kinds: &[&str], timeout: std::time::Duration) -> Option<Vec<String>> {
     const MAX_BYTES: usize = 16 << 20; // same bound as the author check's MAX_ATTR_STDOUT
     let url = public_address(address)?;
     let mut cmd = public_git();
-    cmd.args(["ls-remote", "--heads", "--tags", "--", &url]);
+    cmd.arg("ls-remote").args(kinds).args(["--", &url]);
     let out = crate::child::capped_and_ended(&mut cmd, None, timeout, MAX_BYTES).ok()?;
     if !out.ok() || out.out.len() >= MAX_BYTES { return None; }
     published_ids(std::str::from_utf8(&out.out).ok()?)
@@ -468,7 +477,7 @@ mod tests {
         for line in [
             "Generated with [Devin]",
             "Co-Authored-By: Devin <devin@example.com>",
-            "Co-Authored-By: fleet-democc-devin-2",
+            "Co-Authored-By: fleet-demodc-devin-2",
         ] {
             let msg = format!("fix: x\n\n{line}\n");
             assert_eq!(authoring_lines(&msg, &marks, &models), vec![(3, line.to_string())], "must catch: {line}");

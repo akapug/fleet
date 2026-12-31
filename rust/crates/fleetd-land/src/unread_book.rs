@@ -1050,7 +1050,7 @@ mod tests {
             let mut f = File::create(&path).unwrap();
             let seed = [
                 Entry::new(1, 100, Event::Listed { place: at_head(1), reads: vec![(test_a.clone(), Some("d1".into())), (test_b.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })),
+                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })),
                 Entry::new(3, 120, Event::Read { tip: make_oid(11), by: "bob".into(), family: "f".into() , said: None , why: None}),
             ];
             for e in &seed {
@@ -1066,7 +1066,7 @@ mod tests {
             log.append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }),
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None }),
                     Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
                     Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
                     Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() , said: None , why: None},

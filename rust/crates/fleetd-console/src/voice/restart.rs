@@ -1,6 +1,6 @@
 //! What a console takes up after a start: his last sentence without an answer, and questions that are still out.
 
-use super::answers::{deliver_room_reply_talk, say_unanswered};
+use super::answers::{deliver_room_reply_talk, say_unanswered, ReplyStyle};
 use super::briefing::LiveDigest;
 use super::call_record::OpenQuestion;
 use super::call_sheet::CallSheetStore;
@@ -93,12 +93,13 @@ pub(super) fn watch_question(at: &ResumePaths, rt: &FrontRuntime, cfg: &FrontCon
     let (chat_dir, state_root, settings_root) = (at.chat_dir.clone(), at.state_root.clone(), at.settings_root.clone());
     let (rt, cfg, owner, sys) = (rt.clone(), cfg.clone(), owner_name.to_owned(), system_prefix.to_owned());
     let whole = q.room.is_some() || asks_for_overall_report(&q.about);
+    let style = q.line_seat.map_or(ReplyStyle::Ordinary { report: whole }, |seat| ReplyStyle::Line { seat, notice: None });
     let room = q.room.unwrap_or_else(|| room.to_owned());
     let _ = std::thread::Builder::new().name("voice-front-resume".into()).spawn(move || {
         let _guard = guard;
         let store = ChatStore::new(&chat_dir, &state_root).with_settings_root(&settings_root).with_gate(gate_of(&rt.calls, q.window.as_ref()));
         fleetd_infra::dutyio::fold("voice-front", || {
-            let silent = deliver_room_reply_talk(&store, &room, &q.row_id, &owner, &q.about, q.item, 0, &sys, "", &cfg, &rt, whole);
+            let silent = deliver_room_reply_talk(&store, &room, &q.row_id, &owner, &q.about, q.item, 0, &sys, "", &cfg, &rt, style);
             say_unanswered(&store, &cfg, &rt, silent.into_iter().collect());
         });
     });

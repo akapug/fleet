@@ -8,7 +8,7 @@ main .lead{max-width:none;margin:0 0 14px;font-size:var(--t-lg);font-weight:600;
 .tell>summary{width:fit-content;list-style:none}.tell>summary::-webkit-details-marker{display:none}.needs .card>details:last-child{margin-bottom:0}.words textarea{display:block;width:100%;margin:8px 0;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 /* A time that is not known is said in the page's own words. */
 .asof:has(.unknown){visibility:hidden}main>.me:first-of-type,main>#device-windows{margin-top:16px}
-.said:not(:empty){position:sticky;top:calc(var(--bar) + 8px);z-index:4;width:fit-content;margin:0 0 12px;padding:8px 14px;color:var(--fg);background:var(--elev);border:1px solid var(--accent);border-radius:8px}.said.bad:not(:empty){border-color:var(--bad)}
+.said:not(:empty){position:sticky;top:calc(var(--bar) + 8px);z-index:4;width:fit-content;overflow-wrap:anywhere;margin:0 0 12px;padding:8px 14px;color:var(--fg);background:var(--elev);border:1px solid var(--accent);border-radius:8px}.said.bad:not(:empty){border-color:var(--bad)}
 .notice.sent{border-color:var(--ok)}.sent small{display:block}
 .needs .card{padding:16px 18px}.needs h3{font-size:var(--t-md)}.needs h3+.sub{margin:0}
 .card .opts{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}.opts li{max-width:none}

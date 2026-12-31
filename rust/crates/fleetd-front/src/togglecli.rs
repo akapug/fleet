@@ -107,7 +107,7 @@ fn entry(product: &Product, name: &str) -> Value {
 
 fn inspect(product: &Product, name: Option<&str>) -> Value {
     let mut out = Map::new();
-    for s in REGISTRY.iter().filter(|s| name.is_none_or(|n| n == s.name)) {
+    for s in REGISTRY.iter().filter(|s| (name.is_some() || !fleetd_console::UNREAD_SWITCHES.contains(&s.name)) && name.is_none_or(|n| n == s.name)) {
         out.insert(s.name.to_owned(), entry(product, s.name));
     }
     if let Some(n) = name.filter(|n| hook_member(n).is_some()) {
@@ -146,6 +146,9 @@ pub fn seat_toggle(global: &Path, caps: Option<&BTreeSet<String>>, who: &str, ar
 
 fn serve(product: &Product, caps: Option<&BTreeSet<String>>, who: &str, name: Option<&str>, action: &str, because: Option<&str>) -> CliAnswer {
     let usage = |why: &str| CliAnswer::refuse(2, format!("{why}\n{USAGE}"));
+    if action != "inspect" && name.is_some_and(|n| fleetd_console::UNREAD_SWITCHES.contains(&n)) {
+        return CliAnswer::out(1, vec![fleetd_console::UNREAD_SWITCH_SAYS.to_owned()]);
+    }
     if let Some(rung) = name.and_then(hook_member) {
         // Every listed rule the release carries, also one it ships off the list; a name without a rule is refused.
         if !fleetd_hooks::chains::is_listed_rung(rung) {

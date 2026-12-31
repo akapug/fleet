@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akapug/fleet/client/internal/jobroot"
 )
@@ -25,6 +26,9 @@ func jobRootInode(t *testing.T, path string) uint64 {
 }
 
 func TestJobRootSkipsNoOpRewriteAndPromotesOldestHalf(t *testing.T) {
+	// What the index file itself holds after a write: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	home := t.TempDir()
 	path := filepath.Join(home, "_global", ".state", "job-roots.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

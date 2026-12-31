@@ -85,6 +85,8 @@ pub enum Why {
     NotRunning,
     ModelUnreachable,
     ModelFails,
+    /// Words somebody left in its input line keep every message out, and fleet does not lift them ([`crate::host::leftwords`]).
+    WordsInItsLine,
 }
 
 /// What shows of a seat's work ([`signs`]).
@@ -118,7 +120,7 @@ pub fn signs(global: &Path, proc_root: &Path, seat: &str, record: &Map<String, V
         seen |= hooked.is_some() || wrote.is_some();
         let ended = crate::gather::hook_turn_ended(global, session, now);
         signs.worked = [hooked.and_then(|(call, ..)| call), ended, wrote].into_iter().flatten().reduce(f64::max);
-        if let Some(said) = store.and_then(|store| crate::opencodestore::progress(&store, session).ok()) {
+        if let Some(said) = store.and_then(|store| crate::opencodestore::progress(&store, session, now).ok()) {
             signs.worked = [signs.worked, said.worked].into_iter().flatten().reduce(f64::max);
             (signs.busy, signs.why, signs.why_at) = (said.busy, said.why, said.why_at);
         }
@@ -129,6 +131,9 @@ pub fn signs(global: &Path, proc_root: &Path, seat: &str, record: &Map<String, V
     }
     if let Some(pid) = live_pid(proc_root, record) {
         signs.busy |= tool_process(proc_root, pid).is_some();
+    }
+    if record.get("handle").and_then(Value::as_str).is_some_and(crate::host::leftwords::stands) {
+        return Some(Signs { why: Some(Why::WordsInItsLine), why_at: None, ..signs });
     }
     seen.then_some(signs)
 }

@@ -62,29 +62,6 @@ pub(crate) fn shut_cpus(snap: &super::StoreSnapshot, node: &crate::store::NodeRe
 pub(crate) const BOOK_HOLDS_KEY: &str = "book_holds";
 
 impl JobEngine {
-    /// A submit that names `actor`'s own booking of fixed cores runs on those cores: it is pinned to their node and
-    /// asks no wider than they are.
-    pub(super) fn bind_to_fixed(&self, actor: &str, req: &mut super::SubmitRequest) -> Result<(), FabError> {
-        let Some(bid) = req.extra.get(super::BOOKING_KEY).and_then(Value::as_str) else { return Ok(()) };
-        let (host, cpus) = {
-            let guard = self.lock_store()?;
-            let g = self.config.fleet_global_dir();
-            let Some(b) = guard.snapshot().bookings.values().find(|b| b.book_id() == Some(bid) && b.is_fixed() && b.is_live_at(now_ms()) && (b.held_by_in(g, actor) || b.made_by(actor))) else { return Ok(()) };
-            (b.host.clone(), b.booked_cores().and_then(|c| u32::try_from(c).ok()).unwrap_or(0))
-        };
-        if req.pin_host.as_ref().is_some_and(|h| *h != host) { return Ok(()); } // draw_booking refuses it in words
-        if req.min_cores.is_some_and(|least| least > cpus) {
-            return Err(FabError::bad_request(format!("booking {bid} holds {cpus} fixed CPUs on {host}, fewer than the {} this job needs at least: ask for {cpus} or fewer", req.min_cores.unwrap_or(0))));
-        }
-        req.max_cores = Some(req.max_cores.unwrap_or(cpus).min(cpus));
-        req.pin_host = Some(host);
-        if !req.strict {
-            req.strict = true;
-            req.extra.insert("strict_reason".to_owned(), json!("its booking's fixed cores are there"));
-        }
-        Ok(())
-    }
-
     /// What a booking's fixed cores leave a job that names it: no other work runs there, so only its holder's own jobs count,
     /// never the node's load, claims or reserves.
     #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -141,7 +118,7 @@ impl JobEngine {
         let of = |b: &crate::store::NodeBooking| b.is_fixed() && !b.extra.contains_key("fixed_use") && which(b);
         if !guard.snapshot().bookings.values().any(&of) { return Vec::new(); }
         let out = guard.snapshot_mut().bookings.values_mut().filter(|b| of(b)).map(|b| {
-            b.extra.insert("fixed_use".to_owned(), json!({ "unread": "being given back" }));
+            Self::mark_giving_back(b);
             (b.host.clone(), b.key())
         }).collect();
         let _ = guard.commit();
@@ -161,7 +138,11 @@ impl JobEngine {
         }
     }
 
-    fn give_one(store: &std::sync::Mutex<Box<dyn super::FabStore>>, executor: &dyn super::Executor, host: &str, key: &str) {
+    pub(super) fn mark_giving_back(b: &mut crate::store::NodeBooking) {
+        b.extra.insert("fixed_use".to_owned(), json!({ "unread": "being given back" }));
+    }
+
+    pub(super) fn give_one(store: &std::sync::Mutex<Box<dyn super::FabStore>>, executor: &dyn super::Executor, host: &str, key: &str) {
         let cost = use_of(&executor.book_cores(host, key, None));
         if cost.get("unread").is_some() { eprintln!("fabd: {host}: fixed cores of booking {key}: {cost}"); }
         let Ok(mut guard) = store.lock() else { return };

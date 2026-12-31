@@ -11,8 +11,7 @@ use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::configwrite;
 use fleetd_infra::time::{UtcTimestamp, Zone};
-use fleetd_store::config_kind;
-use fleetd_store::secret_names::is_secret_filename;
+use fleetd_store::estate_config;
 use fleetd_store::settings::{products::Product, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -66,6 +65,10 @@ pub(crate) const TOGGLES: [ToggleSpec; 13] = [
     ToggleSpec { name: "actuators.friction", key: "actuators.friction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
     ToggleSpec { name: "actuators.compaction", key: "actuators.compaction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["hooks:compaction"] },
 ];
+
+pub const UNREAD_SWITCHES: [&str; 3] = ["actuators.learn", "actuators.repeat_ask", "actuators.friction"];
+/// What a door says when a switch on [`UNREAD_SWITCHES`] is pressed.
+pub const UNREAD_SWITCH_SAYS: &str = "this switch is read by no program and changes nothing";
 
 pub(crate) const STORE_SUBDIRS: [&str; 6] = ["premises", "heuristics", "lexicon", "references", "priors", "constraints"];
 
@@ -410,10 +413,6 @@ pub(crate) fn has_parent_dir(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_under_run_dir(root: &Path, path: &Path) -> bool {
-    path.starts_with(root.join("run"))
-}
-
 pub(crate) fn fleet_home_root(store: &DecisionStore) -> Option<&Path> {
     if store.global_dir().file_name().and_then(|n| n.to_str()) != Some("_global") {
         return None;
@@ -424,69 +423,13 @@ pub(crate) fn fleet_home_root(store: &DecisionStore) -> Option<&Path> {
         .filter(|d| !d.as_os_str().is_empty() && d.parent().is_some())
 }
 
-pub(crate) fn is_project_modules_json(store: &DecisionStore, path: &Path) -> bool {
-    if path.file_name().and_then(|n| n.to_str()) != Some("modules.json") { return false; }
-    let Some(parent) = path.parent() else { return false };
-    let project = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if project.is_empty() || project.starts_with('.') || project == "_global" {
-        return false;
+/// The estate roots this door's config gate judges against: the state root, the `_global` dir and the fleet home.
+pub(crate) fn estate_config_roots(store: &DecisionStore) -> Vec<PathBuf> {
+    let mut roots = vec![store.state_root().to_path_buf(), store.global_dir().to_path_buf()];
+    if let Some(home) = fleet_home_root(store) {
+        roots.push(home.to_path_buf());
     }
-    [Some(store.state_root()), fleet_home_root(store)]
-        .into_iter()
-        .flatten()
-        .any(|root| {
-            parent.parent() == Some(root)
-                || fs::canonicalize(root)
-                    .ok()
-                    .is_some_and(|canon| parent.parent() == Some(canon.as_path()))
-        })
-}
-
-pub(crate) fn resolve_estate_config_path(
-    store: &DecisionStore,
-    raw_path: &str,
-    verb: &str,
-    empty_msg: &str,
-) -> Result<(PathBuf, PathBuf, &'static str), (u16, String)> {
-    let t = raw_path.trim();
-    if t.is_empty() || t.len() > 4096 || t.contains(['\n', '\r', '\0']) || t.starts_with('-') || !t.starts_with('/') {
-        return Err((400, empty_msg.into()));
-    }
-    let path = PathBuf::from(t);
-    if has_parent_dir(&path) { return Err((400, format!("{verb}: relative traversal is refused"))); }
-    let Some(kind) = config_kind(&path) else { return Err((400, format!("{verb}: path is not a recognized config file"))) };
-    if is_secret_filename(&path) { return Err((400, format!("{verb}: credential or secret files are refused"))); }
-    let roots = [Some(store.state_root()), Some(store.global_dir()), fleet_home_root(store)];
-    if !roots.into_iter().flatten().any(|r| path.starts_with(r)) {
-        return Err((400, format!("{verb}: path is outside the fleet estate")));
-    }
-    if roots.into_iter().flatten().any(|r| is_under_run_dir(r, &path)) {
-        return Err((400, format!("{verb}: runtime auth files are refused")));
-    }
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err((400, format!("{verb}: {} does not exist", path.display()))),
-        Err(e) => return Err((400, format!("{verb}: {e}"))),
-    };
-    if meta.file_type().is_symlink() {
-        return Err((400, format!("{verb}: symlink config paths are refused")));
-    }
-    let canon = fs::canonicalize(&path).map_err(|e| (400, format!("{verb}: {e}")))?;
-    let canon_roots: Vec<PathBuf> = roots
-        .into_iter()
-        .flatten()
-        .filter_map(|r| fs::canonicalize(r).ok())
-        .collect();
-    if !canon_roots.iter().any(|r| canon.starts_with(r)) {
-        return Err((400, format!("{verb}: path escapes the fleet estate")));
-    }
-    if canon_roots.iter().any(|r| is_under_run_dir(r, &canon))
-        || is_secret_filename(&canon)
-        || config_kind(&canon).is_none()
-    {
-        return Err((400, format!("{verb}: credential or secret files are refused")));
-    }
-    Ok((path, canon, kind))
+    roots
 }
 
 /// The config writer's backups dir — `owner_web.config_backups_dir`, `~` the fleet home's user as a seat's start and `fleet configs edit` resolve it — the one dir whose `.write-<hash>.lock` every writer of a file takes.
@@ -560,24 +503,22 @@ pub(crate) fn read_config_backups(store: &DecisionStore, display_path: &str, can
 }
 
 fn read_config(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, String)> {
-    let (path, canon, kind) = resolve_estate_config_path(
-        store,
-        raw_path,
-        "Not opened",
-        "say which file: its full path as Configs lists it",
-    )?;
-    let got = configwrite::read(&canon).map_err(|e| (400, format!("Not opened: {}", e.message)))?;
-    if !got.exists {
-        return Err((400, format!("Not opened: {} does not exist", path.display())));
+    let got = estate_config(
+        &estate_config_roots(store)[..],
+        raw_path.trim(),
+    ).map_err(|why| (400, format!("Not opened: {why}")))?;
+    if !got.read.exists {
+        return Err((400, format!("Not opened: {} does not exist", got.path.display())));
     }
-    let path_str = path.display().to_string();
-    let (editable, reason) = if is_project_modules_json(store, &path) || is_project_modules_json(store, &canon) {
-        (false, "fleet's per-project module config; use `fleet modules apply` for its schema and change log")
-    } else if got.newline == configwrite::Newline::Mixed {
-        (false, "a file with mixed newline styles is read only")
-    } else { (true, "") };
-    Ok(json!({"path": path_str, "type": kind, "editable": editable, "reason": reason, "content": got.content,
-        "revision": got.revision, "backups": read_config_backups(store, &path_str, &canon)}))
+    let path_str = got.path.display().to_string();
+    // The gate's own read-only sentence, shown rather than refused: a save through this door
+    // refuses on the very same words (owner_writes `classify_editable_config`).
+    let (editable, reason) = match got.readonly {
+        Some(why) => (false, why.strip_prefix("read-only: ").unwrap_or(why)),
+        None => (true, ""),
+    };
+    Ok(json!({"path": path_str, "type": got.kind, "editable": editable, "reason": reason, "content": got.read.content,
+        "revision": got.read.revision, "backups": read_config_backups(store, &path_str, &got.path)}))
 }
 
 /// The row as duty 8 reads it, live or closed; None when no ledger holds it.
@@ -1105,7 +1046,7 @@ fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool
 }
 
 pub(crate) fn read_toggle(store: &DecisionStore, name: &str) -> Result<Value, (u16, String)> {
-    let requested: Vec<&ToggleSpec> = if name.is_empty() { TOGGLES.iter().collect() }
+    let requested: Vec<&ToggleSpec> = if name.is_empty() { TOGGLES.iter().filter(|t| !UNREAD_SWITCHES.contains(&t.name)).collect() }
     else if let Some(spec) = TOGGLES.iter().find(|t| t.name == name) { vec![spec] }
     else { return Err((404, format!("{name} is not an optional control"))); };
     let toggles = match read_settings_map(store) {

@@ -47,8 +47,20 @@ const RESIDENT_UNITS: &[&str] = &["fleet-fleetd-*.service"];
 pub const ACCEPT_SOCKETS: [&str; 2] = ["fleetd.sock", "fleetd-seat.sock"];
 /// Seconds of resident kernel age before memory growth is judged.
 const RESIDENT_GROWTH_WARMUP_S: f64 = 1800.0;
-/// GiB of MemoryHigh set on weighed pane slices.
+/// GiB of MemoryHigh set on weighed pane slices, at most.
 const PANE_MEMORY_HIGH_GB: u64 = 32;
+/// The same on this computer: three eighths of its memory where that is less, or 32 GB would be all a computer of
+/// 32 GB has, and no limit.
+pub fn pane_memory_high_gb() -> u64 {
+    static HERE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HERE.get_or_init(|| pane_high_of(fleetd_infra::fs::read_regular(Path::new("/proc/meminfo")).ok()))
+}
+
+fn pane_high_of(meminfo: Option<Vec<u8>>) -> u64 {
+    let kb = meminfo.and_then(|b| String::from_utf8_lossy(&b).lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()));
+    // As sold: what reads as 31.2 is 32.
+    kb.map_or(PANE_MEMORY_HIGH_GB, |kb| (kb.div_ceil(4 << 20) * 4 * 3 / 8).clamp(1, PANE_MEMORY_HIGH_GB))
+}
 /// Seconds between two accept-queue reads before the queue trend is judged.
 const ACCEPT_TREND_S: f64 = 30.0;
 /// Seconds one stack pass may spend setting pane slices' weights.
@@ -200,7 +212,7 @@ impl LookSettings {
             },
             pane_slices: words("box_weight.pane_slices")?.unwrap_or_default(),
             weight: DEFAULT_BOX_WEIGHT,
-            pane_high: Some(PANE_MEMORY_HIGH_GB << 30),
+            pane_high: Some(pane_memory_high_gb() << 30),
             pane_watch: true,
             pane_pass_s: PANE_PASS_S,
             tool_scopes: TOOL_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
@@ -800,6 +812,8 @@ pub struct Hub {
     pub seat_asks: BTreeMap<String, SeatAsk>,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
     onsets: BTreeMap<String, i64>,
+    /// The weight and memory.high the remedy set under a slice's onset: one that wants another starts a new onset (offs).
+    weighed: BTreeMap<String, (u64, Option<u64>)>,
     /// One look's remedy writes share the 5 s pane pass budget: (the look, what its writes have left).
     pass: Option<(f64, Duration)>,
     /// Each off tool scope's onset: one episode keeps one `tool-weigh` obligation.
@@ -1029,6 +1043,7 @@ impl Hub {
             .collect();
         self.onsets
             .retain(|n, _| held.get(n).is_some_and(|s| *s != PropJudge::Ok));
+        self.weighed.retain(|n, _| self.onsets.contains_key(n));
         if !watch {
             return Vec::new();
         }
@@ -1040,8 +1055,14 @@ impl Hub {
             .collect();
         off.into_iter()
             .map(|s| {
-                let at = *self.onsets.entry(s.name.clone()).or_insert(now);
-                (s, at)
+                let at = self.onsets.entry(s.name.clone()).or_insert(now);
+                // Set already, and now wanted otherwise: an obligation opens once per name, so under the old onset nothing would
+                // set it again.
+                if self.weighed.get(&s.name).is_some_and(|had| *had != (s.want, s.want_high)) {
+                    self.weighed.remove(&s.name);
+                    *at = now.max(*at + 1);
+                }
+                (s, *at)
             })
             .collect()
     }
@@ -2117,6 +2138,7 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
         let was = pane_judged(want, pane_line(&path));
         let writes = match evaluate_weigh(&name, &was) {
             WeighDecision::Ok => {
+                hold(&hub).weighed.insert(name.clone(), want);
                 return Answer::Done(format!("box weight: pane slice {name} says CPUWeight={}", want.0))
             }
             WeighDecision::RetryUnknown(why) => return retry(why),
@@ -2157,6 +2179,7 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
                 unread_files(&got)
             ));
         }
+        hold(&hub).weighed.insert(name.clone(), want);
         Answer::Done(format!("box weight: pane slice {name} weighed {wrote}"))
     })
 }
@@ -2349,6 +2372,14 @@ pub fn mount_seat(
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
+
+    /// danger: refusal: all windows of agents together may take a whole small computer, and it answers nobody.
+    #[test]
+    fn the_windows_never_have_all_the_memory_of_a_small_computer() {
+        let of = |gb: f64| pane_high_of(Some(format!("MemTotal: {} kB\n", (gb * 1_048_576.0) as u64).into_bytes()));
+        assert_eq!([15.5, 31.2, 46.9, 62.7, 125.6].map(of), [6, 12, 18, 24, 32]);
+        assert_eq!(pane_high_of(None), 32);
+    }
 
     #[test]
     fn user_manager_rejects_dotdot_cgroup_traversal() {

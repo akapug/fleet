@@ -48,6 +48,20 @@ pub fn presses_path(record: &Path) -> PathBuf {
     beside(record, "presses")
 }
 
+/// What another person typed or pressed here: owner-words.jsonl -> owner-words.people.jsonl, beside it and never in it. A
+/// release from before [`of_another`] reads every console row of the record as the owner's, and never opens this file.
+pub fn people_path(record: &Path) -> PathBuf {
+    beside(record, "people")
+}
+
+/// Whether a row names a person who is not the owner of this computer. `person` says who it was and what he was then,
+/// `{"id", "name", "role", "by"}`: the owner is `role` "owner" by this Fleet's own list (`by` "local"), so the owner of a project
+/// at a linked home ("linked") or on this Fleet's own list ("local_project") is another person here. No field: the owner's row, as every row was before there was a second person. A
+/// `person` that does not say all of that is somebody else.
+pub fn of_another(row: &serde_json::Map<String, serde_json::Value>) -> bool {
+    row.get("person").is_some_and(|who| who["by"] != "local" || who["role"] != "owner")
+}
+
 /// The one owner prompt behind a record row: its stamp and its words.
 pub fn twin_key(at: &str, words: &str) -> Option<String> {
     (!at.is_empty()).then(|| format!("{at}\u{0}{words}"))
@@ -76,19 +90,6 @@ pub enum SentFrom {
     Phone,
 }
 
-/// Where a console message was sent from, with his network's name for the device: shown to him beside his words, never proof.
-#[derive(Clone, Debug)]
-pub struct Sender {
-    pub from: SentFrom,
-    pub name: Option<String>,
-}
-
-impl From<SentFrom> for Sender {
-    fn from(from: SentFrom) -> Self {
-        Self { from, name: None }
-    }
-}
-
 /// From this stamp on a console row that does not say where it was sent from proves nobody.
 const DEVICE_SAID_FROM: &str = "2026-12-24T14:00:00Z";
 
@@ -106,9 +107,12 @@ impl SentFrom {
 /// from the record to proof: an order, a grant and a quote of his stand on `Ok` alone; an `Err` row is context, shown as not
 /// proven. Two sources give a row to a person: his console, for that very message from a signed-in device of his, and Claude Code's own stamp on
 /// that prompt (human, typed or queued; both writers ask it), which a tool typing into a pane gets too, so a program's
-/// part is taken out by its fixed heads. WHICH person it was is the row's `speaker`.
+/// part is taken out by its fixed heads. WHICH name of his it was is the row's `speaker`; another person's row is never his ([`of_another`]).
 pub fn attributed(row: &serde_json::Map<String, serde_json::Value>) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     let word = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    if of_another(row) {
+        return Err("another person, not the owner");
+    }
     if word("speaker_by") == "console" {
         return match row.get("device").map(|d| d.as_str().unwrap_or("")) {
             // No field: written before the record said it; each of those came from a device of his. A later row must say it.
@@ -137,7 +141,7 @@ pub fn sent_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str>
 /// typed none of them, so [`attributed`] gives them to nobody, and whoever shows them says that they were heard.
 pub fn phoned_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
     let word = |k: &str| row.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    word("to").filter(|_| word("speaker_by") == Some("console") && word("device") == Some(SentFrom::Phone.word()))
+    word("to").filter(|_| word("speaker_by") == Some("console") && word("device") == Some(SentFrom::Phone.word()) && !of_another(row))
 }
 
 /// How a reader is told of such a row, its record's id cut to `short`.
@@ -600,6 +604,27 @@ mod tests {
             before.insert("at".into(), at.into());
             assert_eq!(attributed(&before).is_ok(), his, "{at}");
         }
+    }
+
+    // danger: login: a second person signed in on the console would give orders, grants and quotes as the owner
+    #[test]
+    fn another_persons_words_are_never_the_owners() {
+        let row = |device: SentFrom, person: serde_json::Value| {
+            let row = serde_json::json!({"speaker": "owner", "speaker_by": "console", "device": device.word(), "to": "seat-a", "text": "water the beds", "person": person});
+            row.as_object().unwrap().clone()
+        };
+        let person = |role: &str, by: &str| serde_json::json!({"id": "acct-7", "name": "owner", "role": role, "by": by});
+        for other in [person("member", "local"), person("owner", "linked"), person("admin", "linked"), person("Owner", "local"), person("owner", ""),
+            serde_json::json!({"id": "acct-7", "role": "owner"}), serde_json::json!({}), serde_json::Value::Null, "owner".into(), serde_json::json!(["owner", "local"])] {
+            let typed = row(SentFrom::Device, other.clone());
+            assert!(attributed(&typed).is_err() && sent_to(&typed).is_none(), "{other}");
+            assert_eq!(phoned_to(&row(SentFrom::Phone, other.clone())), None, "{other}");
+            let mut at_a_pane = typed;
+            at_a_pane.remove("speaker_by");
+            assert!(attributed(&at_a_pane).is_err(), "{other}");
+        }
+        let his = row(SentFrom::Device, person("owner", "local"));
+        assert_eq!((attributed(&his).as_deref(), sent_to(&his)), (Ok("water the beds"), Some("seat-a")));
     }
 
     #[test]

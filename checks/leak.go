@@ -975,7 +975,7 @@ func readLeakAllow(tip Tree, l LeakSettings) ([]LeakAllow, error) {
 		case (a.Token == "") == (a.ID == ""):
 			bad = "needs exactly one of token and id"
 		case a.Code == "PRIVATE_NAME" && a.Token != "":
-			bad = "admits a private name by its id, never the name"
+			bad = "admits a private name by its id, never the name (first 12 hex digits of sha256 of the word in small letters: printf NAME | sha256sum | cut -c1-12)"
 		case a.ID != "":
 			minLen := l.IDLen
 			if minLen < 8 {

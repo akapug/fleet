@@ -39,29 +39,40 @@ addEventListener("load",()=>{
   if(has("[data-picture],form[data-seat]"))want.push("/console_box.js");
   for(const u of want)get(u).catch(()=>{});
 });
+// No room is drawn again under his finger or his mouse button: a line made anew between press and release gives no click. The
+// room's script (console_chat.js) draws what waited when the selection changes, so the release says that it did. The browser's
+// menu keeps the release.
+for(const kind of["pointerdown","pointerup","pointercancel","contextmenu"])document.addEventListener(kind,()=>{
+  window.finger=kind==="pointerdown";
+  if(!window.finger)document.dispatchEvent(new Event("selectionchange"));
+},true);
 // The one line at the top of a page that says what is wrong with it: signed out, or no signal.
-function tell(text,link){
+function tell(text,link,href="/on-you#sign-in"){
   let p=document.querySelector("#lost");
   if(!p){p=document.createElement("p");p.id="lost";p.className="notice warn";p.setAttribute("role","status");document.querySelector("main").before(p)}
   p.replaceChildren(text);
-  if(link)p.append(" ",Object.assign(document.createElement("a"),{href:"/on-you#sign-in",textContent:link}));
+  if(link)p.append(" ",Object.assign(document.createElement("a"),{href,textContent:link}));
 }
-const SIGN="Sign in again.";
+// Whoever has no menu is not the owner: his way in is his own, and the first page says where he stands.
+const out=more=>{
+  const [said,...way]=document.querySelector("#menu")?["You are signed out."+more,"Sign in again."]:["You are not let in here now."+more,"See why.","/"];
+  tell(said,...way);
+  return said;
+};
 // A press refused because he is signed out says so in plain words, wherever its answer goes, and at the top with the way
 // in. The two refusals are the server's own (http.rs); they are only worded here.
 const net=window.fetch;
 window.fetch=async(...a)=>{
   const r=await net(...a);
   if(r.status!=403||!/session cookie|enrolled owner device/.test((await r.clone().json().catch(()=>0))?.error))return r;
-  tell("You are signed out. Nothing was sent.",SIGN);
-  return Response.json({error:"You are signed out. Nothing was sent"},{status:403});
+  return Response.json({error:out(" Nothing was sent.")},{status:403});
 };
 // Asked before a page read again is drawn over this one (console.js refresh, console_chat.js draw): true keeps this one.
 // A signed-out page is not drawn over a signed-in one, nor any page over a half-filled form a press made.
 let at=new Date;
 function off(p){
   if(!p?.querySelector("main")){tell("No signal. This page is from "+at.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})+".");return true}
-  if(document.body.dataset.key&&!p.body.dataset.key){if(!document.querySelector("#lost")?.textContent.startsWith("You are"))tell("You are signed out.",SIGN);return true}
+  if(document.body.dataset.key&&!p.body.dataset.key){if(!document.querySelector("#lost")?.textContent.startsWith("You are"))out("");return true}
   document.querySelector("#lost")?.remove();
   if([...document.querySelectorAll("form.ask input")].some(f=>f.value.trim()))return true;
   keepCards();

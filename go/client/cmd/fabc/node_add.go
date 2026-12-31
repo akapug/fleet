@@ -38,7 +38,9 @@ fab node add: make a Linux machine you can reach by plain ssh a build machine, f
   --ssh       the login, as you would give it to ssh; a name from your ssh config works too. More than once: several
               machines, called NAME-1, NAME-2 and so on. --ssh - reads a list from standard input, one login a line, or
               NAME USER@ADDRESS; it needs --yes. Each machine has its own result, and one that fails stops no other
-  --project   whose jobs may run there. The machine gets the source of these projects and of no other
+  Looking takes a Fab domain admin, as adding does. On a Fab you set up with fab init-local that is you, in that
+  project's folder; anywhere else the refusal names who to ask, and fab whoami says who you are.
+  --project   by name or id, whose jobs may run there. The machine gets the source of these projects and of no other
   --hours     it leaves by itself after N hours
   --idle      it leaves by itself once no job has run there for this many minutes
   --person    whether somebody works at it: it then lends little and takes it back. Left out, the look judges
@@ -278,6 +280,15 @@ func (m *addMachine) look(join joinCall) {
 		return
 	}
 	m.facts = facts
+	// The look asked the overlay question itself (rust/crates/fleetd-fab/src/ask_overlay.sh, the very text the node's probe
+	// asks) and answered it in `layer`, as the probe answers `sandbox`. Said once here, and it refuses nothing: the machine
+	// joins and builds in warm folders as it does today. A look that never asked says it was not looked at, never that it can.
+	switch said := saidWords(facts, "layer"); {
+	case len(said) == 1 && said[0] == "-":
+		m.notes = append(m.notes, "it "+fabd.NoLayerWords)
+	case len(said) != 1:
+		m.notes = append(m.notes, "whether it lays a shared folder was not looked at")
+	}
 	if m.key, err = join(m, "key", map[string]any{"facts": facts, "preview": true}); err != nil {
 		m.key = nil
 		m.failErr(err)

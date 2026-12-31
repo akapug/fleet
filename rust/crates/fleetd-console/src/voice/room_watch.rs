@@ -38,6 +38,7 @@ static VOICE_WATCH_WARNED: AtomicBool = AtomicBool::new(false);
 /// Watch `room` until `cfg.wait_s` is over, and hand each reply to `forwarded_id` to `on_reply`, until that says no. Waits
 /// until the stamp of the room's file changes, then reads only what was appended, and the whole room only when it was
 /// rotated or cut.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn watch_room_replies(
     store: &ChatStore,
     room: &str,
@@ -45,6 +46,7 @@ pub(super) fn watch_room_replies(
     owner_name: &str,
     cfg: &FrontConfig,
     closing: &AtomicBool,
+    mut notice: Option<(Instant, impl FnOnce())>,
     mut on_reply: impl FnMut(String, String) -> bool,
 ) {
     let wake = Arc::new(WakePlane::new());
@@ -56,7 +58,10 @@ pub(super) fn watch_room_replies(
             eprintln!("fleetd-console: voice-front room watch unavailable, falling back to polling: {why}");
         }
     }
-    let deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(cfg.wait_s);
+    let mut deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(cfg.wait_s);
+    if let Some((at, _)) = &notice {
+        deadline = deadline.max(*at + WATCH_STEP);
+    }
     // The rows of the thread, and the names of those who answered him in it.
     let mut thread_ids: HashSet<String> = HashSet::from([forwarded_id.to_owned()]);
     let mut seen_ids: HashSet<String> = HashSet::from([forwarded_id.to_owned()]);
@@ -83,11 +88,17 @@ pub(super) fn watch_room_replies(
         }
         // Stay parked until the room file stamp actually changes (no redundant full scans on idle wakeups).
         let token = wake.token();
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let next = notice.as_ref().map_or(deadline, |(at, _)| *at);
+        let remaining = next.saturating_duration_since(Instant::now());
         let step = remaining.min(WATCH_STEP);
         let _woke = wake.changed(token, step);
+        // Take a due notice before scanning, but give replies in that scan priority.
+        let due = if Instant::now() >= next { notice.take() } else { None };
         let now_stamp = room_file_stamp(store, room);
         if now_stamp == last_stamp {
+            if let Some((_, notify)) = due {
+                notify();
+            }
             continue;
         }
         last_stamp = now_stamp;
@@ -128,6 +139,9 @@ pub(super) fn watch_room_replies(
             if !on_reply(who, text) {
                 return;
             }
+        }
+        if let Some((_, notify)) = due {
+            notify();
         }
     }
 }

@@ -184,49 +184,24 @@ fn kept_client_source() -> Result<PathBuf, String> {
     Ok(vendored)
 }
 
-/// The `fabc` client, paired beside `fabclient` as a release ships them (`bin/fabc-client` + `bin/fabclient`) so verbs
-/// `fabc` delegates through `byFabclient` (`job list`, `maint`, `book`, `gc`, `input`) find their companion binary.
-/// Honors `FABC_BIN` when supplied (scripts/test-workspace exports it); raw `cargo test` builds `./cmd/fabc` from
-/// `go/client` once per test binary into `fabclient-go/fabc` (never colliding with a warm slot's legacy `fabc-go` file).
-/// Never falls back to an installed client.
-pub fn prior_fabc() -> PathBuf {
+pub fn fabclient() -> PathBuf {
     static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
             if let Some(named) = std::env::var_os("FABC_BIN").filter(|v| !v.is_empty()) {
-                let src = PathBuf::from(named);
-                let real = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
-                if !real.is_file() || real.parent().is_some_and(|dir| dir.join("fabclient").is_file()) {
-                    return Ok(src);
-                }
-                let companion = fabclient();
-                let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-                    .join(format!("fabc-paired-{}", std::process::id()));
-                fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-                let fabc_dst = dir.join("fabc");
-                install_executable(&real, &fabc_dst);
-                install_executable(&companion, &dir.join("fabclient"));
-                return Ok(fabc_dst);
+                return Ok(PathBuf::from(named));
             }
-            let companion = fabclient();
-            let dir = companion.parent().expect("fabclient dir");
-            built_once(dir.join("fabc"), |out| go_build(&kept_client_source()?, "./cmd/fabc", out))
+            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fabclient-go").join("fabc");
+            fs::create_dir_all(out.parent().expect("a directory")).map_err(|e| format!("create {}: {e}", out.display()))?;
+            built_once(out, |out| go_build(&kept_client_source()?, "./cmd/fabc", out))
         })
         .clone()
         .unwrap_or_else(|why| panic!("the fabc client: {why}"))
 }
 
-/// This tree's own fab client (go/client/cmd/fabclient) under the name a release gives it, built once per test binary.
-pub fn fabclient() -> PathBuf {
-    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fabclient-go").join("fabclient");
-            fs::create_dir_all(out.parent().expect("a directory")).map_err(|e| format!("create {}: {e}", out.display()))?;
-            built_once(out, |out| go_build(&kept_client_source()?, "./cmd/fabclient", out))
-        })
-        .clone()
-        .unwrap_or_else(|why| panic!("this tree's fabclient: {why}"))
+/// Alias for the one fab client (`fabclient`), kept for test helpers that call the legacy name.
+pub fn prior_fabc() -> PathBuf {
+    fabclient()
 }
 
 fn go_build(module: &Path, package: &str, out: &Path) -> Result<(), String> {

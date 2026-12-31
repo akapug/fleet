@@ -38,11 +38,14 @@ mod owner_forms;
 mod choices_page;
 mod spend;
 mod guards_page;
+pub mod linked;
 mod team_style_picker;
 mod outward;
 mod places;
 mod project_lead;
+mod project_rules;
 mod stop_press;
+mod people;
 mod press;
 mod seat_refusal;
 mod veto;
@@ -86,6 +89,7 @@ pub(crate) mod roster;
 pub mod said;
 mod said_twice;
 pub mod seat_walk;
+pub(crate) mod window_view;
 pub(crate) mod seat_rest;
 pub(crate) mod seats_readiness;
 pub(crate) mod sensors;
@@ -127,6 +131,7 @@ pub(crate) mod voice_stream {
 }
 pub use home_work::{TaskHealth, TaskRows, TasksById};
 pub use decisions::{ConsoleDoorBackend, DecisionStore, KeeperTell};
+pub use owner_reads::{UNREAD_SWITCHES, UNREAD_SWITCH_SAYS};
 pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
@@ -137,7 +142,7 @@ pub use cache::{
 pub use door::{validate_post_shape, BackendOutcome, OwnerDoor, OwnerDoorBackend, WriteReceipt};
 pub use http::{
     read_seats_unified, Console, DomainWrite, HttpRequest, OwnerAuthority, WriteError, WriteOutcome, GAUGE_HEADER,
-    WALK_HEADER,
+    VOICE_JS, WALK_HEADER,
 };
 pub use listen::{
     host_allowed, is_loopback_name, is_loopback_peer, is_tailnet_ip,

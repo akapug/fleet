@@ -182,7 +182,7 @@ impl Default for FactCaps {
             ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remotes", 16 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10), ("git.main_kept", 64),
             ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10), ("shared.tracked", 4 << 10),
             ("git.ignored", 1 << 10), ("git.tracked", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
-            ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("stop.turn_owner", 64), ("chat.inbox", 64 << 10),
+            ("git.other_remote_tips", 256 << 10), ("git.fork_parent", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("stop.turn_owner", 64), ("chat.inbox", 64 << 10),
             ("chat.beacon", 16 << 10),
             ("stop.reply_data", 256 << 10), ("seat.of", 1 << 10),
             ("seat.chat_name", 1 << 10), ("seat.chat_session", 1 << 10), ("sessionstart.answer", 8 << 10), ("compaction.carry", 64 << 10),
@@ -284,6 +284,8 @@ pub struct LiveFactContext {
     pub(crate) sessionstart_answer: OnceLock<Value>,
     /// The credit `git.scan_commits` read in this call, which a later scan that cannot run answers with.
     pub(crate) credit_read: git_attribution::CreditRead,
+    /// What names a fork's parent and its branches: GitHub, and a test's stand-in.
+    pub fork_parent: Arc<fleetd_store::registry_publish::forkparent::Read>,
     shell_cache: OnceLock<Result<ShellRead, String>>,
     handed: OnceLock<crate::payload::Payload>,
 }
@@ -350,6 +352,7 @@ impl LiveFactContext {
             git_configs: std::sync::Mutex::new(HashMap::new()),
             sessionstart_answer: OnceLock::new(),
             credit_read: git_attribution::CreditRead::default(),
+            fork_parent: Arc::new(|fork, wait| fleetd_store::registry_publish::forkparent::read(fork, &[], wait)),
             shell_cache: OnceLock::new(),
             handed: OnceLock::new(),
         }
@@ -735,140 +738,8 @@ impl LiveSettings {
 }
 
 #[cfg(test)]
-mod live_settings_tests {
-    use super::*;
-    use serde_json::json;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    // A door note's display width, not a policy or access decision.
-    const WIDTH: &str = "door.line_bytes";
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "hooks-settings-cache-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn timed_display_width_expires_in_the_cache_without_a_write() {
-        for (until, at) in [(json!(100.25), 100.25), (json!("1970-01-01T00:01:40Z"), 100.0)] {
-            let dir = Scratch::new();
-            let path = dir.0.join("settings.json");
-            let doc = json!({
-                (WIDTH): 300,
-                "_settings_until": {
-                    (WIDTH): {"value": 300, "until": until, "prior": 200, "prior_present": true}
-                }
-            });
-            fs::write(&path, doc.to_string()).unwrap();
-            let before = at - 0.5;
-            let seed = load_effective_settings_values_at(&dir.0, None, before);
-            assert_eq!(seed.get(WIDTH), Some(&json!(300)));
-            let cache = LiveSettings::new(dir.0.clone(), None, seed.clone());
-            let stamp = file_stamp(&path);
-
-            let active = cache.current_with_clock(|| before);
-            assert_eq!(active.get(WIDTH), Some(&json!(300)));
-            assert!(Arc::ptr_eq(&active, &cache.current_with_clock(|| at - 0.25)));
-
-            let lapsed = cache.current_with_clock(|| at);
-            assert_eq!(lapsed.get(WIDTH), Some(&json!(200)));
-            assert!(!Arc::ptr_eq(&active, &lapsed));
-            assert!(Arc::ptr_eq(&lapsed, &cache.current_with_clock(|| at + 0.5)));
-            assert_eq!(file_stamp(&path), stamp);
-
-            // A map resolved before expiration cannot seed a disk-backed cache at/after it.
-            let cold = LiveSettings::new(dir.0.clone(), None, seed);
-            assert_eq!(cold.current_with_clock(|| at).get(WIDTH), Some(&json!(200)));
-        }
-    }
-
-    /// Every timed shape the cold reader (fleetd-store `settings::products::Product`) resolves must also schedule the warm cache's
-    /// refill: a sidecar dose (numeric and ISO deadline, prior restored or removed), and the legacy inline wrapper
-    /// `{"value": V, "until"|"until_epoch": T}` that the settings engine's inline timed wrappers still honor. Swept across every
-    /// deadline with no file write, the cache answers what a cold read at the same instant answers.
-    #[test]
-    fn the_cache_answers_the_cold_reader_at_every_deadline_of_every_timed_shape() {
-        const LINES: &str = "beacon_doorbell.debounce_s";
-        let docs = [
-            json!({(WIDTH): {"value": 300, "until": 100.0}}),
-            json!({(WIDTH): {"value": 300, "until_epoch": 100.0, "until": "1970-01-01T00:03:20Z"}}),
-            json!({
-                (WIDTH): 300,
-                (LINES): 77,
-                "_settings_until": {
-                    (WIDTH): {"value": 300, "until": "1970-01-01T00:01:40Z", "prior": 200, "prior_present": true},
-                    (LINES): {"value": 77, "until": 50.0, "prior": null, "prior_present": false}
-                }
-            }),
-            json!({
-                (LINES): {"value": 77, "until": 50.0},
-                (WIDTH): 300,
-                "_settings_until": {(WIDTH): {"value": 300, "until": 100.0, "was": 200}}
-            }),
-        ];
-        for doc in docs {
-            let dir = Scratch::new();
-            fs::write(dir.0.join("settings.json"), doc.to_string()).unwrap();
-            let cache = LiveSettings::new(dir.0.clone(), None, BTreeMap::new());
-            assert_eq!(cache.current_with_clock(|| 10.0).get(WIDTH), Some(&json!(300)), "{doc}: the dose is live first");
-            for t in [10.0, 49.5, 50.0, 60.0, 99.5, 100.0, 150.0, 200.0, 250.0] {
-                let cold = load_effective_settings_values_at(&dir.0, None, t);
-                for key in [WIDTH, LINES] {
-                    assert_eq!(cache.current_with_clock(|| t).get(key), cold.get(key), "{doc}: {key} at {t}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn absent_settings_keep_the_injected_map_until_a_file_appears() {
-        let dir = Scratch::new();
-        let cache = LiveSettings::new(dir.0.clone(), None, BTreeMap::from([(WIDTH.into(), json!(300))]));
-        let injected = cache.current_with_clock(|| 10.0);
-        assert_eq!(injected.get(WIDTH), Some(&json!(300)));
-        assert!(Arc::ptr_eq(&injected, &cache.current_with_clock(|| 11.0)));
-
-        fs::write(dir.0.join("settings.json"), json!({(WIDTH): 200}).to_string()).unwrap();
-        assert_eq!(cache.current_with_clock(|| 12.0).get(WIDTH), Some(&json!(200)));
-    }
-
-    #[test]
-    fn a_file_replaced_during_reload_is_not_cached_under_either_stamp() {
-        let dir = Scratch::new();
-        let path = dir.0.join("settings.json");
-        let replacement = dir.0.join("next.json");
-        fs::write(&path, json!({(WIDTH): 300}).to_string()).unwrap();
-        fs::write(&replacement, json!({(WIDTH): 200}).to_string()).unwrap();
-        let cache = LiveSettings::new(dir.0.clone(), None, BTreeMap::new());
-
-        let racing = cache.current_with_clock(|| {
-            fs::rename(&replacement, &path).unwrap();
-            10.0
-        });
-        assert!(cache.state.lock().unwrap().stamp.is_none());
-        let stable = cache.current_with_clock(|| 11.0);
-        assert!(!Arc::ptr_eq(&racing, &stable));
-        assert_eq!(stable.get(WIDTH), Some(&json!(200)));
-        assert!(Arc::ptr_eq(&stable, &cache.current_with_clock(|| 12.0)));
-    }
-}
+#[path = "../../tests/unit/facts/live_settings_tests.rs"]
+mod live_settings_tests;
 
 /// Read and decode a JSON file if it exists; returns `Ok(None)` on ENOENT. The bytes come through the resident
 /// stat-keyed [`fleetd_infra::filecache`] (the gate-2 read-rate cure): an unchanged settled state file's repeat fact
@@ -2159,124 +2030,5 @@ pub(crate) fn call_chat_dir(
 }
 
 #[cfg(test)]
-mod failopen_wave4_tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn measured_walk_counts_a_dangling_link_but_not_its_absent_target() {
-        let dir = std::env::temp_dir().join(format!("walk-dangling-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        symlink(dir.join("missing"), dir.join("link")).unwrap();
-        std::fs::write(dir.join("file"), b"abc").unwrap();
-        let walk = |cap| read_walk(&serde_json::json!({"path":dir, "follow":true, "names":[], "cap":cap, "max_bytes":3}));
-        let exact = walk(2);
-        let over = walk(1);
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(exact.unwrap(), serde_json::json!({"ok":true, "rels":[], "bytes":3}));
-        assert_eq!(over.unwrap(), serde_json::json!({"ok":false, "overflow":true}));
-    }
-
-    #[test]
-    fn measured_walk_stops_before_decoding_the_first_over_budget_entry() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = std::env::temp_dir().join(format!("walk-budget-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        // A single non-UTF8 name distinguishes overflow at read_dir from decoding the whole directory first.
-        std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xff")), b"x").unwrap();
-        let result = read_walk(&serde_json::json!({"path":dir, "follow":false, "names":[], "cap":0, "max_bytes":10}));
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result.unwrap(), serde_json::json!({"ok":false, "overflow":true}));
-    }
-
-    #[test]
-    fn read_json_opt_refuses_symlink_and_dangling_symlink() {
-        let dir = std::env::temp_dir().join(format!("failopen-w4-facts-json-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let decoy = dir.join("decoy.json");
-        std::fs::write(&decoy, serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap()).unwrap();
-        let sym = dir.join("doc.json");
-        symlink(&decoy, &sym).unwrap();
-        assert!(
-            read_json_opt(&sym).is_err(),
-            "read_json_opt must refuse symlinked JSON file"
-        );
-
-        let dangling = dir.join("dangling.json");
-        symlink(dir.join("missing.json"), &dangling).unwrap();
-        assert!(
-            read_json_opt(&dangling).is_err(),
-            "read_json_opt must refuse dangling symlink instead of returning Ok(None)"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_json_opt_serves_settled_unchanged_files_from_filecache() {
-        fn rchar() -> u64 {
-            let raw = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-            raw.lines()
-                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-                .expect("rchar line")
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "factcache-json-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.json");
-        // ~192 KiB of JSON: big enough that ten uncached reads are unambiguous rchar.
-        let doc = serde_json::json!({"seat": "seat-a", "pad": "x".repeat(192 * 1024)});
-        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-
-        assert_eq!(read_json_opt(&path).unwrap(), Some(doc.clone()));
-        let b0 = rchar();
-        for _ in 0..10 {
-            assert_eq!(read_json_opt(&path).unwrap(), Some(doc.clone()));
-        }
-        let steady = rchar().saturating_sub(b0);
-        eprintln!("10x steady read_json_opt (~192 KiB, same thread): rchar={steady} B");
-        assert!(
-            steady < 16_384,
-            "10 steady read_json_opt calls read {steady} B (expected < 16 KiB vs ~1.9 MiB uncached)"
-        );
-
-        // A rewrite moves the stamp: the next call reads the new doc at once.
-        let grown = serde_json::json!({"seat": "seat-a", "pad": "x".repeat(192 * 1024), "more": true});
-        std::fs::write(&path, serde_json::to_vec(&grown).unwrap()).unwrap();
-        assert_eq!(read_json_opt(&path).unwrap(), Some(grown));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_text_rejects_directory_and_symlink_to_dir_before_size_cap() {
-        let dir = std::env::temp_dir().join(format!("failopen-w4-facts-text-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sub = dir.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let link = dir.join("sub-link");
-        symlink(&sub, &link).unwrap();
-
-        let dir_res = read_text(&serde_json::json!(sub.to_str().unwrap()), 0).unwrap();
-        assert_ne!(
-            dir_res["error"],
-            serde_json::json!("too_large"),
-            "directory must be refused as non-regular before max_bytes check: {dir_res}"
-        );
-        let link_res = read_text(&serde_json::json!(link.to_str().unwrap()), 0).unwrap();
-        assert_ne!(
-            link_res["error"],
-            serde_json::json!("too_large"),
-            "symlink to directory must be refused as non-regular before max_bytes check: {link_res}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "../../tests/unit/facts/failopen_wave4_tests.rs"]
+mod failopen_wave4_tests;

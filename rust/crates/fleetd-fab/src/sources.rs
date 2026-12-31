@@ -73,7 +73,7 @@ pub(crate) fn holds_in_history(bare: &Path, of: &str, by: &str, limit: Duration)
 pub const INPUT_MANIFEST_FORMAT: &str = "fabd-input-2";
 pub const DEFAULT_INPUT_CHUNK_BYTES: u64 = 16 << 20;
 pub const DEFAULT_INPUT_READ_TIMEOUT_S: u64 = 120;
-const INPUT_PATH_MAX: usize = 4096;
+pub(crate) const INPUT_PATH_MAX: usize = 4096;
 const INPUT_LINK_HOPS: usize = 40;
 
 fn resolve_input_link<'a>(

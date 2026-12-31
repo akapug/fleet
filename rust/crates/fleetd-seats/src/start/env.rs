@@ -15,6 +15,8 @@ pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 pub const CARRY_PLUGIN_KEY: &str = "carry.plugin_dir";
 /// The seats that load fleet's plugin for the Orca window their pane is in: seat names, `*` all, empty none.
 pub const ORCA_STATUS_KEY: &str = "seats.orca_status_hooks";
+/// Whether Orca's own hooks are taken out of seats' homes (crate::duty::take_orca_hooks).
+pub const ORCA_HOOKS_REMOVED_KEY: &str = "seats.orca_own_hooks_removed";
 /// The release estate root (fleetd-seats duty/settings `release_roots` reads the same key) and its shipped default, so the
 /// carry plugin resolves from the release the install runs.
 use fleetd_infra::release_estate::ESTATE_ROOT_KEY;
@@ -305,9 +307,14 @@ fn is_plugin(folder: &str, name: &str) -> bool { Path::new(folder).file_name().i
 /// Whether this seat's start asks its pane host for a status plugin: [`ORCA_STATUS_KEY`] names it, and Orca's own hooks
 /// neither stand in its config home nor ride one of `lists` (the plugin lists this start knows). Orca puts them into the
 /// homes it manages, and a home that has them gets nothing twice; one whose settings do not read may have them, an Err.
+/// With [`ORCA_HOOKS_REMOVED_KEY`] on they are being taken out, so the home is not asked. The plugin posts to the console at
+/// its shipped address (plugins/fleet-orca-status), so a console that is off or moved gets no plugin.
 pub fn wants_status_plugin(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>, lists: &[Option<&str>]) -> Result<bool, String> {
     if !words(settings, ORCA_STATUS_KEY).iter().any(|s| s == seat || s == "*") { return Ok(false); }
     if lists.iter().flatten().any(|list| list.split(':').any(|d| is_plugin(d, "orca-status-hooks"))) { return Ok(false); }
+    let moved = ["console.enabled", "console.port", "web.bind"].iter().any(|key| settings.get(*key).is_some_and(|v| Some(v) != crate::duty::shipped_defaults().get(*key)));
+    if moved { return Ok(false); }
+    if settings.get(ORCA_HOOKS_REMOVED_KEY).and_then(Value::as_bool) == Some(true) { return Ok(true); }
     let Some(home) = text(record.get("config_home")) else { return Ok(false) };
     let held = Path::new(home).join("settings.json");
     let unread = |e: std::io::Error| format!("{} did not read ({e}), so it may hold Orca's hooks: no status plugin is loaded", held.display());

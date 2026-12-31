@@ -10,7 +10,7 @@ use super::heard::{
     asks_for_the_unheard, let_wait, maybe_join_cut_sentence, take_overheard, SaidNear, I_HEAR_YOU, NOT_MEANT_FOR_ME, SHALL_I_PASS_IT_ON, TELL_WHOM, WAS_THAT_FOR_ME,
 };
 use super::her_words::{
-    asks_what_he_means, claims_agent_asked, claims_asked_before, knows_nothing_of_it, offers_to_ask, only_says_she_looks, promises_later, promises_lookup_or_check, SpokenCap,
+    asks_what_he_means, claims_agent_asked, claims_asked_before, knows_nothing_of_it, offers_to_ask, only_says_she_looks, promises_later, promises_lookup_or_check,
 };
 use super::his_words::{
     asked_whom, asks_her_to, classify_pass_policy, corrects_her, hand_on, has_consent_word, is_halt, is_his_subject, is_hold_phrase, is_pure_small_talk, is_question,
@@ -22,7 +22,7 @@ use super::lookups::LookResult;
 use super::look_rounds::{answers_herself, reaches_him, recover_missing_lookup, run_talk_lookup_rounds, says_it_herself, search_for, Filler};
 use super::names::is_name_of;
 use super::outgoing::{
-    execute_talk_asks, execute_talk_pass, resolve_talk_pass, talk_fallback_to_lead, whom_he_means, DUPLICATE_ORDER_WINDOW_MS, FAULT, HisWords,
+    execute_talk_asks, execute_talk_pass, resolve_talk_pass, talk_fallback_to_lead, watch_given, whom_he_means, DUPLICATE_ORDER_WINDOW_MS, FAULT, Giving, HisWords,
 };
 use super::parser::{AskCmd, Directive, LookCmd, PassCmd, StreamEvent, TalkStreamParser};
 use super::projects::spoken_seat_label;
@@ -31,7 +31,7 @@ use super::say::{append_front_reply_or_dm, append_triage_ledger, say_front, say_
 use super::settings::FrontConfig;
 use super::stream::{llm_request_target, stream_chat_completion, LlmPriority, StreamOutcome, TOTAL_STREAM_TIMEOUT_S};
 use super::text::unsaid_in;
-use super::told_by_code::{asks_for_overall_report, goes_on, told_by_code, Told, READ_TO_THE_END};
+use super::told_by_code::{asks_for_overall_report, told_by_code, Told};
 use super::tone::{is_musing, is_wish, says_more, Tone};
 use fleetd_chat::store::ChatStore;
 use std::sync::atomic::Ordering;
@@ -43,11 +43,6 @@ const CONTINUATION_BATCH_CHARS: usize = 140;
 /// How long a fault he tells waits for the model's one line about it.
 const FAULT_LINE_WAIT: Duration = Duration::from_secs(1);
 
-/// With "The fleet lead has it." before it the question stays within the forty words of the challenging tone.
-const MOST_WORDS_ASKED_BACK: usize = 34;
-/// Behind who has his fault: under eight words it is a word of courtesy, and a short one goes before one of up to [`MOST_WORDS_ASKED_BACK`].
-const SHORT_BESIDE: std::ops::RangeInclusive<usize> = 8..=25;
-
 /// An answer of the code's own: on the sheet, then one row for each of its parts. `alone`: no agent is asked beside it, so the
 /// turn's line is written here. Gives back when the first row stood, and the rows.
 #[allow(clippy::too_many_arguments)]
@@ -58,8 +53,7 @@ fn say_told(
         let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
         let what = told.what;
         let item = call.add_item("all", &format!("looked {what} all"), &format!("{what}:all"), &digest.ask_id, None);
-        call.finish_item(item, ItemState::Back, Some(&told.answer), if what == "landed" { "lands" } else { what });
-        call.keep_rest(&told.rest);
+        call.finish_item(item, ItemState::Back, Some(&told.read.join(" ")), if what == "landed" { "lands" } else { what });
         call.mark_item_read(item);
     }
     let (mut row1_ms, mut spoken) = (None, Vec::new());
@@ -106,44 +100,24 @@ pub(super) fn run_talk_turn(
     // He has gone on: the words before these were not for her.
     drop(take_overheard(&rt.overheard, |call, _| call == &digest.call));
     let hold_phrase = is_hold_phrase(&effective_utterance);
-    let mut withheld = String::new();
     if hold_phrase {
         // Item (5): park returning answers immediately whenever the owner says "hold on",
         // regardless of whether the model writes @quiet.
         let mut state = rt.held_for_owner.0.lock().unwrap_or_else(|e| e.into_inner());
         state.0 = true;
     } else {
-        let (missed, rest, cut_off) = {
+        let missed = {
             let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
             call.go_on();
-            (call.unheard_answer(), call.take_rest(), call.cut_off_projects())
+            call.unheard_answer()
         };
         if !missed.is_empty() && asks_for_the_unheard(&effective_utterance, &digest.routing_seat_names()) {
             rt.turn_seq.fetch_add(1, Ordering::SeqCst);
-            rt.call.lock().unwrap_or_else(|e| e.into_inner()).keep_rest(&rest);
             say_without_model(store, cfg, rt, digest, started, &effective_utterance, &missed, "what he hung up on");
             release_held_answers(store, cfg, rt);
             return;
         }
-        let goes_on = (!rest.is_empty() || !cut_off.is_empty()) && goes_on(&rt.call.lock().unwrap_or_else(|e| e.into_inner()), &effective_utterance);
-        if goes_on {
-            rt.turn_seq.fetch_add(1, Ordering::SeqCst);
-            // A rest kept since stands before what he talked over.
-            if (rest.is_empty() || rest == READ_TO_THE_END) && !cut_off.is_empty() {
-                rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_owner_turn(&digest.ask_id, &effective_utterance, digest.via);
-                say_told(store, cfg, rt, digest, started, &effective_utterance, &Told::projects(cut_off), true);
-            } else {
-                let read = if rest == READ_TO_THE_END { "That was all.".to_owned() } else { rest.clone() };
-                let later = if rest == READ_TO_THE_END { "" } else { READ_TO_THE_END };
-                rt.call.lock().unwrap_or_else(|e| e.into_inner()).keep_rest(later);
-                say_without_model(store, cfg, rt, digest, started, &effective_utterance, &read, "rest of the last answer");
-            }
-        }
         release_held_answers(store, cfg, rt);
-        if goes_on {
-            return;
-        }
-        withheld = rest;
     }
 
     if sets_tone.is_none() {
@@ -179,7 +153,6 @@ pub(super) fn run_talk_turn(
     if him == Some(None) {
         rt.turn_seq.fetch_add(1, Ordering::SeqCst);
         say_without_model(store, cfg, rt, digest, started, &effective_utterance, TELL_WHOM, "nobody was named");
-        rt.call.lock().unwrap_or_else(|e| e.into_inner()).keep_rest(&withheld);
         return;
     }
     // Good news is thanked and sent to nobody. After a question of hers it is his answer, which the turn reads.
@@ -188,7 +161,7 @@ pub(super) fn run_talk_turn(
         say_without_model(store, cfg, rt, digest, started, &effective_utterance, "Glad to hear it. Thank you.", "good news");
         return;
     }
-    if policy == PassPolicy::FrontQuestion {
+    if policy == PassPolicy::FrontQuestion && !cfg.one_loop {
         if let Some(said) = crate::voice::lookups::agent_answer(&rt.lookups, &effective_utterance).or_else(|| crate::voice::lookups::computer_answer(&rt.lookups, &effective_utterance)) {
             rt.turn_seq.fetch_add(1, Ordering::SeqCst);
             say_without_model(store, cfg, rt, digest, started, &effective_utterance, &said, "a state the code reads itself");
@@ -282,6 +255,49 @@ pub(super) fn run_talk_turn(
         None if brought.is_some() => format!("{effective_utterance} {utterance}"),
         None => effective_utterance.clone(),
     };
+    let one = !effective_utterance.contains('?') && crate::voice::text::split_sentences_for_dedup(&effective_utterance).len() == 1
+        && !crate::voice::text::normalize_sentence(&effective_utterance).split(' ').skip(1).any(|w| matches!(w, "and" | "also" | "but"));
+    let to_him = him.clone().flatten().filter(|_| one && policy == PassPolicy::OwnerPass && his.fault.is_none());
+    // What the code gives on itself, a fault to its keeper among it, goes that way with the loop too.
+    let by_code = goes_out && (his.fault.is_some() || to_him.is_some() || yes_to.is_some() || wishes_for_the_voice(&effective_utterance) || wants_telling(&effective_utterance).is_some());
+    if cfg.one_loop && !by_code && !hold_phrase && !wish && his.adds_to.is_none() {
+        // "Yes, please do. And ..." points at what he said before it, and words that begin small are the rest of a sentence.
+        let begins = crate::voice::text::split_sentences_for_dedup(&effective_utterance).into_iter().next().unwrap_or_default();
+        let goes_on = digest.heard.is_some() && effective_utterance.starts_with(char::is_lowercase);
+        if his.before.is_empty() && (goes_on || is_pure_small_talk(&begins) && has_consent_word(&begins)) {
+            let said = rt.call.lock().unwrap_or_else(|e| e.into_inner()).he_said_before(&digest.ask_id, digest.via);
+            his.before = said.into_iter().find(|said| goes_on || !is_pure_small_talk(said)).into_iter().collect();
+        }
+        let no = match () {
+            () if hand_kind == HandOn::Forbidden => Some("he said that it is not to be passed on."),
+            () if his.before.is_empty() && is_pure_small_talk(&effective_utterance) => Some("there is nothing to pass on in his words of this turn. Ask him what."),
+            () if plain_question => Some("this question is yours to answer. Look it up; if nothing shows it, tell him so and offer to ask an agent."),
+            () => None,
+        };
+        let only_talk = || policy == PassPolicy::FrontQuestion && hand_kind == HandOn::No && !asks_for_work && his.before.is_empty() && wants().no_work();
+        let giving = Giving {
+            only_talk: &only_talk,
+            order: policy == PassPolicy::OwnerPass && hand_kind != HandOn::Question,
+            question: hand_kind == HandOn::Question || effective_utterance.trim_end().ends_with('?'),
+            must: policy == PassPolicy::OwnerPass || hand_kind == HandOn::Question,
+            to: him.flatten().or_else(|| named_in(&effective_utterance, &receivers)),
+            no,
+            his: &his,
+        };
+        let changed = {
+            let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = call.close_out_for_change(&effective_utterance);
+            call.record_owner_turn(&digest.ask_id, &effective_utterance, digest.via);
+            changed
+        };
+        let near = (digest.heard.is_some() && !goes_out && !after_her_question && may_be_said_near(&effective_utterance, &receivers))
+            .then(|| SaidNear::ask(&rt.gate, cfg, &effective_utterance));
+        match super::one_loop::answer(store, owner_name, &asked, &projects, &giving, digest, cfg, rt, my_seq, started, near) {
+            Some(given) => watch_given(store, owner_name, &effective_utterance, given, &projects.spoken, digest, cfg, rt, my_seq),
+            None => stay_quiet(store, cfg, rt, digest, started, &effective_utterance, changed, "quiet: not said to her"),
+        }
+        return;
+    }
     let changed;
     let (system_prefix, briefing_block, messages) = {
         let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,9 +341,7 @@ pub(super) fn run_talk_turn(
         );
         return;
     }
-    let one = !effective_utterance.contains('?') && crate::voice::text::split_sentences_for_dedup(&effective_utterance).len() == 1
-        && !crate::voice::text::normalize_sentence(&effective_utterance).split(' ').skip(1).any(|w| matches!(w, "and" | "also" | "but"));
-    if let Some(name) = him.clone().flatten().filter(|_| one && policy == PassPolicy::OwnerPass && his.fault.is_none()) {
+    if let Some(name) = to_him {
         // "lead" is his own word for it; any other name is the seat his words resolve to, as it is spoken.
         let seat = resolve_talk_pass(store, cfg, digest, &effective_utterance, &name).ok().and_then(|r| r.target).filter(|_| name != "lead");
         let said = format!("I told {}.", seat.map_or_else(|| "the lead".to_owned(), |s| spoken_seat_label(store, &cfg.lead, &s).replacen("The ", "the ", 1)));
@@ -400,7 +414,6 @@ pub(super) fn run_talk_turn(
     // Of himself and of the call itself no look-up knows more than she.
     let looks_first = plain_question && !crate::voice::text::normalize_sentence(&effective_utterance).split(' ').any(|w| matches!(w, "i" | "im" | "me" | "my" | "mine" | "you" | "your" | "youre"));
     let nothing_here: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
-    let mut cap = SpokenCap::new(&effective_utterance, tone.most_words());
 
     let write_spoken_row = |text: &str,
                             force: bool,
@@ -460,8 +473,7 @@ pub(super) fn run_talk_turn(
                         looks: &mut Vec<LookCmd>,
                         asks: &mut Vec<AskCmd>,
                         pass: &mut Option<PassCmd>,
-                        saw_quiet: &mut bool,
-                        cap: &mut SpokenCap| {
+                        saw_quiet: &mut bool| {
         match ev {
             StreamEvent::Sentence(sent) => {
                 // Of a wish he hears who has it first, and the question behind that.
@@ -496,10 +508,6 @@ pub(super) fn run_talk_turn(
                 }
                 if only_says_she_looks(&sent) {
                     filler.hold(sent);
-                    return;
-                }
-                // A sentence written twice is spoken once, so it takes no place of one that is new.
-                if !unsaid_in(spoken_log, &sent).is_empty() && !cap.admits(&sent) {
                     return;
                 }
                 if row1_ms.is_none() {
@@ -557,7 +565,6 @@ pub(super) fn run_talk_turn(
                     &mut asks,
                     &mut pass,
                     &mut saw_quiet,
-                    &mut cap,
                 );
             }
             row1_ms.is_some()
@@ -579,7 +586,7 @@ pub(super) fn run_talk_turn(
     }
 
     if said_near || near.take().is_some_and(SaidNear::holds) {
-        stay_quiet(store, cfg, rt, digest, started, &effective_utterance, changed, &withheld, "quiet: said to somebody near him");
+        stay_quiet(store, cfg, rt, digest, started, &effective_utterance, changed, "quiet: said to somebody near him");
         return;
     }
 
@@ -635,25 +642,10 @@ pub(super) fn run_talk_turn(
                     &mut asks,
                     &mut pass,
                     &mut saw_quiet,
-                    &mut cap,
                 );
             }
             flush_cont(&mut cont_buf, &mut cont_chars, &mut row1_ms, &mut spoken_log, &mut cut_log);
         }
-    }
-
-    // What the cap withheld is neither spoken nor recorded as said: "go on" gives it, as long as he has not spoken since. A promise
-    // to look is acted on now and not worth telling later.
-    let (question, mut rest) = cap.close();
-    if promises_lookup_or_check(&rest) {
-        let kept = crate::voice::text::split_sentences_for_dedup(&rest);
-        rest = kept.into_iter().filter(|s| !promises_lookup_or_check(s)).collect::<Vec<_>>().join(" ");
-    }
-    if rt.turn_seq.load(Ordering::SeqCst) == my_seq {
-        rt.call.lock().unwrap_or_else(|e| e.into_inner()).keep_rest(&rest);
-    }
-    if let Some(question) = question {
-        let _ = write_spoken_row(&question, false, &mut row1_ms, &mut spoken_log, &mut cut_log);
     }
 
     // Nothing but praise, which the tone does not say.
@@ -698,12 +690,18 @@ pub(super) fn run_talk_turn(
         }
     }
 
+    // The very agent he named is no guess of the model's: what he wants to know of it is asked of it. He asked for one
+    // agent's report, and a search of the rooms took the place of that agent.
+    let of_named = policy == PassPolicy::FrontQuestion && hand_kind == HandOn::No && his.fault.is_none()
+        && asks.iter().map(|a| &a.target).chain(pass.iter().map(|p| &p.target)).any(|t| named_in(&effective_utterance, std::slice::from_ref(t)).is_some_and(|name| name != "lead"));
+    let hand_kind = if of_named { HandOn::Question } else { hand_kind };
+
     // What he only wants to know goes to no agent on the model's guess, not even as a fault: she looks it up herself, also when the
     // model had no answer at all, and offers to ask when that finds nothing.
     let no_answer = !saw_quiet && !parser.unsure() && filler.line().is_none() && looks.is_empty() && held_ask_sentences.is_empty() && asked_back.is_empty()
         && cut_log.is_empty() && spoken_log.iter().all(|s| says_no_answer(s) && !promises_lookup_or_check(s));
     // One that takes the place of a question that is out goes the same way.
-    let plain_question = plain_question && changed.is_none();
+    let plain_question = plain_question && changed.is_none() && !of_named;
     if plain_question && !ask_him && (pass.is_some() || !asks.is_empty() || no_answer) {
         pass = None;
         asks.clear();
@@ -719,7 +717,7 @@ pub(super) fn run_talk_turn(
     let tells_of_it = !held_ask_sentences.is_empty()
         && !(rt.call.lock().unwrap_or_else(|e| e.into_inner()).has_asked() && held_ask_sentences.iter().all(|s| claims_asked_before(s)));
     let mut no_work = false;
-    if (pass.is_some() || !asks.is_empty() || tells_of_it) && his.fault.is_none() && !asks_for_work && !wish && his.adds_to.is_none() && wants().no_work() {
+    if (pass.is_some() || !asks.is_empty() || tells_of_it) && his.fault.is_none() && !asks_for_work && !wish && !of_named && his.adds_to.is_none() && wants().no_work() {
         no_work = true;
         pass = None;
         asks.clear();
@@ -752,7 +750,6 @@ pub(super) fn run_talk_turn(
     if wish && !saw_quiet {
         let question = asked_back.drain(..).rev().find(|s| {
             s.ends_with('?')
-                && s.split_whitespace().count() <= MOST_WORDS_ASKED_BACK
                 && !offers_to_ask(s)
                 && !claims_agent_asked(s)
                 && !tone.withholds(s)
@@ -800,7 +797,6 @@ pub(super) fn run_talk_turn(
 
     // A guess that is held back is never dropped in silence: it may be a wish of his, and his "yes" sends it.
     if beside && (no_work && row1_ms.is_none() && looks.is_empty() || pass.is_some() || !asks.is_empty() || !held_ask_sentences.is_empty() || wanted && looks.is_empty()) {
-        let _ = rt.call.lock().unwrap_or_else(|e| e.into_inner()).take_rest();
         let question = if row1_ms.is_some() { SHALL_I_PASS_IT_ON } else { WAS_THAT_FOR_ME };
         let _ = write_spoken_row(question, true, &mut row1_ms, &mut spoken_log, &mut cut_log);
         let ms = started.elapsed().as_millis() as u64;
@@ -869,7 +865,7 @@ pub(super) fn run_talk_turn(
             return;
         }
         let why = if hold_phrase { "quiet: hold on" } else { "quiet: not for voice" };
-        stay_quiet(store, cfg, rt, digest, started, &effective_utterance, changed, &withheld, why);
+        stay_quiet(store, cfg, rt, digest, started, &effective_utterance, changed, why);
         return;
     }
 
@@ -1223,7 +1219,8 @@ pub(super) fn run_talk_turn(
     if let Some(pass_cmd) = pass {
         if his.fault.is_some() {
             let words = |s: &str| s.split_whitespace().count();
-            his.beside = asked_back.drain(..).filter(|s| (*SHORT_BESIDE.start()..=MOST_WORDS_ASKED_BACK).contains(&words(s)) && says_it_herself(s) && !tone.withholds(s)).max_by_key(|s| (SHORT_BESIDE.contains(&words(s)), words(s)));
+            // Under eight words it is a word of courtesy.
+            his.beside = asked_back.drain(..).filter(|s| words(s) >= 8 && says_it_herself(s) && !tone.withholds(s)).max_by_key(|s| words(s));
         }
         execute_talk_pass(
             store,
@@ -1350,7 +1347,7 @@ pub(super) fn run_talk_turn(
 /// She says nothing to his words, and the triage file says why.
 #[allow(clippy::too_many_arguments)]
 fn stay_quiet(
-    store: &ChatStore, cfg: &FrontConfig, rt: &FrontRuntime, digest: &LiveDigest, started: Instant, words: &str, changed: Option<usize>, withheld: &str, why: &str,
+    store: &ChatStore, cfg: &FrontConfig, rt: &FrontRuntime, digest: &LiveDigest, started: Instant, words: &str, changed: Option<usize>, why: &str,
 ) {
     let hold_phrase = is_hold_phrase(words);
     if hold_phrase {
@@ -1361,13 +1358,11 @@ fn stay_quiet(
     let overheard = digest.heard.as_ref().filter(|_| !hold_phrase);
     match overheard {
         Some(heard) => {
-            // No prompt and no line to the lead has them from now on. Nor do they take back what he had asked her, or the
-            // rest of her last answer.
+            // No prompt and no line to the lead has them from now on. Nor do they take back what he had asked her.
             {
                 let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
                 call.forget_turns(&heard.rows());
                 changed.into_iter().for_each(|item| call.reopen_item(item));
-                call.keep_rest(withheld);
             }
             let_wait(store, cfg, rt, digest, heard, words.to_owned());
         }

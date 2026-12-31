@@ -34,7 +34,7 @@ pub(crate) fn write_roster(store: &ChatStore, doc: Value) {
 /// Write the seat's hook record `<global>/.state/reflex-state/<session>/counters.json` from `edges`.
 pub(crate) fn write_hook_edges(store: &ChatStore, session: &str, edges: Value) {
     let dir = store
-        .global_dir
+        .fleet_global()
         .join(".state")
         .join("reflex-state")
         .join(session);

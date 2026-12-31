@@ -34,7 +34,7 @@ pub const USAGE: &str = "usage: fleet seat guest join <seat> --project P --room 
   --tests-network any: its test runs on your build machines may fetch packages; as they are they have no network.
   --own: the other computer is yours too, so the fleet's own notes may go there (the right hints). Leave it out for another person's. join makes its record and key and prints the line that lets
   it in; --write also adds that line to ~/.ssh/authorized_keys. Run join in the project's folder, or name it with --cwd.
-  <seat> is PROJECT-FAMILY, with -2, -3 and so on for one more (app-codex-demofb-2 is of the family codex). A Claude agent's takes no number: beside the project's first, name its area (app-review-claude).
+  <seat> is PROJECT-FAMILY, with -2, -3 and so on for one more (app-devin-2 is of the family devin). Beside the project's first, name an agent after its area, of any family (app-review-claude, app-review-devin): that name takes no number.
   leave takes the line out, revokes the key, moves its key files aside and removes the gate file; run it again if part of it could not be done.";
 
 const HELP: &str = "  help
@@ -53,6 +53,8 @@ const HELP: &str = "  help
                       closes your own task row: SHA is the commit on the trunk that proves it, then the words of what done was
   task update ID due DUE | task update ID priority P1..P3 | task update ID criterion
                       stdin: why the date moves, or what done is
+                      task update ID due DUE --waits-for TEXT: a date past its priority's limit stands only with
+                      TEXT naming what it waits for; stdin still says why the clock moves
   news                what came for this seat since the last look; nothing when nothing did
   news EVENT          the same as JSON, for an agent program that asks from a hook (SessionStart, UserPromptSubmit, PostToolUse, Stop)
   wait [SECS]         stays until something comes for this seat, at most SECS (1 to 1500), and prints it
@@ -529,11 +531,9 @@ impl Gate {
             // Fleet's words may name another seat or room, or verbs this key has not.
             return Ok(Reply { err: NO_ACK.into(), ..Reply::said(code, String::new()) });
         }
-        // A failed call whose program's words may name another seat, room or verb: the gate's own words stand.
-        // The task book speaks only of the rows this project has, so its words stand for task show, task list, task close, task comment.
         if code != 0 {
             match said.as_slice() {
-                ["task", "show", ..] | ["task", "list"] | ["task", "close", ..] | ["task", "comment", ..] => {
+                ["task", "show", ..] | ["task", "list"] | ["task", "close", ..] | ["task", "comment", ..] | ["task", "update", ..] => {
                     // The task book's own words stand; they speak only of the rows this project has.
                 }
                 ["task", "claim", task] => {
@@ -727,6 +727,12 @@ impl Gate {
                 let (task, due) = (self.own_task(task)?, due_word(due)?);
                 run(&["fab", "task", "update", task, "--due", due, "--because", undashed(&text(stdin)?)?])
             }
+            ["task", "update", task, "due", due, "--waits-for", waits @ ..] if !waits.is_empty() => {
+                let (task, due) = (self.own_task(task)?, due_word(due)?);
+                let waits = waits.join(" ");
+                let waits = undashed(&waits)?;
+                run(&["fab", "task", "update", task, "--due", due, "--waits-for", waits, "--because", undashed(&text(stdin)?)?])
+            }
             ["task", "update", task, "criterion"] => {
                 let task = self.own_or_owned_task(task)?;
                 run(&["fab", "task", "update", task, "--criterion", undashed(&text(stdin)?)?, "--because", "the seat that does it says what done is"])
@@ -805,7 +811,12 @@ impl Gate {
             Some((path, room == self.room, room == self.room))
         }).collect();
         rooms.sort();
-        rooms.push((self.chat.join("dm").join(format!("{}.jsonl", crate::gather::seat_key(&self.seat))), false, true));
+        let own = crate::gather::seat_key(&self.seat);
+        let lanes = fleetd_infra::fs::regular_files(&self.chat.join("dm")).unwrap_or_default().into_iter().filter(|path| {
+            let Some(lane) = path.file_name().and_then(|n| n.to_str()?.strip_suffix(".jsonl")) else { return false };
+            lane == own || fleetd_infra::text::person_lane(&format!("dm-{lane}")).is_some_and(|(agent, _)| agent[3..] == own)
+        });
+        rooms.extend(lanes.map(|path| (path, false, true)));
         rooms
     }
 
@@ -1199,7 +1210,7 @@ impl Ask {
         if !matches!(tests_network.as_str(), "none" | "any") {
             return Err("--tests-network is none or any".into());
         }
-        // pat-codex-demofb-2 is of the family codex.
+        // pat-devin-2 is of the family devin.
         let family = take("--family").or_else(|| seat.rsplit('-').find(|part| !part.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned));
         let cwd = fs::canonicalize(take("--cwd").unwrap_or_else(|| ".".into())).map_err(|e| format!("--cwd: {e}"))?;
         let key = take("--key").ok_or("--key names the file of the other computer's public key")?.into();

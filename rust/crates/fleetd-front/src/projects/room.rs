@@ -1,4 +1,6 @@
 
+mod offers;
+
 use super::account::key_of;
 use super::*;
 use fleetd_chat::fleets::{self, LOCAL_FLEET_ID};
@@ -7,20 +9,27 @@ use fleetd_chat::store::slug;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::duty::{Call, CliAnswer};
 use fleetd_infra::fs::LockGuard;
-use fleetd_infra::roommark::Known;
-use fleetd_room::wire::HomeView;
+use fleetd_infra::roommark::{spoken, Known};
+use fleetd_room::wire::{machine_key, HomeView, MachineView};
 use fleetd_line::{Callers, Curl, Disk, Home, Join, SELF};
-use fleetd_store::settings::products_write::{SetOpts, WordOp};
+use fleetd_store::settings::products_write::{SetOpts, WordEdit, WordOp, WriteResult};
 use fleetd_store::settings::{catalog::Catalog, products::Product};
 use std::time::{Duration, Instant};
+use super::votes;
 
 const SETTING: &str = "chat.join_rooms";
 /// The computers this Fleet knows (`fleetd_infra::roommark`), one word each: `LINE/FLEET=KEY NAME`.
 const MACHINES: &str = "chat.room_machines";
-const USAGE: &str = "usage: fleet room join HOME-URL PROJECT [callers=ID[,ID]] [key=NAME] [room=ROOM]
+const USAGE: &str = "usage: fleet room join HOME-URL PROJECT [callers=ID[,ID]] [agents=NAME[,NAME]] [key=NAME] [room=ROOM]
+       fleet room agents PROJECT [key=NAME] [add|drop NAME[,NAME]]
        fleet room leave PROJECT [key=NAME]
-       fleet room knows PROJECT [key=NAME] [FLEET=KEY NAME]
-join makes the agents of PROJECT, a project of this Fleet, members of a room that another Fleet keeps at HOME-URL. You are asked for the key its owner gave you, or it is read from stdin; it is never an argument. Questions to your agents arrive in the room PROJECT-questions here, or in ROOM, and their answers go back by themselves. callers names who there may call your agents, each by the id that home writes for them: callers=github:mia for a person, agent/ID for an agent there, callers=everyone for whomever that home lets. Without it nobody there can: a question of theirs reaches no agent, and the room hears so. To change the list, say join again with the new one; without a key the one that is kept stays, and no question is lost. A project in two homes needs key=NAME for the second: a short name for that line, never the key itself. An invitation file also says how to know the other computer: join reads that too, and without callers= it prints what to send back. knows takes what was sent back: from then on this Fleet knows this computer. Without it, knows prints what to send to somebody else who shares the room, also where a website keeps it, the computers known there, and who may call your agents. leave takes all of it back: the line, the key, the computers known through it, and your agents there. All are for the project's lead, the owner, or a seat holding seats.manage.";
+       fleet room move PROJECT --to URL [--apply | --give-up | --back]  offline only; without a flag, look without writing
+       fleet room votes PROJECT [key=NAME]
+       fleet room knows PROJECT [key=NAME] [SIX GROUPS OF FOUR DIGITS [NAME]]
+       fleet room knows PROJECT [key=NAME] FLEET=KEY NAME
+       fleet room forgets PROJECT [key=NAME] NAME
+       fleet room rules PROJECT  the rules of PROJECT's room at the home it has joined; a change is said under its rule
+join makes the agents of PROJECT, a project of this Fleet, members of a room that another Fleet keeps at HOME-URL; for join, PROJECT may be \".\" for the project of the folder you run it in. You are asked for the key its owner gave you, or it is read from stdin; it is never an argument. Questions to your agents arrive in the room PROJECT-questions here, or in ROOM, and their answers go back by themselves. An agent offered there also speaks first, with fleet chat post --room NAME, NAME being a room of that home. Without callers= the home decides about people: whom that project lets work with its agents may call yours, once the owner here has said Yes to that project on the Guards page; until then nobody can. callers= names those who alone may, each by the id that home writes for them: callers=github:mia for a person, callers=everyone for whomever and whatever that home lets. An agent there comes in only by such a list, as agent/ID, and the people have to stand in it too. Who is not let in reaches no agent, and the room hears so. To change it, say join again with another list, or without callers= to leave it to the home; without a key the one that is kept stays, and no question is lost. agents= names agents of your other projects that can be called there too; that home hears which project each of them works for, and whoever writes the list has to speak for those projects as well. fleet room agents shows that list, and adds to it or drops from it while the line stands, without a key. A project in two homes needs key=NAME for the second: a short name for that line, never the key itself. An invitation file also says how to know the other computer: join reads that too, and without callers= it prints what to send back. knows alone lists the computers behind the room: this one, those this Fleet knows and those that are new, each with six groups of digits made from its key, and who may call your agents. A new one is an offer of the home and is not used: have its owner read you the six groups of his own computer by phone, and only when they are the same say them behind knows. From then on this Fleet knows that computer. knows also takes a whole line that was sent back, FLEET=KEY NAME, for a home that passes no keys on. forgets takes one known computer away, by its name, its Fleet or its six groups; that is for the owner or a seat holding seats.manage. leave takes all of it back: the line, the key, the computers known through it, and your agents there. The others are for the project's lead, the owner, or a seat holding seats.manage.";
 
 /// A name for a line is short; a key is long.
 const NAME_MAX: usize = 32;
@@ -31,24 +40,75 @@ const LEAST: Duration = Duration::from_secs(5);
 /// How long a line that ends is waited for: at most its last question to its home.
 const LET_GO: Duration = Duration::from_secs(45);
 
-/// `args`: `join ...`, `leave ...` or `knows ...`.
+/// `args` begin with the room subcommand.
 pub(crate) fn serve(state_root: &Path, global: &Path, call: &Call<'_>, args: &[String]) -> CliAnswer {
+    // Only an injected fixture can exercise the writer. Never construct a live adapter here.
+    serve_with_move(state_root, global, call, args, None)
+}
+
+struct OfflineMove<'a> {
+    home: &'a fleetd_chat::shared_rooms::SharedRooms,
+    old: &'a str,
+    seed: &'a [u8; 32],
+    site: &'a mut dyn fleetd_chat::shared_rooms::MoveSite,
+}
+
+fn serve_with_move(state_root: &Path, global: &Path, call: &Call<'_>, args: &[String], offline: Option<OfflineMove<'_>>) -> CliAnswer {
     let usage = || USAGE.lines().map(str::to_owned).collect::<Vec<_>>();
     if asks_help(args) {
         return CliAnswer::out(0, usage());
     }
     let (verb, rest) = args.split_first().map_or(("", args), |(verb, rest)| (verb.as_str(), rest));
+    if verb == "move" {
+        return move_command(rest, |project, to, action| {
+            let OfflineMove { home, old, seed, site } = offline.ok_or("offline stand-in only; no destination adapter is configured; nothing was changed")?;
+            let name = call.caller.filter(|caller| fleetd_infra::duty::is_owner_press(caller)).and_then(|caller| caller["name"].as_str())
+                .filter(|name| !name.is_empty()).ok_or("only an owner press on this console can move a room")?;
+            home.move_room(project, old, to, action, &fleets::owner(name.to_owned()), state_root, seed, site).map_err(|why| why.to_string())
+        });
+    }
     let (projection, authored) = fleetd_store::registry_bindings::registry_paths(state_root, global);
     let here = Here { layers: &Layers { projection, authored }, state_root, global, call };
     let done = match (verb, Words::read(rest)) {
-        ("join", Some(Words { project: Some(project), url: Some(url), name, room, callers })) => here.join(project, url, name, room, callers),
-        ("leave", Some(Words { project: Some(project), url: None, name, room: None, callers: None })) => here.leave(project, name),
-        _ => match knows_words(verb, rest) {
-            Some((project, line, whose)) => here.knows(project, line, Some(whose.as_str()).filter(|whose| !whose.is_empty())),
+        ("join", Some(Words { project: Some(project), url: Some(url), name, room, callers, agents })) => {
+            here.named(project).and_then(|project| here.join(&project, url, name, room, callers, agents))
+        }
+        ("leave", Some(Words { project: Some(project), url: None, name, room: None, callers: None, agents: None })) => here.leave(project, name),
+        ("votes", Some(Words { project: Some(project), url: None, name, room: None, callers: None, agents: None })) => here.votes(project, name),
+        ("rules", Some(Words { project: Some(project), url: None, name, room: None, callers: None, agents: None })) => super::rules::rules(state_root, global, project, name),
+        ("agents", _) => match offers::words(rest) {
+            Some((project, line, change)) => here.agents(project, line, change),
             None => return CliAnswer { lines: vec![], notes: usage(), rc: 2 },
+        },
+        _ => match (verb, machine_words(rest)) {
+            ("knows", Some((project, line, whose))) => here.knows(project, line, Some(whose.as_str()).filter(|whose| !whose.is_empty())),
+            ("forgets", Some((project, line, whose))) if !whose.trim().is_empty() => here.forgets(project, line, whose.trim()),
+            _ => return CliAnswer { lines: vec![], notes: usage(), rc: 2 },
         },
     };
     done.map_or_else(|why| CliAnswer::refuse(1, format!("fleet room {verb}: {why}")), |lines| CliAnswer::out(0, lines))
+}
+
+fn move_command(args: &[String], run: impl FnOnce(&str, &str, fleetd_chat::shared_rooms::MoveAction) -> Result<fleetd_chat::shared_rooms::MoveOutcome, String>) -> CliAnswer {
+    use fleetd_chat::shared_rooms::{MoveAction, MoveOutcome};
+    let usage = || CliAnswer::refuse(2, "usage: fleet room move PROJECT --to URL [--apply | --give-up | --back]".into());
+    let [project, to, url, rest @ ..] = args else { return usage(); };
+    if to != "--to" || !plain(project) || project.starts_with('-') || !url.starts_with("https://") || url.contains(|c: char| c.is_whitespace() || c.is_control()) { return usage(); }
+    let action = match rest {
+        [] => MoveAction::Look,
+        [flag] if flag == "--apply" => MoveAction::Apply,
+        [flag] if flag == "--give-up" => MoveAction::GiveUp,
+        [flag] if flag == "--back" => MoveAction::Back,
+        _ => return usage(),
+    };
+    match run(project, url, action) {
+        Err(why) => CliAnswer::refuse(1, format!("fleet room move: {why}")),
+        Ok(MoveOutcome::Look { project, blockers }) if blockers.is_empty() => CliAnswer::out(0, vec![format!("site project {project}: no reported blockers; nothing was changed")]),
+        Ok(MoveOutcome::Look { blockers, .. }) => CliAnswer { lines: vec![], notes: blockers, rc: 1 },
+        Ok(MoveOutcome::PressRequired(link)) => CliAnswer::out(0, vec![format!("the site's owner must approve this computer: {link}; the room is not frozen")]),
+        Ok(MoveOutcome::Moved(id)) => CliAnswer::out(0, vec![format!("move {id} confirmed; the old home stays closed")]),
+        Ok(MoveOutcome::Reopened(id)) => CliAnswer::out(0, vec![format!("move {id} fenced at the site; the old home is open")]),
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +118,7 @@ struct Words<'a> {
     name: Option<&'a str>,
     room: Option<&'a str>,
     callers: Option<&'a str>,
+    agents: Option<&'a str>,
 }
 
 impl<'a> Words<'a> {
@@ -73,6 +134,7 @@ impl<'a> Words<'a> {
                 Some(("key", name)) => (&mut words.name, name),
                 Some(("room", room)) => (&mut words.room, room),
                 Some(("callers", callers)) => (&mut words.callers, callers),
+                Some(("agents", agents)) => (&mut words.agents, agents),
                 Some(_) => return None,
                 None => (&mut words.project, arg.as_str()),
             };
@@ -84,9 +146,9 @@ impl<'a> Words<'a> {
     }
 }
 
-/// `PROJECT [key=LINE] [FLEET=KEY NAME]`, the NAME to the end.
-fn knows_words<'a>(verb: &str, args: &'a [String]) -> Option<(&'a str, Option<&'a str>, String)> {
-    let ("knows", Some((project, mut rest))) = (verb, args.split_first()) else { return None };
+/// `PROJECT [key=LINE]`, then which computer, to the end.
+fn machine_words(args: &[String]) -> Option<(&str, Option<&str>, String)> {
+    let (project, mut rest) = args.split_first()?;
     let line = rest.first().and_then(|word| word.strip_prefix("key="));
     if line.is_some() {
         rest = &rest[1..];
@@ -98,6 +160,50 @@ fn knows_words<'a>(verb: &str, args: &'a [String]) -> Option<(&'a str, Option<&'
 fn machine(whole: &str) -> Option<Known> {
     let known = Known::of_line("line", &[format!("line/{whole}")]).pop()?;
     (plain(&known.fleet) && known.name.chars().count() <= 80 && !known.name.contains(char::is_control)).then_some(known)
+}
+
+/// The six groups of [`spoken`] at the start of what was typed, as it writes them, and the name behind them. None: no digits
+/// stand there; the groups are empty when they are not all there.
+fn groups(whole: &str) -> Option<(String, String)> {
+    let (mut digits, mut rest) = (String::new(), whole.split_whitespace().peekable());
+    while let Some(more) = rest.next_if(|word| digits.len() < 24 && word.bytes().all(|b| b.is_ascii_digit())) {
+        digits += more;
+    }
+    let all = || digits.as_bytes().chunks(4).map(|four| String::from_utf8_lossy(four)).collect::<Vec<_>>().join(" ");
+    (!digits.is_empty()).then(|| (if digits.len() == 24 { all() } else { String::new() }, rest.collect::<Vec<_>>().join(" ")))
+}
+
+/// One line of a project, whose computers somebody asks about.
+struct Place {
+    project: String,
+    line: Join,
+    /// What a command about this line needs behind the project: nothing, or `key=NAME` where the project has more than one.
+    which: String,
+    /// He may speak for more than the project he leads.
+    any: bool,
+    _alone: LockGuard,
+}
+
+/// Publish the replacement in one settings write, without replacing anybody else's words.
+pub(crate) fn rejoin(global: &Path, join: &Join, new: &str, ids: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let _alone = LockGuard::exclusive_until(&global.join("room-join.lock"), Instant::now() + Duration::from_secs(3), Duration::from_millis(50))
+        .map_err(|e| format!("a join or leave is running ({e})"))?;
+    let settings = Product::fleet(global, None, Catalog::shipped_fleet_arc());
+    let version = settings.version()?;
+    let words = settings.lookup_strict(SETTING, None).map_err(|why| format!("{SETTING} did not read ({why})"))?;
+    let words: Vec<String> = words.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let Some((was, now)) = join.rejoined(&words, new, ids) else { return Ok(()) };
+    // An earlier version could leave both words. Keep the word already at the new home, including an owner's edits to it.
+    let present = words.iter().any(|word| Join::read(word).is_ok_and(|line| line.name == join.name && line.url == new));
+    let add: Vec<_> = (!present).then_some(now).into_iter().collect();
+    let drop: Vec<_> = was.into_iter().collect();
+    let opts = SetOpts { because: "a line followed its room", word_edit: Some(WordEdit { add: &add, drop: &drop }), expected_version: Some(version), ..SetOpts::default() };
+    match settings.set_key(SETTING, fleetd_store::settings::val::from_serde(&Value::Null), "room-line", &opts, &|_| Ok(())) {
+        WriteResult::Wrote { rc: 0, .. } | WriteResult::Unchanged(_) => Ok(()),
+        WriteResult::Refused(why) | WriteResult::AdmitDenied(why) => Err(format!("{SETTING} was not written: {why}")),
+        WriteResult::VersionConflict => Err(format!("{SETTING} changed during the move; try again")),
+        _ => Err(format!("{SETTING} was not written")),
+    }
 }
 
 struct Here<'a> {
@@ -116,6 +222,51 @@ impl Here<'_> {
             return Err("no project of that name on this computer: `fleet projects list --all` names them, `fleet projects add PATH --apply` adds one, and `fleet projects restore NAME --apply` brings back a forgotten one; nothing was changed".into());
         }
         may_change(self.layers, self.global, project, "rooms at other homes", "the owner", self.call.caller).map(|(_, any)| any)
+    }
+
+    /// Whether the caller may READ a project's rooms: a member of its team, the owner, or a seat holding
+    /// [`fleetd_seats::team::TEAM_GRANT`]. A read is no change, so the change gate ([`Self::may`]) does not hold here;
+    /// the same team list decides it, read the same way `may_change` reads it (the merged layers, not a second authored
+    /// file), so a member who may change also reads. Err says why not, in words that say "may not read".
+    fn may_read(&self, project: &str) -> Result<(), String> {
+        let seat = self.call.caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("");
+        let by_owner = self.call.caller.map(|c| is_owner_name(c, self.global)).unwrap_or(false);
+        let by_grant = self.call.caller.map(has_seats_manage).unwrap_or(false);
+        if by_owner || by_grant {
+            return Ok(());
+        }
+        // The team is read from the merged layers, as `may_change` reads it, so the two gates never disagree on who a
+        // member is. A project that is not registered, or whose team does not read, names nobody.
+        let (reg, auth) = self.layers.merged().map_err(|why| format!("the list of projects did not read ({why}); nothing was read"))?;
+        let rec = reg.get("projects").and_then(|p| p.get(project)).filter(|r| matches!(r, PyJson::Object(_)))
+            .ok_or_else(|| format!("no project of that name on this computer: `fleet projects list --all` names them; nothing was read"))?;
+        let rec_path = rec.get("path").and_then(PyJson::as_str).unwrap_or("");
+        let policy = fleetd_seats::team::home_policy(self.global).map_err(|why| format!("the team policy did not read ({why}); nothing was read"))?;
+        let auth_val = fleetd_store::settings::val::to_serde(&auth);
+        let auth_doc = auth_val.as_object()
+            .ok_or_else(|| format!("the authored layer is malformed; nothing was read"))?;
+        let member = fleetd_seats::team::team_in(auth_doc, project, rec_path, &policy).map_err(|why| format!("{why}; nothing was read"))?
+            .is_some_and(|team| team.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat))));
+        if member {
+            return Ok(());
+        }
+        Err(format!("{seat} may not read {project}'s rooms: it is not a member of the project's team. Only a member of its team, the owner, or a seat holding {} may", fleetd_seats::team::TEAM_GRANT))
+    }
+
+    /// The project a join is for: the word, or for "." the project of the folder the command is run in, found as
+    /// `fleet task add` finds it.
+    fn named(&self, word: &str) -> Result<String, String> {
+        if word != "." {
+            return Ok(word.to_owned());
+        }
+        let cwd = self.call.request.get("cwd").and_then(Value::as_str).unwrap_or("");
+        let mut held = fleetd_store::ProjectLens::new(self.global).projects_for_cwd(cwd)
+            .ok_or("the list of projects did not read; nothing was changed")?;
+        match held.len() {
+            1 => Ok(held.remove(0)),
+            0 => Err("\".\" is the project of the folder you are in, and no project of this computer holds that folder: run it in your project's folder, or write the project's name in place of the dot (`fleet projects list --all` names them); nothing was changed".into()),
+            _ => Err(format!("\".\" is the project of the folder you are in, and that folder is held by more than one: {}. Write the project's name in place of the dot; nothing was changed", held.join(", "))),
+        }
     }
 
     /// One join or leave at a time.
@@ -184,26 +335,31 @@ impl Here<'_> {
         Some((line, key))
     }
 
-    fn join(&self, project: &str, url: &str, name: Option<&str>, room: Option<&str>, callers: Option<&str>) -> Result<Vec<String>, String> {
+    fn join(&self, project: &str, url: &str, name: Option<&str>, room: Option<&str>, callers: Option<&str>, agents: Option<&str>) -> Result<Vec<String>, String> {
         let any = self.may(project)?;
         let came = self.call.stdin().filter(|came| !came.trim().is_empty());
-        let kept = callers.filter(|_| came.is_none()).and_then(|_| self.kept(project, url, name));
+        let kept = if came.is_none() { self.kept(project, url, name) } else { None };
         let came = came.or(kept.as_ref().map(|(_, key)| key.as_str()));
         let stays = kept.as_ref().filter(|_| room.is_none()).map(|(line, _)| line.room.as_str());
         let room = room.or(stays);
+        // Who only says agents= changes nothing about who may call them; without both lists the home decides that.
+        let line = kept.as_ref().map(|(line, _)| line);
+        let callers = callers.map(|list| format!("callers={list}")).or_else(|| agents.and(line).map(|line| line.callers.to_string()));
+        let agents = agents.map(str::to_owned).or_else(|| line.map(|line| line.agents.join(",")).filter(|names| !names.is_empty()));
+        let (callers, agents) = (callers.as_deref(), agents.as_deref());
         // The invitation file: the key, and behind it how to know the computer that keeps the room.
         let (first, second) = came.unwrap_or_default().trim().split_once('\n').map_or((came, ""), |(key, rest)| (Some(key), rest.trim()));
         let key = key_of(first)?;
         if key.len() < 8 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("what came is not a key: it has 8 signs or more, all plain letters, digits and signs; nothing was changed".into());
         }
-        if [Some(project), Some(url), name, room, callers].into_iter().flatten().any(|word| word.contains(key)) {
+        if [Some(project), Some(url), name, room, callers, agents].into_iter().flatten().any(|word| word.contains(key)) {
             return Err("the key stands among the words of the command, so it stands in your shell's history too. Ask for a new one, and give that when you are asked for it; nothing was changed".into());
         }
         if name.is_some_and(|name| name.len() > NAME_MAX) {
             return Err(format!("key=NAME is a short name for the line, at most {NAME_MAX} signs, never the key itself: if that was the key, ask for a new one; nothing was changed"));
         }
-        let word = [Some(format!("{project}={url}")), name.map(|n| format!("key={n}")), room.map(|r| format!("room={r}")), callers.map(|c| format!("callers={c}")), kept.as_ref().filter(|(line, _)| line.of_ours).map(|_| "own=yes".to_owned())].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let word = [Some(format!("{project}={url}")), name.map(|n| format!("key={n}")), room.map(|r| format!("room={r}")), callers.map(str::to_owned), agents.map(|a| format!("agents={a}")), line.and_then(|line| line.notes.as_ref()).map(|n| format!("notes={n}"))].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let join = Join::read(&word).map_err(|why| {
             let why = why.strip_prefix("chat.join_rooms: ").unwrap_or(&why);
             format!("{}; nothing was changed", why.split(". A line is").next().unwrap_or(why))
@@ -220,7 +376,8 @@ impl Here<'_> {
         if !any && stays.is_none() && join.room != usual {
             return Err(format!("questions of strangers arrive in the room {usual}; another room is for the owner or a seat holding {} to choose. Nothing was changed", fleetd_seats::team::TEAM_GRANT));
         }
-        let agents = fleetd_seats::record::standing_seats_of(self.state_root, self.global, project).ok_or("the list of agents did not read; nothing was changed")?;
+        self.may_offer(any, &join, line)?;
+        let agents: BTreeSet<String> = fleetd_line::offered(self.state_root, self.global, &join).ok_or("the list of agents did not read; nothing was changed")?.into_keys().collect();
         if agents.is_empty() {
             return Err(format!("{project} has no agent on this computer, so nobody could be asked anything: `fleet seat add` makes one; nothing was changed"));
         }
@@ -234,6 +391,9 @@ impl Here<'_> {
         let alone = self.alone()?;
         let (same, others): (Vec<_>, Vec<_>) = self.lines()?.into_iter().partition(|(_, line)| line.name == join.name);
         let stands = same.into_iter().next();
+        if line.is_some_and(|line| stands.as_ref().is_none_or(|(_, now)| now != line)) {
+            return Err("somebody else changed this line meanwhile: say it again; nothing was changed".into());
+        }
         // Each line names to its home all the agents that stand behind its key: two on one key would send each other's away.
         if others.iter().any(|(_, line)| line.url == join.url && self.key(&line.name).is_ok_and(|theirs| theirs.as_deref() == Some(key))) {
             return Err("another line of this Fleet stands on this key already: ask for a key of its own; nothing was changed".into());
@@ -282,15 +442,33 @@ impl Here<'_> {
             let began = *written.insert(Instant::now());
             self.word(SETTING, WordOp::Add, &word)?;
             loop {
-                if let Some(left_out) = fleetd_line::has_read(self.global, &join.name) {
+                if let Some((left_out, took_list)) = fleetd_line::has_read(self.global, &join.name) {
+                    // The key that stood is replaced by this one; a home that lets NONE of our agents in under it
+                    // would leave nobody there and the good key gone: fail, and the way back puts the word and key back.
+                    let replaced = had != Ok(None) && had != Ok(Some(key.to_owned()));
+                    if was.is_some() && replaced && agents.iter().all(|agent| left_out.contains(agent)) {
+                        return Err(format!("{} knows the key, but let none of our agents in, for another Fleet has one of each of their names there", join.url));
+                    }
                     // The view is asked once, here: what goes back to whoever invited, and whether this key is one agent's.
                     let view = asked_view(&home, project, false).ok();
-                    let mut lines = joined(&join, &agents, &left_out, view.as_ref(), began.elapsed(), had != Ok(None) && had != Ok(Some(key.to_owned())));
+                    let mut lines = joined(&join, &agents, &left_out, took_list, view.as_ref(), began.elapsed(), replaced);
                     // Not where callers are named and no other Fleet invited; `knows` prints that word at any time.
-                    let back_word = view.as_ref().filter(|_| join.callers.nobody() || theirs.is_some()).and_then(|view| answer_word(project, view, &ours));
-                    lines.extend(back_word.iter().flat_map(|word| ["send this back to whoever invited you, so that their Fleet knows this computer:".to_owned(), word.clone()]));
+                    let back_word = view.as_ref().filter(|_| kept.is_none() && join.callers == Callers::Home || theirs.is_some()).and_then(|view| answer_word(project, view, &ours));
+                    // A home that names computers names this one to them too, and nobody carries a key.
+                    let named = view.as_ref().is_some_and(|view| view.projects.iter().any(|p| !p.machines.is_empty()));
+                    lines.extend(back_word.iter().flat_map(|word| match named {
+                        true => vec![format!("whoever invited you sees this computer in `fleet room knows` there. Read him these six groups by phone: {}", spoken(&ours))],
+                        false => vec!["send this back to whoever invited you, so that their Fleet knows this computer:".to_owned(), word.clone()],
+                    }));
                     lines.push(who_may_call(&join));
+                    lines.extend(fleetd_line::said(self.state_root, self.global, &join));
                     return Ok(lines);
+                }
+                // A Fleet's home shows no project while it lets none of ours in: name them instead of waiting it out.
+                let out = fleetd_line::left_out(self.global, &join.name);
+                if shows_none && agents.iter().all(|agent| out.contains(agent)) {
+                    let free = agents.iter().filter_map(|a| free_name(a, &agents, None, &join.project)).map(|n| format!("`fleet seat add {n} ...`")).collect::<Vec<_>>();
+                    return Err(format!("{} knows the key, but let none of our agents in: another Fleet there has an agent of that name: {}. Give one another name here ({}), then join again", join.url, out.join(", "), free.join(", ")));
                 }
                 if Instant::now() >= until {
                     let none = if shows_none { ", and it showed no project there: ask whoever gave the key to you" } else { "" };
@@ -387,31 +565,118 @@ impl Here<'_> {
         more.iter().all(|line| line.project == first.project).then(|| (first.project.clone(), more.is_empty().then(|| first.name.clone())))
     }
 
-    /// `FLEET=KEY NAME`, typed by a person: this Fleet knows that computer on the line of `project`, at a home of another or at
-    /// our own. The key is the one typed, whatever a home says. Nothing typed: what others type to know this one.
-    fn knows(&self, project: &str, name: Option<&str>, whole: Option<&str>) -> Result<Vec<String>, String> {
+    /// The line of `project`, which may be the name another home has for it, at a home of another or at our own.
+    fn place(&self, project: &str, name: Option<&str>) -> Result<Place, String> {
         let shared = self.settings().lookup_strict("chat.shared_rooms", None).map_err(|why| format!("chat.shared_rooms did not read ({why}); nothing was changed"))?;
         let ours = shared.as_array().into_iter().flatten().filter_map(Value::as_str).any(|word| word.split_once('=').is_some_and(|(_, p)| slug(p.trim()) == slug(project)));
         if !ours && !self.lines()?.iter().any(|(_, line)| line.project == project) {
             if let Some((here, line)) = self.behind(project).filter(|(here, _)| here != project) {
-                return self.knows(&here, name.or(line.as_deref()), whole);
+                return self.place(&here, name.or(line.as_deref()));
             }
         }
         // Whoever may let a Fleet into a room kept here may know its computer, also where the room's project is on no list.
         let any = self.may(project).or_else(|why| if ours && fleetd_seats::team::may_author(self.call.caller, None).is_ok() { Ok(true) } else { Err(why) })?;
-        let new = whole.map(|whole| machine(whole).ok_or("that does not read as FLEET=KEY NAME, KEY being 64 hex letters; nothing was changed")).transpose()?;
-        let _alone = self.alone()?;
+        let alone = self.alone()?;
         let mut lines: Vec<Join> = self.lines()?.into_iter().map(|(_, line)| line).filter(|line| line.project == project).collect();
         if ours && !lines.iter().any(|line| line.url == SELF) {
             lines.extend(Join::read(&Join::own(project)).ok());
         }
         let asked: Vec<&Join> = lines.iter().filter(|line| name.is_none_or(|name| line.name == name)).collect();
         let line = match asked.as_slice() {
-            [one] => *one,
+            [one] => (*one).clone(),
             [] => return Err(format!("{project} has no room{}; nothing was changed", if lines.is_empty() { "" } else { " under that name" })),
             many => return Err(format!("{project} has rooms at {}: say which one; nothing was changed", many.iter().map(|l| format!("{} (key={})", l.url, l.name)).collect::<Vec<_>>().join(", "))),
         };
-        let Some(new) = new else { return self.known(project, line) };
+        let which = if lines.len() > 1 { format!(" key={}", line.name) } else { String::new() };
+        Ok(Place { project: project.to_owned(), line, which, any, _alone: alone })
+    }
+
+    /// The line of `project` for a READ: as [`Self::place`], but the change gate is replaced by [`Self::may_read`], and no
+    /// lock is taken (a read writes nothing). `name` is the key=NAME of a project in more than one room, else None.
+    /// Returns the one line, or why there is none.
+    fn place_read(&self, project: &str, name: Option<&str>) -> Result<Join, String> {
+        let shared = self.settings().lookup_strict("chat.shared_rooms", None).map_err(|why| format!("chat.shared_rooms did not read ({why})"))?;
+        let ours = shared.as_array().into_iter().flatten().filter_map(Value::as_str).any(|word| word.split_once('=').is_some_and(|(_, p)| slug(p.trim()) == slug(project)));
+        if !ours && !self.lines()?.iter().any(|(_, line)| line.project == project) {
+            if let Some((here, line)) = self.behind(project).filter(|(here, _)| here != project) {
+                return self.place_read(&here, name.or(line.as_deref()));
+            }
+        }
+        // A read needs the read gate, not the change gate: a member of the project's team, the owner, or a seat holding
+        // seats.manage. The change gate (`self.may`) would refuse a member who may only look.
+        self.may_read(project)?;
+        let mut lines: Vec<Join> = self.lines()?.into_iter().map(|(_, line)| line).filter(|line| line.project == project).collect();
+        if ours && !lines.iter().any(|line| line.url == SELF) {
+            lines.extend(Join::read(&Join::own(project)).ok());
+        }
+        let asked: Vec<&Join> = lines.iter().filter(|line| name.is_none_or(|name| line.name == name)).collect();
+        match asked.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("{project} has no room{} of another home to read", if lines.is_empty() { "" } else { " under that name" })),
+            many => Err(format!("{project} has rooms at {}: say which one with key=NAME; nothing was read", many.iter().map(|l| format!("{} (key={})", l.url, l.name)).collect::<Vec<_>>().join(", "))),
+        }
+    }
+
+    /// The computers of the others that the home of `line` names. A key in it is an offer and no more: it is shown, and used only
+    /// where a person typed its six groups. The rest are the home's words, so what fits in no command and no line is left out.
+    fn offered(&self, project: &str, line: &Join) -> Result<Vec<Known>, String> {
+        let ours = self.our_key()?;
+        let (me, offers): (String, Vec<MachineView>) = if line.url == SELF {
+            (LOCAL_FLEET_ID.into(), fleets::offered(self.state_root, &slug(project))?)
+        } else {
+            let key = self.key(&line.name).ok().flatten().ok_or("the key of that room did not read; nothing was changed")?;
+            let view = asked_view(&Curl { url: line.url.clone(), key }, project, false)?;
+            let at = view.projects.iter().position(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))).unwrap_or(0);
+            (view.me.id, view.projects.into_iter().nth(at).map(|p| p.machines).unwrap_or_default())
+        };
+        Ok(offers.into_iter().filter(|m| m.fleet != me && plain(&m.fleet)).filter_map(|m| {
+            let key = machine_key(&m.key).filter(|key| *key != ours)?;
+            let name: String = m.name.chars().filter(|c| c.is_alphanumeric() || " -_.'’".contains(*c)).take(60).collect();
+            Some(Known { name: Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or(&m.fleet).to_owned(), fleet: m.fleet, key })
+        }).collect())
+    }
+
+    /// He typed the six groups he compared: the computers the home names with a key of these groups are known from now on. The
+    /// groups are the yes, so a key the home puts in between is never the one that is kept.
+    fn says_yes(&self, project: &str, line: &Join, says: &str, called: &str) -> Result<Vec<String>, String> {
+        if says.is_empty() || called.chars().count() > 80 || called.contains(char::is_control) {
+            return Err("it takes all six groups of four digits, and behind them a name of at most 80 signs if you want another; nothing was changed".into());
+        }
+        let known: Vec<Known> = self.machines(&line.name)?.into_iter().filter_map(|(_, known)| known).collect();
+        let new: Vec<Known> = self.offered(project, line)?.into_iter().filter(|m| spoken(&m.key) == says).collect();
+        if new.is_empty() {
+            return Err(format!("the home of that room names no computer with these six groups. Read them once more; if its owner reads you just these, another key was put in between: trust neither. `fleet room knows {project}` lists what it names. Nothing was changed"));
+        }
+        if let Some(other) = new.iter().find_map(|m| known.iter().find(|k| k.fleet == m.fleet && k.key != m.key)) {
+            return Err(format!("Fleet {} is known here with another key, as {}. If its owner did change it, the owner here says `fleet room forgets {project} {}` first, then this again. Nothing was changed", other.fleet, other.name, other.fleet));
+        }
+        let mut said = vec![];
+        for m in new {
+            if known.iter().any(|k| k.fleet == m.fleet) {
+                said.push(format!("{project} knows this computer of Fleet {} already; nothing was changed", m.fleet));
+                continue;
+            }
+            let name = if called.is_empty() { &m.name } else { called };
+            self.word(MACHINES, WordOp::Add, &format!("{}/{}={} {name}", line.name, m.fleet, m.key))?;
+            said.push(format!("{project} knows this computer: {name}, of Fleet {}. A question from its agents has to carry its mark now", m.fleet));
+        }
+        Ok(said)
+    }
+
+    /// Typed by a person: the six groups of a computer the home names, or `FLEET=KEY NAME`, where the key is the one typed,
+    /// whatever a home says. Nothing typed: the computers behind the room.
+    fn knows(&self, project: &str, name: Option<&str>, whole: Option<&str>) -> Result<Vec<String>, String> {
+        let at = self.place(project, name)?;
+        let (project, line, any) = (at.project.as_str(), &at.line, at.any);
+        let Some(whole) = whole else { return self.known(project, line, &at.which) };
+        if let Some((says, called)) = groups(whole) {
+            // This key came over the home, so an agent that leads the project does not wave it in: its owner compared it.
+            if !any {
+                return Err(format!("only the owner or a seat holding {} says yes to a computer the home names; nothing was changed", fleetd_seats::team::TEAM_GRANT));
+            }
+            return self.says_yes(project, line, &says, &called);
+        }
+        let new = machine(whole).ok_or("that does not read as FLEET=KEY NAME, KEY being 64 hex letters; nothing was changed")?;
         let token = "that is the key of the room, not the public key of a computer: it was not kept, and it stands in your shell's history now. Ask for a new one; nothing was changed";
         let shown = if line.url == SELF {
             let fleets = fleets::admitted(self.state_root, &slug(project))?;
@@ -435,36 +700,116 @@ impl Here<'_> {
             return Ok(vec![format!("{project} knows this computer of Fleet {} already; nothing was changed", new.fleet)]);
         };
         self.word(MACHINES, WordOp::Add, &word)?;
-        let mut said = vec![format!("{project} knows this computer: {}, of Fleet {}. A question from it has to carry its mark now", new.name, new.fleet)];
+        let mut said = vec![format!("{project} knows this computer: {}, of Fleet {}. A question from its agents has to carry its mark now", new.name, new.fleet)];
         if second {
-            said.push(format!("  the key that was known before stays beside it: take its word out of {MACHINES} when the change is over"));
+            said.push(format!("  the key that was known before stays beside it: `fleet room knows {project}` lists both, and `fleet room forgets` takes one away when the change is over"));
         }
         Ok(said)
     }
 
-    /// What somebody who shares this room types to know this computer, and the computers known in it here.
-    fn known(&self, project: &str, line: &Join) -> Result<Vec<String>, String> {
+    /// One computer is known here no more: that of this name, this Fleet or these six groups. By a lead alone it would open what
+    /// [`Self::mark_word`] keeps shut, another key in the place of a known one.
+    fn forgets(&self, project: &str, name: Option<&str>, who: &str) -> Result<Vec<String>, String> {
+        let at = self.place(project, name)?;
+        let (project, line) = (at.project.as_str(), &at.line);
+        if !at.any {
+            return Err(format!("only the owner or a seat holding {} takes a known computer away; nothing was changed", fleetd_seats::team::TEAM_GRANT));
+        }
+        let known: Vec<(String, Known)> = self.machines(&line.name)?.into_iter().filter_map(|(word, known)| Some((word, known?))).collect();
+        let is = |k: &Known| k.fleet == who || k.name.to_lowercase() == who.to_lowercase() || spoken(&k.key) == who;
+        let keys: BTreeSet<&str> = known.iter().filter(|(_, k)| is(k)).map(|(_, k)| k.key.as_str()).collect();
+        let of = |key: &str| known.iter().filter(|(_, k)| k.key == key).map(|(_, k)| format!("{}, of Fleet {}", k.name, k.fleet)).collect::<Vec<_>>().join("; ");
+        let key = match keys.iter().collect::<Vec<_>>().as_slice() {
+            [one] => **one,
+            [] => return Err(format!("no known computer of that name in {project}: `fleet room knows {project}` lists them; nothing was changed")),
+            many => return Err(format!("{} known computers of {project} are called so: say its six groups in place of the name. {}. Nothing was changed", many.len(), many.iter().map(|key| format!("{}: {}", of(key), spoken(key))).collect::<Vec<_>>().join("; "))),
+        };
+        // One computer may stand for several Fleets, where a home counts each agent as one: all of it goes.
+        for (word, _) in known.iter().filter(|(_, k)| k.key == key) {
+            self.word(MACHINES, WordOp::Remove, word).map_err(|why| format!("{why}; say it again"))?;
+        }
+        Ok(vec![
+            format!("{project} knows this computer no more: {}", of(key)),
+            "  a question from a Fleet of which no computer is known is handed on without a mark: `fleet room dismiss` at the home of the room keeps a Fleet out".to_owned(),
+        ])
+    }
+
+    /// The computers behind this room: this one, those known here, and those that are new. Where the home names none, also what
+    /// somebody who shares the room types to know this one.
+    fn known(&self, project: &str, line: &Join, which: &str) -> Result<Vec<String>, String> {
         let ours = self.our_key()?;
+        let known: Vec<Known> = self.machines(&line.name)?.into_iter().filter_map(|(_, known)| known).collect();
+        // The known ones are listed also while the home is away, for one of them may have to go.
+        let (offered, away) = self.offered(project, line).map_or_else(|why| (vec![], Some(why)), |offered| (offered, None));
+        let one = |k: &Known| format!("  {}, of Fleet {}: {}", k.name, k.fleet, spoken(&k.key));
+        let mut said = vec![format!("this computer: {}. Read these six groups to whoever asks which one it is", spoken(&ours))];
+        said.push(if known.is_empty() { "known here: no computer yet".to_owned() } else { "known here:".to_owned() });
+        said.extend(known.iter().map(one));
+        let theirs = |m: &Known| known.iter().filter(|k| k.fleet == m.fleet).map(|k| k.key == m.key).collect::<Vec<_>>();
+        for m in offered.iter().filter(|m| theirs(m).iter().all(|same| !same)) {
+            match theirs(m).is_empty() {
+                true => said.extend([
+                    format!("not known yet: {}, of Fleet {}: {}", m.name, m.fleet, spoken(&m.key)),
+                    format!("  have its owner read you the six groups of his computer by phone. Only if all six are the same: fleet room knows {project}{which} {}", spoken(&m.key)),
+                ]),
+                false => said.push(format!("refused: the home names another key for Fleet {}: {}. No question with it reaches an agent. If its owner did change it, the owner here says `fleet room forgets {project}{which} {}` and compares anew", m.fleet, spoken(&m.key), m.fleet)),
+            }
+        }
+        if line.url != SELF {
+            said.push(who_may_call(line));
+        }
+        if let Some(why) = away {
+            said.push(format!("who is new cannot be said now: {}", why.trim_end_matches("; nothing was changed")));
+            return Ok(said);
+        }
+        if !offered.is_empty() {
+            return Ok(said);
+        }
         let word = if line.url == SELF {
             Some(format!("fleet room knows {} {LOCAL_FLEET_ID}={ours} {project}", slug(project)))
         } else {
             let key = self.key(&line.name).ok().flatten().ok_or("the key of that room did not read")?;
             answer_word(project, &asked_view(&Curl { url: line.url.clone(), key }, project, false)?, &ours)
         };
-        let mut said = vec!["send this to whoever shares the room, by another way than the room or the website that keeps it. It is no secret:".to_owned()];
+        said.push("no other computer has named itself here. To somebody whose Fleet does not do so yet, send this by another way than the room or the website that keeps it. It is no secret:".to_owned());
         said.push(word.ok_or("the home of that room calls it by a name that fits in no command")?);
-        let known: Vec<String> = self.machines(&line.name)?.into_iter().filter_map(|(_, k)| k).map(|k| format!("{}, of Fleet {}", k.name, k.fleet)).collect();
-        said.push(if known.is_empty() { "known here: no computer yet".to_owned() } else { format!("known here: {}", known.join("; ")) });
-        if line.url != SELF {
-            said.push(who_may_call(line));
-        }
         Ok(said)
+    }
+
+    /// `fleet room votes PROJECT`: the votes of the room this project has joined, the open ones first. It only reads:
+    /// the line's address and key are found as `knows` does it, the home is asked with that key, and the answer is read
+    /// as the home's own view: a project without a `votes` field has none, and says so. No setting, no key and no file
+    /// is written, and the key stands in no line it prints. `name` is the key=NAME of a project in more than one room.
+    fn votes(&self, project: &str, name: Option<&str>) -> Result<Vec<String>, String> {
+        let line = self.place_read(project, name)?;
+        // A room this Fleet keeps itself has no home to ask for votes; say so.
+        if line.url == SELF {
+            return Ok(vec!["no votes here: a room this Fleet keeps itself has no home to ask".into()]);
+        }
+        let key = self.key(&line.name).ok().flatten().ok_or("the key of that room did not read")?;
+        let home = Curl { url: line.url.clone(), key };
+        // none=true: a home that shows no project (yet) is not an error; votes::serve reads the first project's votes.
+        let view = asked_view(&home, project, true)?;
+        let zone = self.settings().owner_zone(None);
+        votes::serve(&view.projects, &zone, project)
     }
 }
 
 /// An id that can stand in a command as it is. A website's are "proj:ada/orchard" and "agent:kim".
 fn plain(id: &str) -> bool {
     (1..=120).contains(&id.len()) && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+}
+
+/// Whether `caller` is one of the owner's names (as `may_change` reads them), case-insensitively.
+fn is_owner_name(caller: &Value, global: &Path) -> bool {
+    let Some(who) = caller.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else { return false };
+    owner_names_of(global).map(|names| names.iter().any(|o| o.trim().eq_ignore_ascii_case(who))).unwrap_or(false)
+}
+
+/// Whether `caller` holds [`fleetd_seats::team::TEAM_GRANT`] (or `*`), as `may_change` reads a grant.
+fn has_seats_manage(caller: &Value) -> bool {
+    caller.get("capabilities").and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str().is_some_and(|c| c == fleetd_seats::team::TEAM_GRANT || c == "*")))
 }
 
 /// What the invited side sends back. The ids are the home's own words, so only plain ones are put into a command.
@@ -481,27 +826,28 @@ fn reference(name: &str) -> String {
 /// The home's answer to this key, with one project of this name at least (or `none` yet), or why not, in words of ours.
 fn asked_view(home: &Curl, project: &str, none: bool) -> Result<HomeView, String> {
     let at = &home.url;
-    match home.names() {
-        (200, Some(view)) => match view.projects.as_slice() {
+    match home.names_said() {
+        (200, Some(view), _) => match view.projects.as_slice() {
             [] if none => Ok(view),
             [] => Err(format!("{at} knows the key, and it opens no project there: ask whoever gave it to you")),
             [_] => Ok(view),
             many if many.iter().any(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))) => Ok(view),
             many => Err(format!("the key opens {} projects at {at}, and none of them is called {project}", many.len())),
         },
-        (200, None) => Err(format!("what answers at {at} is no home of a shared room: is the address right?")),
-        (0, _) => Err(format!("{at} does not answer: is the address right, and does it run?")),
-        (401 | 403, _) => Err(format!("{at} does not know this key")),
-        (404, _) => Err(format!("{at} keeps no shared room for this key: is the address right?")),
-        (status, _) => Err(format!("{at} is not ready now ({status}); say it again later")),
+        (200, None, _) => Err(format!("what answers at {at} is no home of a shared room: is the address right?")),
+        (0, _, _) => Err(format!("{at} does not answer: is the address right, and does it run?")),
+        (401, _, _) => Err(format!("{at} does not know this key")),
+        (403, _, why) => Err(if why.is_empty() { format!("{at} refused this key") } else { format!("{at} refused: {why}") }),
+        (404, _, _) => Err(format!("{at} keeps no shared room for this key: is the address right?")),
+        (status, _, _) => Err(format!("{at} is not ready now ({status}); say it again later")),
     }
 }
 
 /// The word of this line, another one than `was`: a line ends and begins with its word, so the same one would change nothing.
 fn spelled(join: &Join, was: Option<&str>) -> String {
-    let Join { name, url, project, room, callers, of_ours } = join;
+    let Join { name, url, project, room, callers, agents, notes } = join;
     let (key, place) = (format!(" key={name}"), format!(" room={room}"));
-    let who = if callers.nobody() { String::new() } else { format!(" callers={callers}") } + if *of_ours { " own=yes" } else { "" };
+    let who = callers.to_string() + &if agents.is_empty() { String::new() } else { format!(" agents={}", agents.join(",")) } + &notes.as_ref().map(|r| format!(" notes={r}")).unwrap_or_default();
     let short = format!("{project}={url}{}{who}", unusual(join));
     [short, format!("{project}={url}{key}{place}{who}"), format!("{project}={url}{place}{key}{who}")].into_iter().find(|word| Some(word.as_str()) != was).unwrap_or_default()
 }
@@ -512,13 +858,13 @@ fn unusual(Join { name, project, room, .. }: &Join) -> String {
     if *room == format!("{project}-questions") { key } else { format!("{key} room={room}") }
 }
 
-/// Who over there may set our agents to work on this line, and how somebody is let in while nobody is.
+/// Who over there may set our agents to work on this line, and how that is changed.
 fn who_may_call(join: &Join) -> String {
     let Join { url, project, callers, .. } = join;
     match callers {
         Callers::Everyone => format!("whomever that home lets may call the agents of {project}"),
-        one if one.nobody() => format!("nobody there can call an agent of {project} yet: `fleet room join {url} {project}{} callers=ID` lets one in, ID being what that home writes for a person (github:mia), or agent/ID for an agent there", unusual(join)),
-        named => format!("these may call the agents of {project}, and nobody else there: {named}"),
+        Callers::Home => format!("the people that project there lets work with its agents may call those of {project}, once the owner here has said Yes to it on the Guards page; until then nobody there can. `fleet room join {url} {project}{} callers=ID` leaves it to those you name, ID being what that home writes for a person (github:mia), or agent/ID for an agent there", unusual(join)),
+        Callers::Named(_) => format!("these may call the agents of {project}, and nobody else there: {}", callers.to_string().trim_start_matches(" callers=")),
     }
 }
 
@@ -534,19 +880,37 @@ fn one_agent(project: &str, agents: &BTreeSet<String>, view: Option<&HomeView>) 
     Some((agent.name.clone(), mine))
 }
 
-fn joined(join: &Join, agents: &BTreeSet<String>, left_out: &[String], view: Option<&HomeView>, took: Duration, replaced: bool) -> Vec<String> {
+/// The first `NAME-N` (N from 2) that is no seat of ours and no agent the home shows in the project: a name
+/// `fleet seat add` can take here, and that comes in by itself. A Claude agent's name ends in its family: `AREA-N-claude`.
+fn free_name(name: &str, agents: &BTreeSet<String>, view: Option<&HomeView>, project: &str) -> Option<String> {
+    let shown = view.and_then(|view| view.projects.iter().find(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))).or(view.projects.first()));
+    let taken = |n: &str| agents.iter().any(|seat| seat.eq_ignore_ascii_case(n))
+        || shown.is_some_and(|p| p.agents.iter().any(|a| a.id.eq_ignore_ascii_case(n) || a.name.eq_ignore_ascii_case(n)));
+    let numbered = |n: usize| name.strip_suffix("-claude").map_or_else(|| format!("{name}-{n}"), |area| format!("{area}-{n}-claude"));
+    (2usize..).map(numbered).find(|n| !taken(n))
+}
+
+fn joined(join: &Join, agents: &BTreeSet<String>, left_out: &[String], took_list: bool, view: Option<&HomeView>, took: Duration, replaced: bool) -> Vec<String> {
     let out: Vec<&str> = agents.iter().filter(|agent| left_out.contains(agent)).map(String::as_str).collect();
     // A website gives each key to one agent: when the key's own agent is one of ours, only it can be asked, and it is
-    // named; when none of ours stands behind it, none can be asked and the key's own agent is named. None: the view did
-    // not read, or the key is a whole Fleet's, and every word stays as today.
-    let (n, s, who) = match one_agent(join.project.as_str(), agents, view) {
+    // named; when none of ours stands behind it, none can be asked and the key's own agent is named. A home that took our
+    // list of agents keeps a whole Fleet's key, whatever name its view shows for it. None: the view did not read, or the
+    // key is a whole Fleet's, and every word stays as today.
+    let one = if took_list { None } else { one_agent(join.project.as_str(), agents, view) };
+    let (n, s, who) = match one {
         Some((agent, true)) => (1usize, took.as_secs().max(1), format!(" ({agent})")),
         Some((agent, false)) => (0usize, took.as_secs().max(1), format!(" ({agent})")),
         None => (agents.len() - out.len(), took.as_secs().max(1), String::new()),
     };
     let mut lines = vec![format!("joined: {} at {}, {n} agent{}{who}, first row in {s} second{}", join.project, join.url, if n == 1 { "" } else { "s" }, if s == 1 { "" } else { "s" })];
     if !out.is_empty() {
-        lines.push(format!("  not let in, since another Fleet has an agent of that name there: {}", out.join(", ")));
+        let mut said = format!("  not let in, since another Fleet has an agent of that name there: {}", out.join(", "));
+        for name in &out {
+            if let Some(free) = free_name(name, agents, view, &join.project) {
+                said.push_str(&format!(". Give this one another name here: `fleet seat add {free} ...`, then it comes in by itself"));
+            }
+        }
+        lines.push(said);
     }
     if replaced {
         lines.push("  the key that was kept before is gone".into());
@@ -576,7 +940,7 @@ fn end(global: &Path, alone: LockGuard, name: &str, forget: bool, home: Option<C
     let work = move || {
         let _alone = alone;
         let Ok(disk) = let_go(&global, &name, Instant::now() + LET_GO) else { return };
-        let said = home.map(|home| home.agents(&BTreeSet::new()).0);
+        let said = home.map(|home| home.agents(&Default::default(), None).0);
         if forget {
             if let Err(why) = disk.forget() {
                 eprintln!("fleet room: the state of the line {name} stays: {why}");
@@ -596,6 +960,27 @@ mod tests {
     struct Nobody;
     impl fleetd_infra::duty::Roster for Nobody {
         fn known(&self, _: &str) -> Option<bool> { None }
+    }
+
+    #[test]
+    fn keeper_move_cli_looks_first_and_has_no_live_adapter() {
+        use fleetd_chat::shared_rooms::{MoveAction, MoveOutcome};
+        let args = ["alpha", "--to", "https://site.invalid"].map(str::to_owned);
+        let look = move_command(&args, |project, to, action| {
+            assert_eq!((project, to, action), ("alpha", "https://site.invalid", MoveAction::Look));
+            Ok(MoveOutcome::Look { project: "site_project".into(), blockers: vec!["agent name taken: fixture".into()] })
+        });
+        assert_eq!(look.notes, ["agent name taken: fixture"]);
+        for flag in ["--apply", "--give-up", "--back"] {
+            let words = ["move", "alpha", "--to", "https://site.invalid", flag].map(str::to_owned);
+            let request = serde_json::Map::new();
+            let call = Call { op: "cli.run", request: &request, caller: None, roster: &Nobody, deadline: Instant::now() };
+            let out = serve(Path::new("/nonexistent-fixture"), Path::new("/nonexistent-fixture"), &call, &words);
+            assert_eq!(out.rc, 1);
+            assert!(out.notes[0].contains("no destination adapter"));
+        }
+        let confused = ["alpha", "--to", "https://site.invalid", "--apply", "--back"].map(str::to_owned);
+        assert_eq!(move_command(&confused, |_, _, _| panic!("ambiguous action reached the mover")).rc, 2);
     }
 
     // danger: secret: a join that fails half way leaves the new key in the vault, or takes the line and the key that stood.
@@ -629,7 +1014,7 @@ mod tests {
         let join = |key: &str| {
             let request = serde_json::Map::from_iter([("stdin".to_owned(), json!(key))]);
             let call = Call { op: "cli.run", request: &request, caller: Some(&caller), roster: &Nobody, deadline: Instant::now() + LAST + LEAST + Duration::from_secs(1) };
-            Here { layers: &layers, state_root: &root, global: &root, call: &call }.join("alpha", &url, None, None, None).unwrap_err()
+            Here { layers: &layers, state_root: &root, global: &root, call: &call }.join("alpha", &url, None, None, None, None).unwrap_err()
         };
 
         let why = join("the-first-key");
@@ -652,6 +1037,30 @@ mod tests {
         assert!(why.contains("the line that stood stands again"), "{why}");
         assert_eq!(std::fs::read_to_string(&vault).unwrap(), "the-key-that-stood");
         assert_eq!(words(), json!(["beta=https://b.example.org", stood]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: a line that followed its room has no word, or two, and after a restart it is gone or starts empty.
+    #[test]
+    fn the_word_of_a_line_that_followed_is_changed_once() {
+        let root = std::env::temp_dir().join(format!("room-rejoin-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let before = "alpha=https://old.example key=al callers=a,fixed agents=alpha-one";
+        let after = "alpha=https://new.example key=al callers=a2,fixed agents=alpha-one";
+        // Simulate a restart after the new setting word stood, before removing the old one.
+        std::fs::write(root.join("settings.json"), json!({"chat.join_rooms": ["beta=https://b.example.org", before, after]}).to_string()).unwrap();
+        let words = || Product::fleet(&root, None, Catalog::shipped_fleet_arc()).lookup_strict(SETTING, None).unwrap();
+        let old = Join::read(before).unwrap();
+        let ids = std::collections::BTreeMap::from([("a".into(), "a2".into()), ("owner".into(), "keeper-owner".into())]);
+        for _ in 0..2 {
+            rejoin(&root, &old, "https://new.example", &ids).unwrap();
+            assert_eq!(words(), json!(["beta=https://b.example.org", after]));
+        }
+        rejoin(&root, &Join::read(&Join::own("gamma")).unwrap(), "https://new.example", &ids).unwrap();
+        assert_eq!(words()[2], json!("gamma=https://new.example key=self-gamma callers=keeper-owner"));
+        rejoin(&root, &Join::read(&Join::own("delta")).unwrap(), "https://new.example", &Default::default()).unwrap();
+        assert_eq!(words()[3], json!("delta=https://new.example key=self-delta callers="));
+        assert_eq!(Join::read(words()[3].as_str().unwrap()).unwrap().callers, fleetd_line::Callers::Named(Vec::new()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

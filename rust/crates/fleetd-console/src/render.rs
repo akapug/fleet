@@ -190,15 +190,42 @@ pub(crate) fn away_line(device: bool, away: Option<&str>) -> String {
     out
 }
 
-pub(crate) fn door_shell(title: &str, console: &str, main: &str) -> String {
+/// A page without a bar: no way to any other page stands on it.
+pub(crate) fn bare_shell(title: &str, style: &str, script: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <link rel=\"icon\" href=\"{ICON}\"><title>{}</title><style>{}{style}</style></head><body>{body}<script>{script}</script></body></html>",
+        esc(title), CSS.as_str(),
+    )
+}
+
+/// Chat for somebody of the owner's list of people: the frame of [`render_html_with_meta`] with who he is in the place of the
+/// menu, for no other page is his. `key` is his own and goes back with each press; empty where nobody presses.
+pub(crate) fn person_shell(settings: &ConsoleSettings, page: &crate::registry::Page, style: &str, script: &str, key: &str, bar: &str, main: &str) -> String {
+    let imports = serde_json::json!({"imports": {"/": format!("{}/", *crate::http::ASSETS_AT)}});
+    let name = esc(&settings.name);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,interactive-widget=resizes-content\">\
+         <link rel=\"icon\" href=\"{ICON}\"><title>{} - {name}</title><script type=\"importmap\">{imports}</script><style>{}{}{style}.bar small{{flex:1;min-width:0;color:var(--mut)}}</style></head>\
+         <body class=\"basic\"{} data-rel=\"{}-0\"><header class=\"bar\">{bar}</header><main data-page=\"{}\">{}</main><script>{script}</script><script src=\"{}/console_hold.js\"></script></body></html>",
+        esc(page.title), CSS.as_str(), column_css(settings), if key.is_empty() { String::new() } else { format!(" data-key=\"{}\"", esc(key)) }, esc(&RELEASE), page.key, label_cells(main), *crate::http::ASSETS_AT,
+    )
+}
+
+pub(crate) fn door_shell(title: &str, console: &str, name: &str, main: &str) -> String {
     let mut html = String::new();
+    let app_title = if name == crate::settings::DEFAULT_CONSOLE_NAME {
+        String::new()
+    } else {
+        format!("<meta name=\"apple-mobile-web-app-title\" content=\"{}\">", esc(name))
+    };
     let _ = write!(
         html,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <base href=\"{}\"><link rel=\"icon\" href=\"{ICON}\"><title>{} - fleet</title><style>{}{}{}</style></head><body class=\"basic\">\
-         <header class=\"bar\"><a class=\"brand\" href=\"{}\">fleet</a><input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>",
-        esc(if console.is_empty() { "/" } else { console }), esc(title), CSS.as_str(), column_css(&ConsoleSettings::default()), DOOR_CSS.as_str(),
-        crate::navplan::ROWS[0].path(false),
+         <base href=\"{}\"><link rel=\"icon\" href=\"{ICON}\"><title>{} - {}</title>{}<style>{}{}{}</style></head><body class=\"basic\">\
+         <header class=\"bar\"><a class=\"brand\" href=\"{}\">{}</a><input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>",
+        esc(if console.is_empty() { "/" } else { console }), esc(title), esc(name), app_title, CSS.as_str(), column_css(&ConsoleSettings::default()), DOOR_CSS.as_str(),
+        crate::navplan::ROWS[0].path(false), esc(name),
     );
     nav_into(&crate::due_truth::PAGE, &[], false, None, &mut html);
     let _ = write!(html, "</nav></header><main data-page=\"door\"><div class=\"sheet\">{main}</div></main></body></html>");
@@ -279,10 +306,14 @@ pub fn render_html_with_meta(
     let icon = if mentions > 0 { ICON_MENTION } else { ICON };
     let theme = [meta.theme, settings.theme.as_str()].into_iter().find_map(|name| THEMES.iter().find(|t| t.key == name)).unwrap_or(&THEMES[0]);
     let worn = if theme.css.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", esc(&theme.key)) };
+    let name = esc(&settings.name);
+    // With the name at its default the head stays byte for byte what it was, the same law the manifest stands by: no
+    // page grows bytes it does not need (the chat weight bar).
+    let app_title = if settings.name == crate::settings::DEFAULT_CONSOLE_NAME { String::new() } else { format!("<meta name=\"apple-mobile-web-app-title\" content=\"{name}\">") };
     let _ = write!(html, "<!doctype html><html lang=\"en\"{worn}><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1{}\"><link rel=\"icon\" href=\"{icon}\">\
          <link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"apple-touch-icon\" href=\"/icon-192.png\">\
-         <meta name=\"theme-color\" content=\"#0a0a0f\"><title>",
+         <meta name=\"theme-color\" content=\"#0a0a0f\">{app_title}<title>",
         // Chat fills the window: an open keyboard makes it shorter, so the newest words and the box both stay above it.
         if page.key == "chat" { ",interactive-widget=resizes-content" } else { "" });
     if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
@@ -307,14 +338,15 @@ pub fn render_html_with_meta(
             Value::String(format!("{}/village/vendor/three.module.js", *crate::http::assets::VILLAGE_AT)),
         );
     }
-    let _ = write!(html, "{} - fleet</title><script type=\"importmap\">{}</script><style>{}{}{}{}{home_css}{}</style>{}</head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
+    let _ = write!(html, "{} - {name}</title><script type=\"importmap\">{}</script><style>{}{}{}{}{home_css}{}</style>{}</head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
         esc(page.title), serde_json::json!({"imports": imports}), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), inline, theme.css, asked);
-    if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}\"", esc(token), esc(&RELEASE)); }
+    let carries = if page.key == "chat" { 0 } else { opts.style.len() + opts.script.len() };
+    if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}-{carries}\"", esc(token), esc(&RELEASE)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
     if let (true, Some(base)) = (meta.tailnet_http, hub_https) { let _ = write!(html, " data-secure=\"{}\"", esc(base)); }
     html.push_str("><header class=\"bar\">");
     let brand = &crate::navplan::ROWS[0];
-    let _ = write!(html, "<a class=\"brand{}\" href=\"{}\">fleet</a>", if brand.holds(page.key) { " on" } else { "" }, brand.path(false));
+    let _ = write!(html, "<a class=\"brand{}\" href=\"{}\">{name}</a>", if brand.holds(page.key) { " on" } else { "" }, brand.path(false));
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     let board = !opts.extras.is_empty();
     nav_into(page, meta.badges, board, Some(opts.advanced), &mut html);
@@ -794,8 +826,8 @@ mod tests {
 
     /// Gate 8 console pages weight: a stylesheet the page carries drops whitespace that CSS never needs — a line break
     /// or space beside `{`, `}`, `;` or `,` outside a quoted string — while keeping every space CSS needs: between
-    /// values (`margin:18px 0 8px`), around `+` in `calc()`, in grid track lists, before a descendant selector
-    /// (`main.say`, `table.cols:is(th,td)`) and inside quoted strings. The seats page hovered at 81,920 B on the live
+    /// values (`margin:18px 0 8px`), around `+` in `calc()`, in grid track lists, before a descendant selector (`main
+    /// .say`, `table.cols :is(th,td)`) and inside quoted strings. The seats page hovered at 81,920 B on the live
     /// estate; 193 B is the headroom this returns. The folded rows of a phone read "15, 5h ago, 284, 16, not checked":
     /// numbers with no names.
     #[test]

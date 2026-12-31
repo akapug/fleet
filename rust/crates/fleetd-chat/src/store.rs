@@ -199,23 +199,7 @@ pub fn commit_stamp() -> u64 {
     }
 }
 
-pub fn slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(60));
-    for ch in raw.chars() {
-        out.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            ch
-        } else {
-            '-'
-        });
-    }
-    let out = out.trim_matches('-').to_lowercase();
-    let out: String = out.chars().take(60).collect();
-    if out.is_empty() {
-        "default".to_string()
-    } else {
-        out
-    }
-}
+pub use fleetd_infra::text::slug;
 
 pub fn seat_key(seat: &str) -> String {
     let hash = blake2b_hex(seat.to_lowercase().as_bytes(), 4);
@@ -229,6 +213,16 @@ pub const FRONT_STATE_DIR: &str = "fleetd-front";
 pub fn dm_room(to: &str) -> String {
     format!("{DM_PREFIX}{}", seat_key(to))
 }
+
+/// The agent's own lane behind `room`: itself, or for a lane it keeps with one person the lane without his key. Whose a lane
+/// is among the agents is asked of this one; what stands in a person's lane never stands in the agent's own.
+pub fn agent_lane(room: &str) -> &str { fleetd_infra::text::person_lane(room).map_or(room, |(agent, _)| agent) }
+
+/// Whether `room` is the lane an agent keeps with one person who is not the owner.
+pub fn is_person_lane(room: &str) -> bool { fleetd_infra::text::person_lane(room).is_some() }
+
+/// Whether `room` is a private lane of `seat`: the one it has under this name, or one it keeps with a person.
+pub fn is_lane_of(room: &str, seat: &str) -> bool { !seat.is_empty() && agent_lane(room) == dm_room(seat) }
 
 /// Read `fleetd.chat_dir` under `global`, confined to relative normal path components (default `"chat"`).
 /// An override that escapes the root (absolute path, `..`, or empty) reads as `"chat"`.
@@ -660,6 +654,9 @@ pub struct ChatStore {
     /// store a call did not bind.
     own_call: Option<String>,
     gate: Option<PostGate>,
+    /// Only on StoreChat's single-card DM store. Once the chat door was
+    /// reached, a failure must not be retried as a second, unkeyed DM.
+    pub(crate) card_post: Option<std::sync::Arc<std::sync::OnceLock<()>>>,
     pub rotation_retry_bytes: u64,
     pub room_window_min_drop_bytes: u64,
     pub boundary_rotate_rooms: usize,
@@ -682,6 +679,17 @@ impl PostGate {
 
 impl std::fmt::Debug for PostGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PostGate") }
+}
+
+/// Told of a new row: its room and the row.
+type Told = std::sync::Arc<dyn Fn(&str, &ChatRow) + Send + Sync>;
+/// By chat folder, who rings in this process for a row there that did not come through the post door.
+static RINGS: std::sync::Mutex<BTreeMap<PathBuf, Told>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Tell `told` from now on of each row that a writer of this process puts in a room of `chat_dir` by itself, as the console does.
+/// One place, whichever store such a writer holds ([`crate::ChatDuty::bind_written`]).
+pub(crate) fn ring_for(chat_dir: &Path, told: impl Fn(&str, &ChatRow) + Send + Sync + 'static) {
+    RINGS.lock().unwrap_or_else(|e| e.into_inner()).insert(chat_dir.to_path_buf(), std::sync::Arc::new(told));
 }
 
 /// Create `dir` (and any missing parents). When `dir` is a dangling symlink (e.g.
@@ -727,6 +735,7 @@ impl ChatStore {
             settings_root: None,
             own_call: None,
             gate: None,
+            card_post: None,
             rotation_retry_bytes: Self::DEFAULT_ROTATION_RETRY_BYTES,
             room_window_min_drop_bytes: Self::DEFAULT_ROOM_WINDOW_MIN_DROP_BYTES,
             boundary_rotate_rooms: Self::DEFAULT_BOUNDARY_ROTATE_ROOMS,
@@ -889,6 +898,10 @@ impl ChatStore {
 
     /// Read a single `.dm-redirect.<slug>` hop. Returns `Ok(None)` on proven absence.
     pub fn read_dm_redirect(&self, room: &str) -> Result<Option<String>> {
+        // An agent that is renamed takes the lanes it keeps with people along, each to that person's own.
+        if let Some((agent, key)) = fleetd_infra::text::person_lane(&slug(room)) {
+            return Ok(self.read_dm_redirect(agent)?.map(|next| format!("{next}--{key}")));
+        }
         let path = self.dm_redirect_path(room);
         let bytes = match fleetd_infra::fs::read_regular(&path) {
             Ok(b) => b,
@@ -960,6 +973,20 @@ impl ChatStore {
         row: &mut ChatRow,
         sync: bool,
     ) -> Result<PathBuf> {
+        self.append_with_ack_locked(resolved, row, sync, row.immediate_ack(&self.settings()), &mut false)
+    }
+
+    /// Keep room sync (including existing keyed writes) independent of the
+    /// journal class. `appended` distinguishes an uncertain ACK from a refusal
+    /// before the write, for the typed-word record kept by commit_row.
+    pub(crate) fn append_with_ack_locked(
+        &self,
+        resolved: &str,
+        row: &mut ChatRow,
+        sync: bool,
+        immediate: bool,
+        appended: &mut bool,
+    ) -> Result<PathBuf> {
         self.may_write()?;
         if row.foreign.as_ref().is_some_and(|f| !f.is_null()) { fleetd_infra::outside::came(self.fleet_global())?; }
         let shown = if row.text.as_deref().is_some_and(|s| s.contains('@') || s.contains("task/")) || row.extra.contains_key("dm") || row.rfrom.is_some() {
@@ -1002,21 +1029,34 @@ impl ChatStore {
             }
         }
         file.write_all(&line)?;
-        file.flush()?;
-        if sync {
-            file.sync_data()?;
-        }
-        crate::rotate_flush::journal_posted(self, resolved, row);
+        *appended = true;
+        let ack = (|| -> Result<()> {
+            file.flush()?;
+            if sync || immediate { file.sync_data()?; }
+            crate::rotate_flush::journal_posted(self, resolved, row, immediate)
+        })();
         crate::delivery::retire_whole(self, &row.from, shown.as_ref());
-        Ok(path)
+        ack.map(|_| path)
     }
 
     /// Append one JSONL row using `O_APPEND` under the room lock with `ksig.at` stamp and torn-newline repair.
     pub fn append_row(&self, room: &str, row: &ChatRow) -> Result<PathBuf> {
         let resolved = self.resolve_dm_target(room)?;
-        let _lock = self.room_lock(&resolved)?;
         let mut owned = row.clone();
-        self.append_row_locked(&resolved, &mut owned, false)
+        let immediate = owned.immediate_ack(&self.settings());
+        let mut appended = false;
+        let ack = {
+            let _lock = self.room_lock(&resolved)?;
+            self.append_with_ack_locked(&resolved, &mut owned, false, immediate, &mut appended)
+        };
+        if appended { self.tell_written(&resolved, &owned); }
+        ack
+    }
+
+    /// The new row `row` stands in `resolved`, its lock is free, and the post door will not ring for it.
+    pub(crate) fn tell_written(&self, resolved: &str, row: &ChatRow) {
+        let told = RINGS.lock().unwrap_or_else(|e| e.into_inner()).get(&self.chat_dir).cloned();
+        if let Some(told) = told { told(resolved, row) }
     }
 
     /// Install a public key JSON file into `keys/<seat>.json` (or `keys/public/<seat>.json`).

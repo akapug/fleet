@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use fleetd_infra::assistant::is_executable_file as is_executable;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -170,6 +171,15 @@ fn probe_all(root: &Path, path_env: Option<&OsStr>, orca_registered: &str, brows
     let mut out = HashMap::with_capacity(16);
     let mut jobs: Vec<ExecProbe> = Vec::with_capacity(14);
 
+    let lookup_path = {
+        let mut dirs: Vec<PathBuf> = path_env.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+        if let Some(home) = root.parent().and_then(Path::parent) {
+            dirs.extend(crate::recipe::maker_bin_dirs(home));
+        }
+        Some(std::env::join_paths(dirs).unwrap_or_default())
+    };
+    let lookup = lookup_path.as_deref();
+
     let mut queue = |key: &'static str, exe: Option<PathBuf>, args: &'static [&'static str], parser: Option<fn(&str) -> Option<String>>| {
         if let Some(exe) = exe {
             jobs.push(ExecProbe { key, exe, args, parser });
@@ -182,35 +192,35 @@ fn probe_all(root: &Path, path_env: Option<&OsStr>, orca_registered: &str, brows
     let assistant_bin = configured_assistant_bin(settings);
     let assistant_exe = assistant_bin
         .as_deref()
-        .and_then(|bin| which_exec(path_env, bin))
-        .or_else(|| assistant_bin.is_none().then(|| which_exec(path_env, "pa")).flatten());
+        .and_then(|bin| which_exec(lookup, bin))
+        .or_else(|| assistant_bin.is_none().then(|| which_exec(lookup, "pa")).flatten());
     queue("assistant", assistant_exe, &["--version"], None);
 
     // 2. cv (sessions.cv_exe, else `cv` on PATH)
     let cv_bin = configured_cv_bin(settings);
     let cv_exe = cv_bin
         .as_deref()
-        .and_then(|bin| which_exec(path_env, bin))
-        .or_else(|| cv_bin.is_none().then(|| which_exec(path_env, "cv")).flatten());
+        .and_then(|bin| which_exec(lookup, bin))
+        .or_else(|| cv_bin.is_none().then(|| which_exec(lookup, "cv")).flatten());
     queue("cv", cv_exe, &["--version"], None);
 
     // 3-5. window hosts: orca (reuses host::orca::program_in to refuse GNOME's screen reader), herdr, tmux
-    let orca_exe = crate::host::orca::program_in(orca_registered, path_env, "orca")
+    let orca_exe = crate::host::orca::program_in(orca_registered, lookup, "orca")
         .ok()
         .map(PathBuf::from);
     queue("orca", orca_exe, &["--version"], None);
-    queue("herdr", which_exec(path_env, "herdr"), &["--version"], None);
-    queue("tmux", which_exec(path_env, "tmux"), &["-V"], None);
+    queue("herdr", which_exec(lookup, "herdr"), &["--version"], None);
+    queue("tmux", which_exec(lookup, "tmux"), &["-V"], None);
 
     // 6. age
-    queue("age", which_exec(path_env, "age"), &["--version"], None);
+    queue("age", which_exec(lookup, "age"), &["--version"], None);
 
     // 7. gh
-    queue("gh", which_exec(path_env, "gh"), &["--version"], None);
+    queue("gh", which_exec(lookup, "gh"), &["--version"], None);
 
     // 8. cli_proxy_api (uses pre-config `-h` banner matching proxy.rs; never dials network)
-    let proxy_exe = which_exec(path_env, "cli-proxy-api")
-        .or_else(|| which_exec(path_env, "cliproxyapi"))
+    let proxy_exe = which_exec(lookup, "cli-proxy-api")
+        .or_else(|| which_exec(lookup, "cliproxyapi"))
         .or_else(|| {
             let local = root.join("bin/cli-proxy-api");
             is_executable(&local).then_some(local)
@@ -218,19 +228,19 @@ fn probe_all(root: &Path, path_env: Option<&OsStr>, orca_registered: &str, brows
     queue("cli_proxy_api", proxy_exe, &["-h"], Some(parse_cliproxy_version));
 
     // 9. tailscale (local `--version` only; never `tailscale status` over network)
-    queue("tailscale", which_exec(path_env, "tailscale"), &["--version"], None);
+    queue("tailscale", which_exec(lookup, "tailscale"), &["--version"], None);
 
     // 10. bwrap (Linux only)
     #[cfg(target_os = "linux")]
-    queue("bwrap", which_exec(path_env, "bwrap"), &["--version"], None);
+    queue("bwrap", which_exec(lookup, "bwrap"), &["--version"], None);
 
     // 11. sccache
-    queue("sccache", which_exec(path_env, "sccache"), &["--version"], None);
+    queue("sccache", which_exec(lookup, "sccache"), &["--version"], None);
 
     // containers, Android's own tool (`--version` starts no server) and a browser without a window
-    queue("docker", which_exec(path_env, "docker"), &["--version"], None);
-    queue("adb", which_exec(path_env, "adb"), &["--version"], None);
-    queue("browser", browser_binary(browsers, path_env, None).map(|(exe, _)| exe), &["--version"], None);
+    queue("docker", which_exec(lookup, "docker"), &["--version"], None);
+    queue("adb", which_exec(lookup, "adb"), &["--version"], None);
+    queue("browser", browser_binary(browsers, lookup, None).map(|(exe, _)| exe), &["--version"], None);
 
     drop(queue);
 
@@ -245,7 +255,7 @@ fn probe_all(root: &Path, path_env: Option<&OsStr>, orca_registered: &str, brows
 
     // 15. computer_use (never run `--version` on JSON-stdin plugin binaries)
     let cu_found = if let Some(cu_target) = configured_computer_bin(settings) {
-        which_exec(path_env, &cu_target)
+        which_exec(lookup, &cu_target)
             .or_else(|| {
                 let shipped = root.join("plugins/computer-use/computer-use-ours");
                 (cu_target == "computer-use-ours" && is_executable(&shipped)).then_some(shipped)
@@ -254,7 +264,7 @@ fn probe_all(root: &Path, path_env: Option<&OsStr>, orca_registered: &str, brows
     } else {
         ["computer-use-ours", "computer-use-skydrive", "computer-use-omarchy"]
             .iter()
-            .any(|name| which_exec(path_env, name).is_some())
+            .any(|name| which_exec(lookup, name).is_some())
             || is_executable(&root.join("plugins/computer-use/computer-use-ours"))
     };
     out.insert("computer_use", ProbedFacts { found: Some(cu_found), version: String::new() });
@@ -627,24 +637,6 @@ pub fn browser_binary(cache: Option<&Path>, path_env: Option<&OsStr>, want: Opti
         .find_map(|name| Some((which_exec(path_env, name)?, want.unwrap_or(name).to_owned())))
 }
 
-pub fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn probe_exe(
     key: &str,
     exe: &Path,
@@ -942,5 +934,20 @@ mod tests {
         let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(cold, warm);
         eprintln!("optional_programs host probe: cold={cold_ms:.2}ms warm={warm_ms:.3}ms found={}", cold.iter().filter(|p| p.found == Some(true)).count());
+    }
+
+    #[test]
+    fn a_program_in_a_makers_bin_folder_reads_installed() {
+        let base = ScratchDir::new("makers");
+        let global = base.path().join("home/.fleet/_global");
+        let exe = base.path().join("home/.opencode/bin/age");
+        std::fs::create_dir_all(exe.parent().unwrap()).expect("mkdir");
+        std::fs::write(&exe, "#!/bin/sh\necho 'age 1.2.3'\n").expect("write");
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod"); }
+        // An empty PATH leaves only the makers' folders to find it in.
+        let age = list_with_path(&global, Some(OsStr::new("")), &Map::new()).into_iter().find(|p| p.key == "age").unwrap();
+        assert_eq!(age.found, Some(true), "{age:?}");
+        assert!(age.version.contains("1.2.3"), "{age:?}");
     }
 }

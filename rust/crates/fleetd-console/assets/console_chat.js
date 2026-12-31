@@ -1,22 +1,25 @@
 (()=>{
 const D=document,$=(s,d=D)=>d.querySelector(s),all=(s,d=D)=>[...d.querySelectorAll(s)],el=(t,c,w="")=>Object.assign(D.createElement(t),{className:c,textContent:w});
-const on=D.addEventListener.bind(D),cap={capture:true,passive:true},ds=e=>e?.dataset,cl=(e,s)=>e?.closest?.(s),topOf=e=>e.getBoundingClientRect().top,no=e=>e.preventDefault(),R="#rows",A="article[data-id]",RA=R+" "+A;
+const on=D.addEventListener.bind(D),cap={capture:1,passive:1},ds=e=>e?.dataset,cl=(e,s)=>e?.closest?.(s),topOf=e=>e.getBoundingClientRect().top,no=e=>e.preventDefault(),R="#rows",A="article[data-id]",RA=R+" "+A;
 const pn=d=>$("[data-live]",d),rm=()=>$(".room[data-room]"),tx=()=>$("form.post textarea"),ro=id=>$(R+' [data-id="'+CSS.escape(id)+'"]');
 const kp=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v);}catch{}};
-const L=location,lp=L.pathname;
-if(pn())kp("fleet.chat.room",decodeURIComponent(lp.slice(6)));
-else if($(".room>.notice.warn"))kp("fleet.chat.room","");
+const L=location,lp=L.pathname,last="fleet.chat.room";
+if(pn())kp(last,decodeURIComponent(lp.slice(6)));
+else if($(".room>.notice.warn"))kp(last,"");
 else if(!L.search&&$(".raildrag")?.offsetWidth){
   // His last room may be on another tab, so it is opened by its name; a room that is gone is forgotten above.
-  const n=kp("fleet.chat.room")||ds($(".items")).first;
+  const n=kp(last)||ds($(".items")).first;
   if(n&&!$(".notice.warn"))L.replace("/chat/"+encodeURIComponent(n));
 }
-if(L.hash=="#start")$("#start").open=true;
-const show=a=>{while(a=cl(a.parentNode,"details"))a.open=true};
-// The rows open at their newest; at a message that the address names only a shared room does (console_shared.js).
+if(L.hash=="#start")$("#start").open=1;
+const show=a=>{while(a=cl(a.parentNode,"details"))a.open=1};
+// A row stood on: opened out of any fold, centred and flashed — the one reveal a quote's tap and a named address share.
+const reveal=a=>{show(a);a.scrollIntoView({block:"center"});const c=a.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500)};
+const hit=()=>{const to=L.hash.slice(1)&&ro(L.hash.slice(1));if(!to)return false;reveal(to);return true};
+addEventListener("hashchange",hit);
+// The rows open at their newest; a message the address names stands where it is named (console_shared.js does the same for a shared room).
 const bottom=()=>{const r=$(R);if(!r)return;r.scrollTop=r.scrollHeight;if(getComputedStyle(r).overflowY=="visible")r.lastElementChild?.scrollIntoView()};
-bottom();
-$("#new:not(.room:has(.exchanges) *)")?.scrollIntoView();
+hit()||(bottom(),$("#new:not(.room:has(.exchanges) *)")?.scrollIntoView());
 const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
 let end,early,top=0;
 // While he answers a sentence of it, the rows stand still: his next tap finds the words where he sees them,
@@ -25,7 +28,7 @@ const free=()=>!ds($("form[data-seat]"))?.quote&&!/^> /m.test(tx()?.value),follo
 const sized=new ResizeObserver(()=>{lt();if(follow())bottom();});
 const lt=()=>{const r=$(R),b=$(".jump");if(b){b.hidden=end=low(r)||follow()&&r.scrollTop>=top;if(end)b.textContent="Latest";}top=r?.scrollTop;};
 // Down because he asked: what grows before the browser says it scrolled does not leave him above the end.
-const down=()=>{end=true;bottom();};
+const down=()=>{end=1;bottom();};
 on("scroll",lt,cap);
 on("click",async ev=>{
   const t=ev.target,row=cl(t,"article");
@@ -40,11 +43,11 @@ on("click",async ev=>{
     // A count of replies goes on to the next one with each press; the reply's quote leads back.
     const id=ds(cl(t,"[data-to]"))?.to||ds(row)?.reply,r=all(R+' [data-reply="'+ds(row)?.id+'"]'),to=t.type?r[((t.n=-~t.n)-1)%r.length]:id&&ro(id);
     if(!row)no(ev);
-    if(to){show(to);to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500)}
+    if(to)reveal(to);
   }
 });
 const like=(o,a,...ks)=>ks.forEach(k=>{if(k in ds(a))ds(o)[k]=ds(a)[k];else delete ds(o)[k];});
-const flip=(a,o)=>{a.classList.toggle("open",o);a.classList.toggle("shut",!o);$(".whole",a).textContent=o?"Show less":"Show more";};
+const flip=(a,o)=>{const c=a.classList;c.toggle("open",o);c.toggle("shut",!o);$(".whole",a).textContent=o?"Show less":"Show more";};
 // The whole text of messages the page carries only the start of; false when one could not be had.
 const full=async rows=>{
   const pg=await load("?full=1&last="+all(R+" article").length*2),by=new Map(pg?all(RA,pg).map(a=>[ds(a).id,a]):[]);
@@ -55,14 +58,8 @@ const wide=async()=>{
   if(innerWidth<1500)return;
   const w=all(R+" .long:not(.open,.shut)"),c=w.filter(a=>$("[data-cut]",a));
   if(c.length)await full(c);
-  w.forEach(a=>$("[data-cut]",a)||flip(a,true));
+  w.forEach(a=>$("[data-cut]",a)||flip(a,1));
   if(follow())bottom();
-};
-const of=()=>{
-  if(window.Notification?.permission!="default"||$(".notify"))return;
-  const n=el("button","notify","Notify me when named");
-  n.onclick=()=>Notification.requestPermission().then(()=>n.remove());
-  $(".here")?.append(n);
 };
 const rl=()=>{
   const h=$("#chatrail"),g=$(".chat"),k="arc.rail.chat";
@@ -77,17 +74,20 @@ const rl=()=>{
     h.onpointerup=()=>h.onpointermove=null;
   };
 };
+// While a voice call is open the reads of its room and the stream name it (console_voice.js, nameCall).
+const nm=(u,c=ds(D.body).callId)=>u&&c?u+(/\?/.test(u)?"&":"?")+"call="+c:u;
+const wd=e=>e?.textContent;
 const load=async url=>{try{return new DOMParser().parseFromString(await(await fetch(url,{headers:win?.headers()})).text(),"text/html");}catch{}};
 const fl=new Set(),B="article:is([data-id],[data-t])",idOf=e=>ds(e)?.t||ds(e)?.id,fold=d=>ds(d).t||idOf($(B,d));
 // The agent's newest words on the page.
 const newest=()=>idOf(all(".exchanges>[data-t^=said]").pop());
 let held;
-// Words he marked in the agent's own turns, or his finger on an agent's lane (console_box.js), which a draw makes anew: it
-// waits until he lets go. Marks in a row are kept (draw).
+// Words he marked in the agent's own turns, which a draw makes anew, or his finger on the page (console_hold.js): it waits
+// until he lets go. Marks in a row are kept (draw).
 const marks=()=>{const s=getSelection();return window.finger||!s.isCollapsed&&[s.anchorNode,s.focusNode].some(n=>cl(n?.nodeType==1?n:n?.parentNode,R+" .turn"));};
 on("selectionchange",()=>{if(held&&!marks()){held=0;pull();}});
 async function draw(){
-  const was=win,page=early,arr=[...fl].filter(a=>a.done),pg=await load(L.href),now=pn(),next=pg&&pn(pg),r=$(R);
+  const was=win,page=early,arr=[...fl].filter(a=>a.done),pg=await load(nm(L.href.split("#")[0])),now=pn(),next=pg&&pn(pg),r=$(R);
   if(was!=win)return draw();
   // A press during load queued its own draw, even on a retry at the same URL.
   if(page!=early)return;
@@ -105,13 +105,15 @@ async function draw(){
   for(const a of all(A,r)){
     const o=old.get(ds(a).id);
     if(o)like(o,a,"tone","same");
-    if(o&&$(".rx",o)?.innerHTML===$(".rx",a)?.innerHTML&&[".meta>button",o.matches(".open")?"b":".txt"].every(s=>$(s,o)?.textContent===$(s,a)?.textContent))a.replaceWith(o);
+    if(o&&$(".rx",o)?.innerHTML===$(".rx",a)?.innerHTML&&[".meta>button",o.matches(".open")?"b":".txt"].every(s=>wd($(s,o))===wd($(s,a))))a.replaceWith(o);
   }
   for(const d of all("details",r))d.open=folds.get(fold(d))??d.open;
-  for(const a of all("[data-t].long",r))if(long.has(idOf(a)))flip(a,true);
+  for(const a of all("[data-t].long",r))if(long.has(idOf(a)))flip(a,1);
   if(after&&!$("#new"))ro(after)?.before(news);
   $("h2",now).replaceWith($("h2",next));
   $(".items").replaceChildren(...$(".items",pg).childNodes);
+  // Drawn anew only when who is quiet changed, so that a press's answer stays while others talk.
+  const q=$(".mute"),n=$(".mute",pg);if(q&&n&&ds(q).q!=ds(n).q){q.replaceChildren(...n.childNodes);ds(q).q=ds(n).q;}
   const side=$(".side",pg);if(side){$(".side")?.remove();$(".chat").append(side);}
   like(now,next,"gen","unread","live");
   const i="link[rel=icon]";D.title=pg.title;$(i).href=$(i,pg).href;
@@ -120,22 +122,24 @@ async function draw(){
   const kept=stay?[]:all(B,r).filter(a=>seen.has(idOf(a))),same=kept[0];
   if(stay)bottom();
   else{
-    end=false;
+    end=0;
     // What he reads stays as he reads it, also once it is an earlier remark: open, and whole.
     for(const a of kept){
       const [o]=seen.get(idOf(a)),words=$(".txt",o);
       show(a);
       if(!a.matches(".turn"))continue;
       const t=$(".txt",a);
-      if(words?.textContent.startsWith(t.textContent))t.replaceWith(words);
-      if(a.matches(".long")&&!o.matches(".long:not(.open)"))flip(a,true);
+      if(wd(words)?.startsWith(wd(t)))t.replaceWith(words);
+      if(a.matches(".long")&&!o.matches(".long:not(.open)"))flip(a,1);
     }
     if(same)r.scrollTop+=topOf(same)-seen.get(idOf(same))[1];
   }
   lt();wide();
   if(!end&&said&&newest()!=said)$(".jump").textContent="New answer";
   early=0;boxed();
-  D.dispatchEvent(new Event("fleet:chat-drawn"));
+  // A room that was not there yet when the page opened is there now.
+  es?.readyState>1&&ls();
+  D.dispatchEvent(new CustomEvent("fleet:chat-drawn",{detail:pg}));
 }
 let line=Promise.resolve(),qd;
 // A draw that failed stops none after it.
@@ -143,21 +147,21 @@ const go=()=>(qd=0,draw()),pull=()=>qd||=line=line.then(go,go);
 let es;
 const ls=()=>{
   es?.close();
-  const u=ds(pn()||D.body).live;
+  const u=nm(ds(pn()||D.body).live);
   // In a call with an agent the answer is spoken with the screen dark too (console_voice.js).
   if(!u||D.hidden&&!ds(D.body).call)return;
   es=win?win.follow(u):new EventSource(u);
   const ev=(k,f)=>es.addEventListener(k,f);
   ev("hello",e=>{if(e.data!==ds(pn())?.gen)pull();});
-  ev("change",()=>{if(![...fl].some(a=>!a.done))pull();});
+  ev("change",()=>{if([...fl].every(a=>a.done))pull();});
   ev("gone",()=>es.close());
 };
-on("visibilitychange",ls);
+on("visibilitychange",ls);on("fleet:call",ls);
 if(pn())refresh=pull;
 const voice=()=>$(".room[data-voice]")&&import("/console_voice.js");
 // Taps on an agent's words, and pictures: in the rows, or waiting in the box.
 const boxed=()=>{if($("form[data-seat],[data-pic]")||kp("fleet.pics."+lp)||/\[image /.test(tx()?.value))import("/console_box.js");};
-const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();ls();wr();voice();wide();boxed();};
+const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();ls();wr();voice();wide();boxed();};
 on("swapped",rd);
 let wrOn;
 function wr(){
@@ -182,8 +186,10 @@ const say=(why,fine)=>{const s=$("#said");if(s){s.textContent=why||fine||"";s.cl
 const sr=row=>{
   const t=tx(),seed=rp?"@"+rp.who+" ":"";
   if(seed&&t.value.startsWith(seed))t.value=t.value.slice(seed.length);
-  rp=row&&{id:ds(row).id,who:$(".meta b",row).textContent,text:$(".txt",row).textContent};
-  if(rp&&!t.value.includes("@"+rp.who))t.value="@"+rp.who+" "+t.value;
+  rp=row&&{id:ds(row).id,who:wd($(".meta b",row)),text:wd($(".txt",row))};
+  const n=ds(pn());
+  // Not a name he may not call: the answer to an agent he cannot ask stands under its message and wakes it not.
+  if(rp&&!t.value.includes("@"+rp.who)&&(!n.only||n.names.split(" ").includes(rp.who)))t.value="@"+rp.who+" "+t.value;
   $(".replying")?.remove();
   if(!rp)return;
   const p=el("p","replying","Replying to "+rp.who+": "+rp.text.slice(0,80)+" "),x=el("button","","✕");
@@ -195,7 +201,7 @@ const bar=el("span","reacts"),rx=async(row,e)=>{const w=await send("react",{room
 const sb=row=>{
   const r=ds(rm());
   if(!row||!r||bar.parentNode==row.firstChild)return;
-  const xs=(r.reacts+(r.dm?"":" Reply")).trim().split(" ").filter(Boolean);
+  const xs=(r.reacts+(r.dm?"":" Reply")).split(" ").filter(e=>e);
   if(!xs.length)return;
   bar.replaceChildren(...xs.map(e=>Object.assign(el("button","react",e),{title:e=="Reply"?e+" to this message":"React "+e})));
   row.firstChild.append(bar);
@@ -208,7 +214,7 @@ on("click",ev=>{
   if(!cl(t,"button")&&cl(t,".meta"))sb(cl(t,RA));
 });
 bar.onclick=ev=>{
-  const e=cl(ev.target,"button")?.textContent,row=cl(bar,"article");
+  const e=wd(cl(ev.target,"button")),row=cl(bar,"article");
   if(e=="Reply"){sr(row);tx().focus();}
   else if(e)rx(row,e);
 };

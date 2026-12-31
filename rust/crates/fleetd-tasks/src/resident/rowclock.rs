@@ -591,6 +591,11 @@ pub fn began_cutoff(values: &Map<String, Value>, priority: Option<&str>, now: f6
     (hours > 0.0 && priority != Some("P0")).then_some(now - hours * 3600.0)
 }
 
+pub fn next_step_holds(row: &Map<String, Value>, cutoff: f64) -> Option<Began> {
+    let at = row.get("next_at").and_then(Value::as_f64).filter(|t| t.is_finite())?;
+    (at >= cutoff).then(|| Began::Stands(format!("its next step was set {}", clock_hm(at))))
+}
+
 /// What the row move's door found of work on a row.
 pub enum Began {
     /// The row stays with its owner, and why.
@@ -895,6 +900,11 @@ impl PassIndex {
         gindex: &super::lanefill::GrantTaskIndex,
         standing: &mut super::lanefill::StandingLaneCache,
     ) -> Result<Began, String> {
+        if let Some(cutoff) = cutoff {
+            if let Some(b) = next_step_holds(row, cutoff) {
+                return Ok(b);
+            }
+        }
         let id = s(row, "id");
         if !id.is_empty() {
             let now = crate::clock::now();

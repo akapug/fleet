@@ -884,7 +884,6 @@ impl PageCache {
             "/api/owner/projects/lead" | "/api/owner/agents" => &["projects", "team", "home", "work", "seats", "roster", "capacity"],
             "/api/owner/projects/account" => &["projects", "seats"],
             "/api/owner/ship/mode" => &["projects", "home"],
-            "/api/owner/prune" => &["sessions"],
             "/api/owner/task/comment" | "/api/owner/force-move" => &["work", "home"],
             "/api/owner/node" => &["nodes", "capacity", "home"],
             "/api/owner/guard" | "/api/owner/outward" => &["guards"],
@@ -1489,14 +1488,31 @@ impl PageCache {
 /// for it is made beside the draw, which waits for it until its time and then takes the last one.
 pub(crate) struct Kept<T>(Arc<(Mutex<KeptState<T>>, Condvar)>);
 
-struct KeptState<T> { last: Option<(Instant, T)>, reading: bool, done: u64 }
+struct KeptState<T> {
+    last: Option<(Instant, T)>,
+    reading: bool,
+    done: u64,
+    #[cfg(test)]
+    age_bias: std::time::Duration,
+}
 
 impl<T> Clone for Kept<T> {
     fn clone(&self) -> Self { Self(Arc::clone(&self.0)) }
 }
 
 impl<T> Default for Kept<T> {
-    fn default() -> Self { Self(Arc::new((Mutex::new(KeptState { last: None, reading: false, done: 0 }), Condvar::new()))) }
+    fn default() -> Self {
+        Self(Arc::new((
+            Mutex::new(KeptState {
+                last: None,
+                reading: false,
+                done: 0,
+                #[cfg(test)]
+                age_bias: std::time::Duration::ZERO,
+            }),
+            Condvar::new(),
+        )))
+    }
 }
 
 impl<T> std::fmt::Debug for Kept<T> {
@@ -1523,7 +1539,19 @@ impl<T> Kept<T> {
 
 impl<T: Clone + Send + 'static> Kept<T> {
     /// Hold a value its caller read just now.
-    pub(crate) fn put(&self, value: T) { self.state().last = Some((Instant::now(), value)); }
+    pub(crate) fn put(&self, value: T) {
+        let mut state = self.state();
+        state.last = Some((Instant::now(), value));
+        #[cfg(test)]
+        { state.age_bias = std::time::Duration::ZERO; }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_aged(&self, value: T, age: std::time::Duration) {
+        let mut state = self.state();
+        state.last = Some((Instant::now(), value));
+        state.age_bias = age;
+    }
 
     /// The value, and how many seconds ago its reading began. One younger than `fresh_s` is given unread. `by` None:
     /// nobody waits, so it is read here. None: no reading ended by `by` and there is none from before.
@@ -1533,14 +1561,24 @@ impl<T: Clone + Send + 'static> Kept<T> {
 
     /// As [`Self::read`], except a held value is only reused while `valid` holds for it (e.g. its backing file stamps match).
     pub(crate) fn read_when(&self, fresh_s: f64, valid: impl FnOnce(&T) -> bool, by: Option<Instant>, read: impl FnOnce() -> T + Send + 'static) -> Option<(T, u64)> {
-        let given = |state: &KeptState<T>| state.last.as_ref().map(|(at, v)| (v.clone(), at.elapsed().as_secs()));
+        let elapsed = |state: &KeptState<T>, at: Instant| {
+            #[cfg(test)]
+            { at.elapsed() + state.age_bias }
+            #[cfg(not(test))]
+            { let _ = state; at.elapsed() }
+        };
+        let given = |state: &KeptState<T>| state.last.as_ref().map(|(at, v)| (v.clone(), elapsed(state, *at).as_secs()));
         let keep = |kept: &Self, began: Instant, value: T| {
             let mut state = kept.state();
             // A reading that began before the one held never takes its place.
-            if state.last.as_ref().is_none_or(|(at, _)| *at <= began) { state.last = Some((began, value)); }
+            if state.last.as_ref().is_none_or(|(at, _)| *at <= began) {
+                state.last = Some((began, value));
+                #[cfg(test)]
+                { state.age_bias = std::time::Duration::ZERO; }
+            }
         };
         let mut state = self.state();
-        if state.last.as_ref().is_some_and(|(at, v)| at.elapsed().as_secs_f64() < fresh_s && valid(v)) { return given(&state); }
+        if state.last.as_ref().is_some_and(|(at, v)| elapsed(&state, *at).as_secs_f64() < fresh_s && valid(v)) { return given(&state); }
         let Some(by) = by else {
             drop(state);
             let began = Instant::now();
@@ -1595,7 +1633,7 @@ mod held_bytes_tests {
     fn a_press_drops_the_held_read_of_the_page_it_stands_on() {
         for (route, page, other) in [
             ("/api/owner/seat", "seats", "projects"), ("/api/owner/seat/rename", "seats", "projects"), ("/api/owner/accounts", "capacity", "seats"),
-            ("/api/owner/projects/team", "projects", "seats"), ("/api/owner/prune", "sessions", "seats"),
+            ("/api/owner/projects/team", "projects", "seats"),
             ("/api/owner/task/comment", "work", "seats"),
             ("/api/owner/ship/mode", "projects", "seats"),
         ] {

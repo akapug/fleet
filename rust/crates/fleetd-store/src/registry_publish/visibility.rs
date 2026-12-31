@@ -60,7 +60,7 @@ pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
     refresh_at(&state.join(name), now, cadence as f64, deadline, api)
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(super) fn valid_slug(slug: &str) -> bool {
     let Some((owner, repo)) = slug.split_once('/') else { return false };
     !owner.is_empty() && owner.len() <= 39 && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !matches!(repo, "" | "." | "..") && repo.len() <= 100
@@ -70,7 +70,7 @@ fn valid_slug(slug: &str) -> bool {
 const GH_MISSING: &str = "gh is not installed (not found on PATH)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApiError {
+pub(super) enum ApiError {
     NotFound,
     Failed,
 }
@@ -127,7 +127,7 @@ fn api(endpoint: &str, timeout: Duration) -> Result<Value, ApiError> {
     api_with_env(endpoint, &[], timeout)
 }
 
-fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> Result<Value, ApiError> {
+pub(super) fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> Result<Value, ApiError> {
     let mut cmd = Command::new("gh");
     cmd.env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PROMPT_DISABLED", "1")
         .args(["api", "--hostname", "github.com", endpoint]);

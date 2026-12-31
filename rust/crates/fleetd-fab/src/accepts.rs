@@ -87,7 +87,7 @@ pub const CONFIG: &[Read] = &[
     r("ci.default_suite", "kind_identity.rs", r#"ci.get("default_suite")"#), r("ci.suites.*.kind", "kind_identity.rs", r#"own.get("kind")"#),
     r("ci.suites.*.argv", "kind_identity.rs", r#".get("argv")"#), r("ci.target_slot_max_gb", "compiler_use.rs", r#"ci.get("target_slot_max_gb")"#),
     r("ci.compile_cache", "compiler_use.rs", r#"ci.get("compile_cache")"#), r("ci.rustc_ram_temps", "project_config.rs", r#"ci.get("rustc_ram_temps")"#),
-    r("ci.target_ram", "project_config.rs", r#"ci.get("target_ram")"#), r("ci.shared_base", "project_config.rs", r#"Self::under(doc, "shared_base")"#), r("ci.shared_packages", "project_config.rs", r#"under(Some(&doc), "shared_packages")"#),
+    r("ci.target_ram", "project_config.rs", r#"ci.get("target_ram")"#), r("ci.shared_base", "project_config.rs", r#"ci.get("shared_base")"#), r("ci.shared_packages", "project_config.rs", r#"ci.get("shared_packages")"#),
     r("ci.quiet_sync", "no_sync.rs", r#"ci.get("quiet_sync")"#),
     r("fab.docker_requires_ask", "node_runner.rs", r#"fab.get("docker_requires_ask")"#), r("fab.test.failure_debug", "node_runner.rs", r#"test.get("failure_debug")"#),
     r("fab.test.failure_debug_cap_s", "node_runner.rs", r#"test.get("failure_debug_cap_s")"#), r("fab.test.failure_debug_bin", "node_runner.rs", r#"test.get("failure_debug_bin")"#),

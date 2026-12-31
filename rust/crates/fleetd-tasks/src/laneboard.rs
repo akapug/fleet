@@ -692,7 +692,7 @@ fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
     let dir = std::env::temp_dir().join(format!("laneboard-devin-7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (now, seat) = (1_800_003_000.0, "demodc");
+    let (now, seat) = (1_800_003_000.0, "demofc");
     let doc = json!({"v": 1, "seat": seat, "at": now - 5.0, "alive": 7, "running": 7, "effective": 7, "subagents": {"session_id": "devin:live"}});
     std::fs::write(crate::lane_census::slots_memo_file(&dir, seat), doc.to_string()).unwrap();
     let keys = Keys { slots_dir: dir.clone(), memo_s: 300.0, first_commit_min: 20.0 };

@@ -99,6 +99,17 @@ pub(crate) fn read(store: &ChatStore) -> Option<Said> {
     read.map_err(|why| eprintln!("fleetd-console: what the leads say of their projects does not read: {why}")).ok()
 }
 
+/// What the lead of `project` ended a quiet turn with, as its away headline says it changed: (the lead's seat, the words, the
+/// second they were said).
+pub fn lead_headline(project: &str, global: &Path, state_root: &Path) -> Option<(String, String, i64)> {
+    let policy = fleetd_seats::team::home_policy(global).ok()?;
+    let lead = fleetd_seats::team::lead(global, project, &policy).ok()??;
+    let limits = crate::ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+    let read = crate::sensors::statuses(&[(&lead, "its program", "")], state_root, global, &limits);
+    let said = read.first()?;
+    Some((lead, said["status"].as_str()?.to_owned(), said["at"].as_f64()? as i64))
+}
+
 /// The briefing's lines on the projects: the same sentences he would hear.
 pub(crate) fn headlines(store: &ChatStore) -> Vec<String> {
     read(store).map(|said| said.rows.iter().map(spoken).collect()).unwrap_or_default()

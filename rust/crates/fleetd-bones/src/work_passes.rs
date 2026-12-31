@@ -1,7 +1,7 @@
 
 use crate::kernel::clock_hm;
 use fleetd_infra::json::decode;
-use fleetd_infra::time::{age_m_hm, UtcTimestamp};
+use fleetd_infra::time::{age_m_hm, state_age, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +75,10 @@ pub struct OutboundAsk {
     pub head: String, pub due: Option<f64>, pub at: f64, pub answered: BTreeMap<String, String>,
 }
 
+/// The api window the send state's wording names (seat-health's `SEATHEALTH_API_WINDOW_S`, 30 m):
+/// an unwatched route's hook call reads "works:" only while younger than it.
+const API_WINDOW_S: f64 = 1800.0;
+
 #[derive(Clone, Debug)]
 pub struct RefusedRun {
     pub since: f64, pub last: f64, pub failed: u64, pub held: u64,
@@ -85,6 +89,7 @@ pub struct RefusedRun {
 pub struct SendMemory {
     pub read_at: Option<f64>, pub rested: Option<String>, pub reading: Option<String>,
     pub last_ok: Option<f64>, pub refused: Option<RefusedRun>,
+    pub route_watched: Option<bool>, pub hook_call_at: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +110,7 @@ pub struct SendSample {
     pub at: f64, pub last_ok: Option<f64>, pub count: u64, pub held: u64,
     pub trying_last: Option<f64>, pub since: Option<f64>, pub gates: Vec<String>,
     pub cause: Option<String>, pub rested: Option<String>, pub reading: Option<String>,
+    pub route_watched: Option<bool>, pub hook_call_at: Option<f64>,
 }
 
 pub fn outbound_remember_send(state: &mut OutboundState, seat: &str, sample: SendSample) {
@@ -112,6 +118,8 @@ pub fn outbound_remember_send(state: &mut OutboundState, seat: &str, sample: Sen
     rec.read_at = Some(sample.at);
     rec.rested = sample.rested;
     rec.reading = sample.reading;
+    rec.route_watched = sample.route_watched;
+    rec.hook_call_at = sample.hook_call_at;
     if let Some(ok) = sample.last_ok { rec.last_ok = Some(rec.last_ok.map_or(ok, |p| p.max(ok))); }
     if let (Some(ref_run), Some(ok)) = (&rec.refused, rec.last_ok) {
         if ok > ref_run.last { rec.refused = None; }
@@ -169,7 +177,16 @@ pub fn outbound_send_state(state: &OutboundState, seat: &str, now: f64, refused_
     if let Some(ok) = rec.last_ok {
         return (None, format!("its requests go through (last {})", clock_hm(Some(ok))));
     }
-    (None, format!("no request of it in the 30m api window (read {})", clock_hm(rec.read_at)))
+    if rec.route_watched == Some(true) {
+        return (None, format!("no request of it in the 30m api window (read {})", clock_hm(rec.read_at)));
+    }
+    match rec.hook_call_at {
+        Some(call) if now - call < API_WINDOW_S => {
+            (None, format!("works: its own hooks saw a call {} ago", state_age(now - call)))
+        }
+        Some(call) => (None, format!("its own hooks last saw a call {} ago", state_age(now - call))),
+        None => (None, "not read: no route of it is watched".to_owned()),
+    }
 }
 
 pub fn outbound_schedule(rec: &OutboundAsk, cfg: &OutboundConfig) -> (f64, f64) {

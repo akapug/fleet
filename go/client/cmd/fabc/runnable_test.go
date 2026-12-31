@@ -164,6 +164,94 @@ func TestAnEnvWordBeforeCargoRunsInTheFolderThatHoldsItsManifest(t *testing.T) {
 	}
 }
 
+func TestAShellScriptCargoCommandRunsInTheFolderThatHoldsItsManifest(t *testing.T) {
+	repo := byNameRepo(t)
+	c := &canned{t: t, jobID: "job_script", project: "proj_env"}
+	s := setupEnv(t, c.handle)
+	said, code := captureStderr(t, []string{"test", "--repo", repo, "--detach", "--", "sh", "-c", "cargo test -p fleetd-infra --lib -- text::"})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0: %s", code, said)
+	}
+	var sent []any
+	for _, r := range s.Seen() {
+		if r.Op == "job.submit" {
+			sent, _ = r.Fields["argv"].([]any)
+		}
+	}
+	if got := fmt.Sprint(sent); got != "[sh -c cd rust && sh -c 'cargo test -p fleetd-infra --lib -- text::']" {
+		t.Fatalf("sent %s, want the whole call in rust/", got)
+	}
+	if !strings.Contains(said, "runs in rust/") {
+		t.Errorf("said %q, want the start line to say it runs in rust/", said)
+	}
+	if strings.Contains(said, "REFUSED") {
+		t.Errorf("said %q, want no refusal", said)
+	}
+	// A script that begins with cd is left alone: it names its own folder, and the job goes as typed.
+	c2 := &canned{t: t, jobID: "job_script_cd", project: "proj_env"}
+	s2 := setupEnv(t, c2.handle)
+	run([]string{"test", "--repo", repo, "--quiet", "--detach", "--", "sh", "-c", "cd rust && cargo test -p a"})
+	var sent2 []any
+	for _, r := range s2.Seen() {
+		if r.Op == "job.submit" {
+			sent2, _ = r.Fields["argv"].([]any)
+		}
+	}
+	if len(sent2) == 0 {
+		t.Fatalf("a cd script sent no job")
+	}
+	if got := fmt.Sprint(sent2); strings.Contains(got, "cd rust && sh -c") {
+		t.Fatalf("a cd script was redirected: %s", got)
+	}
+	// wrongRoot reads the script's first command; a script it cannot read is never refused.
+	for _, command := range [][]string{{"sh", "-c", "cargo test -p a"}, {"bash", "-lc", "cargo test -p a"}, {"dash", "-ec", "cargo test"}} {
+		if folder, why := wrongRoot(repo, "HEAD", command); folder != "rust" || why != "" {
+			t.Errorf("%v: runs in %q, %q", command, folder, why)
+		}
+	}
+	for _, command := range [][]string{{"sh", "-c", "cd rust && cargo test -p a"}, {"sh", "-c", "cargo test --manifest-path Cargo.toml -p a"}, {"sh", "-c", "true"}, {"sh", "-c", "cargo build"}, {"sh", "true"}} {
+		if folder, why := wrongRoot(repo, "HEAD", command); folder != "" || why != "" {
+			t.Errorf("%v: runs in %q, %q", command, folder, why)
+		}
+	}
+	// A script with more than one command is not a plain call: each command may run in a different folder, and the
+	// job goes out as typed.
+	for _, command := range [][]string{{"sh", "-c", "cargo test -p a; cd .. && cargo test -p b"}, {"sh", "-c", "cargo test -p a && echo done"}} {
+		if folder, why := wrongRoot(repo, "HEAD", command); folder != "" || why != "" {
+			t.Errorf("%v: runs in %q, %q", command, folder, why)
+		}
+	}
+	for _, command := range [][]string{{"sh", "-c", `cargo test "$@"`}, {"sh", "-c", `go test "$@"`, "_", "-C", "go/client", "./..."}, {"sh", "-c", "cargo test --manifest-path $MANIFEST -p a"}} {
+		if folder, why := wrongRoot(repo, "HEAD", command); folder != "" || why != "" {
+			t.Errorf("%v: runs in %q, %q", command, folder, why)
+		}
+	}
+	// A script is never refused: a go test over a tree with no go.mod, or a cargo test over a tree with no or two
+	// workspace folders, leaves the call as typed.
+	for _, command := range [][]string{{"sh", "-c", "go test ./x"}} {
+		if folder, why := wrongRoot(repo, "HEAD", command); folder != "" || why != "" {
+			t.Errorf("%v: runs in %q, %q", command, folder, why)
+		}
+	}
+	two := byNameRepo(t)
+	if err := os.MkdirAll(filepath.Join(two, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(two, "other/Cargo.toml"), []byte("[workspace]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, two)
+	for _, command := range [][]string{{"sh", "-c", "cargo test -p a"}, {"sh", "-c", "cargo test"}} {
+		if folder, why := wrongRoot(two, "HEAD", command); folder != "" || why != "" {
+			t.Errorf("two workspaces, script: %v runs in %q, %q", command, folder, why)
+		}
+	}
+	// The plain call is still refused over two workspaces: the keep is for the script form only.
+	if _, why := wrongRoot(two, "HEAD", strings.Fields("cargo test")); why == "" {
+		t.Errorf("plain cargo test over two workspaces: no refusal")
+	}
+}
+
 func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 	repo := byNameRepo(t)
 	for _, tc := range []struct {

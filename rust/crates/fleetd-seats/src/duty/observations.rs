@@ -556,7 +556,7 @@ pub(super) fn named_seat_facts(duty: &SeatsDuty, seat: &str, bound: &str, record
     if let Some(why) = pane.and_then(|pane| unread_box(duty, record, &pane, &facts)) {
         facts.details.insert("unreachable".into(), format!("UNREACHABLE: no hook, and {why}, so no pane line reaches it and `fleet seat type` types nothing"));
     }
-    restart_fact(seat, record, &mut pass, &mut facts);
+    let _ = restart_fact(seat, record, &mut pass, &mut facts) || ended_fact(seat, record, &mut pass, &mut facts);
     facts
 }
 
@@ -594,10 +594,24 @@ fn restart_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>
     true
 }
 
-/// [`verdict_facts_with_proc`]'s verdict as a person reads it: with the restart that ended its process ([`restart_fact`]).
+/// Whether `seat`'s program ended and nobody meant it to: the live set dropped it as dead (`waketick::write_live_set`, within `seats.live_set_every_s`) and no stop, down mark or rest of it stands.
+fn ended_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>, facts: &mut crate::state::Facts) -> bool {
+    if facts.program != crate::Fact::word(crate::state::NOT_RUNNING) || facts.expected != crate::Fact::Bool(false) || !facts.saved.truthy() { return false; }
+    if crate::recipe::headless(record) || crate::wake::rest::stop_words(record).is_some() || crate::wake::rest::down_of(record).is_some() { return false; }
+    if !pass.live_sets().as_ref().is_some_and(|live| live.ended.contains(seat)) { return false; }
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let rest = crate::wake::read::rest_record_in(&pass.rest_dir(), seat);
+    if crate::wake::policy::rest_facts(&rest, now, pass.owner_names()).0 != crate::Fact::Bool(false) { return false; }
+    facts.expected = crate::Fact::Bool(true);
+    facts.stopped = crate::Fact::Bool(false);
+    true
+}
+
+/// [`verdict_facts_with_proc`]'s verdict as a person reads it: with the restart that ended its process ([`restart_fact`]), or
+/// its end that nobody meant ([`ended_fact`]).
 fn shown_verdict(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> crate::state::Verdict {
     let (verdict, mut facts) = verdict_facts_with_proc(seat, bound, record, census, src, pass, false);
-    if restart_fact(seat, record, pass, &mut facts) { facts.classify() } else { verdict }
+    if restart_fact(seat, record, pass, &mut facts) || ended_fact(seat, record, pass, &mut facts) { facts.classify() } else { verdict }
 }
 
 fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host::Pane, facts: &crate::state::Facts) -> Option<&'static str> {

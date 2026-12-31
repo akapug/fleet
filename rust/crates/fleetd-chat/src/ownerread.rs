@@ -1,7 +1,7 @@
 
-use crate::needs_act::owner_message_with_names;
 use crate::rows::{read_checked, Checked};
 use crate::store::{slug, ChatStore};
+use crate::viewer::{Eyes, Viewer};
 use fleetd_infra::time::parse_ts_epoch;
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
 use serde_json::{json, Value};
@@ -20,8 +20,8 @@ pub const ALL_SEEN_SUFFIX: &str = ".lane-seen";
 const MARK_MAX_BYTES: u64 = 4096;
 
 /// The mark's object, read without following a symlink and only up to `MARK_MAX_BYTES`; anything else is no mark.
-fn read_mark(store: &ChatStore, room: &str) -> Option<serde_json::Map<String, Value>> {
-    let file = open_no_follow(&mark_path(store, room), OpenOptions::new().read(true), true).ok()?;
+fn read_mark(store: &ChatStore, room: &str, whose: &Viewer) -> Option<serde_json::Map<String, Value>> {
+    let file = open_no_follow(&mark_path(store, room, whose), OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().ok()?.is_file() { return None; }
     let mut bytes = Vec::new();
     file.take(MARK_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
@@ -32,7 +32,7 @@ fn read_mark(store: &ChatStore, room: &str) -> Option<serde_json::Map<String, Va
 /// Full-authority doors, retained for callers of the original API.
 pub use crate::owneraway::OWNER_RAILS;
 
-/// What landed past the owner's mark in one room.
+/// What landed past somebody's mark in one room.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unread {
     pub unread: usize,
@@ -49,40 +49,46 @@ impl Unread {
     }
 }
 
-pub fn mark_path(store: &ChatStore, room: &str) -> PathBuf { store.chat_dir.join(format!("{}{SUFFIX}", slug(room))) }
+/// The mark of `whose` in a room: the owner's where it always stood, another person's beside it under his key.
+pub fn mark_path(store: &ChatStore, room: &str, whose: &Viewer) -> PathBuf { store.chat_dir.join(format!("{}{}", slug(room), suffix(whose))) }
 
-/// The rooms of `rooms` the owner has a mark in: one listing of the chat folder, matched on the mark's file name.
-pub fn marked(store: &ChatStore, rooms: &[String]) -> BTreeSet<String> {
+/// What ends the name of his mark's file.
+pub fn suffix(whose: &Viewer) -> String { whose.key().map_or_else(|| SUFFIX.to_owned(), |key| format!(".read.{key}")) }
+
+/// The rooms of `rooms` that `whose` has a mark in: one listing of the chat folder, matched on the mark's file name.
+pub fn marked(store: &ChatStore, rooms: &[String], whose: &Viewer) -> BTreeSet<String> {
+    let suffix = suffix(whose);
     let Ok(entries) = std::fs::read_dir(&store.chat_dir) else { return BTreeSet::new() };
     let names: BTreeSet<String> = entries
-        .filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(SUFFIX).map(str::to_owned))
+        .filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(suffix.as_str()).map(str::to_owned))
         .collect();
     rooms.iter().filter(|r| names.contains(&slug(r))).cloned().collect()
 }
 
-pub fn cursor(store: &ChatStore, room: &str, src: &Checked) -> usize {
-    let Some(st) = read_mark(store, room) else { return 0 };
+pub fn cursor(store: &ChatStore, room: &str, src: &Checked, whose: &Viewer) -> usize {
+    let Some(st) = read_mark(store, room, whose) else { return 0 };
     if let Some(last) = st.get("rid").and_then(Value::as_str).filter(|s| !s.is_empty()).and_then(|rid| src.matching(rid).pop()) {
         return last + 1;
     }
     st.get("n").and_then(Value::as_u64).map(|n| n as usize).filter(|n| *n <= src.total()).unwrap_or(0)
 }
 
-/// What landed past the owner's mark in `room` (read from `src`, or the room's file), or None when it cannot be read.
-pub fn unread(store: &ChatStore, room: &str, cap: usize, names: &[String], src: Option<&Checked>) -> Option<Unread> {
+/// What landed past the mark of `whose` in `room` (read from `src`, or the room's file), or None when it cannot be read.
+pub fn unread(store: &ChatStore, room: &str, cap: usize, by: &Eyes, src: Option<&Checked>) -> Option<Unread> {
     let owned;
     let src = match src { Some(s) => s, None => { owned = read_checked(store, room); &owned } };
     if src.fault.as_deref() == Some("unreadable") { return None; }
-    let (start, total) = (cursor(store, room, src), src.total());
+    let heard = by.since(room).map_or(0, |_| src.rows.partition_point(|row| !by.hears(room, row.get("ts").and_then(Value::as_str).unwrap_or(""))));
+    let (start, total) = (cursor(store, room, src, &by.whose).max(heard), src.total());
     if start >= total { return Some(Unread { unread: 0, mentions: 0, more: 0, answers: Vec::new() }); }
     let first = start.max(total.saturating_sub(cap));
     let omitted = first - start;
     let mut out = Unread { unread: omitted, mentions: 0, more: omitted, answers: Vec::new() };
     for row in &src.rows[first..] {
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-        if text.is_empty() || crate::render::truthy(row.get("react")) || owner_message_with_names(row, names) { continue; }
+        if text.is_empty() || crate::render::truthy(row.get("react")) || by.wrote(row) { continue; }
         out.unread += 1;
-        if crate::address::mentions_any(text, names) {
+        if crate::address::mentions_any(text, &by.names) {
             out.mentions += 1;
             let from = row.get("from").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?");
             out.answers.insert(0, json!({"room": room, "id": row.get("id"), "from": from, "ts": row.get("ts"), "text": text}));
@@ -158,15 +164,15 @@ pub fn heard_marks(global_dir: &std::path::Path) -> (Vec<(String, i64, bool)>, O
     (rows, since)
 }
 
-/// Move the owner's mark on to the first `drawn` rows of the room, the ones his page had, or to its end without one; never
+/// Move the mark of `whose` on to the first `drawn` rows of the room, the ones his page had, or to its end without one; never
 /// back. -> (room, rows now read), or None when the room cannot be read.
-pub fn mark_read(store: &ChatStore, room: &str, drawn: Option<usize>) -> std::io::Result<Option<(String, usize)>> {
+pub fn mark_read(store: &ChatStore, room: &str, drawn: Option<usize>, whose: &Viewer) -> std::io::Result<Option<(String, usize)>> {
     let src = read_checked(store, room);
     if src.fault.as_deref() == Some("unreadable") { return Ok(None); }
-    let read = drawn.map_or(src.total(), |n| n.max(cursor(store, room, &src)).min(src.total()));
+    let read = drawn.map_or(src.total(), |n| n.max(cursor(store, room, &src, whose)).min(src.total()));
     let rid = src.rows[..read].last().and_then(|r| r.get("id")).and_then(Value::as_str);
     let body = serde_json::to_vec(&json!({"n": read, "rid": rid})).map_err(std::io::Error::other)?;
-    replace_atomic(&mark_path(store, room), &body, ReplaceOptions { mode: 0o600 })
+    replace_atomic(&mark_path(store, room, whose), &body, ReplaceOptions { mode: 0o600 })
         .map_err(|e| match e { ReplaceError::NotPublished(err) | ReplaceError::PublishedButNotSynced(err) => err })?;
     Ok(Some((room.to_string(), read)))
 }
@@ -175,6 +181,7 @@ pub fn mark_read(store: &ChatStore, room: &str, drawn: Option<usize>) -> std::io
 mod tests {
     use super::{mark_path, read_mark, MARK_MAX_BYTES};
     use crate::store::ChatStore;
+    use crate::viewer::Viewer;
 
     #[test]
     fn a_mark_is_read_only_from_a_small_regular_file_never_through_a_symlink() {
@@ -182,19 +189,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("chat")).unwrap();
         let store = ChatStore::new(root.join("chat"), root.join("global"));
-        let mark = mark_path(&store, "alpha");
+        let mark = mark_path(&store, "alpha", &Viewer::OWNER);
         std::fs::write(&mark, br#"{"n":1,"rid":"a00000000001"}"#).unwrap();
-        assert_eq!(read_mark(&store, "alpha").and_then(|m| m.get("n").cloned()), Some(1.into()));
+        assert_eq!(read_mark(&store, "alpha", &Viewer::OWNER).and_then(|m| m.get("n").cloned()), Some(1.into()));
         std::fs::remove_file(&mark).unwrap();
         let elsewhere = root.join("planted.json");
         std::fs::write(&elsewhere, br#"{"n":3}"#).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &mark).unwrap();
-        assert!(read_mark(&store, "alpha").is_none(), "a mark was read through a symlink");
+        assert!(read_mark(&store, "alpha", &Viewer::OWNER).is_none(), "a mark was read through a symlink");
         std::fs::remove_file(&mark).unwrap();
         let mut big = br#"{"n":2}"#.to_vec();
         big.resize(MARK_MAX_BYTES as usize + 1, b' ');
         std::fs::write(&mark, &big).unwrap();
-        assert!(read_mark(&store, "alpha").is_none(), "an oversized mark was read");
+        assert!(read_mark(&store, "alpha", &Viewer::OWNER).is_none(), "an oversized mark was read");
         let _ = std::fs::remove_dir_all(&root);
     }
 

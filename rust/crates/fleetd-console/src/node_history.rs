@@ -37,7 +37,7 @@ pub fn dir(settings: &ConsoleSettings) -> PathBuf {
 /// Where the document is read from, as the page names its source.
 pub(crate) fn data_path(settings: &ConsoleSettings) -> PathBuf { dir(settings).join(DATA_FILE) }
 
-fn read(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     match read_no_follow(path, cap, false) {
         Ok((_, true)) => Err(format!("{}: over the {cap}-byte bound", path.display())),
         Ok((bytes, false)) => Ok(bytes),

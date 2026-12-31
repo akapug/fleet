@@ -407,6 +407,10 @@ pub trait Body: Send {
     fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         self.query(args).map(Ok)
     }
+
+    fn answer_at(&self, args: &[String], _cwd: Option<&str>) -> Option<Result<Vec<String>, String>> {
+        self.answer(args)
+    }
 }
 
 /// A body and what it declares, handed to `Bones::mount`.
@@ -427,6 +431,129 @@ pub struct PartSpent {
     pub cpu_ms: f64,
     pub wall_ms: f64,
     pub read_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseLine {
+    pub job: String,
+    pub release: String,
+    pub first_ms: f64,
+    pub mean_ms: f64,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReleaseWindow {
+    calls: u64,
+    first_ms: f64,
+    sum_2_11_ms: f64,
+    written: bool,
+}
+
+pub fn releases_file(root: &Path) -> PathBuf {
+    root.join(".state").join("clock-releases.jsonl")
+}
+
+pub const RELEASE_LINES_KEEP: usize = 12;
+
+/// Read the call-window ledger: the last `keep` lines of `job`, oldest first.
+pub fn read_release_lines(root: &Path, job: &str, keep: usize) -> Vec<ReleaseLine> {
+    let Ok(bytes) = fleetd_infra::fs::read_no_follow(&releases_file(root), u64::MAX, false) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes.0) else {
+        return Vec::new();
+    };
+    let mut all: Vec<ReleaseLine> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<ReleaseLine>(line) else {
+            return Vec::new();
+        };
+        all.push(parsed);
+    }
+    let matching: Vec<ReleaseLine> = all.into_iter().filter(|l| l.job == job).collect();
+    let start = matching.len().saturating_sub(keep);
+    matching[start..].to_vec()
+}
+
+pub fn keep_release_line(root: &Path, line: &ReleaseLine, keep: usize) {
+    let path = releases_file(root);
+    let mut all = read_release_lines_all(&path);
+    all.retain(|l| !(l.job == line.job && l.release == line.release));
+    all.push(line.clone());
+    // Keep the last `keep` lines per job; every other job's lines stay as they are.
+    let mut kept: Vec<ReleaseLine> = Vec::with_capacity(all.len());
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in all.iter().rev() {
+        let n = counts.entry(l.job.as_str()).or_insert(0);
+        if *n < keep {
+            *n += 1;
+            kept.push(l.clone());
+        }
+    }
+    kept.reverse();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut out = String::new();
+    for l in &kept {
+        if let Ok(json) = serde_json::to_string(l) {
+            out.push_str(&json);
+            out.push('\n');
+        }
+    }
+    let _ = fleetd_infra::fs::replace_atomic(&path, out.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+}
+
+fn read_release_lines_all(path: &Path) -> Vec<ReleaseLine> {
+    let Ok(bytes) = fleetd_infra::fs::read_no_follow(path, u64::MAX, false) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes.0) else {
+        return Vec::new();
+    };
+    let mut all: Vec<ReleaseLine> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<ReleaseLine>(line) else {
+            return Vec::new();
+        };
+        all.push(parsed);
+    }
+    all
+}
+
+pub(crate) fn note_call(shared: &Shared, job: &str, wall: Duration) {
+    let mut windows = hold(&shared.release_windows);
+    let entry = windows.entry((job.to_string(), shared.release.clone())).or_default();
+    if entry.written {
+        return;
+    }
+    entry.calls += 1;
+    let ms = wall.as_secs_f64() * 1000.0;
+    if entry.calls == 1 {
+        entry.first_ms = ms;
+    } else if entry.calls <= 11 {
+        entry.sum_2_11_ms += ms;
+    }
+    if entry.calls != 11 {
+        return;
+    }
+    entry.written = true;
+    let line = ReleaseLine {
+        job: job.to_string(),
+        release: shared.release.clone(),
+        first_ms: entry.first_ms,
+        mean_ms: entry.sum_2_11_ms / 10.0,
+        at: now_system_time().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
+    };
+    drop(windows);
+    keep_release_line(&shared.live.root(), &line, RELEASE_LINES_KEEP);
 }
 
 #[derive(Clone, Debug)]
@@ -729,6 +856,8 @@ pub struct Shared {
     /// One record per pass of a timer or duty (batch 70): its name, bytes read, milliseconds, from
     /// `/proc/thread-self/io` at start and end. Bounded; the oldest records fall off the front.
     pub(crate) pass_records: Mutex<VecDeque<PassRecord>>,
+    pub(crate) release: String,
+    pub(crate) release_windows: Mutex<BTreeMap<(String, String), ReleaseWindow>>,
     pub(crate) muted: bool,
     /// A held clock (`Bones::start_held`) whose start pass has not finished: the runs held while the front composed
     /// have not each run once. The front's warm mark waits on it (`Duty::warm`), so its phase record says
@@ -794,6 +923,8 @@ pub(crate) fn start(
         commands: Mutex::new(Vec::new()),
         waker: waiter.waker(),
         pass_records: Mutex::new(VecDeque::new()),
+        release: proc::own_release().unwrap_or_default(),
+        release_windows: Mutex::new(BTreeMap::new()),
         muted: false,
         warming: std::sync::atomic::AtomicBool::new(held),
         stopping: std::sync::atomic::AtomicBool::new(false),
@@ -872,6 +1003,8 @@ pub(crate) fn compose(settings: Settings, live: crate::settings::Live, book: Boo
         commands: Mutex::new(Vec::new()),
         waker: waiter.waker(),
         pass_records: Mutex::new(VecDeque::new()),
+        release: proc::own_release().unwrap_or_default(),
+        release_windows: Mutex::new(BTreeMap::new()),
         muted: true,
         warming: std::sync::atomic::AtomicBool::new(false),
         stopping: std::sync::atomic::AtomicBool::new(false),
@@ -1715,6 +1848,7 @@ impl Clock {
             said
         };
         self.shared.idle.notify_all();
+        note_call(&self.shared, &done.job, done.worker_spent.wall);
         if let Some(wake) = done.wake {
             self.arm_wake(&done.job, wake);
         } else if !matches!(done.outcome, Outcome::Failed(_)) {
@@ -2111,6 +2245,7 @@ fn run_body(
         }
     }
     drop(book);
+    note_call(shared, job, spent.wall);
     shared.idle.notify_all();
     Ran {
         outcome,
@@ -2475,6 +2610,101 @@ fn is_spurious_waker_turn(
 mod tests {
     use super::*;
 
+    fn window_shared(root: &Path, release: &str) -> Arc<Shared> {
+        let settings = Settings::defaults();
+        Arc::new(Shared {
+            settings: settings.clone(),
+            live: crate::settings::Live::new(root, &settings),
+            book: Mutex::new(Book {
+                jobs: BTreeMap::new(),
+                inputs: BTreeMap::new(),
+                ring: VecDeque::new(),
+                seq: 0,
+                wakeups: 0,
+                runs: 0,
+                clock_tid: None,
+                started: Instant::now(),
+                rested_at: Instant::now(),
+                rest_cpu_from: None,
+                error: None,
+                running: BTreeSet::new(),
+            }),
+            idle: Condvar::new(),
+            bodies: Mutex::new(HashMap::new()),
+            commands: Mutex::new(Vec::new()),
+            waker: Waiter::new(4096).unwrap().waker(),
+            pass_records: Mutex::new(VecDeque::new()),
+            release: release.to_string(),
+            release_windows: Mutex::new(BTreeMap::new()),
+            muted: false,
+            warming: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn eleven_calls_write_one_line_and_ten_write_none() {
+        let root = std::env::temp_dir().join(format!("g5-window-17918-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared = window_shared(&root, "b039ed6634ff47648804fc425b815e97aca6798a");
+        for _ in 0..10 {
+            note_call(&shared, "timer:kernel:tick:stack-fab", Duration::from_millis(100));
+        }
+        assert!(
+            read_release_lines(&root, "timer:kernel:tick:stack-fab", 12).is_empty(),
+            "ten calls must write no line"
+        );
+        note_call(&shared, "timer:kernel:tick:stack-fab", Duration::from_millis(100));
+        let lines = read_release_lines(&root, "timer:kernel:tick:stack-fab", 12);
+        assert_eq!(lines.len(), 1, "the eleventh call writes one line");
+        assert_eq!(lines[0].release, "b039ed6634ff47648804fc425b815e97aca6798a");
+        assert_eq!(lines[0].job, "timer:kernel:tick:stack-fab");
+        // Calls 2 to 11 are ten calls of 100 ms; the mean is 100.0, the first call apart.
+        assert!((lines[0].mean_ms - 100.0).abs() < 0.001, "mean of calls 2 to 11: {}", lines[0].mean_ms);
+        // A twelfth call writes nothing more: the window is written once.
+        note_call(&shared, "timer:kernel:tick:stack-fab", Duration::from_millis(100));
+        assert_eq!(read_release_lines(&root, "timer:kernel:tick:stack-fab", 12).len(), 1, "one line per job and release");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_release_writes_a_second_line() {
+        let root = std::env::temp_dir().join(format!("g5-window-17918b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let job = "timer:kernel:tick:stack-fab";
+        let shared_a = window_shared(&root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        for _ in 0..11 {
+            note_call(&shared_a, job, Duration::from_millis(100));
+        }
+        let shared_b = window_shared(&root, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        for _ in 0..11 {
+            note_call(&shared_b, job, Duration::from_millis(200));
+        }
+        let lines = read_release_lines(&root, job, 12);
+        assert_eq!(lines.len(), 2, "two releases, two lines");
+        let releases: Vec<&str> = lines.iter().map(|l| l.release.as_str()).collect();
+        assert!(releases.contains(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "{releases:?}");
+        assert!(releases.contains(&"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "{releases:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_broken_file_reads_as_empty_and_is_written_anew() {
+        let root = std::env::temp_dir().join(format!("g5-window-17918c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let job = "timer:kernel:tick:stack-fab";
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::write(releases_file(&root), b"{not json at all\n").unwrap();
+        assert!(read_release_lines(&root, job, 12).is_empty(), "a broken file reads as empty");
+        let shared = window_shared(&root, "cccccccccccccccccccccccccccccccccccccccc");
+        for _ in 0..11 {
+            note_call(&shared, job, Duration::from_millis(100));
+        }
+        let lines = read_release_lines(&root, job, 12);
+        assert_eq!(lines.len(), 1, "the broken file is written anew");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn unmount_clears_inbox_for_retired_job() {
         let waiter = Waiter::new(4096).unwrap();
@@ -2500,6 +2730,8 @@ mod tests {
             commands: Mutex::new(Vec::new()),
             waker: waiter.waker(),
             pass_records: Mutex::new(VecDeque::new()),
+            release: String::new(),
+            release_windows: Mutex::new(BTreeMap::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -2611,6 +2843,8 @@ mod tests {
             commands: Mutex::new(Vec::new()),
             waker: waiter.waker(),
             pass_records: Mutex::new(VecDeque::new()),
+            release: String::new(),
+            release_windows: Mutex::new(BTreeMap::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -2755,6 +2989,8 @@ mod hardening_tests {
             commands: Mutex::new(Vec::new()),
             waker: waiter.waker(),
             pass_records: Mutex::new(VecDeque::new()),
+            release: String::new(),
+            release_windows: Mutex::new(BTreeMap::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
             stopping: std::sync::atomic::AtomicBool::new(false),

@@ -169,34 +169,69 @@ impl Native {
     }
 }
 
-/// Exact zero-DOM deserializers for `proxy-usage.jsonl` rows: skip the 30+ unused fields (`token_breakdown`, `tokens`,
-/// etc.) via `IgnoredAny` without allocating a `serde_json::Value` DOM.
+/// One visitor for any JSON value stands where four stood: `NumField`, `VIsOne`, `TruthyField` and `StrField` each
+/// asked for "any json value" and repeated the same visit_bool/i64/u64/f64 and the same skip of the 30+ unused fields
+/// (`token_breakdown`, `tokens`, etc.) via `IgnoredAny`, answering differently only in what each kept. `Any` keeps
+/// every value's shape and nothing else — an integer keeps its kind (a row asks `v == 1` of integers only, never
+/// float 1.0), a string borrows where the parser borrowed, and a seq or map keeps only whether it held anything —
+/// so each field answers through it with its answer word for word, and no whole value is built in memory where it
+/// is skipped.
+enum Any<'de> {
+    Null,
+    Bool(bool),
+    /// An integer: `i64` from a negative or small one, `u64` from a large positive one.
+    I(i64),
+    U(u64),
+    F(f64),
+    Str(Cow<'de, str>),
+    /// Whether the array held any element.
+    Seq(bool),
+    /// Whether the object held any member.
+    Map(bool),
+}
+
+struct AnyV;
+
+impl<'de> Visitor<'de> for AnyV {
+    type Value = Any<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
+    fn visit_bool<E>(self, v: bool) -> Result<Any<'de>, E> { Ok(Any::Bool(v)) }
+    fn visit_i64<E>(self, v: i64) -> Result<Any<'de>, E> { Ok(Any::I(v)) }
+    fn visit_u64<E>(self, v: u64) -> Result<Any<'de>, E> { Ok(Any::U(v)) }
+    fn visit_f64<E>(self, v: f64) -> Result<Any<'de>, E> { Ok(Any::F(v)) }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Any<'de>, E> { Ok(Any::Str(Cow::Borrowed(v))) }
+    fn visit_str<E>(self, v: &str) -> Result<Any<'de>, E> { Ok(Any::Str(Cow::Owned(v.to_owned()))) }
+    fn visit_unit<E>(self) -> Result<Any<'de>, E> { Ok(Any::Null) }
+    fn visit_none<E>(self) -> Result<Any<'de>, E> { Ok(Any::Null) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Any<'de>, A::Error> {
+        let mut any = false;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            any = true;
+        }
+        Ok(Any::Seq(any))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Any<'de>, A::Error> {
+        let mut any = false;
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+            any = true;
+        }
+        Ok(Any::Map(any))
+    }
+}
+
+/// A row field's number: an integer or a float as f64, None for anything else (a bool, a string, null, a seq or a
+/// map — skipped, never built).
 #[derive(Default)]
 struct NumField(Option<f64>);
 
 impl<'de> Deserialize<'de> for NumField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = NumField;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
-            fn visit_i64<E>(self, v: i64) -> Result<NumField, E> { Ok(NumField(Some(v as f64))) }
-            fn visit_u64<E>(self, v: u64) -> Result<NumField, E> { Ok(NumField(Some(v as f64))) }
-            fn visit_f64<E>(self, v: f64) -> Result<NumField, E> { Ok(NumField(Some(v))) }
-            fn visit_bool<E>(self, _: bool) -> Result<NumField, E> { Ok(NumField(None)) }
-            fn visit_str<E>(self, _: &str) -> Result<NumField, E> { Ok(NumField(None)) }
-            fn visit_unit<E>(self) -> Result<NumField, E> { Ok(NumField(None)) }
-            fn visit_none<E>(self) -> Result<NumField, E> { Ok(NumField(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NumField, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(NumField(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NumField, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(NumField(None))
-            }
-        }
-        d.deserialize_any(V)
+        Ok(NumField(match d.deserialize_any(AnyV)? {
+            Any::I(v) => Some(v as f64),
+            Any::U(v) => Some(v as f64),
+            Any::F(v) => Some(v),
+            _ => None,
+        }))
     }
 }
 
@@ -206,27 +241,11 @@ struct VIsOne(bool);
 
 impl<'de> Deserialize<'de> for VIsOne {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = VIsOne;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
-            fn visit_i64<E>(self, v: i64) -> Result<VIsOne, E> { Ok(VIsOne(v == 1)) }
-            fn visit_u64<E>(self, v: u64) -> Result<VIsOne, E> { Ok(VIsOne(v == 1)) }
-            fn visit_f64<E>(self, _: f64) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
-            fn visit_bool<E>(self, _: bool) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
-            fn visit_str<E>(self, _: &str) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
-            fn visit_unit<E>(self) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
-            fn visit_none<E>(self) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<VIsOne, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(VIsOne(false))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<VIsOne, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(VIsOne(false))
-            }
-        }
-        d.deserialize_any(V)
+        Ok(VIsOne(match d.deserialize_any(AnyV)? {
+            Any::I(v) => v == 1,
+            Any::U(v) => v == 1,
+            _ => false,
+        }))
     }
 }
 
@@ -236,33 +255,16 @@ struct TruthyField(bool);
 
 impl<'de> Deserialize<'de> for TruthyField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = TruthyField;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
-            fn visit_bool<E>(self, v: bool) -> Result<TruthyField, E> { Ok(TruthyField(v)) }
-            fn visit_i64<E>(self, v: i64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0)) }
-            fn visit_u64<E>(self, v: u64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0)) }
-            fn visit_f64<E>(self, v: f64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0.0)) }
-            fn visit_str<E>(self, v: &str) -> Result<TruthyField, E> { Ok(TruthyField(!v.is_empty())) }
-            fn visit_unit<E>(self) -> Result<TruthyField, E> { Ok(TruthyField(false)) }
-            fn visit_none<E>(self) -> Result<TruthyField, E> { Ok(TruthyField(false)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TruthyField, A::Error> {
-                let mut any = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    any = true;
-                }
-                Ok(TruthyField(any))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TruthyField, A::Error> {
-                let mut any = false;
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
-                    any = true;
-                }
-                Ok(TruthyField(any))
-            }
-        }
-        d.deserialize_any(V)
+        Ok(TruthyField(match d.deserialize_any(AnyV)? {
+            Any::Bool(v) => v,
+            Any::I(v) => v != 0,
+            Any::U(v) => v != 0,
+            Any::F(v) => v != 0.0,
+            Any::Str(s) => !s.is_empty(),
+            Any::Seq(any) => any,
+            Any::Map(any) => any,
+            Any::Null => false,
+        }))
     }
 }
 
@@ -271,29 +273,10 @@ struct StrField<'a>(Option<Cow<'a, str>>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for StrField<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = StrField<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Borrowed(v)))) }
-            fn visit_str<E>(self, v: &str) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Owned(v.to_owned())))) }
-            fn visit_string<E>(self, v: String) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Owned(v)))) }
-            fn visit_bool<E>(self, _: bool) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_i64<E>(self, _: i64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_u64<E>(self, _: u64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_f64<E>(self, _: f64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_unit<E>(self) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_none<E>(self) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StrField<'de>, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(StrField(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StrField<'de>, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(StrField(None))
-            }
-        }
-        d.deserialize_any(V)
+        Ok(StrField(match d.deserialize_any(AnyV)? {
+            Any::Str(s) => Some(s),
+            _ => None,
+        }))
     }
 }
 

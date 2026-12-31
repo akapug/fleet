@@ -1,21 +1,25 @@
 //! The home's door, version 1, as this side sees it: what it says there, and the one way it is asked. The shapes are the
 //! home's own (fleetd_room::wire).
 
+use crate::Agents;
 use fleetd_infra::curlcfg::curl_quote;
 use fleetd_room::wire::{AgentsView, HomeView, PageView, PostBody, ProjectView, Shown};
 use fleetd_room::{Kind, Said};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// All a Fleet may read, a page at a time.
 pub const HISTORY: &str = "/v1/fleet/events";
 /// No event and no answer is longer; one that is ends the connection.
 const LONGEST: u64 = 8 << 20;
+/// A home that let one call of a line wait in vain is not asked anything else for so long: its thread is free for the questions
+/// that hang on that home's word (waiting.rs).
+const QUIET: Duration = Duration::from_secs(12);
+thread_local! { static SILENT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
 /// What stands where the line's own key stood.
 const BLANK: &str = "[key left out]";
 
@@ -31,11 +35,24 @@ pub fn accept(work: &str, after: usize) -> PostBody {
 }
 pub const ACCEPTED: &str = "accepted";
 
+/// What an agent says first: a message of its own, under no question and about no piece of work.
+pub fn first(request_id: String, agent: &str, body: &str, calls: Vec<String>) -> PostBody {
+    let mentions = (!calls.is_empty()).then_some(calls);
+    PostBody { request_id, said: Said { kind: Kind::Message, agent_id: Some(agent.into()), body: Some(body.into()), mentions, ..Said::default() }, mark: None }
+}
+
 /// The answer; it ends the piece of work. Those it `calls` get it as a question of their own.
 pub fn reply(work: &str, to: &str, body: &str, calls: Vec<String>) -> PostBody {
     let mentions = (!calls.is_empty()).then_some(calls);
     said(format!("reply-{work}"), work, Said { reply_to: Some(to.into()), body: Some(body.into()), mentions, ..Said::default() })
 }
+
+/// What its agent says after that, in our row `row`: one message more under the question. Those it `calls` get it as the
+/// answer's do: the work is over, so the home counts a circle of agents by the two of them, hour by hour.
+pub fn further(work: &str, row: &str, to: &str, body: &str, calls: Vec<String>) -> PostBody {
+    PostBody { request_id: format!("{FURTHER}{row}"), ..reply(work, to, body, calls) }
+}
+pub(crate) const FURTHER: &str = "further-";
 
 /// Ends a piece of work without an answer, and says why: this Fleet's words, never put in the agent's mouth.
 pub fn closed(work: &str, why: &str) -> PostBody {
@@ -73,15 +90,33 @@ pub(crate) fn joined(projects: &[ProjectView], name: &str) -> Option<usize> {
 /// A home, as a line asks it.
 pub trait Home {
     fn post(&self, room: &str, post: &PostBody) -> Got<Posted>;
+    /// The same, with the home's own words where it did not take the post; empty where it said none.
+    fn post_said(&self, room: &str, post: &PostBody) -> (u16, Option<Posted>, String) {
+        let (status, posted) = self.post(room, post);
+        (status, posted, String::new())
+    }
     /// What this Fleet may see: its project there, the rooms and the agents.
     fn names(&self) -> Got<HomeView>;
+    /// The same, with the home's own words where it refused (403 and after): one line, at most 200 letters, control characters out, and never a key of ours.
+    fn names_said(&self) -> (u16, Option<HomeView>, String) {
+        let (status, view) = self.names();
+        (status, view, String::new())
+    }
     /// "These are our agents in it", all of them: one that is missing is there no more. A home that knows no such word
     /// (404) keeps those that its owner let in.
-    fn agents(&self, seats: &BTreeSet<String>) -> Got<AgentsView>;
+    /// `machine` is the public key of this computer, which the home shows the others in the room.
+    fn agents(&self, seats: &Agents, machine: Option<&str>) -> Got<AgentsView>;
     /// The message `root` with the newest answers under it.
     fn thread(&self, room: &str, root: &str) -> Got<PageView>;
     /// One page of `history`, the newest first; `before` goes back from it.
     fn page(&self, history: &str, before: Option<&str>) -> Got<PageView>;
+    /// The one message `id` of `project` as it is now, how its words came and what its writer is there now; what we may not
+    /// read, and what is gone, is not in the answer. A home without that address says 404. Whoever asks waits seconds for it.
+    fn message(&self, project: &str, id: &str) -> Got<Value>;
+    /// The signed word of a home whose room went elsewhere. A home without that address says 404.
+    fn moved(&self) -> Got<Value> { (404, None) }
+    /// Asks the home at `new` for our key to its project `project`, signed with this computer's key.
+    fn follow_key(&self, _new: &str, _project: &str, _seed: &[u8; 32]) -> Got<Value> { (0, None) }
 }
 
 /// The home by its address, asked with curl as Fleet's other calls out of the house are. The key goes in by curl's own
@@ -118,12 +153,56 @@ impl Curl {
     }
 
     fn call<T: DeserializeOwned>(&self, path: &str, body: Option<&str>) -> Got<T> {
+        self.call_for(30, path, body)
+    }
+
+    /// One call of the line's own thread, or at once no answer after one that waited in vain.
+    fn heard<T>(&self, call: impl FnOnce() -> Got<T>) -> Got<T> {
+        if SILENT.get().is_some_and(|at| at.elapsed() < QUIET) { return (0, None); }
+        Curl::timed(call)
+    }
+
+    fn heard_said<T>(&self, call: impl FnOnce() -> (u16, Option<T>, String)) -> (u16, Option<T>, String) {
+        if SILENT.get().is_some_and(|at| at.elapsed() < QUIET) { return (0, None, String::new()); }
+        let (began, (status, said, why)) = (Instant::now(), call());
+        SILENT.set((status == 0 && began.elapsed().as_secs() >= 3).then(Instant::now));
+        (status, said, why)
+    }
+
+    fn timed<T>(call: impl FnOnce() -> Got<T>) -> Got<T> {
+        let (began, got) = (Instant::now(), call());
+        SILENT.set((got.0 == 0 && began.elapsed().as_secs() >= 3).then(Instant::now));
+        got
+    }
+
+    pub(crate) fn call_for<T: DeserializeOwned>(&self, seconds: u64, path: &str, body: Option<&str>) -> Got<T> {
+        let (status, said, _) = self.call_for_said(seconds, path, body);
+        (status, said)
+    }
+
+    /// One call, keeping what the home said of a refusal in its own words: `error`, `why` or `message` of its JSON, or its plain body as it came (the console answers a stranger in plain text).
+    pub(crate) fn call_for_said<T: DeserializeOwned>(&self, seconds: u64, path: &str, body: Option<&str>) -> (u16, Option<T>, String) {
         let (mut cmd, config) = self.ask(path, body);
-        cmd.args(["--max-time", "30", "--write-out", "\n%{http_code}"]);
-        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), Duration::from_secs(35), LONGEST as usize);
-        let Some(text) = got.ok().filter(|got| got.ok()).map(|got| got.out_text()) else { return (0, None) };
-        let (body, status) = text.rsplit_once('\n').unwrap_or_default();
-        (status.parse().unwrap_or(0), serde_json::from_str(body).ok())
+        cmd.args(["--max-time", &seconds.to_string(), "--write-out", "\n%{http_code}"]);
+        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), Duration::from_secs(seconds + 5), LONGEST as usize);
+        let Some(text) = got.ok().filter(|got| got.ok()).map(|got| got.out_text()) else { return (0, None, String::new()) };
+        let (text_body, status) = text.rsplit_once('\n').unwrap_or_default();
+        let status = status.parse().unwrap_or(0);
+        let said = serde_json::from_str::<Value>(text_body).ok();
+        let words = ["error", "why", "message"].iter().filter_map(|k| said.as_ref().and_then(|said| said[*k].as_str())).collect::<Vec<_>>().join(": ");
+        let words = if words.is_empty() { text_body.trim().to_owned() } else { words };
+        // The key is never echoed: whatever the home repeats of it stands here as the mark of a blank one.
+        let words = words.replace(&self.key, BLANK).chars().filter(|c| !c.is_control()).collect::<String>()
+            .split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        (status, said.and_then(|said| serde_json::from_value(said).ok()), if (200..300).contains(&status) { String::new() } else { words })
+    }
+
+    /// No road of this Fleet took the notice of these cards: the home rings the person whose key this is. -> how many devices of
+    /// his it reached. A home without that address says 404.
+    /// `room`: the one there where they stand, for the page that opens and whether he made it quiet.
+    pub fn ring(&self, request_id: &str, cards: &[&str], room: Option<&str>) -> Got<u64> {
+        let (status, said) = self.call_for::<Value>(15, "/v1/fleet/ring", Some(&json!({"request_id": request_id, "cards": cards, "room": room}).to_string()));
+        (status, said.and_then(|said| said["rang"].as_u64()))
     }
 
     /// One page of a room, or of the thread under `root` in it: the newest, or the one before `before`.
@@ -132,9 +211,53 @@ impl Curl {
         self.call(&format!("/v1/rooms/{}/events{thread}?limit={limit}{}", enc(room), before.map(|b| format!("&before={}", enc(b))).unwrap_or_default()), None)
     }
 
-    /// The open connection, from `after` on.
-    pub fn stream(&self, after: &str) -> std::io::Result<Stream> {
-        let (mut cmd, config) = self.ask(&format!("/v1/stream?after={}", enc(after)), None);
+    /// One claim or answer. Unlike ordinary room posts, nothing retries or outlives the turn.
+    pub(crate) fn voice<T: DeserializeOwned>(&self, path: &str, body: Option<&str>, until: fleetd_infra::time::Deadline) -> Option<T> {
+        let (mut cmd, mut config) = self.ask(path, body);
+        config.extend_from_slice(b"header = \"Cache-Control: no-store\"\n");
+        let left = until.remaining();
+        if left.as_millis() == 0 { return None; }
+        cmd.args(["--max-time", &format!("{:.3}", left.as_secs_f64()), "--write-out", "\n%{http_code}"]);
+        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), left, 2 << 20).ok()?;
+        if !got.ok() || until.remaining().is_zero() { return None; }
+        serde_json::from_slice(got.out.strip_suffix(b"\n200")?).ok()
+    }
+
+    /// `POST NEW/auth/take-in/follow`, as the new home reads it (the words it takes a computer in by): no key of ours goes with
+    /// it, and what it answers holds one, so nothing of it is logged.
+    fn signed_follow(new: &str, project: &str, seed: &[u8; 32]) -> Got<Value> {
+        let Some((scheme, rest)) = new.split_once("://") else { return (0, None) };
+        let origin = format!("{scheme}://{}", rest.split('/').next().unwrap_or_default());
+        let (path, body) = ("/auth/take-in/follow", json!({"project": project}).to_string());
+        let time = (fleetd_infra::time::now_epoch() as i64).to_string();
+        let words = format!("fleet-take-in/1\n{origin}\nPOST\n{path}\n{time}\n{}", fleetd_infra::crypto::sha256_hex(body.as_bytes()));
+        let hex = fleetd_infra::crypto::hex_encode;
+        let mut config = Vec::new();
+        let mut line = |name: &str, value: &str| {
+            config.extend_from_slice(name.as_bytes());
+            config.extend_from_slice(b" = ");
+            curl_quote(&mut config, value.as_bytes());
+            config.push(b'\n');
+        };
+        line("url", &format!("{origin}{path}"));
+        line("header", "Content-Type: application/json");
+        line("header", &format!("x-hub-key: {}", hex(&fleetd_infra::crypto::ed25519_public_key(seed))));
+        line("header", &format!("x-hub-time: {time}"));
+        line("header", &format!("x-hub-signature: {}", hex(&fleetd_infra::crypto::ed25519_sign(seed, words.as_bytes()))));
+        line("data-binary", &body);
+        let mut cmd = Command::new("curl");
+        cmd.args(["-q", "--silent", "--globoff", "--proto", if scheme == "https" { "=https" } else { "=http" }, "--connect-timeout", "10", "--max-time", "30", "--write-out", "\n%{http_code}", "--config", "-"])
+            .env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), Duration::from_secs(35), 64 << 10);
+        let Some(text) = got.ok().filter(|got| got.ok()).map(|got| got.out_text()) else { return (0, None) };
+        let (body, status) = text.rsplit_once('\n').unwrap_or_default();
+        (status.parse().unwrap_or(0), serde_json::from_str(body).ok())
+    }
+
+    /// The open connection, from `after` on; `speech` says that this line takes spoken turns.
+    pub(crate) fn follow_stream(&self, after: &str, speech: bool) -> std::io::Result<Stream> {
+        let (mut cmd, mut config) = self.ask(&format!("/v1/stream?after={}", enc(after)), None);
+        if speech { config.extend_from_slice(b"header = \"Fleet-Voice: 1\"\n"); }
         let mut child = cmd.args(["--no-buffer", "--include"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let (stdin, out) = (child.stdin.take(), child.stdout.take());
         let (tx, lines) = sync_channel(64);
@@ -156,22 +279,45 @@ impl Curl {
 }
 
 impl Home for Curl {
+    fn moved(&self) -> Got<Value> { self.heard(|| self.call("/v1/fleet/move", None)) }
+    fn follow_key(&self, new: &str, project: &str, seed: &[u8; 32]) -> Got<Value> { Curl::signed_follow(new, project, seed) }
     fn post(&self, room: &str, post: &PostBody) -> Got<Posted> {
-        let Ok(body) = serde_json::to_string(post) else { return (0, None) };
-        self.call(&format!("/v1/rooms/{}/events", enc(room)), Some(&body))
+        let (status, posted, _) = self.post_said(room, post);
+        (status, posted)
+    }
+    fn post_said(&self, room: &str, post: &PostBody) -> (u16, Option<Posted>, String) {
+        let Ok(body) = serde_json::to_string(post) else { return (0, None, String::new()) };
+        let (status, said) = self.heard(|| self.call::<Value>(&format!("/v1/rooms/{}/events", enc(room)), Some(&body)));
+        let words = |said: &Value| ["error", "why", "message"].iter().filter_map(|k| said[*k].as_str()).collect::<Vec<_>>().join(": ").chars().take(200).collect();
+        let why = said.as_ref().filter(|_| !(200..=299).contains(&status)).map(words).unwrap_or_default();
+        (status, said.and_then(|said| serde_json::from_value(said).ok()), why)
     }
     fn names(&self) -> Got<HomeView> {
-        self.call("/v1/home", None)
+        self.heard(|| self.call("/v1/home", None))
     }
-    fn agents(&self, seats: &BTreeSet<String>) -> Got<AgentsView> {
-        let list: Vec<Value> = seats.iter().map(|seat| json!({"id": seat, "name": seat})).collect();
-        self.call("/v1/fleet/agents", Some(&json!({"agents": list}).to_string()))
+    fn names_said(&self) -> (u16, Option<HomeView>, String) {
+        self.heard_said(|| self.call_for_said::<HomeView>(30, "/v1/home", None))
+    }
+    fn agents(&self, seats: &Agents, machine: Option<&str>) -> Got<AgentsView> {
+        // Whose agent it is stands beside one of another project alone; a home that has no use for the word passes it over.
+        let list: Vec<Value> = seats.iter().map(|(seat, of)| match of {
+            Some(of) if !of.is_empty() => json!({"id": seat, "name": seat, "project": of}),
+            _ => json!({"id": seat, "name": seat}),
+        }).collect();
+        let mut said = json!({"agents": list});
+        if let Some(key) = machine {
+            said["machine"] = key.into();
+        }
+        self.heard(|| self.call("/v1/fleet/agents", Some(&said.to_string())))
     }
     fn thread(&self, room: &str, root: &str) -> Got<PageView> {
-        self.rows(room, Some(root), None, 50)
+        self.heard(|| self.rows(room, Some(root), None, 50))
     }
     fn page(&self, history: &str, before: Option<&str>) -> Got<PageView> {
-        self.call(&format!("{history}?limit=50{}", before.map(|b| format!("&before={}", enc(b))).unwrap_or_default()), None)
+        self.heard(|| self.call(&format!("{history}?limit=50{}", before.map(|b| format!("&before={}", enc(b))).unwrap_or_default()), None))
+    }
+    fn message(&self, project: &str, id: &str) -> Got<Value> {
+        Curl::timed(|| self.call_for(5, &format!("/groupchat/{}/messages-by-ids?ids={}", enc(project), enc(id)), None))
     }
 }
 
@@ -203,6 +349,7 @@ pub struct Reader {
     id: Option<String>,
     event: String,
     data: String,
+    too_long: bool,
 }
 
 impl Reader {
@@ -219,6 +366,7 @@ impl Reader {
         }
         if line.is_empty() {
             let done = std::mem::replace(self, Reader { past_head: true, ..Reader::default() });
+            if done.too_long { return None; }
             let data = serde_json::from_str(&done.data).ok()?;
             return Some(Came::Frame { id: done.id, event: done.event, data });
         }
@@ -227,7 +375,8 @@ impl Reader {
         match field {
             "id" => self.id = Some(value.into()),
             "event" => self.event = value.into(),
-            "data" => self.data.push_str(value),
+            "data" if self.data.len() + value.len() > LONGEST as usize => self.too_long = true,
+            "data" if !self.too_long => self.data.push_str(value),
             _ => {}
         }
         None

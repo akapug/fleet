@@ -18,6 +18,7 @@ pub mod afterfx;
 pub mod directives;
 mod fabbind;
 pub mod firelog;
+#[path = "friction_rows.rs"]
 pub mod friction;
 pub mod intent;
 pub(crate) mod lifecycle;
@@ -25,10 +26,13 @@ pub(crate) mod notary;
 pub mod prompt;
 pub mod record;
 pub mod runtime_session;
+#[path = "saiddone_stop.rs"]
 pub mod saiddone;
 pub(crate) mod owner_provenance;
 pub mod ownerask;
+#[path = "ownerwords_prompt.rs"]
 pub(crate) mod ownerwords;
+#[path = "owed_asks_after.rs"]
 pub mod owed;
 pub(crate) mod posture;
 pub(crate) mod turn_door;

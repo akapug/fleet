@@ -11,16 +11,21 @@ use crate::listen::{
     host_allowed, host_is_name, is_local_name, is_navigation, host_printable, is_loopback_name, is_loopback_peer, normalize_ip, split_host,
     validate_tailnet_door, ConnectionLimiter, ListenerKind, TailnetDoor,
 };
-use crate::registry::{page_by_key, Page, ACTUATOR_ROUTES, EXPERT_ROUTES, MODEL_ROUTES};
+use post::{CHAT_IMAGE_PATH, VOICE_CALL_PATH, VOICE_EOT_PATH, VOICE_STT_PATH, VOICE_TTS_PATH, VOICE_WARM_PATH};
+use crate::registry::{post, page_by_key, Page, ACTUATOR_ROUTES, EXPERT_ROUTES, MODEL_ROUTES};
 use crate::render::{
     make_read_only, render_html_with_meta, sign_in_card, away_line, unmapped_note, Entry, render_json_envelope, render_part_html,
     RenderOptions, ShellMeta, Stamp,
 };
 use crate::sessions::windows::WindowKind;
 use crate::settings::ConsoleSettings;
+use fleetd_chat::fleets::local_owner;
+use fleetd_chat::post::Sender;
 use fleetd_chat::store::PostGate;
-use fleetd_infra::ownerwords::{Sender, SentFrom};
+use fleetd_chat::viewer::{Eyes, Viewer};
+use fleetd_infra::ownerwords::SentFrom;
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_room::people::{may, Of, Person, Right, To};
 use serde_json::{Map, Value};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -30,18 +35,28 @@ mod fills;
 mod wire;
 use assets::*;
 pub(crate) use assets::{asset as served_asset, sheet, ASSETS_AT};
+pub use assets::VOICE_JS;
 use fills::{held_health_readings, held_old_orca_daemons, held_seats_tracking, submit_embed_fill, submit_seats_fill, EmbedRefill};
 pub(crate) use fills::{held_seats, SeatsRefill};
 use wire::{drain_bounded, drain_content_length, stays_open, write_http_head, KEPT_S};
 pub(crate) use wire::{is_doubled_header, parse_http_request, parse_request, parse_target, read_http_head, url_decode, HeadRead, HttpResponse, Target};
 pub use wire::HttpRequest;
+mod agent_page;
+pub use agent_page::AgentPlace;
+pub(crate) use agent_page::AgentPages;
 mod calls;
 pub use calls::CallLine;
 mod device;
 mod enrolment;
+mod link;
+mod linked_door;
+mod orca;
+mod picture;
 mod shared;
+mod visitor;
 mod window;
 pub(crate) use device::enrolled;
+pub(crate) use link::{binding as person_binding, cookie as person_cookie};
 pub use device::{unidentified, DeviceMatch, OwnerDevice};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,13 +67,43 @@ use std::time::{Duration, Instant, SystemTime};
 pub const WALK_HEADER: &str = "x-fleet-walk";
 pub const GAUGE_HEADER: &str = "x-fleet-gauge";
 
+/// Whoever keeps this sign-in did not say whether it stands. It is then no sign-in, for reading too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unanswered;
+
+/// Whether somebody is signed in who has this right on this computer; `None` asks only that somebody is signed in.
+pub(crate) fn holds(who: Option<&Person>, right: Option<To>) -> bool {
+    who.is_some_and(|who| right.is_none_or(|to| may(who, Right { to, of: Of::Computer })))
+}
+
 pub trait OwnerAuthority: Send + Sync {
-    /// Whether the `fleet_owner` cookie's token is a live owner session. There is no
+    /// Who holds the session in the `fleet_owner` cookie, asked for a thing `of` this computer or a project. Every page and
+    /// write asks this or [`Self::signed_in_on`]; the yes or no below is only this computer's own list of sessions.
+    fn signed_in(&self, token: &str, of: Of<'_>) -> Result<Option<Person>, Unanswered> {
+        if self.valid_owner_session(token) { return Ok(Some(local_owner())); }
+        self.linked().map_or(Ok(None), |linked| linked.person(token, of))
+    }
+    /// The same for a session bound to one device.
+    fn signed_in_on(&self, token: &str, binding: &str, of: Of<'_>) -> Result<Option<Person>, Unanswered> {
+        if self.valid_device_cookie(token, binding) { return Ok(Some(local_owner())); }
+        self.linked().map_or(Ok(None), |linked| linked.person(token, of))
+    }
+    /// The people of linked projects who may sign in here (crate::linked); none where this door keeps no such list.
+    fn linked(&self) -> Option<&crate::linked::Linked> { None }
+    /// Whether this cookie is a live session of the owner's, made on whichever device.
+    fn owner_session(&self, token: &str) -> bool { self.valid_owner_session(token) }
+    /// Whether the `fleet_owner` cookie's token is a live session of this computer's own list. There is no
     /// implicit or default identity; an absent or invalid token is always `false`.
     fn valid_owner_session(&self, token: &str) -> bool;
     fn device_read(&self, _path: &str, _param: &str) -> Result<Value, (u16, String)> {
         Err((404, "no such page".into()))
     }
+    /// A code that lets `person`, an id of the list of people, in once (http/link.rs).
+    fn link_for(&self, _person: &str) -> Option<String> { None }
+    /// The session of `person`'s browser for his code, which is spent by it.
+    fn come_in(&self, _code: &str, _person: &str) -> Option<String> { None }
+    /// Whether `token` is a session of `person`'s browser. It says who he is and gives him nothing: that is his line's to say.
+    fn is_person(&self, _token: &str, _person: &str) -> bool { false }
     fn sign_out_device(&self, _token: &str) -> Option<String> { None }
     fn mint_device_cookie(&self, _binding: &str) -> Option<String> { None }
     fn valid_device_cookie(&self, _token: &str, _binding: &str) -> bool { false }
@@ -106,7 +151,7 @@ pub struct Console {
     settings: ConsoleSettings,
     write_token: String,
     tailnet: Option<TailnetDoor>,
-    tailnet_name: String,
+    tailnet_name: std::sync::OnceLock<String>,
     /// Why the TLS listener is not up although `console.tls` is on ([`Self::note_tls_down`]).
     tls_down: std::sync::OnceLock<&'static str>,
     owner_device: Option<device::Lookup>,
@@ -152,14 +197,6 @@ pub struct Console {
 /// A socket's device as the tailnet daemon knows it: (stable node ID, operating system).
 pub type DeviceOs = Arc<dyn Fn(SocketAddr) -> Option<(String, String)> + Send + Sync>;
 
-const VOICE_STT_PATH: &str = "/api/owner/voice/stt";
-const VOICE_EOT_PATH: &str = "/api/owner/voice/eot";
-/// He begins to speak in the voice call: the quick model reads its prompt ahead (`ChatPage::voice_warm`). Answered at once.
-const VOICE_WARM_PATH: &str = "/api/owner/voice/warm";
-const VOICE_CALL_PATH: &str = "/api/owner/voice/call";
-const VOICE_TTS_PATH: &str = "/api/owner/voice/tts";
-/// A picture pasted into the chat box (crate::chat_image): the raw bytes as `image/*`, admitted like every owner write.
-const CHAT_IMAGE_PATH: &str = "/api/owner/chat/image";
 /// How long the sound of a voice request may stand still on its way up: as long as the page itself waits (LINE_WAIT_MS).
 const VOICE_LINE_WAIT: Duration = Duration::from_secs(20);
 /// The ceiling on one voice/stt request body (4 MiB).
@@ -201,7 +238,7 @@ impl Console {
         let metrics = Arc::new(PageMetrics::new(settings.timings_window));
         Ok(Self {
             windows: Arc::new(crate::sessions::windows::Windows::new(&state_root)), window_changes: Mutex::new(()), calls, enrolment: Arc::default(),
-            state_root, settings, write_token: token, tailnet, tailnet_name: String::new(), tls_down: std::sync::OnceLock::new(), owner_device: None, device_os: None, lan_bind: None, store, cache, fills, metrics,
+            state_root, settings, write_token: token, tailnet, tailnet_name: std::sync::OnceLock::new(), tls_down: std::sync::OnceLock::new(), owner_device: None, device_os: None, lan_bind: None, store, cache, fills, metrics,
             limiter: ConnectionLimiter::new(), authority, writer,
             chat: None, decisions: None, push: None, shared: None, lines: Default::default(), front_health: None, seat_walk: None,
             tasks: None, due_truth: None, task_health: None, child_census: None, roster_sources: None,
@@ -232,12 +269,22 @@ impl Console {
     }
 
     /// The local node's MagicDNS name, discovered for the bound tailnet address at startup.
-    pub fn with_tailnet_name(mut self, name: String) -> Self {
+    pub fn with_tailnet_name(self, name: String) -> Self {
+        self.note_tailnet_name(&name);
+        self
+    }
+
+    /// The same name for a console that serves already: Tailscale came up after it. The first name stands.
+    pub fn note_tailnet_name(&self, name: &str) {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         if self.tailnet.is_some() && crate::listen::validate_name("tailnet DNS name", &name, crate::listen::TAILNET_NAME_SUFFIX).is_ok() {
-            self.tailnet_name = name;
+            let _ = self.tailnet_name.set(name);
         }
-        self
+    }
+
+    /// The node's name, empty while Tailscale has told none.
+    fn tailnet_name(&self) -> &str {
+        self.tailnet_name.get().map_or("", String::as_str)
     }
 
     /// Bind duty 9's store to the Chat page and its writes.
@@ -375,10 +422,9 @@ impl Console {
         let on = self.village_enabled();
         if !on || !signed_in { return None; }
         let seats = self.read_data(crate::registry::page_by_key("seats")?, "", &Map::new());
-        let records = seats.facts.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
         let nodes = crate::registry::page_by_key("nodes").map(|page| self.read_data(&page, "", &Map::new()));
         let read_at = (seats.state == "ok").then(|| crate::home_work::now_s() as f64);
-        crate::village::serve(path, on, signed_in, &records, nodes.as_ref(), read_at)
+        crate::village::serve_page(path, on, signed_in, &seats, nodes.as_ref(), read_at)
     }
 
     /// A page's data: live Chat, Health, Home, Work, Seats, Team, Roster, and bound resident readers, every other page from backing reads.
@@ -590,7 +636,7 @@ impl Console {
         if !door {
             said.push(format!("Rest, Wake and Relaunch are missing here: {}", self.no_door(listener)));
         }
-        if !routes.contains("/api/owner/dm") {
+        if !routes.contains(post::DM) {
             said.push("Message is missing here: console.write_routes lacks /api/owner/dm. Ask an agent to add it back.".to_owned());
         }
         (!said.is_empty()).then(|| said.join(" "))
@@ -616,10 +662,10 @@ impl Console {
     }
 
     pub(super) fn hub_https_base(&self) -> Option<String> {
-        (self.settings.tls && self.settings.tls_port != 0 && self.tls_down.get().is_none() && !self.tailnet_name.is_empty())
+        (self.settings.tls && self.settings.tls_port != 0 && self.tls_down.get().is_none() && !self.tailnet_name().is_empty())
             .then(|| {
                 let outside = self.settings.tls_outside_port;
-                crate::listen::https_base(&self.tailnet_name, if outside == 0 { self.settings.tls_port } else { outside })
+                crate::listen::https_base(self.tailnet_name(), if outside == 0 { self.settings.tls_port } else { outside })
             })
     }
 
@@ -759,6 +805,7 @@ impl Console {
                         call,
                     } => self.serve_sse(stream, (&room, said), head_only, max_events, closing, call.as_ref()),
                     Dispatch::Line(open) => self.serve_line(stream, *open, closing, conn),
+                    Dispatch::Look(look) => self.serve_look(stream, &look, closing),
                 }
             }
             HeadRead::TooLarge => {
@@ -791,8 +838,12 @@ impl Console {
                 "transfer-encoding is not supported",
             ));
         }
-        if !self.admitted(addr, listener, request, serving_port) {
+        let admitted = self.admitted(addr, listener, request, serving_port);
+        if let Some(answer) = self.linked_door(request, body_stream, listener, serving_port, peer, admitted) { return answer; }
+        if !admitted {
             drain_content_length(body_stream, request, self.settings.max_request_bytes);
+            let here = matches!(listener, ListenerKind::Tailnet | ListenerKind::TailnetTls) && request.header("host").is_some_and(|host| self.names_this_door(host, listener, serving_port));
+            if let Some(answer) = here.then(|| self.let_out(request, true)).flatten() { return Dispatch::Response(answer); }
             return Dispatch::Response(HttpResponse::plain(
                 403,
                 refusal_for_listener(listener, peer, self.tailnet.as_ref()),
@@ -801,6 +852,18 @@ impl Console {
         let Some(target) = parse_target(&request.target) else {
             return Dispatch::Response(HttpResponse::plain(400, "bad request"));
         };
+        // An agent's hooks sign in as nobody and write nothing here: the route asks only that they are this computer's.
+        if target.path == orca::PATH {
+            return Dispatch::Response(self.orca_post(request, body_stream, listener, peer));
+        }
+        if target.path == link::COME && self.has_visitors() { return Dispatch::Response(self.come(request, body_stream, listener, SocketAddr::new(peer, addr.port()))); }
+        // On the hub's own address and on the LAN nobody looks a device up: there the owner's session goes first.
+        if matches!(listener, ListenerKind::Loopback | ListenerKind::Lan) && asset(&target.path).is_none()
+            && !self.authority.valid_owner_session(&cookie_value(request.header("cookie"), "fleet_owner"))
+        {
+            if let Some(who) = self.by_link(request) { return self.listed_door(who, &target, request, body_stream, listener, peer); }
+            if let Some(answer) = self.let_out(request, false) { return Dispatch::Response(answer); }
+        }
         if listener == ListenerKind::Lan {
             if let Some(refused) = self.lan_gate(&target, request, body_stream) {
                 return Dispatch::Response(refused);
@@ -810,23 +873,45 @@ impl Console {
             && self.owner_device.is_some()
             && (!self.settings.owner_logins.is_empty()
                 || !self.settings.write_routes.is_empty());
-        // Assets and fragments never carry controls. Keep them read-only and
-        // off the identity pool, even when the browser sends its session cookie.
+        // Whether a peer may be a friend (`console.visitors`) hangs on no setting of the owner's sign-in or writes, so that
+        // whom `admitted` lets in by that list is known as a friend here too, in a read-only console as well.
+        let guests = matches!(listener, ListenerKind::Tailnet | ListenerKind::TailnetTls) && self.owner_device.is_some() && self.has_visitors();
+        let has_cookie = !cookie_value(request.header("cookie"), "fleet_owner").is_empty();
         let ancillary = matches!(request.method.as_str(), "GET" | "HEAD")
-            && (asset(&target.path).is_some() || target.query.contains_key("part"));
-        let matched = if remote && !ancillary && addr.port() != 0 && !self.drawn_on_hub(listener, peer)
-            && self.authority.signs_in_owner() && !self.settings.write_routes.is_empty()
-        {
+            && (asset(&target.path).is_some() || (target.query.contains_key("part") && !has_cookie && !guests));
+        let signs_in = remote && !self.drawn_on_hub(listener, peer) && self.authority.signs_in_owner() && !self.settings.write_routes.is_empty();
+        let matched = if (signs_in || guests) && !ancillary && addr.port() != 0 {
             self.lookup_device(SocketAddr::new(peer, addr.port()))
         } else { None };
+        // The owner's own device is his, whatever else its browser holds.
+        let linked = if guests && !ancillary && !matches!(matched, Some(DeviceMatch::Verified(_) | DeviceMatch::Listed(_))) { self.by_link(request) } else { None };
+        let matched = match (matched, linked) {
+            // Nothing below this line sees somebody of the owner's list of people.
+            (Some(DeviceMatch::Listed(who)), _) | (_, Some(who)) => return self.listed_door(who, &target, request, body_stream, listener, peer),
+            // Let in by the look of a moment ago (`admitted`) and nobody now: his time ended between the two, or nobody could
+            // be asked. He is not handed on to the pages a listed reader sees.
+            (other, None) if guests && !ancillary && !(matches!(other, Some(DeviceMatch::Verified(_))) && !self.settings.owner_logins.is_empty())
+                && !self.tailnet.as_ref().is_some_and(|door| door.allowed_peers.contains(&peer)) =>
+            {
+                drain_content_length(body_stream, request, self.settings.max_request_bytes);
+                return Dispatch::Response(self.let_out(request, true).unwrap_or_else(|| HttpResponse::plain(403, refusal_for_listener(listener, peer, self.tailnet.as_ref()))));
+            }
+            (other, None) => other.filter(|_| signs_in),
+        };
         let (device, missing_worker, unidentified) = match matched {
             Some(DeviceMatch::Verified(device)) => (Some(device), None, None),
             Some(DeviceMatch::MissingWorker(worker)) if request.method == "GET" => (None, Some(worker), None),
             Some(DeviceMatch::Unidentified(why)) if request.method == "GET" => (None, None, Some(why)),
             _ => (None, None, None),
         };
+        let who = if asset(&target.path).is_some() { Ok(None) } else { self.who(request, listener, peer, device.as_ref()) };
+        let Ok(who) = who else { return Dispatch::Response(self.unanswered(request, body_stream)) };
         if let Some(answer) = self.shared_door(request, body_stream, listener, peer, device.as_ref()) { return answer; }
+        if request.method == "POST" && [agent_page::LOOK, agent_page::PRESS].contains(&target.path.as_str()) {
+            return self.agent_page(&target.path, request, body_stream, listener, SocketAddr::new(peer, addr.port()), device.as_ref());
+        }
         if request.method == "POST" {
+            let right = post::right(&target.path);
             if target.path.starts_with("/api/window/") || request.header("x-fleet-window").is_some() {
                 return Dispatch::Response(self.window_post(&target.path, request, body_stream, addr, listener, device.as_ref()));
             }
@@ -847,26 +932,30 @@ impl Console {
             if (listener == ListenerKind::Loopback || remote) && (inline || control) {
                 let renewal = if remote {
                     if target.path == crate::push::PATH {
-                        if !device.as_ref().is_some_and(|d| self.device_write_no_renew(request, d, listener)) {
+                        if !device.as_ref().is_some_and(|d| self.device_write_no_renew(request, d, listener, right)) {
                             drain_content_length(body_stream, request, self.settings.max_request_bytes);
                             return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
                         }
                         None
                     } else {
-                        let Some(cookie) = device.as_ref().and_then(|d| self.device_write(request, d, listener)) else {
+                        let Some(cookie) = device.as_ref().and_then(|d| self.device_write(request, d, listener, right)) else {
                             drain_content_length(body_stream, request, self.settings.max_request_bytes);
                             return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
                         };
                         Some(cookie)
                     }
                 } else {
-                    if let Some(why) = self.write_refusal(request, peer) {
+                    if let Some(why) = self.write_refusal(request, peer, right) {
                         drain_content_length(body_stream, request, self.settings.max_request_bytes);
                         return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":why,"code":"not_the_owners_page"})));
                     }
                     None
                 };
-                let mut response = self.answer_write(&target.path, request, body_stream, addr, device.as_ref(), listener);
+                let Some(who) = who else {
+                    drain_content_length(body_stream, request, self.settings.max_request_bytes);
+                    return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in and reload."})));
+                };
+                let mut response = self.answer_write(&target.path, request, body_stream, addr, device.as_ref(), listener, who);
                 if let Some(cookie) = renewal.filter(|_| target.path != device::SIGN_OUT) {
                     response.extra_headers.push_str(&format!(
                         "Set-Cookie: {}\r\n",
@@ -884,7 +973,7 @@ impl Console {
         if remote && request.method == "GET" && device::control_get(&target.path) {
             return Dispatch::Response(self.controls_response(&target, request, device.as_ref(), listener));
         }
-        if let Some(location) = self.canonical_redirect(request, listener, peer) {
+        if let Some(location) = self.canonical_redirect(request, listener, peer, who.is_some()) {
             return Dispatch::Response(HttpResponse {
                 status: 302,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -898,7 +987,7 @@ impl Console {
                 self.metrics.note_walk(walk);
             }
         }
-        self.answer_page(&target, request, peer, listener, device.as_ref(), missing_worker.as_deref(), unidentified)
+        self.answer_page(&target, request, peer, listener, who.as_ref(), device.as_ref(), missing_worker.as_deref(), unidentified)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -908,22 +997,32 @@ impl Console {
         request: &HttpRequest,
         peer: IpAddr,
         listener: ListenerKind,
+        who: Option<&Person>,
         device: Option<&OwnerDevice>,
         missing_worker: Option<&str>,
         unidentified: Option<&str>,
     ) -> Dispatch {
         if let Some((content_type, keep, bytes)) = asset(&target.path) {
+            let manifest_at = target
+                .path
+                .strip_prefix("/v/")
+                .map_or(target.path.as_str(), |rest| rest.find('/').map_or("", |at| &rest[at..]));
+            let body = if manifest_at == "/manifest.webmanifest" { assets::manifest(&self.settings.name) } else { bytes.to_vec() };
             return Dispatch::Response(HttpResponse {
-                status: 200, content_type: content_type.into(), body: bytes.to_vec(), extra_headers: keep.to_owned(), head_only: request.method == "HEAD",
+                status: 200, content_type: content_type.into(), body, extra_headers: keep.to_owned(), head_only: request.method == "HEAD",
             });
         }
         let is_json = target.query.get("format").and_then(Value::as_str) == Some("json");
-        let renewal = device.and_then(|d| self.device_cookie(request, d));
+        let reads = holds(who, Some(To::ReadPage));
+        let renewal = device.and_then(|d| self.device_cookie(request, d, Some(To::ReadPage)));
         let on_hub = self.drawn_on_hub(listener, peer);
         let limited = on_hub && request.header("x-fleet-window").is_some();
-        let owner_ok = !limited && (renewal.is_some() || self.owner_can_act(
-            listener, peer, &cookie_value(request.header("cookie"), "fleet_owner"),
-        ));
+        // Another person than the owner reads the chat, and in it what is his (`ChatPage::eyes`). Every other page tells what the
+        // owner and his agents write to each other and knows no second reader: there he reads what anybody reads who is not signed in.
+        let person = who.filter(|who| !Viewer::of(who).is_owner());
+        let knows_him = person.is_none() || target.path == "/chat" || ["/chat/", crate::chat_image::PATH].iter().any(|at| target.path.starts_with(at));
+        let by = self.chat.as_deref().map(|chat| chat.eyes(person.unwrap_or(&local_owner())));
+        let owner_ok = knows_him && !limited && (renewal.is_some() || (listener == ListenerKind::Loopback && reads));
         // Only HTML gets a request-specific projection. JSON, parts and held
         // data never share controls between an owner, a reader and a window.
         let window = if limited && !is_json && !target.query.contains_key("part") {
@@ -932,7 +1031,17 @@ impl Console {
         let call = window.as_ref().filter(|w| w.kind == WindowKind::Call);
         // Who may read what the agents say and work on, on every address below: whoever may answer on On you, on his device
         // or in a window he approved, and the owner on the LAN, where lan_gate lets nobody else in.
-        let signed_in = owner_ok || window.is_some() || listener == ListenerKind::Lan;
+        let signed_in = owner_ok || window.is_some() || (knows_him && listener == ListenerKind::Lan && reads);
+        if target.path == crate::window_view::PATH && request.method == "GET" && signed_in && call.is_none() {
+            let Some(view) = self.decisions.as_ref().and_then(|d| d.window_view()) else { return Dispatch::Response(HttpResponse::plain(404, "no such page")) };
+            let seat = target.query.get("seat").and_then(Value::as_str).unwrap_or("").trim();
+            let home = self.store.user_home();
+            let own = home.as_deref().and_then(crate::home_path::login);
+            let answer = view.look(seat, target.query.contains_key("anew"), &|screen| self.store.screened(seat, screen).map(|text| crate::home_path::drawn(text, own, false)));
+            let mut response = HttpResponse::json(200, answer);
+            response.extra_headers.push_str("Cache-Control: no-store\r\n");
+            return Dispatch::Response(response);
+        }
         if target.path.starts_with("/api") {
             if let Some(body) = self.village_ask(&target.path, signed_in && call.is_none()) {
                 return Dispatch::Response(HttpResponse::json(200, body));
@@ -941,7 +1050,7 @@ impl Console {
         }
 
         // Our own calling app, for a signed-in device of the owner alone; for anyone else there is no such page.
-        if let Some((mut head, file, len)) = renewal.as_ref().and_then(|_| calls::own_download(&self.store.global_dir(), &target.path)) {
+        if let Some((mut head, file, len)) = renewal.as_ref().filter(|_| person.is_none()).and_then(|_| calls::own_download(&self.store.global_dir(), &target.path)) {
             head.head_only = request.method == "HEAD";
             return Dispatch::File(head, file, len);
         }
@@ -983,7 +1092,7 @@ impl Console {
             return Dispatch::Response(HttpResponse {
                 status: 404,
                 content_type: "text/html; charset=utf-8".into(),
-                body: crate::render::door_shell("No page", "", main).into_bytes(),
+                body: crate::render::door_shell("No page", "", &self.settings.name, main).into_bytes(),
                 extra_headers: String::new(),
                 head_only: request.method == "HEAD",
             });
@@ -1002,6 +1111,9 @@ impl Console {
         {
             // When a seat or a private lane moves tells who is talking.
             if !signed_in { return Dispatch::Response(crate::signed::refusal()); }
+            let Some(arg) = self.chat.as_deref().zip(by.as_ref()).map_or(Some(arg.clone()), |(chat, by)| chat.place(by, &arg)) else {
+                return Dispatch::Response(HttpResponse::plain(404, "no such room"));
+            };
             let max_events = target
                 .query
                 .get("max_events")
@@ -1009,7 +1121,7 @@ impl Console {
                 .and_then(|s| s.parse::<usize>().ok());
             return Dispatch::Sse {
                 // An agent's lane also moves when the agent speaks in its own session; that is told to whom its words are drawn.
-                of: (arg, target.query.get("said").and_then(Value::as_str).and_then(|n| n.parse().ok()).filter(|_| owner_ok || (window.is_some() && call.is_none()))),
+                of: (arg, target.query.get("said").and_then(Value::as_str).and_then(|n| n.parse().ok()).filter(|_| person.is_none() && (owner_ok || (window.is_some() && call.is_none())))),
                 head_only: request.method == "HEAD",
                 max_events,
                 call: call.and_then(|w| self.call_gate(&w.id)),
@@ -1023,8 +1135,8 @@ impl Console {
         let read_mark = fleetd_infra::proc::thread_read_mark();
         let cpu_mark = fleetd_infra::time::thread_cpu();
         let window_write = window.is_some() && match page.key {
-            "chat" => self.chat.is_some() && self.settings.write_routes.contains(if call.is_some() { "/api/owner/dm" } else { "/api/owner/chat" }),
-            "on-you" => self.decisions.is_some() && self.settings.write_routes.contains("/api/decisions/verdict"),
+            "chat" => self.chat.is_some() && self.settings.write_routes.contains(if call.is_some() { post::DM } else { post::CHAT }),
+            "on-you" => self.decisions.is_some() && self.settings.write_routes.contains(post::VERDICT),
             _ => false,
         };
         let read_only = !owner_ok && !window_write;
@@ -1082,7 +1194,8 @@ impl Console {
         let cache_key = page_cache_key(page, &arg, &asked);
         let signing_fresh = page.key == "signing"
             && (target.query.contains_key("entry") || target.query.contains_key("land"));
-        let held = ttl_s > 0.0 && !(is_json && page.key == "chat") && !signing_fresh;
+        // The hold is the owner's page: what another person reads is read for him alone, and never kept for anybody.
+        let held = ttl_s > 0.0 && !(is_json && page.key == "chat") && !signing_fresh && person.is_none();
         let built_at = UtcTimestamp::now();
         let mut looked_ms = 0;
         if held && page.key == "landed" { self.seed_landed(); }
@@ -1126,8 +1239,11 @@ impl Console {
             }
         } else {
             let inline_cold = std::cell::Cell::new(false);
-            let data = self.read_data_tracking(page, &arg, &asked, Some(&inline_cold)).into();
-            (data, 0, None, false, inline_cold.get())
+            let data = match (&self.chat, &by) {
+                (Some(chat), Some(by)) if person.is_some() && page.key == "chat" => chat_data(chat.read_as(by, &arg, &asked, &self.settings)),
+                _ => self.read_data_tracking(page, &arg, &asked, Some(&inline_cold)),
+            };
+            (data.into(), 0, None, false, inline_cold.get())
         };
         // Keep the expensive backing reads under the page TTL, never the board or its age.
         // As on Home, enrich each draw after the hold and do not reuse a previous JSON encoding.
@@ -1142,9 +1258,8 @@ impl Console {
             .into();
             gen = 0;
         }
-        // The unify tab reads its own file only for a signed-in reader: one bounded read, no walk of the rooms.
         if signed_in && page.key == "work" && !is_json && target.query.get("tab").and_then(Value::as_str) == Some("unify") {
-            data.facts.insert("unify".into(), crate::work_page::unify_fact(&self.settings));
+            data.facts.insert("unify".into(), crate::work_page::unify_fact(&self.store.global_dir(), &self.settings));
             gen = 0;
         }
         if page.key == "work" && !is_json && target.query.get("tab").and_then(Value::as_str) == Some("take") {
@@ -1194,13 +1309,20 @@ impl Console {
         if read_only {
             // An HTML draw reads an absent `write` as no, so a held read with no control in it is drawn as it is, uncopied.
             if is_json || ["write", "reacts", "names", "answers"].iter().any(|k| data.facts.contains_key(*k)) { make_read_only(&mut data); }
-        } else if let (Some(chat), "chat") = (&self.chat, page.key) {
+        } else if let (Some(chat), Some(by), "chat") = (&self.chat, &by, page.key) {
             let opened = data.facts.get("room").is_some_and(Value::is_object);
-            if opened { chat.controls(&mut data.facts, &self.settings); }
+            if opened { chat.controls(&mut data.facts, &self.settings, by); }
             if opened {
-                if call.is_none() { self.add_exchanges(&mut data.facts); }
-                if window_write { data.facts.insert("window".into(), Value::Bool(true)); }
-                if !self.settings.write_routes.contains("/api/owner/react") { data.facts.remove("reacts"); }
+                if call.is_none() && person.is_none() { self.add_exchanges(&mut data.facts); }
+                // A window writes what a call writes, and its search is none of that.
+                if window_write { data.facts.insert("window".into(), Value::Bool(true)); data.facts.remove("find"); }
+                if !self.settings.write_routes.contains(post::REACT) { data.facts.remove("reacts"); }
+                if !self.settings.write_routes.contains(post::CHAT_QUIET) {
+                    if let Some(Value::Object(room)) = data.facts.get_mut("room") { room.remove("mute"); }
+                }
+                if !self.settings.write_routes.contains(post::CHAT_VOTE) {
+                    if let Some(Value::Object(room)) = data.facts.get_mut("room") { room.insert("vote_write".into(), Value::Bool(false)); }
+                }
             }
         } else if window_write && page.key == "on-you" {
             data.facts.insert("answers".into(), serde_json::json!(["verdict", "window"]));
@@ -1308,7 +1430,7 @@ impl Console {
         }
         let tray = (page.key == "sessions").then(|| crate::pages_tail::tray_cut(&target.query, self.settings.tray_max));
         let query = tray.as_ref().unwrap_or(&target.query);
-        let can_dm = !read_only && self.settings.write_routes.contains("/api/owner/dm");
+        let can_dm = !read_only && self.settings.write_routes.contains(post::DM);
         let can_picture = can_dm && self.settings.write_routes.contains(CHAT_IMAGE_PATH);
         let press = owner_ok && !read_only && token.is_some() && if device.is_some() { self.default_inline_policy() } else { !self.settings.write_routes.is_empty() };
         // A fleet that never had a project has written no registry: the signed-in owner reads that as none yet, with the
@@ -1324,12 +1446,21 @@ impl Console {
         let mut main = if chat_page {
             let mut facts = data.facts.clone();
             if !read_only && call.is_none() && !facts.get("room").is_some_and(Value::is_object) {
-                if let Some(chat) = &self.chat { chat.controls(&mut facts, &self.settings); }
+                if let (Some(chat), Some(by)) = (&self.chat, &by) { chat.controls(&mut facts, &self.settings, by); }
+                if window_write { facts.remove("find"); }
             }
-            if signed_in && call.is_none() { self.add_agents(&mut facts); self.add_doing(&mut facts); }
+            if let Some(by) = by.as_ref().filter(|_| signed_in && call.is_none()) {
+                self.add_agents(&mut facts, by);
+                if person.is_none() { self.add_doing(&mut facts); }
+            }
             self.count_presence(&mut facts);
             Some(crate::chat::draw(&Value::Object(facts)))
         } else if on_you_page {
+            // After the shared hold and JSON exits. A window approved to read
+            // the page does not identify its reader as the local room owner.
+            if (owner_ok || listener == ListenerKind::Lan) && crate::look::tab_on(&crate::decisions::TABS, &target.query) == "now" {
+                if let Some(store) = &self.decisions { store.add_room_questions(&mut data); }
+            }
             Some(crate::decisions::draw_on_you_with(&data, &self.settings, &target.query))
         } else if page.key == "health" {
             Some(crate::health_page::draw(&data, &target.query))
@@ -1424,12 +1555,25 @@ impl Console {
             })
         } else if page.key == "sessions" {
             Some(crate::pages_tail::draw_sessions_page(&data, door.as_deref(), query))
+        } else if page.key == "projects" && crate::project_rules::asked(&target.query) && owner_ok {
+            let project = target.query.get("project").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+            let press = press && self.settings.write_routes.contains(post::PROJECTS_RULE);
+            self.chat.as_ref().zip(by.as_ref()).and_then(|(chat, by)| chat.house_rules(by, project, press)).or_else(|| Some(String::new()))
         } else if let Some(row) = (page.key == "projects").then(|| crate::pages_ops_supply::named(&data, &target.query)).flatten() {
             // The row names its repo itself: a visitor's row holds no folder to take it from.
             let repo = row["land"]["repo"].as_str().unwrap_or_default();
             let land = crate::estate_readers::last_land(&self.store, target.query["project"].as_str().unwrap_or_default().trim(), repo);
             let hand = crate::look_seats::Hand { door: door.as_deref(), can_dm, can_picture, signed_in, missing: None, press };
-            Some(crate::pages_ops_supply::draw_project(&data, row, land, |seat| self.chat.as_ref().is_none_or(|chat| chat.reads(seat)), hand))
+            let rules = owner_ok && crate::project_rules::keeps(self.shared.as_ref(), &self.store.global_dir(), target.query["project"].as_str().unwrap_or_default().trim());
+            let mut body = crate::pages_ops_supply::draw_project(&data, row, land, |seat| self.chat.as_ref().is_none_or(|chat| chat.reads(seat)), hand, rules);
+            // Not in shared page facts. A viewer, a LAN listener and a signed-in window are not the owner.
+            if owner_ok && !crate::signed::withheld(&data) {
+                if let Some(at) = body.find(crate::project_lead::HERE) {
+                    let project = target.query["project"].as_str().unwrap_or_default().trim();
+                    body.insert_str(at, &crate::activity_lanes::member_use::draw(&self.store.global_dir(), project, &crate::render::display_zone(&self.settings)));
+                }
+            }
+            Some(body)
         } else {
             crate::render::draw_page(page, &data, &target.query, page_write, door.as_deref(), &self.settings, signed_in)
         };
@@ -1500,6 +1644,10 @@ impl Console {
                     }
                 }
             }
+            if page.key == "seats" && device.is_some() && !read_only && self.settings.write_routes.contains(crate::decisions::PANE_PRESS) {
+                let seat = target.query.get("seat").and_then(Value::as_str).unwrap_or_default().trim();
+                *body = body.replace(crate::look_seats::WINDOW_PRESS, &crate::look_seats::window_press(seat));
+            }
             if press && matches!(page.key, "projects" | "seats") && body.contains(crate::stop_press::HERE) {
                 use crate::stop_press::Whom;
                 let named = |key: &str| target.query.get(key).and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
@@ -1552,11 +1700,10 @@ impl Console {
                 body.insert_str(at, &sign_in_card(entry, None));
                 body.insert_str(if on_you_page { body.len() } else { at }, &unmapped_note(device.map_or(&[], |d| &d.unmapped)));
             }
+            if who.is_none() && read_only && window.is_none() && matches!(page.key, "home" | "on-you") { body.insert_str(0, &self.linked_card()); }
         }
         let script = if chat_page { CHAT_SCRIPT.as_str() }
             else if on_you_page && !read_only && token.is_some() { DECIDE_SCRIPT.as_str() }
-            else if page.key == "actuators" && can_act { ACTUATORS_SCRIPT.as_str() }
-            else if page.key == "models" && can_mod { MODELS_SCRIPT.as_str() }
             else if page.key == "seats" { if !read_only && token.is_some() { SEATS_SCRIPT.as_str() } else { SHELL_SCRIPT.as_str() } }
             else if page.key == "home" { HOME_SCRIPT.as_str() }
             else if page.key == "nodes" { NODES_SCRIPT.as_str() }
@@ -1585,8 +1732,11 @@ impl Console {
         }
         let theme = asked.or_else(|| crate::render::theme_key(&cookie_value(request.header("cookie"), "theme"))).unwrap_or("");
         // No draw waits for the walk of the rooms: the last count, and a new walk beside.
-        let unread = self.chat.as_deref().and_then(|c| c.unread_held(&self.unread_cache));
-        self.renew_unread();
+        // Another person's is counted for him at his draw: the hold is the owner's.
+        let unread = match (&self.chat, &by) {
+            (Some(chat), Some(by)) if person.is_some() => Some(chat.unread_summary(by, self.settings.chat_unread_cap, &Mutex::default())),
+            (chat, _) => { let held = chat.as_deref().and_then(|c| c.unread_held(&self.unread_cache)); self.renew_unread(); held }
+        };
         let chat_badge = unread.as_ref().and_then(UnreadSummary::badge);
         let total = unread.as_ref().map(UnreadSummary::total);
         let mentions = unread.as_ref().map_or(0, |u| u.mentions);
@@ -1621,7 +1771,7 @@ impl Console {
             approved_window: window.as_ref().map(|a| (a.device.as_str(), a.until)),
         };
         let mut html = shown(render_html_with_meta(page, &data, &self.settings, render_opts, meta));
-        if owner_ok && device.is_some() {
+        if owner_ok && device.is_some() && person.is_none() {
             self.add_call_line(&mut html);
         }
         if signed_in && !gauge && status == 200 { self.count_open(page.key, request); }
@@ -1772,10 +1922,12 @@ impl Console {
 
     /// The agents in Chat's list as he looks for them, each with its newest answer. Only on a draw for a reader who is
     /// signed in: the answers are the agents' own sessions, so they go on this draw and never into the held page.
-    fn add_agents(&self, facts: &mut Map<String, Value>) {
+    fn add_agents(&self, facts: &mut Map<String, Value>, by: &Eyes) {
         if facts.get("dms") != Some(&Value::Bool(true)) { return; }
         let (Some(chat), Some(agents)) = (self.chat.as_deref(), self.agents_here(self.held_seats().as_ref())) else { return };
-        chat.his_agents(facts, &agents, &self.store.global_dir(), self.settings.chat_rooms_shown);
+        chat.his_agents(facts, &agents, &self.store.global_dir(), self.settings.chat_rooms_shown, by);
+        // An agent's own session holds what the owner types there: another person reads its answers in his lane.
+        if !by.whose.is_owner() { return; }
         let Some(rooms) = facts.get_mut("rooms").and_then(Value::as_array_mut) else { return };
         let ask = rooms.iter().filter(|r| r["seat"].is_string()).map(|r| serde_json::json!({"seat": r["seat"], "state": "listed"})).collect();
         let mut read = PageData::ready(Vec::new(), Map::from_iter([("records".to_owned(), Value::Array(ask))]));
@@ -1927,6 +2079,7 @@ impl Console {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer_write<S: Read>(
         &self,
         path: &str,
@@ -1935,8 +2088,9 @@ impl Console {
         addr: SocketAddr,
         device: Option<&OwnerDevice>,
         listener: ListenerKind,
+        who: Person,
     ) -> HttpResponse {
-        let from = device.map_or(SentFrom::Hub.into(), |d| Sender { from: SentFrom::Device, name: Some(d.name.clone()) });
+        let from = Sender { who, from: device.map_or(SentFrom::Hub, |_| SentFrom::Device), name: device.map(|d| d.name.clone()) };
         // Every voice request first holds the kept recordings to the setting, voice on or off.
         if path.starts_with("/api/owner/voice/") {
             self.sweep_voice_recordings();
@@ -1970,6 +2124,22 @@ impl Console {
             let mut response = HttpResponse::json(200, serde_json::json!({"ok":true}));
             response.extra_headers = format!("Set-Cookie: {}\r\n", cookie_for_listener(&clear, listener));
             response
+        } else if path == crate::guards_page::ROUTE && fields.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with(crate::linked::ID)) {
+            // Which projects' people may sign in here: this console alone knows the address that their site sends them back to.
+            let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);
+            let (status, body) = match &self.decisions {
+                _ if !holds(Some(&from.who), Some(To::PressGuard)) => (403, serde_json::json!({"error": "You are signed in, but this is not yours to change."})),
+                Some(store) => crate::linked::press(store, fields, &self.sign_in_address()).map_or_else(|refused| refused, |said| (200, said)),
+                None => (503, serde_json::json!({"error": "this console has no settings bound"})),
+            };
+            HttpResponse::json(status, body)
+        } else if let Some(named) = Some(&from).filter(|from| holds(Some(&from.who), Some(To::PressGuard))).and_then(|_| self.with_account(path, fields)) {
+            match named {
+                Ok(payload) => self.dispatch_write(path, payload, from),
+                Err(why) => HttpResponse::json(400, serde_json::json!({"error": why})),
+            }
+        } else if let Some(line) = link::asked(path, fields).filter(|_| from.is_his()) {
+            self.new_link(line)
         } else if device::control_post(path) || device::hub_post(path) {
             match crate::door::validate_post_shape(path, fields) {
                 Err(why) => HttpResponse::json(400, serde_json::json!({"error":why,"code":"invalid_shape"})),
@@ -1982,7 +2152,7 @@ impl Console {
                 Some(d) if matches!(fields.get("action").and_then(Value::as_str), Some(crate::push::SHOWN | crate::push::OPENED)) => return self.answer_push(&d.binding, self.is_phone(addr, d), fields),
                 Some(d) => {
                     let mut response = self.answer_push(&d.binding, false, fields);
-                    if let Some(cookie) = self.device_cookie(request, d) {
+                    if let Some(cookie) = self.device_cookie(request, d, post::right(path)) {
                         response.extra_headers.push_str(&format!(
                             "Set-Cookie: {}\r\n",
                             cookie_for_listener(&cookie, listener)
@@ -2001,6 +2171,30 @@ impl Console {
             // The history says who chose what, and for whom.
             let of = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
             return self.with_write_receipt(path, HttpResponse::json(status, body), &format!("{} \u{b7} {} \u{b7} {}", d.binding, of("seat"), of("choice")));
+        } else if path == crate::decisions::PANE_PRESS {
+            let (Some(d), Some(store)) = (device, &self.decisions) else {
+                return HttpResponse::json(403, serde_json::json!({"error":"Press this on a device where you are signed in. Nothing was typed."}));
+            };
+            let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);
+            let (status, mut body) = store.press_in_pane(fields);
+            // Who pressed is the login this device signed in with. Words that went in are kept as that person's: the first of
+            // console.owner_logins speaks as the owner, anyone else stands in the history of writes under their own login.
+            let login = d.binding.rsplit_once('/').map_or(d.binding.as_str(), |(login, _)| login);
+            let of = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
+            let typed = body.get("line").and_then(Value::as_str).map(str::to_owned);
+            if let (Some(line), Some(chat)) = (&typed, &self.chat) {
+                if self.settings.owner_logins.first().is_some_and(|first| first == login) {
+                    if let Err(why) = chat.keep_window_words(&of("seat"), line, &from) {
+                        body["said"] = serde_json::json!(format!("{} It was not kept in the record of your words ({why}).", body["said"].as_str().unwrap_or("")));
+                    }
+                }
+            }
+            let what = match (&typed, fields.get("line").and_then(Value::as_str)) {
+                (Some(line), _) => format!("line of {} characters: {line}", line.chars().count()),
+                (None, Some(line)) => format!("line of {} characters, not typed", line.chars().count()),
+                (None, None) => format!("key {}", of("key")),
+            };
+            return self.with_write_receipt(path, HttpResponse::json(status, body), &format!("{} \u{b7} {} \u{b7} {what}", d.binding, of("seat")));
         } else if matches!(path, VOICE_WARM_PATH | VOICE_CALL_PATH | VOICE_TTS_PATH) {
             self.answer_voice(path, fields, None)
         } else {
@@ -2057,27 +2251,10 @@ impl Console {
         // RAII Drop guard guarantees cache and walk-cache invalidation after the write even if writer errors or panics.
         let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path)
             .with_walks_root(self.store.root().to_path_buf());
-        let pressed_on = from.clone();
-        if let (Some(chat), Some(fields)) = (&self.chat, payload.as_object()) {
-            let answered = match path {
-                "/api/owner/chat" => Some(chat.post(fields, from)),
-                "/api/owner/chat/open" => Some(chat.open(fields, from)),
-                "/api/owner/chat/read" => Some(chat.mark_read(fields, Some(&from))),
-                "/api/owner/chat/signs" => Some(chat.note_signs(fields)),
-                "/api/owner/meld/open" => Some(chat.open_meld(fields)),
-                "/api/owner/reply" => Some(chat.reply(fields, from)),
-                "/api/owner/react" => Some(chat.react(fields, Some(&from))),
-                "/api/owner/dm" => Some(chat.dm(fields, from)),
-                _ => None,
-            };
-            if let Some((status, body)) = answered {
-                return HttpResponse::json(status, body);
-            }
-        }
-        if let (Some(decisions), Some(fields)) = (&self.decisions, payload.as_object()) {
-            if let Some((status, body)) = decisions.handle_post_from(path, fields, Some(&pressed_on)) {
-                return HttpResponse::json(status, body);
-            }
+        if let Some(fields) = payload.as_object() {
+            let answer = self.chat.as_ref().and_then(|chat| chat.answer_post(path, fields, Some(&from)))
+                .or_else(|| self.decisions.as_ref()?.handle_post_from(path, fields, Some(&from)));
+            if let Some((status, body)) = answer { return HttpResponse::json(status, body); }
         }
         match self.writer.write(path, payload) {
             Ok(outcome) => HttpResponse::json(outcome.status, outcome.body),
@@ -2128,11 +2305,15 @@ impl Console {
         Ok(())
     }
 
-    pub fn write_refusal(&self, request: &HttpRequest, peer: IpAddr) -> Option<&'static str> {
+    pub fn write_refusal(&self, request: &HttpRequest, peer: IpAddr, right: Option<To>) -> Option<&'static str> {
         if let Err(reason) = self.check_loopback_page(request, peer) { return Some(reason); }
         let token = cookie_value(request.header("cookie"), "fleet_owner");
-        if !self.authority.valid_owner_session(&token) {
+        let who = self.session(&token, None).ok().flatten();
+        if who.is_none() {
             return Some("a write carries the owner's session cookie; sign in on your door first");
+        }
+        if !holds(who.as_ref(), right) {
+            return Some("You are signed in, but this is not yours to change.");
         }
         if !token_equal(request.header("x-fleet-page").unwrap_or(""), &self.write_token) {
             return Some("a write carries the token its page was drawn with; reload the page");
@@ -2156,8 +2337,10 @@ impl Console {
                 None => HttpResponse::plain(403, "expired, spent or invalid sign-in code"),
             });
         }
-        if self.authority.valid_owner_session(&cookie_value(request.header("cookie"), "fleet_owner")) {
-            return None;
+        match self.session(&cookie_value(request.header("cookie"), "fleet_owner"), None) {
+            Ok(who) if holds(who.as_ref(), Some(To::ReadPage)) => return None,
+            Ok(_) => {}
+            Err(Unanswered) => return Some(self.unanswered(request, body_stream)),
         }
         drain_content_length(body_stream, request, self.settings.max_request_bytes);
         Some(HttpResponse::plain(
@@ -2178,10 +2361,31 @@ impl Console {
         }
     }
 
-    fn owner_can_act(&self, listener: ListenerKind, peer: IpAddr, token: &str) -> bool {
-        listener == ListenerKind::Loopback
-            && is_loopback_peer(peer)
-            && self.authority.valid_owner_session(token)
+    /// Who sits there: on his device, on the hub's own address or on the LAN. A reader and a window on the hub are nobody.
+    fn who(&self, request: &HttpRequest, listener: ListenerKind, peer: IpAddr, device: Option<&OwnerDevice>) -> Result<Option<Person>, Unanswered> {
+        let here = match listener {
+            ListenerKind::Loopback => is_loopback_peer(peer),
+            ListenerKind::Lan => true,
+            ListenerKind::Tailnet | ListenerKind::TailnetTls => device.is_some(),
+        };
+        if !here { return Ok(None); }
+        self.session(&cookie_value(request.header("cookie"), "fleet_owner"), device.map(|d| d.binding.as_str()))
+    }
+
+    /// Who holds this session, bound to `device` where one is known. Everything here is this computer's own, so a sign-in for
+    /// one project has no right to it.
+    fn session(&self, token: &str, device: Option<&str>) -> Result<Option<Person>, Unanswered> {
+        if token.is_empty() { return Ok(None); }
+        match device {
+            Some(binding) => self.authority.signed_in_on(token, binding, Of::Computer),
+            None => self.authority.signed_in(token, Of::Computer),
+        }
+    }
+
+    fn unanswered<S: Read>(&self, request: &HttpRequest, body: &mut S) -> HttpResponse {
+        drain_content_length(body, request, self.settings.max_request_bytes);
+        let why = "The place that keeps your sign-in does not answer, so nobody is signed in here now. Try again in a moment.";
+        if request.method == "POST" { HttpResponse::json(503, serde_json::json!({"error": why, "code": "sign_in_unanswered"})) } else { HttpResponse::plain(503, why) }
     }
 
     fn admitted(&self, addr: SocketAddr, listener: ListenerKind, request: &HttpRequest, serving_port: u16) -> bool {
@@ -2207,28 +2411,34 @@ impl Console {
                 let Some(door) = &self.tailnet else {
                     return false;
                 };
-                let port = if listener == ListenerKind::TailnetTls { self.settings.tls_port } else { serving_port };
-                let outside = listener == ListenerKind::TailnetTls
-                    && crate::listen::host_is_outside(host, &self.tailnet_name, self.settings.tls_outside_port);
-                // On 443 a browser sends the Host without its port; on any other TLS port that stays refused.
-                let host = if listener == ListenerKind::TailnetTls { crate::listen::tls_host(host, port) } else { host.into() };
-                let host = host.as_ref();
                 if !door.allowed_peers.contains(&peer)
-                    && (self.settings.owner_logins.is_empty()
-                        || self.owner_device.is_none()
-                        || !matches!(self.lookup_device(addr), Some(DeviceMatch::Verified(_))))
+                    && !(self.has_visitors() && (request.target == link::COME || self.by_link(request).is_some()))
+                    && (self.owner_device.is_none()
+                        || (self.settings.owner_logins.is_empty() && !self.has_visitors())
+                        || !match self.lookup_device(addr) {
+                            Some(DeviceMatch::Verified(_)) => !self.settings.owner_logins.is_empty(),
+                            Some(DeviceMatch::Listed(_)) => true,
+                            _ => false,
+                        })
                 {
                     return false;
                 }
-                let Some((name, _)) = split_host(host) else {
-                    return false;
-                };
-                !is_loopback_name(&name)
-                    && (outside
-                        || host_allowed(host, &door.bind_host, port)
-                        || host_is_name(host, &self.tailnet_name, port))
+                self.names_this_door(host, listener, serving_port)
             }
         }
+    }
+
+    /// Whether this Host is one of a tailnet door's own names; who the peer is is not asked.
+    fn names_this_door(&self, host: &str, listener: ListenerKind, serving_port: u16) -> bool {
+        let tls = listener == ListenerKind::TailnetTls;
+        if tls && (!self.settings.tls || self.settings.tls_port == 0) { return false; }
+        let Some(door) = &self.tailnet else { return false };
+        let port = if tls { self.settings.tls_port } else { serving_port };
+        let outside = tls && crate::listen::host_is_outside(host, self.tailnet_name(), self.settings.tls_outside_port);
+        // On 443 a browser sends the Host without its port; on any other TLS port that stays refused.
+        let host = if tls { crate::listen::tls_host(host, port) } else { host.into() };
+        split_host(&host).is_some_and(|(name, _)| !is_loopback_name(&name)
+            && (outside || host_allowed(&host, &door.bind_host, port) || host_is_name(&host, self.tailnet_name(), port)))
     }
 
     fn canonical_redirect(
@@ -2236,6 +2446,7 @@ impl Console {
         request: &HttpRequest,
         listener: ListenerKind,
         peer: IpAddr,
+        signed_in: bool,
     ) -> Option<String> {
         if listener != ListenerKind::Loopback
             || !is_loopback_peer(peer)
@@ -2250,8 +2461,7 @@ impl Console {
             return None;
         }
         // Cookies are host-only. Keep an existing session on its original loopback origin.
-        if !self.settings.host_name.is_empty() && (!is_navigation(request.header("sec-fetch-mode"))
-            || self.authority.valid_owner_session(&cookie_value(request.header("cookie"), "fleet_owner"))) {
+        if !self.settings.host_name.is_empty() && (!is_navigation(request.header("sec-fetch-mode")) || signed_in) {
             return None;
         }
         Some(format!(
@@ -2288,6 +2498,7 @@ impl Console {
         let _ = self.fills.submit(Box::new(move || { let _ = crate::engine_lands::read(&global); }));
         // The first draw has its number.
         self.renew_unread();
+        let _ = self.board_cache.beside(self.live.op.as_ref(), self.settings.effective_ttl_s("seats", false));
         // /landed waits on the watch over the landing logs, a minute or more after a start: nobody waits for it.
         self.seed_landed();
         self.seed_home();
@@ -2356,6 +2567,7 @@ enum Dispatch {
         call: Option<PostGate>,
     },
     Line(Box<shared::OpenLine>),
+    Look(Box<agent_page::Look>),
 }
 
 /// How often the stream of a call asks whether its window still stands.
@@ -2430,6 +2642,10 @@ fn page_cache_key(page: &Page, arg: &str, query: &Map<String, Value>) -> String 
     }
 }
 
+/// `X-Fleet-Voice-Names` carries the room's agent names (and its project's name), each once,
+/// plain characters only, at most 32: forwarded to the speech reader as a `names` form field so
+/// a reader that knows names (Peel/Merge) hears them right. A reader that does not know the
+/// field answers as before. Absent or over-long degrades to fewer names, never a refusal.
 fn voice_turn_meta(request: &HttpRequest) -> VoiceTurnMeta {
     let num = |name: &str| request.header(name).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     let text = |name: &str, cap: usize| {
@@ -2441,6 +2657,20 @@ fn voice_turn_meta(request: &HttpRequest) -> VoiceTurnMeta {
             .take(cap)
             .collect::<String>()
     };
+    // One name a line or with commas; each trimmed, plain characters only, each once, at most 32.
+    let names = {
+        let mut seen = std::collections::BTreeSet::new();
+        request
+            .header("x-fleet-voice-names")
+            .unwrap_or("")
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.chars().all(|c| !c.is_control()))
+            .filter(|n| seen.insert(n.to_ascii_lowercase()))
+            .take(32)
+            .map(str::to_owned)
+            .collect::<Vec<String>>()
+    };
     VoiceTurnMeta {
         body_ms: 0,
         preroll_ms: num("x-fleet-voice-preroll-ms"),
@@ -2448,6 +2678,7 @@ fn voice_turn_meta(request: &HttpRequest) -> VoiceTurnMeta {
         silence_ms: num("x-fleet-voice-silence-ms"),
         end_reason: text("x-fleet-voice-end-reason", 32),
         page: text("x-fleet-page", 128),
+        names,
     }
 }
 
@@ -2570,6 +2801,12 @@ fn read_front_health(
     page
 }
 
+fn chat_data((status, data): (u16, Value)) -> PageData {
+    let mut facts = data.as_object().cloned().unwrap_or_default();
+    facts.insert("status".into(), Value::from(status));
+    PageData { state: "ok".into(), sources: Vec::new(), facts }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_page_data(
     store: &BackingStore, settings: &ConsoleSettings,
@@ -2586,22 +2823,21 @@ fn read_page_data(
     match page.key {
         "activity" => {
             let mut data = crate::activity_page::read(chat, &store.global_path(""), store.root());
-            // Who works is laid over from the agents' read already held; this page never waits for a walk. With none
-            // bound there is only the records' own read, which waits for nothing.
-            let held = match cache.lookup("seats", settings.seats_ttl_s) {
-                crate::cache::CacheLookup::Fresh(held, _) => Some(held),
+            let (held, fresh) = match cache.lookup("seats", settings.seats_ttl_s) {
+                // A last front's kept read is put in the cache at the start under a new fill time: "kept_at" says it is old.
+                crate::cache::CacheLookup::Fresh(held, _) => { let fresh = !held.facts.contains_key("kept_at"); (Some(held), fresh) }
                 crate::cache::CacheLookup::Stale { data, claim, .. } => {
                     if let Some(claim) = claim {
                         match refill { Some(spawn) => spawn(claim), None => cache.cancel_fill("seats", claim) }
                     }
-                    Some(data)
+                    (Some(data), false)
                 }
-                crate::cache::CacheLookup::Miss => None,
+                crate::cache::CacheLookup::Miss => (None, false),
             };
             let seats = held.or_else(|| (seat_walk.is_none() && store.root().join("seats").is_dir())
                 .then(|| held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill)));
             if let Some(seats) = seats {
-                crate::activity_page::overlay_live_seats(&mut data, &seats);
+                crate::activity_page::overlay_live_seats(&mut data, &seats, fresh);
                 if let Some(at) = seats.facts.get("kept_at") { data.facts.insert("kept_at".into(), at.clone()); }
             }
             data
@@ -2635,7 +2871,15 @@ fn read_page_data(
             data
         }
         "capacity" => match crate::registry::served_page("quota") {
-            Some(quota) => crate::live::capacity_supply(store.read_page(quota, &Map::new())),
+            Some(quota) => {
+                let mut data = crate::live::capacity_supply(store.read_page(quota, &Map::new()));
+                // Only where it lists no account does the page ask what its agents use instead.
+                if crate::home_work::no_account(&data.facts["supply"]) {
+                    let seats = held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
+                    data.facts.insert("own_servers".into(), crate::home_work::own_servers(&seats).into());
+                }
+                data
+            }
             None => store.read_page(page, query),
         },
         "configs" => {
@@ -2647,12 +2891,7 @@ fn read_page_data(
         "projects" => crate::projects::read(store, settings, tasks, task_health, live, page, query),
         "signing" => crate::live::signing(store.read_signing_with_query(query), live),
         "chat" => match chat {
-            Some(chat) => {
-                let (status, data) = chat.read(arg, query, settings);
-                let mut facts = data.as_object().cloned().unwrap_or_default();
-                facts.insert("status".into(), Value::from(status));
-                PageData { state: "ok".into(), sources: Vec::new(), facts }
-            }
+            Some(chat) => chat_data(chat.read(arg, query, settings)),
             None => store.read_page(page, query),
         },
         "on-you" => match decisions {

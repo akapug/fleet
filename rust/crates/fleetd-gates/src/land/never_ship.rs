@@ -233,12 +233,72 @@ pub fn row_from_native(
     }
 }
 
-/// [row_in], preferring a resident Duty 8 [`super::ports::TaskDoor`] when bound so `fleet land enter`
-/// reuses the shared incremental `Record` fold instead of cold-opening `follow.jsonl` per call.
+pub trait RowAsker {
+    fn ask(&self, global: &Path, id: &str) -> Result<RowReading, String>;
+}
+
+pub trait Clock {
+    fn now_ms(&self) -> u64;
+    fn nap(&self, ms: u64);
+}
+
+pub const LOCK_BUSY_GIVE_UP_MS: u64 = 20_000;
+/// The gap between asks while the record is busy or warming: one second, as the row names.
+pub const LOCK_BUSY_ASK_GAP_MS: u64 = 1_000;
+
+fn is_transient(why: &str) -> bool {
+    why.contains("fold lock busy") || why.contains("being read in after a new version")
+}
+
+/// One ask of the resident door, falling back to the native record when the bound door serves no intent reading.
+struct DoorAsker<'a>(Option<&'a dyn super::ports::TaskDoor>);
+
+impl RowAsker for DoorAsker<'_> {
+    fn ask(&self, global: &Path, id: &str) -> Result<RowReading, String> {
+        match self.0.and_then(|t| t.row_intent(global, id)) {
+            Some(res) => res,
+            None => row_in(global, id),
+        }
+    }
+}
+
+/// [row_in_with_wait], on the real clock: the check waits out a record whose fold lock is still busy.
 pub fn row_in_with(global: &Path, id: &str, tasks: Option<&dyn super::ports::TaskDoor>) -> Result<RowReading, String> {
-    match tasks.and_then(|t| t.row_intent(global, id)) {
-        Some(res) => res,
-        None => row_in(global, id),
+    row_in_with_wait(global, id, &RealClock, &DoorAsker(tasks))
+}
+
+/// Ask `asker` until it answers, retrying every [`LOCK_BUSY_ASK_GAP_MS`] while the answer is a transient restart answer (fold lock busy or startup warming), up to [`LOCK_BUSY_GIVE_UP_MS`].
+pub fn ask_until_answered<T>(clock: &dyn Clock, mut asker: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let deadline = clock.now_ms().saturating_add(LOCK_BUSY_GIVE_UP_MS);
+    loop {
+        match asker() {
+            Err(why) if is_transient(&why) && clock.now_ms() < deadline => {
+                clock.nap(LOCK_BUSY_ASK_GAP_MS);
+            }
+            out => return out,
+        }
+    }
+}
+
+/// [row_in], preferring a resident Duty 8 [`super::ports::TaskDoor`] when bound so `fleet land enter` reuses the shared incremental `Record` fold instead of cold-opening `follow.jsonl` per call.
+pub fn row_in_with_wait(
+    global: &Path,
+    id: &str,
+    clock: &dyn Clock,
+    asker: &dyn RowAsker,
+) -> Result<RowReading, String> {
+    ask_until_answered(clock, || asker.ask(global, id))
+}
+
+/// The real clock the check waits on: wall time and a real nap, one second between asks.
+pub(crate) struct RealClock;
+
+impl Clock for RealClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    }
+    fn nap(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }
 
@@ -500,5 +560,127 @@ mod tests {
         }]);
         assert!(!line.contains('\n') && !line.contains('\r'), "refusal must stay one line: {line:?}");
         assert!(line.contains(&way_back("task/7")), "way_back must survive on line 1: {line:?}");
+    }
+
+    struct TestClock {
+        now: std::sync::atomic::AtomicU64,
+        naps: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                now: std::sync::atomic::AtomicU64::new(1_700_000_000_000),
+                naps: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.now.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn nap(&self, ms: u64) {
+            self.now.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+            self.naps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A reader of the row's intent with a queue of answers: the front is popped per ask, and once the queue holds
+    /// one answer it is kept (a reader that stays busy). Counts the asks.
+    struct QueueAsker {
+        answers: std::sync::Mutex<Vec<Result<RowReading, String>>>,
+        asks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl QueueAsker {
+        fn new(answers: Vec<Result<RowReading, String>>) -> Self {
+            Self {
+                answers: std::sync::Mutex::new(answers),
+                asks: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RowAsker for QueueAsker {
+        fn ask(&self, _global: &Path, _id: &str) -> Result<RowReading, String> {
+            self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut answers = self.answers.lock().unwrap();
+            if answers.len() > 1 { Some(answers.remove(0)) } else { answers.first().cloned() }
+                .expect("a queue of answers is never empty")
+        }
+    }
+
+    /// The record's fold lock busy, in the door's own words (fleetd-tasks lib.rs:398, formatted by
+    /// `row_from_native` at never_ship.rs:234): the one answer the check waits out.
+    fn lock_busy() -> String {
+        "task/7's intent is unread (UNKNOWN: task record fold lock busy past read lock wait (1000ms); verbs.rs:318 has held it since 2026-12-31T07:00:04Z (8.1s); run it again), and an unread work row is not cleared".to_owned()
+    }
+
+    #[test]
+    fn a_busy_reader_that_answers_after_two_busy_asks_clears() {
+        let clock = TestClock::new();
+        let asker = QueueAsker::new(vec![
+            Err(lock_busy()),
+            Err(lock_busy()),
+            Ok(RowReading { intent: Some("scale".to_owned()), absent: None }),
+        ]);
+        let read = row_in_with_wait(Path::new("/fleet/_global"), "task/7", &clock, &asker).expect("a reader that answers clears");
+        assert_eq!(read.intent.as_deref(), Some("scale"));
+        assert_eq!(asker.asks.load(std::sync::atomic::Ordering::SeqCst), 3, "two busy asks, then the answer");
+        assert_eq!(clock.naps.load(std::sync::atomic::Ordering::SeqCst), 2, "one nap between each ask");
+        assert_eq!(clock.now_ms(), 1_700_000_000_000 + 2 * LOCK_BUSY_ASK_GAP_MS, "the wait is two one-second gaps");
+    }
+
+    #[test]
+    fn a_reader_that_stays_busy_is_refused_in_bounded_time() {
+        let clock = TestClock::new();
+        let asker = QueueAsker::new(vec![Err(lock_busy())]);
+        let err = row_in_with_wait(Path::new("/fleet/_global"), "task/7", &clock, &asker)
+            .expect_err("a reader that stays busy is refused");
+        assert!(err.contains("intent is unread") && err.contains("not cleared"), "the refusal keeps today's words: {err}");
+        assert!(err.contains("run it again"), "the refusal names the way back: {err}");
+        let asks = asker.asks.load(std::sync::atomic::Ordering::SeqCst);
+        let naps = clock.naps.load(std::sync::atomic::Ordering::SeqCst);
+        // Asks at 0, 1 s, 2 s, ... up to the 20 s bound: 21 asks, 20 naps, and no ask past the bound.
+        let gap = (LOCK_BUSY_GIVE_UP_MS / LOCK_BUSY_ASK_GAP_MS) as usize;
+        assert_eq!(asks, gap + 1, "asks stop at the bound: {asks}");
+        assert_eq!(naps, gap, "one nap per ask but the last: {naps}");
+        assert_eq!(clock.now_ms(), 1_700_000_000_000 + LOCK_BUSY_GIVE_UP_MS, "the wait is bounded at 20 s");
+    }
+
+    #[test]
+    fn an_error_that_is_not_lock_busy_refuses_at_once() {
+        let clock = TestClock::new();
+        let asker = QueueAsker::new(vec![Err("no task record at /fleet/_global/follow.jsonl".to_owned())]);
+        let err = row_in_with_wait(Path::new("/fleet/_global"), "task/7", &clock, &asker)
+            .expect_err("a record that is not there refuses");
+        assert!(err.contains("no task record at"), "{err}");
+        assert_eq!(asker.asks.load(std::sync::atomic::Ordering::SeqCst), 1, "one ask, no wait");
+        assert_eq!(clock.naps.load(std::sync::atomic::Ordering::SeqCst), 0, "a record that is not there is never waited out");
+    }
+
+    #[test]
+    fn a_warming_reader_that_warms_then_answers_clears() {
+        let clock = TestClock::new();
+        let warming = || Err("the task list is being read in after a new version, about 8 s; run it again".to_owned());
+        let asker = QueueAsker::new(vec![warming(), warming(), Ok(RowReading { intent: Some("scale".to_owned()), absent: None })]);
+        let read = row_in_with_wait(Path::new("/fleet/_global"), "task/7", &clock, &asker).expect("a warming reader that answers clears");
+        assert_eq!(read.intent.as_deref(), Some("scale"));
+        assert_eq!(asker.asks.load(std::sync::atomic::Ordering::SeqCst), 3, "two warming asks, then the answer");
+        assert_eq!(clock.naps.load(std::sync::atomic::Ordering::SeqCst), 2, "one nap between each ask");
+    }
+
+    #[test]
+    fn a_warming_reader_that_stays_warming_is_refused_in_bounded_time() {
+        let clock = TestClock::new();
+        let asker = QueueAsker::new(vec![Err("the task list is being read in after a new version, about 8 s; run it again".to_owned())]);
+        let err = row_in_with_wait(Path::new("/fleet/_global"), "task/7", &clock, &asker)
+            .expect_err("a reader that stays warming is refused");
+        assert!(err.contains("being read in") && err.contains("run it again"), "the refusal keeps today's words: {err}");
+        let asks = asker.asks.load(std::sync::atomic::Ordering::SeqCst);
+        let gap = (LOCK_BUSY_GIVE_UP_MS / LOCK_BUSY_ASK_GAP_MS) as usize;
+        assert_eq!(asks, gap + 1, "asks stop at the bound: {asks}");
+        assert_eq!(clock.now_ms(), 1_700_000_000_000 + LOCK_BUSY_GIVE_UP_MS, "the wait is bounded at 20 s");
     }
 }

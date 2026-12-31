@@ -117,6 +117,32 @@ pub fn console_url() -> Option<&'static str> {
     CONSOLE.get().map(String::as_str)
 }
 
+static OWN_HOME: std::sync::OnceLock<fleetd_line::OwnHome> = std::sync::OnceLock::new();
+
+/// The home this front was started for, as its environment names it: the shared room of a project's box (contrib/box/fleet-box).
+/// Only the serving front reads it, once, as it starts ([`crate::run_estate`]); no other program of this binary does, for an
+/// agent can start those with an environment of its own.
+pub(crate) fn read_own_home() {
+    let _ = OWN_HOME.set(fleetd_line::OwnHome::new(&std::env::var("BOX_ROOM_URL").unwrap_or_default()));
+}
+
+/// None in a process that is no serving front.
+pub(crate) fn own_home() -> fleetd_line::OwnHome {
+    OWN_HOME.get().cloned().unwrap_or_default()
+}
+
+static AWAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The console's address on the owner's other devices, once it answers there.
+pub fn console_away(url: &str) {
+    let _ = AWAY.set(url.to_owned());
+}
+
+/// Where the owner opens the console: the address his other devices have, else that of this computer.
+pub fn owner_url() -> Option<&'static str> {
+    AWAY.get().map(String::as_str).or_else(console_url)
+}
+
 /// Beneath `<global>/.state/`: records the version + unread-settings fingerprint last emitted to stderr so a
 /// service/upgrade start announces dropped/retired keys once on first start of a new version without spamming restarts
 /// or re-reading catalogs/registries on every unchanged restart.

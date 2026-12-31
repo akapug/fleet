@@ -446,7 +446,15 @@ pub fn fabd_ask(product: &Product, argv: &[String]) -> Option<Result<(Vec<String
     let value = match (sub, parsed.operands.as_slice()) {
         ("revert", [_]) => default(key),
         ("revert", _) => return Some(Err(format!("{key} is read by fabd alone: revert it by itself"))),
-        (_, [_, raw]) => parse_cli_value(product.cat.entry(key)?.get("type").and_then(Value::as_str).unwrap_or("text"), raw, parsed.empty),
+        (_, [_, raw]) => {
+            let entry = product.cat.entry(key)?;
+            parse_cli_value_marked(
+                entry.get("type").and_then(Value::as_str).unwrap_or("text"),
+                raw,
+                parsed.empty,
+                matches!(entry.get("spaced"), Some(Value::Bool(true))),
+            )
+        }
         (_, [_]) if parsed.empty => parse_cli_value(product.cat.entry(key)?.get("type").and_then(Value::as_str).unwrap_or("text"), "", true),
         _ => return None,
     };
@@ -806,7 +814,7 @@ fn run_set(
 
     let entry = product.cat.entry(canon).unwrap();
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("text");
-    let value = parse_cli_value(kind, raw_val, parsed.empty);
+    let value = parse_cli_value_marked(kind, raw_val, parsed.empty, matches!(entry.get("spaced"), Some(Value::Bool(true))));
     opts.until = parsed.until.as_deref();
     // `set_key` takes the value by move; the tell reads the same value afterwards, so it keeps its own.
     let asked = value.clone();
@@ -872,6 +880,43 @@ fn words_back(product: &Product, key: &str, rows: &[serde_json::Value], add: &[S
         .collect()
 }
 
+/// Whether this machine has the product's shipped source catalog (`rust/crates/fleetd-store/src/settings/shipped_<product>.json`)
+/// reachable from the active release or working tree. A public copy (`scripts/package-release`, no `home_repo` in
+/// `artifact-manifest.json`, and no Fleet source checkout at `release_root`) has no such file, so `settings set`
+/// keeps only the host-only reminder and never tells a newcomer to edit a file they do not have.
+fn has_shipped_source_catalog(product: &Product) -> bool {
+    let rel = format!("rust/crates/fleetd-store/src/settings/shipped_{}.json", product.name);
+    if let Some(release_root) = product.release_root.clone().or_else(super::products::running_release_root) {
+        return release_has_shipped_catalog(&release_root, &rel);
+    }
+    std::env::current_dir()
+        .ok()
+        .is_some_and(|cwd| path_has_shipped_catalog(&cwd, &rel))
+}
+
+fn path_has_shipped_catalog(dir: &std::path::Path, rel: &str) -> bool {
+    dir.ancestors().any(|ancestor| ancestor.join(rel).is_file())
+}
+
+fn release_has_shipped_catalog(release_root: &std::path::Path, rel: &str) -> bool {
+    if release_root.join(rel).is_file() {
+        return true;
+    }
+    let manifest = release_root.join("artifact-manifest.json");
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&manifest, 1 << 20, false) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    doc.get("home_repo")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new)
+        .filter(|p| p.is_absolute())
+        .is_some_and(|repo| repo.join(rel).is_file())
+}
+
 fn host_only_note(product: &Product, project: Option<&str>, res: &WriteResult) -> Option<String> {
     if project.is_some() {
         return None;
@@ -881,10 +926,10 @@ fn host_only_note(product: &Product, project: Option<&str>, res: &WriteResult) -
         WriteResult::Wrote { rc: 0, out, until: None, .. }
             if !out.first().is_some_and(|l| l.contains("the override that held it is dropped"))
     );
-    standing.then(|| format!(
+    standing.then(|| has_shipped_source_catalog(product).then(|| format!(
         "  note: only this machine; for everybody, put it in rust/crates/fleetd-store/src/settings/shipped_{}.json and revert this override",
         product.name
-    ))
+    ))).flatten()
 }
 
 fn with_notes(product: &Product, key: &str, stood: Vec<String>, host_note: Option<String>, outcome: CliWriteOutcome) -> CliWriteOutcome {
@@ -978,6 +1023,10 @@ fn finish_write(product: &Product, sub: &str, res: WriteResult, project: Option<
 /// A value as the verb takes it (text), in its key's catalog type; text that does not read as that type stays text, for
 /// the catalog to refuse by name. The owner door's form takes the same text.
 pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
+    parse_cli_value_marked(kind, raw, empty, false)
+}
+
+pub fn parse_cli_value_marked(kind: &str, raw: &str, empty: bool, spaced: bool) -> Value {
     let t = raw.trim();
     match kind {
         "int" => {
@@ -1011,6 +1060,32 @@ pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
                     return v;
                 }
             }
+            if spaced {
+                // A marked key holds words with blanks. A comma ends a word, blank or not, when the next blank-free
+                // token after it holds a "=" (a new word of the form NAME=…); a comma before a token with no "=" does
+                // not split, so callers=A,B stays whole. No comma: one word whole. (fleet-demoxc-claude's no on
+                // f58a9c06685.)
+                let mut parts = Vec::new();
+                let mut start = 0;
+                let bytes = t.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b',' {
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+                        let mut k = j;
+                        while k < bytes.len() && bytes[k] != b',' && !bytes[k].is_ascii_whitespace() { k += 1; }
+                        if t[j..k].contains('=') {
+                            parts.push(Value::Str(t[start..i].trim().to_string()));
+                            start = i + 1;
+                        }
+                    }
+                    i += 1;
+                }
+                parts.push(Value::Str(t[start..].trim().to_string()));
+                parts.retain(|s| !matches!(s, Value::Str(s) if s.is_empty()));
+                return Value::Array(parts);
+            }
             let parts: Vec<Value> = if t.contains(',') {
                 t.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::Str(s.to_string())).collect()
             } else {
@@ -1038,5 +1113,107 @@ pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
             if pairs.is_empty() { Value::Str(raw.to_string()) } else { Value::Object(pairs) }
         }
         _ => Value::Str(raw.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_has_shipped_catalog, release_has_shipped_catalog};
+
+    #[test]
+    fn a_marked_words_key_keeps_one_word_whole_where_an_unmarked_one_splits_at_blanks() {
+        use crate::settings::catalog::Catalog;
+        use crate::settings::products::Product;
+        use crate::settings::val::Value;
+        use super::{cli_write, parse_cli_value_marked, CliWriteOutcome};
+
+        let line = "x=http://127.0.0.1:8955 agents=y-qwen notes=design";
+        // The mark itself: one word whole for a marked key, three for an unmarked one; the comma form and JSON stay.
+        assert_eq!(
+            parse_cli_value_marked("words", line, false, true),
+            Value::Array(vec![Value::Str(line.to_string())])
+        );
+        assert_eq!(
+            parse_cli_value_marked("words", line, false, false),
+            Value::Array(vec![
+                Value::Str("x=http://127.0.0.1:8955".into()),
+                Value::Str("agents=y-qwen".into()),
+                Value::Str("notes=design".into()),
+            ])
+        );
+        // A comma before a token with no "=" does not split (chat.join_rooms allows callers=ID[,ID]).
+        assert_eq!(parse_cli_value_marked("words", "x=http://h callers=a,b,y=http://q", false, true),
+            Value::Array(vec![Value::Str("x=http://h callers=a,b".into()), Value::Str("y=http://q".into())]));
+        let one_caller = "x=http://h callers=a,b";
+        assert_eq!(
+            parse_cli_value_marked("words", one_caller, false, true),
+            Value::Array(vec![Value::Str(one_caller.to_string())])
+        );
+        // A comma before a token that holds "=" starts a new word, blank or not (fleet-demoxc-claude's no).
+        for two in ["alpha=http://x, beta=http://y", "a=https://x,b=https://y", "lantern/F1=KEY1 Kim laptop,lantern/F2=KEY2 Tom"] {
+            assert_eq!(
+                parse_cli_value_marked("words", two, false, true),
+                Value::Array(two.split(',').map(|s| Value::Str(s.trim().to_string())).collect()),
+                "{two}"
+            );
+        }
+        // The JSON form keeps several words for a marked key, as today.
+        assert_eq!(
+            parse_cli_value_marked("words", r#"["a b", "c d"]"#, false, true),
+            Value::Array(vec![Value::Str("a b".into()), Value::Str("c d".into())])
+        );
+
+        // The case's own line through the verb: one word stored for the marked key, three for an unmarked one.
+        let dir = std::env::temp_dir().join(format!("fleet-cli-spaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let product = Product::fleet(&global, None, Catalog::shipped_fleet());
+        let set = |key: &str, val: &str| {
+            let argv = vec!["set".to_string(), key.to_string(), val.to_string(), "--because".to_string(), "test".to_string()];
+            match cli_write(&product, &argv, "test-op", &|_| Ok(()), None) {
+                CliWriteOutcome::Wrote { rc, err, .. } => {
+                    assert!(err.is_empty(), "{key}: {err:?}");
+                    rc
+                }
+                CliWriteOutcome::Unchanged(line) => panic!("{key} unchanged: {line}"),
+                CliWriteOutcome::AdmitDenied(why) => panic!("{key} denied: {why}"),
+            }
+        };
+        assert_eq!(set("chat.join_rooms", line), 0);
+        assert_eq!(set("stack.hold_seats", "a b c"), 0);
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(global.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(doc["chat.join_rooms"], serde_json::json!([line]), "the marked key stores one word whole");
+        assert_eq!(doc["stack.hold_seats"], serde_json::json!(["a", "b", "c"]), "an unmarked key splits as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_catalog_detection_distinguishes_checkout_from_outside_dir() {
+        let base = std::env::temp_dir().join(format!("fleet-cli-shipped-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("stranger/project");
+        let checkout = base.join("repo");
+        let nested = checkout.join("rust/crates/fleetd-store");
+        let rel = "rust/crates/fleetd-store/src/settings/shipped_fleet.json";
+
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(checkout.join("rust/crates/fleetd-store/src/settings")).unwrap();
+        std::fs::write(checkout.join(rel), "{}\n").unwrap();
+
+        assert!(!path_has_shipped_catalog(&outside, rel));
+        assert!(path_has_shipped_catalog(&checkout, rel));
+        assert!(path_has_shipped_catalog(&nested, rel));
+
+        // Relative home_repo or unreadable/malformed manifest fails closed.
+        let rel_bad = base.join("rel-bad");
+        std::fs::create_dir_all(&rel_bad).unwrap();
+        assert!(!release_has_shipped_catalog(&rel_bad, rel));
+        std::fs::write(rel_bad.join("artifact-manifest.json"), "{not json").unwrap();
+        assert!(!release_has_shipped_catalog(&rel_bad, rel));
+        std::fs::write(rel_bad.join("artifact-manifest.json"), r#"{"home_repo":"."}"#).unwrap();
+        assert!(!release_has_shipped_catalog(&rel_bad, rel));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

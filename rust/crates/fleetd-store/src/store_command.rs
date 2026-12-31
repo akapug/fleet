@@ -21,6 +21,7 @@ use fleetd_infra::argv::{
     self, Arity, FlagSpec, Grammar, Positionals, Repeat, Terminator, UnknownOption,
 };
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
+use fleetd_infra::plural::plural;
 use fleetd_infra::pyjson::PyJson;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -1051,14 +1052,6 @@ fn scope_notice(project: &str, counts: &ScopeCounts) -> String {
         String::new()
     };
     format!("fleet store: scoping to project '{project}' (from cwd; pass --project to override): {base}{held}\n")
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 {
-        ""
-    } else {
-        "s"
-    }
 }
 
 fn argument_error(reason: &str) -> Value {

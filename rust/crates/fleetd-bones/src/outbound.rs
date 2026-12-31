@@ -168,6 +168,8 @@ fn apply(
                         // A seat that rests for pace answers its asks: for one who waits on it, it is not held.
                         rested: opt_str(d, "rested").filter(|_| d.get("answers_only").and_then(Value::as_bool) != Some(true)),
                         reading: opt_str(d, "reading"),
+                        route_watched: d.get("route_watched").and_then(Value::as_bool),
+                        hook_call_at: d.get("hook_call_at").and_then(Value::as_f64),
                     },
                 ),
                 Some("pane") => {
@@ -714,6 +716,8 @@ mod hardening_tests {
             commands: Mutex::new(Vec::new()),
             waker: waiter.waker(),
             pass_records: Mutex::new(VecDeque::new()),
+            release: String::new(),
+            release_windows: Mutex::new(BTreeMap::new()),
             muted: false,
             warming: std::sync::atomic::AtomicBool::new(false),
             stopping: std::sync::atomic::AtomicBool::new(false),

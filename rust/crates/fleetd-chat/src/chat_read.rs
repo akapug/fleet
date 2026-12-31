@@ -79,15 +79,6 @@ fn roster_clip(text: &str, limit: usize) -> String {
     trimmed[..end].to_string()
 }
 
-fn pad(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len >= width {
-        text.to_owned()
-    } else {
-        format!("{text}{}", " ".repeat(width - len))
-    }
-}
-
 fn cell(row: &Map<String, Value>, key: &str) -> String {
     match row.get(key) {
         None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
@@ -405,11 +396,11 @@ pub fn serve_seats(
             None => String::new(),
         };
         lines.push(format!(
-            "  {} {}  {}  pending {} {} \u{b7} home {home}{source}{alias}{status}{warn}",
+            "  {} {:<wide$}  {:<10}  pending {:<3} {} \u{b7} home {home}{source}{alias}{status}{warn}",
             dot(p),
-            pad(label, wide),
-            pad(p, 10),
-            pad(&pending, 3),
+            label,
+            p,
+            pending,
             cell(row, "project")
         ));
         if *p != "absent" {

@@ -952,6 +952,10 @@ impl LandDuty {
             [flag, cure, why @ ..] if *flag == "--fix" && area.is_none() => (Some((*cure).to_owned()), why),
             said => (None, said),
         };
+        let (not_mine, said) = match said {
+            [flag, why @ ..] if *flag == "--not-mine" && area.is_none() => (true, why),
+            said => (false, said),
+        };
         let (no, hand_opt, claim_hand, said) = match said {
             [flag, hflag, seat, why @ ..] if *flag == "--no" && *hflag == "--hand" && area.is_none() => (true, Some(*seat), false, why),
             [hflag, seat, flag, why @ ..] if *hflag == "--hand" && *flag == "--no" && area.is_none() => (true, Some(*seat), false, why),
@@ -961,7 +965,8 @@ impl LandDuty {
         };
         if tip.starts_with("--")
             || not_live && !no
-            || cured.is_some() && (no || claim_hand)
+            || cured.is_some() && (no || claim_hand || not_mine)
+            || not_mine && (no || claim_hand)
             || hand_opt.is_some_and(|s| s.is_empty() || s.starts_with('-') || s.chars().any(char::is_whitespace))
             || area.into_iter().chain(said.iter().copied()).any(|w| w.starts_with("--"))
         {
@@ -970,6 +975,9 @@ impl LandDuty {
         let why = said.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ");
         if no && !why.chars().any(char::is_alphanumeric) {
             return CliAnswer::refuse(2, "fleet land read: --no needs WHY in words".into());
+        }
+        if not_mine && !why.chars().any(char::is_alphanumeric) {
+            return CliAnswer::refuse(2, "fleet land read: --not-mine needs WHY in words".into());
         }
         if matches!(why.trim(), "WORDS" | "WHY") {
             return CliAnswer::refuse(2, format!("fleet land read: {} stands for your own words. Next: the same line, with FILE:LINE and what you saw there in its place", why.trim()));
@@ -1030,6 +1038,22 @@ impl LandDuty {
                 }
                 return Ok((done, lines));
             }
+            if not_mine {
+                let (done, mut lines) = match self.handed(&project, call, || Asks::NotMine { project: project.name.clone(), tip: (*tip).clone(), by: by.to_owned(), why: why.clone() }) {
+                    Some(answered) => answered?,
+                    None => {
+                        let (lines, held) = self.desk.not_mine(&project, tip, by, &why, &|seat| self.family(seat, call, caller), &Clock)?;
+                        (held, lines)
+                    }
+                };
+                if done {
+                    post("--not-mine", "not-mine", &mut lines);
+                    if let Some(room) = lines.last().and_then(|l| l.strip_prefix("said in ")) {
+                        let _ = self.close_reads(room, by, tip);
+                    }
+                }
+                return Ok((done, lines));
+            }
             let file = fleetd_land::unread::names_file(&said.iter().map(|w| w.as_str()).collect::<Vec<&str>>().join(" "));
             let why = why.chars().any(char::is_alphanumeric).then_some(why);
             let opened = match area {
@@ -1053,16 +1077,19 @@ impl LandDuty {
             if done {
                 let said: Vec<&str> = said.iter().map(|w| w.as_str()).collect();
                 let row = format!("fleet land read, {}: {}. {}", project.name, lines.join(" "), said.join(" "));
-                let told = match self.room(&entry.lane) {
-                    Ok(room) => self.tell_read(&entry.lane, row.trim_end()).map(|_| room),
-                    Err(why) => Err(why),
+                let room = self.room(&entry.lane).map_err(|why| why.to_owned());
+                let told: Result<String, String> = match &room {
+                    Err(why) => Err(why.clone()),
+                    Ok(room) if file => self.tell_read(&entry.lane, row.trim_end()).map(|_| room.clone()),
+                    Ok(room) => Ok(room.clone()),
                 };
                 if let Ok(room) = &told {
                     let _ = self.close_reads(room, by, tip);
                 }
                 lines.push(match told {
-                    Ok(room) => format!("said in {room}"),
                     Err(why) => format!("the read counts, but no room was told: {why}"),
+                    Ok(room) if file => format!("said in {room}"),
+                    Ok(room) => format!("recorded in the landing log; the read asks of {tip} in {room} closed"),
                 });
                 if area.is_none() && !file {
                     lines.push(words::READ_BARE.into());
@@ -1961,6 +1988,11 @@ impl ByFab {
                 let mut said = self.command(ask, project::job(&project, &ask.check), None, &command, Hosts { not_on, avoid: &empty }, &[off]);
                 if said.answer == Answer::Passed && matches!(ask.check, Check::Test(_)) {
                     said.answer = self.output(&said.job).map_or_else(|Fault(why)| Answer::NotAnswered(why), |out| project::passed(&project, &ask.check, &ask.place, &out));
+                } else if matches!((&said.answer, &ask.check), (Answer::NotAnswered(why), Check::Test(_)) if why.starts_with("exit Some(125)")) {
+                    // fab calls every 125 its own (infra). Only the command's own words tell a test that cannot tell here from a box that refused.
+                    if let Some(why) = self.output(&said.job).ok().as_deref().and_then(project::ran_nothing) {
+                        said.answer = Answer::skipped(why);
+                    }
                 }
                 said
             }

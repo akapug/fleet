@@ -336,6 +336,11 @@ impl crate::walldoor::Waker for DutyWaker<'_> {
         self.ledger_path(seat).map(|p| crate::wake::panewake::Ledger::lenient(crate::wake::read::read_regular(&p)).rows).unwrap_or_default()
     }
 
+    fn relaunch(&self, seat: &str) -> Result<crate::walldoor::Said, String> {
+        let (rc, words) = self.duty.relaunch_by_kernel(seat, &["--no-drain".to_owned()]);
+        Ok(crate::walldoor::Said { ok: rc == Some(0), words })
+    }
+
     // writes: fleet's own
     fn resume(&self, seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String> {
         let Some(record) = self.register.get_map(seat).map_err(|e| e.to_string())? else { return Ok(None) };
@@ -994,6 +999,7 @@ impl SeatsDuty {
             hands: if hands_on { seams.hands.or(Some(&hand_look)) } else { None },
             ..*seams
         };
+        lines.extend(self.guest_walls(door, now));
         // A watched seat's wake waits out a whole-fleet hold here too, as in [`Self::wall_turns`].
         let held = door.has_due_watch(now) && crate::admission::fleet_held(&self.global_dir) != Some(false);
         lines.extend(door.tick_where_with_retry(&seams, now, Some(&sight), &|entry| !(held && crate::walldoor::watch_only(entry)), self.timings.wall_continue_retry_s.map(|r| r as f64)));
@@ -1081,6 +1087,61 @@ impl SeatsDuty {
                 let wall = crate::walldoor::Wall { until: reset, reading: &reading.text, since: at, meter: &|| Ok(reset), login: login.as_ref().map(|(h, a)| (h.as_str(), a.as_str())), refused_at: None };
                 let said = door.enter(&seams, &seat, &wall, now);
                 lines.push(format!("{seat}: {said}"));
+            }
+        }
+        lines
+    }
+
+    fn guest_walls(&self, door: &crate::walldoor::Door, now: f64) -> Vec<String> {
+        let held = match door.held() { Some(held) => held, None => return Vec::new() };
+        let mut lines = Vec::new();
+        for seat in held.keys() {
+            let Some(entry) = held.get(seat).and_then(Value::as_object) else { continue };
+            // A hand's rest stays: it is somebody's own, not the door's to wake or tell. A hand may stand in the rest
+            // record itself with no `hand` field on the entry, so read it: an open record written by another hand (not
+            // the door's own `BY`) is somebody's own and is skipped, never told to go on while it stands.
+            if entry.get("hand").and_then(Value::as_str).is_some() { continue; }
+            if let crate::wake::Reader::Read(r) = crate::wake::read::rest_record(&self.global_dir, seat) {
+                if r.ended.is_none() && r.by != crate::walldoor::BY { continue; }
+            }
+            // The reserve of a prepaid key is left to the date check below: a credit reading not yet due has its `until`
+            // in the future and is skipped there; one that is due is told, as any other guest whose wall passed is.
+            if !crate::walldoor::entry_open(Some(entry)) { continue; }
+            let end = entry.get("resume_at").and_then(Value::as_f64).or_else(|| entry.get("until").and_then(Value::as_f64)).unwrap_or(0.0);
+            if !(end.is_finite() && now >= end) { continue; }
+            if !crate::duty::is_guest(&self.global_dir, seat) { continue; }
+            let node = crate::duty::gate_node(&self.global_dir, &[seat.as_str()]).ok().flatten().unwrap_or_else(|| "another computer".to_owned());
+            let key = format!("bones/wall-door/{seat}@{}/guest-told", entry.get("since").and_then(Value::as_f64).map(|n| n as i64).unwrap_or(0));
+            let body = format!("@{seat} your limit has passed, go on with your work.");
+            // The entry closes either way, so the tick never tries a start here nor pages the lead for a guest.
+            let told = self.seat_tell.as_ref().map(|tell| tell(seat, &body, &key));
+            match told {
+                Some(Ok(())) => {
+                    let did = format!("told on {node}");
+                    if let Err(why) = door.told(seat, &did, now) {
+                        lines.push(format!("{seat}: wall door: the guest was told but its entry did not close ({why})"));
+                        continue;
+                    }
+                    lines.push(format!("{seat}: wall door: guest told on {node}; no start tried here"));
+                }
+                Some(Err(why)) => {
+                    // One line in the log of the pass and no [ACT] to anybody: the entry is released so the tick never tries
+                    // a start here nor pages the lead for a guest whose message could not be written.
+                    if let Err(why) = door.released(seat, &format!("guest not told: {why}"), now) {
+                        lines.push(format!("{seat}: wall door: its entry did not release ({why})"));
+                        continue;
+                    }
+                    crate::wake::relaunch::append_log(&crate::duty::cuts::dir(&self.state_root()), seat, &format!("wall door: the guest could not be told ({why}); one line here and no [ACT] to anybody"));
+                    lines.push(format!("{seat}: wall door: guest not told ({why}); one log line, no [ACT]"));
+                }
+                None => {
+                    if let Err(why) = door.released(seat, "guest not told: no chat door is bound", now) {
+                        lines.push(format!("{seat}: wall door: its entry did not release ({why})"));
+                        continue;
+                    }
+                    crate::wake::relaunch::append_log(&crate::duty::cuts::dir(&self.state_root()), seat, "wall door: no chat door is bound, so the guest was not told; one line here and no [ACT] to anybody");
+                    lines.push(format!("{seat}: wall door: guest not told (no chat door bound); one log line, no [ACT]"));
+                }
             }
         }
         lines

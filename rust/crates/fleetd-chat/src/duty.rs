@@ -66,7 +66,8 @@ pub struct ChatDuty {
     /// `fleet room`: the shared rooms and who may come to them; none while `chat.shared_rooms` is empty.
     pub(crate) shared: Option<Arc<crate::fleets::Shared>>,
     pub(crate) questions: OnceLock<crate::postop::Questions>,
-    /// `fleet room join` and `leave`: the front's, which knows the projects, the vault and the lines out.
+    pub(crate) elsewhere: OnceLock<crate::postop::Elsewhere>,
+    /// `fleet room join`, `leave`, `knows` and `forgets`: the front's, which knows the projects, the vault and the lines out.
     pub(crate) joins: Option<JoinsFn>,
     /// The room outbox's drain (crate::outbox), started by [`Duty::serving`] when `<root>/outbox.json` exists.
     outbox: OnceLock<crate::outbox::Watch>,
@@ -86,7 +87,6 @@ pub const VERBS: &[&str] = &[
     "chat council-status",
     "chat log-flush",
     "chat machine-key",
-    "chat read-marks",
     "chat restore-journal",
     "chat retire-rooms",
     "chat reveal",
@@ -123,6 +123,7 @@ impl ChatDuty {
             retire_rooms: None,
             shared: None,
             questions: OnceLock::new(),
+            elsewhere: OnceLock::new(),
             joins: None,
             outbox: OnceLock::new(),
             pane: None,
@@ -160,6 +161,11 @@ impl ChatDuty {
     /// Bind what the lines to rooms elsewhere wait for, for the post door ([`crate::postop::Questions`]).
     pub fn bind_questions(&self, questions: crate::postop::Questions) {
         let _ = self.questions.set(questions);
+    }
+
+    /// Bind the rooms of other homes that the lines joined, for the post door ([`crate::postop::Elsewhere`]).
+    pub fn bind_elsewhere(&self, elsewhere: crate::postop::Elsewhere) {
+        let _ = self.elsewhere.set(elsewhere);
     }
 
     /// Bind Duty 13's `retire-rooms` step so Duty 9 serves `fleet chat retire-rooms`.
@@ -293,6 +299,50 @@ impl ChatDuty {
         }
     }
 
+    /// Ring from now on for what a person says in this process by another way than the post door: on the console's pages, by its
+    /// voice, over a line. A program's own row waits for the beacon pass, which types the newest one. Typing into a pane takes
+    /// seconds, so a thread of its own does it, and nobody who sends a message waits for it.
+    pub fn bind_written(self: &Arc<Self>) {
+        let (told, rows) = std::sync::mpsc::channel::<(String, Map<String, Value>)>();
+        let duty = Arc::downgrade(self);
+        let ringing = std::thread::Builder::new().name("fleetd-chat-ring".into()).spawn(move || {
+            for (room, row) in rows {
+                let Some(duty) = duty.upgrade() else { return };
+                duty.ring_written(&room, row);
+            }
+        });
+        if let Err(why) = ringing {
+            eprintln!("fleetd-chat: a message from the console waits for the next beacon pass: {why}");
+            return;
+        }
+        crate::store::ring_for(&self.store.chat_dir, move |room, row| {
+            let Ok(Value::Object(row)) = serde_json::to_value(row) else { return };
+            let machine = row.get("from").and_then(Value::as_str).is_some_and(crate::store::is_machine);
+            if !machine || crate::post::pressed_here(&row) { let _ = told.send((room.to_owned(), row)); }
+        });
+    }
+
+    /// What the post door does once a row stands: a wait that is parked rings, and an agent only its pane wakes is typed its read,
+    /// by the same waker and under the same rules. A record that wakes nobody stays one.
+    fn ring_written(&self, room: &str, mut row: Map<String, Value>) {
+        self.wake.notify_room(room);
+        if crate::render::truthy(row.get("ambient")) || crate::render::truthy(row.get("react")) { return; }
+        // The post door stamps whom a row calls; such a writer's row says it in its words, and a reply in whom it answers.
+        if !row.contains_key("addressees") && !crate::render::truthy(row.get("dm")) {
+            let (roster, failed) = roster::roster_checked_shared(&self.store);
+            let answers: Vec<String> = row.get("rfrom").and_then(Value::as_str).map(str::to_owned).into_iter().collect();
+            let heard = fleetd_infra::chat_lead::heard(&row).unwrap_or("");
+            let calls = crate::postop::Poster::addressee_caps(&self.store, heard, &answers, &roster, failed);
+            row.insert("addressees".into(), Value::Array(calls));
+        }
+        let settings = self.settings.snapshot();
+        let me = crate::postop::Caller { name: row.get("from").and_then(Value::as_str).unwrap_or("").to_owned(), public_key_hex: String::new(), principal_id: None, project_id: None };
+        crate::postop::Poster::new(&self.store, &settings, &self.wake, me)
+            .with_seats(self.census.as_ref().map(|c| &**c.seats()))
+            .with_pane(self.census.as_ref().zip(self.pane.as_deref()))
+            .wake_notes(&row, Some(room));
+    }
+
     /// The beacon keeper asked for one seat ([`crate::beaconcensus::Beacons::rearm_one`]); None when this duty serves no
     /// census.
     pub fn beacon_rearm_one(&self, seat: &str, side: &dyn crate::beaconpass::PaneSide) -> Option<(bool, String)> {
@@ -329,8 +379,8 @@ impl ChatDuty {
         &self.wake
     }
 
-    pub(crate) fn reader<'a>(&'a self, seat: &'a str) -> Reader<'a> {
-        Reader { store: &self.store, settings: &self.settings, seat, root: &self.root }
+    pub(crate) fn reader<'a>(&'a self, call: &Call<'_>, seat: &'a str) -> Reader<'a> {
+        Reader { store: &self.store, settings: &self.settings, seat, root: &self.root, only_reads: crate::duty_ops::caller_only_reads(call) }
     }
 
     pub fn store(&self) -> &ChatStore {
@@ -437,6 +487,10 @@ impl Duty for ChatDuty {
         }
     }
 
+    fn closing(&self, _deadline: std::time::Instant) {
+        self.wake.close_waits();
+    }
+
     fn stop(&self) {
         if let Some(outbox) = self.outbox.get() {
             outbox.stop();
@@ -444,6 +498,12 @@ impl Duty for ChatDuty {
         crate::rotate::settle();
         if let Err(e) = crate::positionkeep::Keeper::new().keep(&self.store) {
             eprintln!("fleet chat: read positions not kept at the stop: {e}");
+        }
+        if let Err(e) = rotate_flush::repair_at_stop(&self.store) {
+            eprintln!("fleet chat: could not check journal retries at the stop: {e}");
+        }
+        if let Err(e) = crate::rotate_flush::durable::drain() {
+            eprintln!("fleet chat: journal not synced at the stop: {e}");
         }
     }
 
@@ -557,10 +617,6 @@ impl ChatDuty {
             (Some("chat"), Some("restore-journal")) => {
                 crate::bootsettle::serve_restore_journal(&self.store, &words[2..])
             }
-            (Some("chat"), Some("read-marks")) => {
-                let actor = call.caller_text("name").filter(|s| !s.is_empty());
-                crate::read_marks::serve_read_marks(&self.store.chat_dir, actor, &words[2..])
-            }
             (Some("chat"), Some("machine-key")) => crate::chat_verbs::serve_machine_key(&self.store, &words[2..]),
             (Some("chat"), Some("claims")) => {
                 let actor = call.caller_text("name").filter(|s| !s.is_empty());
@@ -573,11 +629,11 @@ impl ChatDuty {
             (Some("chat"), Some("retire-rooms")) => {
                 crate::chat_verbs::serve_retire_rooms(self.retire_rooms.as_ref(), &words[2..])
             }
-            (Some("room"), Some("join" | "leave" | "knows")) => match &self.joins {
+            (Some("room"), Some("join" | "agents" | "leave" | "knows" | "forgets" | "votes" | "rules" | "move")) => match &self.joins {
                 Some(joins) => joins(call, &words[1..]),
                 None => CliAnswer::refuse(1, format!("fleet {}: this server opens no line to another home", words[..2].join(" "))),
             },
-            (Some("room"), _) => crate::fleets::serve(self.shared.as_deref(), call.caller, &words[1..]),
+            (Some("room"), _) => crate::fleets::serve(self.shared.as_deref(), &self.settings, call.caller, &words[1..]),
             _ => CliAnswer::refuse(2, format!("duty 9 claims no verb fleet {}", words.join(" "))),
         }
     }
@@ -585,14 +641,32 @@ impl ChatDuty {
     fn op_rooms(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let show_last = crate::render::truthy(call.request.get("show_last"));
-        Ok(Value::Object(readop::rooms_answer(&self.reader(&me), show_last, Some(readop::rooms_deadline(call.deadline)))))
+        let mut out = readop::rooms_answer(&self.reader(call, &me), show_last, Some(readop::rooms_deadline(call.deadline)));
+        if let Some(joined) = self.joined() {
+            let (lines, notes) = crate::joined_read::rooms(joined, &self.settings, self.store.fleet_global(), &me, readop::rooms_deadline(call.deadline));
+            for (key, more) in [("lines", lines), ("notes", notes)] {
+                if let Some(Value::Array(all)) = out.get_mut(key) { all.extend(more.into_iter().map(Value::from)); }
+            }
+        }
+        Ok(Value::Object(out))
     }
+
+    /// The rooms of the homes that a line of ours joined.
+    fn joined(&self) -> Option<&dyn crate::fleets::ReadHome> { self.shared.as_deref()?.joined.as_deref() }
 
     fn op_read(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         let store = self.store_for(call);
-        readop::read_op(&Reader { store: &store, ..self.reader(&me) }, call.request, any).map(Value::Object)
+        // A room of this Fleet keeps its name: one with a file here, or one it shares.
+        let local = |room: &str| store.room_path(room).exists() || self.shared.as_deref().is_some_and(|here| {
+            use crate::fleets::ReadHome;
+            here.projects().iter().any(|project| here.keeps(project, room))
+        });
+        if let Some(read) = self.joined().and_then(|joined| crate::joined_read::read(joined, &self.settings, store.fleet_global(), &me, call.request, local, call.deadline)) {
+            return Ok(Value::Object(read));
+        }
+        readop::read_op(&Reader { store: &store, ..self.reader(call, &me) }, call.request, any).map(Value::Object)
     }
 
     /// The whole board's activity: every seat's 48-hour bucket grid, read incrementally from the chat store. The
@@ -618,13 +692,13 @@ impl ChatDuty {
     fn op_verify(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let room = match call.request.get("room") {
-            None | Some(Value::Null) => readop::home_room(&self.reader(&me), call.request.get("client"))
+            None | Some(Value::Null) => readop::home_room(&self.reader(call, &me), call.request.get("client"))
                 .map_err(|why| Refusal::with("internal_error", format!("chat.verify: the caller's checkout does not read ({why})")))?,
             Some(Value::String(r)) if !r.is_empty() => r.clone(),
             Some(_) => return Err(Refusal::with("invalid_request", "chat.verify takes a string room")),
         };
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
-        let auth = readop::authorize_room_read(&self.reader(&me), &room, any)?;
+        let auth = readop::authorize_room_read(&self.reader(call, &me), &room, any)?;
         /// Default lookback window in seconds for `chat.verify`.
         const CHAT_SIGNING_WINDOW_S: f64 = 3_600.0;
         let window_s = CHAT_SIGNING_WINDOW_S;
@@ -672,20 +746,26 @@ impl ChatDuty {
 
     fn op_search(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let (me, req) = (caller_name(call)?, call.request);
-        let bad = || Refusal::with("invalid_request", "chat.search needs a pattern and string room, seat, since, until and count");
-        let pattern = match req.get("pattern") { Some(Value::String(s)) if !s.is_empty() => s.as_str(), _ => return Err(bad()) };
+        let bad = || Refusal::with("invalid_request", "chat.search expects strings for pattern, room, seat, since, until and count");
         let opt_s = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(None), Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())), _ => Err(bad()) };
         let opt_b = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(false), Some(Value::Bool(b)) => Ok(*b), _ => Err(bad()) };
         let (room, seat, since, until, count, full, literal) = (opt_s("room")?, opt_s("seat")?, opt_s("since")?, opt_s("until")?, opt_s("count")?, opt_b("full")?, opt_b("literal")?);
+        // Only an omitted field means dot. Empty, null and missing literal operands are not wildcards.
+        let pattern = match req.get("pattern") {
+            Some(Value::String(s)) => s.as_str(),
+            None if !literal => ".",
+            _ => return Err(bad()),
+        };
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
-        let pinned: Vec<(String, PathBuf)> = readop::authorize_search_rooms(&self.reader(&me), room, any)?
+        let pinned: Vec<(String, PathBuf)> = readop::authorize_search_rooms(&self.reader(call, &me), room, seat, any)?
             .into_iter()
             .map(|a| (a.target, a.path))
             .collect();
         let (mut lines, mut notes, rc) = crate::search::search_answer(
             &self.store, &self.settings, pattern, room, Some(&pinned), seat, since, until, full, literal, Some(call.deadline), count,
+            self.reader(call, &me).is_owner(),
         );
-        if let Some(kept) = crate::look::ForAfterMove::of(&self.store, &self.settings, &me) {
+        if let Some(kept) = crate::look::ForLater::of(&self.store, &self.settings, &me).filter(|kept| kept.moves()) {
             let found = lines.len();
             lines.retain(|line| line.strip_prefix('[').and_then(|line| line.split_once(']')).is_none_or(|(id, _)| !kept.keeps_id(id)));
             notes.extend(kept.said(found - lines.len()));
@@ -831,7 +911,7 @@ pub(crate) fn pending_seat_owed(
     call: &Call<'_>,
 ) -> Result<readop::AuthorizedSeat, Refusal> {
     let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
-    readop::authorize_pending_seat(&duty.reader(me), seat, any)
+    readop::authorize_pending_seat(&duty.reader(call, me), seat, any)
 }
 
 const HELD_PILOT_OPS: &[&str] = &["chat.rung", "chat.wait"];
@@ -1256,7 +1336,7 @@ mod tests {
             let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
             serde_json::from_str(&lines.join("\n")).unwrap()
         };
-        let asker = json!({"principal_id": "p-neon", "name": "fleet-demomc", "seat_id": "fleet-demomc"});
+        let asker = json!({"principal_id": "p-neon", "name": "fleet-demonc", "seat_id": "fleet-demonc"});
         let asked = call_seats(&["expert", "ask", "codex-ops", "why is lane 4 stuck?", "--json"], &asker);
         assert_eq!(asked["rc"], json!(0), "{asked}");
         let doc = parse_json(&asked);
@@ -1277,7 +1357,7 @@ mod tests {
         assert_eq!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().len(), 1);
 
         // Target replies via DM; asker and signed-in owner both read it, and signed-in owner can ask/open as itself.
-        crate::post::dm(chat.store(), "fleet-demomc", "fleet-demobc-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
+        crate::post::dm(chat.store(), "fleet-demonc", "fleet-demobc-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
         let status = call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &asker);
         assert_eq!(status["rc"], json!(0), "{status}");
         let status_doc = parse_json(&status);
@@ -1287,7 +1367,7 @@ mod tests {
         // Reply posted in the pair's standing room (where `fleet chat dm` routes between paired seats) is read too, with the same caller guard.
         let asked2 = call_seats(&["expert", "ask", "codex-ops", "what about standing room?", "--json"], &asker);
         let ask_id2 = parse_json(&asked2)["ask_id"].as_str().unwrap().to_owned();
-        let standing = crate::meld::standing::room_for("fleet-demomc", "fleet-demobc-codex");
+        let standing = crate::meld::standing::room_for("fleet-demonc", "fleet-demobc-codex");
         crate::post::post(chat.store(), &standing, "fleet-demobc-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id2], &json!({"principal_id": "p-other", "name": "other-seat"}))["rc"], json!(1));
         let st2 = parse_json(&call_seats(&["expert", "ask", "--status", &ask_id2, "--json"], &asker));

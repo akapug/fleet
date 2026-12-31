@@ -200,6 +200,17 @@ impl ProductionRuleHost {
                     None,
                 );
             }
+            if let Some(hold) = fleetd_tasks::brief::no_cure_hold(Some(self.config.global_dir.as_path()), row) {
+                return (
+                    Vec::new(),
+                    Some(format!(
+                        "[fleet row-guard] {id} ends: {}; do not start a helper on it — its owner closes it with `fab task close {id} --because`. {}",
+                        hold.why(),
+                        fleetd_tasks::actuator::NEW_ROW
+                    )),
+                    None,
+                );
+            }
         }
         // A helper that only reads/cites rows (or targets no open row) takes no reservation and blocks no worker.
         if is_reader || judged_rows.is_empty() {
@@ -312,6 +323,17 @@ impl ProductionRuleHost {
                 }
             }
         }
+        let mut asked_notes: Vec<String> = Vec::new();
+        for id in &judged_rows {
+            if let Some(row) = loaded.iter().find(|(k, _)| k == id).and_then(|(_, r)| r.as_ref()) {
+                if let Some(line) = fleetd_tasks::asked_line(&self.config.global_dir, row) {
+                    if !prompt.contains(&line) && !asked_notes.contains(&line) {
+                        asked_notes.push(line);
+                    }
+                }
+                fleetd_tasks::hand_to(&self.config.global_dir, row, &seat_owned);
+            }
+        }
         let shape_note = (!fleetd_tasks::brief::text_has_same_shape(prompt))
             .then(|| {
                 let row = judged_rows
@@ -323,10 +345,11 @@ impl ProductionRuleHost {
                 }
             })
             .flatten();
-        let note = match (beside, shape_note) {
-            (Some(b), Some(s)) => Some(format!("{b}\n{s}")),
-            (b, s) => b.or(s),
-        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(b) = beside { parts.push(b); }
+        parts.extend(asked_notes);
+        if let Some(s) = shape_note { parts.push(s); }
+        let note = (!parts.is_empty()).then(|| parts.join("\n"));
         (judged_keys, None, note)
     }
 

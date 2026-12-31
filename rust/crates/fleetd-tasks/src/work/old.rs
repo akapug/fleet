@@ -132,7 +132,7 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
         if lanes.is_empty() && ended.is_empty() {
             continue;
         }
-        let (landed, pushed, logs, tips) = match safe(settings, &root, lanes.iter().map(|l| l.0).chain(ended.iter().map(|e| e.0.as_str()))) {
+        let (landed, pushed, logs, tips) = match safe(settings, &root, tasks_root, lanes.iter().map(|l| l.0).chain(ended.iter().map(|e| e.0.as_str()))) {
             Ok(got) => got,
             Err(why) => {
                 unread.push(format!("{}: {why}", root.display()));
@@ -249,7 +249,7 @@ type Safe = (BTreeSet<String>, BTreeSet<String>, PathBuf, BTreeMap<String, Strin
 
 /// Of `lanes` in the checkout `root`: those the trunk holds, those whose remote branch is at the same commit, and the folder
 /// of the branches' logs. The trunk is the one this checkout last saw: no fetch.
-fn safe<'a>(settings: &Settings, root: &Path, lanes: impl Iterator<Item = &'a str>) -> Result<Safe, String> {
+fn safe<'a>(settings: &Settings, root: &Path, tasks_root: &Path, lanes: impl Iterator<Item = &'a str>) -> Result<Safe, String> {
     let git = Git { timeout: settings.git_timeout };
     let (trunk, common) = super::trunk_here(settings, &git, root)?;
     let (mine, theirs): (Vec<String>, Vec<String>) = lanes.map(|l| (format!("refs/heads/lane/{l}"), format!("refs/remotes/origin/lane/{l}"))).unzip();
@@ -266,9 +266,18 @@ fn safe<'a>(settings: &Settings, root: &Path, lanes: impl Iterator<Item = &'a st
             Some((name.split_once("/lane/")?.1.to_owned(), sha.to_owned()))
         }).collect::<BTreeMap<String, String>>())
     };
-    let landed = list(&["--merged", &trunk], &mine)?.into_keys().collect();
+    let merged: BTreeSet<String> = list(&["--merged", &trunk], &mine)?.into_keys().collect();
     let (here, there) = (list(&[], &mine)?, list(&[], &theirs)?);
     let pushed = here.iter().filter(|(lane, sha)| there.get(*lane) == Some(*sha)).map(|(lane, _)| lane.clone()).collect();
+    let landed: BTreeSet<String> = if settings.land_record_first == "on" {
+        let doc = crate::workgc::land_doc_for(tasks_root);
+        let project = super::project_of_root(tasks_root, root);
+        merged.into_iter().chain(here.iter().filter(|(_, tip)| {
+            crate::vcs::record_word(&doc, tip, project.as_deref()) == crate::vcs::RecordWord::Landed
+        }).map(|(lane, _)| lane.clone())).collect()
+    } else {
+        merged
+    };
     Ok((landed, pushed, common.join(LANE_LOGS), here))
 }
 
@@ -493,7 +502,7 @@ pub(super) fn release(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, po
         }
         let mut own: Opts = [("--lease", lane.lease.clone()), ("--repo", lane.root.display().to_string()), ("--seat", seat.to_owned())].into_iter().collect();
         own.retain(|_, word| !word.is_empty());
-        let give = || release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane.name), cwd, caller, None, panes);
+        let give = || release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane.name), cwd, caller, None, panes, false);
         // Another seat's read of the repository refuses for a second at a time; each ask waits for it anew.
         let mut got = give();
         while matches!(&got, Err(Stop::Refused(why, _) | Stop::Unknown(why)) if why.contains(BUSY)) && started.elapsed() <= RELEASE_FOR {

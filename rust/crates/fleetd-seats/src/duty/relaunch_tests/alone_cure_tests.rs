@@ -85,18 +85,9 @@ fn fault_1_seat_stop_holds_start_and_alone_defers_held_seat() {
     assert_eq!(fx.started(), vec!["crash-a".to_owned()], "deferred must resume once released: {:?}", fx.proj());
 }
 
-// danger: reached-people: pane-host outage burns resume tries to Capped so seats stay permanently down
-#[test]
-fn fault_2b_alone_defers_while_pane_host_down() {
-    let fx = AloneFx::new("alone-f2b", json!({}), false, |_, _, _, _, _| {});
-    fx.wait_looks(8);
-    assert!((fx.started().is_empty(), fx.tries()) == (true, 0), "down: {:?} {}", fx.started(), fx.tries());
-    fx.panes_up.store(true, Ordering::SeqCst);
-    fx.wait_looks(8);
-    assert_eq!(fx.started(), vec!["crash-a".to_owned()], "{:?}", fx.proj());
-}
-
-// danger: reached-people: Tick::alone races mass_crash, active BootProgress, or boot_lock and caps seats down
+// danger: reached-people: Tick::alone races mass_crash, active BootProgress, a boot_lock, a pane-host outage, or a
+// Restarting skip, and caps seats down. Each row is one of the five: it holds the seat while its X stands, and starts it
+// once X ends.
 #[test]
 fn fault_2ac_alone_skips_crash_boot_progress_and_boot_lock() {
     let fx_c = AloneFx::new("alone-f2a1", json!({"fleet_wake.boot_settle_s": 600}), true, |_, _, _, now, d| d.raise_mass_crash(now, vec!["crash-a".into()]));
@@ -106,20 +97,12 @@ fn fault_2ac_alone_skips_crash_boot_progress_and_boot_lock() {
     let lk: Arc<Mutex<Option<fleetd_infra::fs::LockGuard>>> = Arc::default();
     let l = Arc::clone(&lk);
     let fx_l = AloneFx::new("alone-f2c", json!({}), true, move |g, _, _, _, _| *l.lock().unwrap() = Some(fleetd_infra::fs::LockGuard::try_exclusive(&g.join(".state").join(format!("{}.boot.lock", crate::wake::live_set::RECORD))).unwrap()));
-    fx_c.wait_looks(8); fx_p.wait_looks(8); fx_l.wait_looks(8);
-    assert!((fx_c.started().is_empty(), fx_c.tries(), fx_p.started().is_empty(), fx_p.tries(), fx_l.started().is_empty(), fx_l.tries()) == (true, 0, true, 0, true, 0),
-        "crash={:?}/{} prog={:?}/{} lock={:?}/{}", fx_c.started(), fx_c.tries(), fx_p.started(), fx_p.tries(), fx_l.started(), fx_l.tries());
-    lk.lock().unwrap().take();
-    fx_l.wait_looks(8);
-    assert_eq!(fx_l.started(), vec!["crash-a".to_owned()], "must resume after boot_lock released: {:?}", fx_l.proj());
-}
-
-// danger: reached-people: transient Restarting skip seals seat None forever so a failed relaunch stays down permanently
-#[test]
-fn fault_3_alone_restarting_skip_does_not_seal_forever() {
+    // A pane host that is down: no pane answers, so nothing starts and nothing is tried.
+    let fx_b = AloneFx::new("alone-f2b", json!({}), false, |_, _, _, _, _| {});
+    // A Restarting skip: a written intent holds the resume until the intent file is gone.
     let ip: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let i = Arc::clone(&ip);
-    let fx = AloneFx::new("alone-f3", json!({}), true, move |_, sr, _, _, d| {
+    let fx_r = AloneFx::new("alone-f3", json!({}), true, move |_, sr, _, _, d| {
         let pid = std::process::id();
         let pdir = d.proc_dir().join(pid.to_string());
         fs::create_dir_all(&pdir).unwrap();
@@ -128,11 +111,20 @@ fn fault_3_alone_restarting_skip_does_not_seal_forever() {
         let path = crate::wake::relaunch::write_intent(&sr.join("seats"), "crash-a", &[], "lead", false, &me).unwrap();
         *i.lock().unwrap() = Some(path);
     });
-    fx.wait_looks(8);
-    assert!(fx.started().is_empty(), "must skip while Restarting: {:?}", fx.started());
+    fx_c.wait_looks(8); fx_p.wait_looks(8); fx_l.wait_looks(8); fx_b.wait_looks(8); fx_r.wait_looks(8);
+    assert!((fx_c.started().is_empty(), fx_c.tries(), fx_p.started().is_empty(), fx_p.tries(), fx_l.started().is_empty(), fx_l.tries()) == (true, 0, true, 0, true, 0),
+        "crash={:?}/{} prog={:?}/{} lock={:?}/{}", fx_c.started(), fx_c.tries(), fx_p.started(), fx_p.tries(), fx_l.started(), fx_l.tries());
+    assert!((fx_b.started().is_empty(), fx_b.tries()) == (true, 0), "down: {:?} {}", fx_b.started(), fx_b.tries());
+    assert!(fx_r.started().is_empty(), "must skip while Restarting: {:?}", fx_r.started());
+    lk.lock().unwrap().take();
+    fx_l.wait_looks(8);
+    assert_eq!(fx_l.started(), vec!["crash-a".to_owned()], "must resume after boot_lock released: {:?}", fx_l.proj());
+    fx_b.panes_up.store(true, Ordering::SeqCst);
+    fx_b.wait_looks(8);
+    assert_eq!(fx_b.started(), vec!["crash-a".to_owned()], "{:?}", fx_b.proj());
     let _ = fs::remove_file(ip.lock().unwrap().take().unwrap());
-    fx.wait_looks(8);
-    assert_eq!(fx.started(), vec!["crash-a".to_owned()], "must resume after Restarting clears: {:?}", fx.proj());
+    fx_r.wait_looks(8);
+    assert_eq!(fx_r.started(), vec!["crash-a".to_owned()], "must resume after Restarting clears: {:?}", fx_r.proj());
 }
 
 // danger: lost-data: unbounded 5s spin on Action::Unknown or uncounted Action::Failed holds live_set and floods seat.woken

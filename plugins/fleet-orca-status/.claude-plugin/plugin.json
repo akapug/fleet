@@ -1,6 +1,6 @@
 {
   "name": "fleet-orca-status",
   "version": "0.1.0",
-  "description": "Tells the Orca window a seat's pane is in when its session, a turn or a helper starts or ends and when it waits for a person, by calling Orca's own hook script. Never around a tool call. Loaded for the seats seats.orca_status_hooks names; outside an Orca pane it does nothing.",
+  "description": "Tells the Orca window a seat's pane is in what the seat does: its turns, tool calls, helpers and questions, each posted to fleet's console on this computer, which hands it on to Orca. A post starts no program; only the session's start runs Orca's own hook script. Loaded for the seats seats.orca_status_hooks names; outside an Orca pane it tells nothing.",
   "license": "MIT OR Apache-2.0"
 }

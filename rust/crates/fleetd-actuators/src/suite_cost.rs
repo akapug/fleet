@@ -198,9 +198,19 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now:
 
 /// How many test programs cargo links for each crate, read from the tree with no build: its unit tests, each of its
 /// binaries' and each file of its tests/ that is a program, as cargo finds them (`cargo metadata`'s targets with
-/// `test` true). `manifests` is `git grep` over the crates' Cargo.toml for the lines of [`MANIFEST_LINES`], `files` is `git ls-tree`.
-pub fn programs_of(manifests: &str, files: &str) -> BTreeMap<String, u64> {
-    let files: Vec<(&str, &str)> = files.lines().filter_map(|f| f.strip_prefix("rust/crates/")?.split_once('/')).collect();
+/// `test` true). `manifests` is `git grep` over the crates' Cargo.toml for the lines of [`MANIFEST_LINES`], `files`
+/// is `git ls-tree` as [`TREE_FORMAT`]. Beside each count what the crate's test code has room for: a big program
+/// split builds less for each single test.
+pub fn programs_of(manifests: &str, files: &str) -> BTreeMap<String, (u64, u64)> {
+    let mut bytes: BTreeMap<&str, u64> = BTreeMap::new();
+    let files: Vec<(&str, &str)> = files.lines().filter_map(|f| {
+        let (size, path) = f.split_once(' ')?;
+        let (of, file) = path.strip_prefix("rust/crates/")?.split_once('/')?;
+        if file.starts_with("tests/") && file.ends_with(".rs") {
+            *bytes.entry(of).or_default() += size.parse::<u64>().unwrap_or(0);
+        }
+        Some((of, file))
+    }).collect();
     let mut crates: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (path, line) in manifests.lines().filter_map(|l| l.split_once("/Cargo.toml:")) {
         if let Some((_, name)) = path.rsplit_once('/') {
@@ -242,18 +252,26 @@ pub fn programs_of(manifests: &str, files: &str) -> BTreeMap<String, u64> {
             });
             found.insert(path, keys.get("test") != Some(&"false"));
         }
-        (name.to_owned(), found.values().filter(|tested| **tested).count() as u64)
+        let room = 1 + bytes.get(name).copied().unwrap_or(0).div_ceil(PROGRAM_BYTES);
+        (name.to_owned(), (found.values().filter(|tested| **tested).count() as u64, room))
     }).collect()
 }
+
+/// The test code one program may well hold, about 10,000 lines.
+const PROGRAM_BYTES: u64 = 500_000;
+
+/// How [`programs_of`] reads the tree.
+pub const TREE_FORMAT: &str = "--format=%(objectsize) %(path)";
 
 /// The manifest lines [`programs_of`] needs: every section's head and the keys that say what is a program.
 pub const MANIFEST_LINES: &str = r"^[[:space:]]*(\[|(name|path|test|autolib|autobins|autotests)[[:space:]]*=)";
 
-/// Every crate's test programs after this reading, and the warnings owed. The least a crate has had holds; a commit
-/// that needs one more says so, `Test-Cost: programs/CRATE: WORD: WHAT`. It is never the number of tests.
-pub fn programs(old: &Value, is: &BTreeMap<String, u64>, reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
+/// Every crate's test programs after this reading, and the warnings owed. Each program links its whole crate and is built
+/// again in every cut, so the count may fall and rises only as far as the crate's test code has room for ([`PROGRAM_BYTES`]). Past that the
+/// least a crate has had holds; a commit that needs one more says so, `Test-Cost: programs/CRATE: WORD: WHAT`. It is never the number of tests.
+pub fn programs(old: &Value, is: &BTreeMap<String, (u64, u64)>, reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
     let (mut out, mut warnings) = (serde_json::Map::new(), Vec::new());
-    for (name, &is) in is {
+    for (name, &(is, room)) in is {
         let was = &old[name];
         let key = format!("programs/{name}");
         let mut spent: Vec<Value> = was["spent"].as_array().cloned().unwrap_or_default();
@@ -263,21 +281,21 @@ pub fn programs(old: &Value, is: &BTreeMap<String, u64>, reasons: &[Reason], now
             raised = json!({"sha": reason.sha, "why": reason.why, "from": lowest, "at": now});
             lowest = is;
         }
-        if is > lowest {
+        if is > lowest.max(room) {
             warnings.push(json!({"key": format!("suite:{key}"), "seat": Value::Null, "text": format!(
-                "{name} now has {is} test programs, {lowest} at its fewest. Each links the whole crate and is built again in every cut. Put the new test file into one of the crate's suites (as many tests as it needs); \
+                "{name} now has {is} test programs, {lowest} at its fewest, and test code for {room} (one for about 10,000 lines). Each links the whole crate and is built again in every cut. Put the new test file into one of the crate's suites (as many tests as it needs); \
                  if it must be a program of its own, its commit says so in one line, Test-Cost: {key}: WORD: WHAT IS LOST WITHOUT IT, WORD one of {}. Nothing is stopped by this. See it: fab score", DANGERS.join(", "))}));
         }
-        out.insert(name.clone(), json!({"is": is, "lowest": lowest, "raised": raised, "spent": spent}));
+        out.insert(name.clone(), json!({"is": is, "lowest": lowest, "room": room, "raised": raised, "spent": spent}));
     }
     (Value::Object(out), warnings)
 }
 
 /// The test programs as `fab score` prints them: the total, the crates with the most, and those over their fewest.
 pub fn program_line(doc: &Value) -> Option<String> {
-    let mut crates: Vec<(&String, u64, u64)> = doc.as_object()?.iter().map(|(k, v)| (k, v["is"].as_u64().unwrap_or(0), v["lowest"].as_u64().unwrap_or(0))).collect();
+    let mut crates: Vec<(&String, u64, u64)> = doc.as_object()?.iter().map(|(k, v)| (k, v["is"].as_u64().unwrap_or(0), v["lowest"].as_u64().max(v["room"].as_u64()).unwrap_or(0))).collect();
     crates.sort_by_key(|(_, is, low)| (is <= low, std::cmp::Reverse(*is)));
-    let words = |(name, is, low): &(&String, u64, u64)| if is > low { format!("{name} {is}, OVER its fewest {low}") } else { format!("{name} {is}") };
+    let words = |(name, is, low): &(&String, u64, u64)| if is > low { format!("{name} {is}, OVER the {low} it has room for") } else { format!("{name} {is}") };
     (!crates.is_empty()).then(|| format!("  test programs cargo links (a crate's own unit tests and each binary's count too): {}; {}", crates.iter().map(|c| c.1).sum::<u64>(), crates.iter().take(6).map(words).collect::<Vec<_>>().join(", ")))
 }
 

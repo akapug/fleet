@@ -205,6 +205,46 @@ fn first_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
+fn pending_counts(rows: &[Value]) -> Option<(usize, u64)> {
+    let chat = rows.first()?.get("pending_chat")?;
+    Some((usize::try_from(chat.get("shown")?.as_u64()?).ok()?, chat.get("total")?.as_u64()?))
+}
+
+fn pending_notice(rows: &[Value], limit: usize, unjudged: i64) -> Option<String> {
+    let noun = if unjudged == 1 { "row" } else { "rows" };
+    let Some((shown, total)) = pending_counts(rows) else {
+        return (unjudged > 0).then(|| format!("  Pending chat: {unjudged} older {noun} not judged"));
+    };
+    let kept = shown.saturating_sub(rows.len().saturating_sub(limit));
+    let mut line = if (kept as u64) < total {
+        format!("  Pending chat: {kept} of {total}, the rest: fleet chat pending")
+    } else if unjudged > 0 {
+        format!("  Pending chat: {kept} of {total}")
+    } else {
+        return None;
+    };
+    if unjudged > 0 {
+        line.push_str(&format!("; {unjudged} older {noun} not judged"));
+    }
+    Some(line)
+}
+
+pub(super) fn obligation_lines(rows: &[Value], unjudged: i64) -> Vec<String> {
+    let notice = pending_notice(rows, rows.len(), unjudged);
+    if rows.is_empty() && notice.is_none() { return Vec::new(); }
+    let header = if notice.is_some() || pending_counts(rows).is_some() || rows.iter().any(|r| r.get("revision").and_then(Value::as_str) == Some("chat")) {
+        "OPEN OBLIGATIONS (receipts and pending chat; check current status before acting):"
+    } else {
+        "OPEN OBLIGATIONS (typed receipts):"
+    };
+    let mut lines = vec![header.to_string()];
+    for ob in rows {
+        lines.push(format!("  - {} rev={}: {}", py_str(ob.get("id"), "?"), py_str(ob.get("revision"), "?"), py_str(ob.get("text"), "")));
+    }
+    lines.extend(notice);
+    lines
+}
+
 fn nbytes(lines: &[String]) -> usize {
     lines.join("\n").len()
 }
@@ -380,33 +420,8 @@ pub fn words_alone(words: &[OwnerWord], cap: usize, file: &Path, carried: Option
 }
 
 /// `render_verbatim_carry` -> (block, owner words not inline).
-pub fn verbatim_with_frame(
-    c: &Carry<'_>,
-    max_bytes: usize,
-    tail_max_bytes: Option<usize>,
-    inline_cap: Option<usize>,
-    overflow: Option<&Path>,
-    frame: Option<&str>,
-    carried: Option<&InlineCarry>,
-) -> (String, usize) {
-    verbatim_with_frame_inner(c, max_bytes, tail_max_bytes, inline_cap, overflow, true, frame, carried)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verbatim_with_frame_ref(
-    c: &Carry<'_>,
-    max_bytes: usize,
-    tail_max_bytes: Option<usize>,
-    inline_cap: Option<usize>,
-    overflow: Option<&Path>,
-    frame: Option<&str>,
-    carried: Option<&InlineCarry>,
-) -> (String, usize) {
-    verbatim_with_frame_inner(c, max_bytes, tail_max_bytes, inline_cap, overflow, false, frame, carried)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verbatim_with_frame_inner(
+pub(super) fn verbatim_with_frame(
     c: &Carry<'_>,
     max_bytes: usize,
     tail_max_bytes: Option<usize>,
@@ -415,6 +430,7 @@ fn verbatim_with_frame_inner(
     write_overflow: bool,
     frame: Option<&str>,
     carried: Option<&InlineCarry>,
+    unjudged: i64,
 ) -> (String, usize) {
     let selfcheck_whole = selfcheck_line(frame, None);
     let tag = VERBATIM_TAG.to_string();
@@ -436,13 +452,7 @@ fn verbatim_with_frame_inner(
             ));
         }
     }
-    let mut obligation_lines = Vec::new();
-    if !c.obligations.is_empty() {
-        obligation_lines.push("OPEN OBLIGATIONS (typed receipts):".to_string());
-        for ob in c.obligations {
-            obligation_lines.push(format!("  - {} rev={}: {}", py_str(ob.get("id"), "?"), py_str(ob.get("revision"), "?"), py_str(ob.get("text"), "")));
-        }
-    }
+    let obligation_lines = obligation_lines(c.obligations, unjudged);
     let mut cut_lines = Vec::new();
     if !c.cuts.is_empty() {
         cut_lines.push("AFTLOG CUTS (a different-family reader named these as slipped; revisit or close each):".to_string());
@@ -654,6 +664,10 @@ fn verbatim_with_frame_inner(
 }
 
 pub fn steering_hint(c: &Carry<'_>, instructions: &str, max_bytes: usize) -> String {
+    steering_hint_with_pending(c, instructions, max_bytes, 0)
+}
+
+pub(super) fn steering_hint_with_pending(c: &Carry<'_>, instructions: &str, max_bytes: usize, unjudged: i64) -> String {
     let mut keep = Vec::new();
     let corrections = c.owner_words.iter().filter(|w| w.is_correction).count();
     if corrections > 0 {
@@ -666,6 +680,7 @@ pub fn steering_hint(c: &Carry<'_>, instructions: &str, max_bytes: usize) -> Str
         let text = py_str(ob.get("text"), "");
         keep.push(format!("  - OPEN {} rev={}: {}", py_str(ob.get("id"), "?"), py_str(ob.get("revision"), "?"), first_chars(&text, 160)));
     }
+    keep.extend(pending_notice(c.obligations, 6, unjudged));
     for cut in c.cuts.iter().take(crate::aftlog::CARRY_CUTS) {
         keep.push(format!("  - SLIPPED (aftlog): {}", first_chars(&py_str(cut.get("item"), ""), 160)));
     }

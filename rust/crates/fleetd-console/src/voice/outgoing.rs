@@ -1,6 +1,6 @@
 //! Orders and asks going out: to whom, in which words, and what he hears of it.
 
-use super::answers::{deliver_room_reply_talk, say_unanswered};
+use super::answers::{deliver_room_reply_talk, say_unanswered, LineNotice, ReplyStyle};
 use super::briefing::LiveDigest;
 use super::call_record::{ItemState, Line, TurnSource};
 use super::call_sheet::CallSheetStore;
@@ -186,7 +186,7 @@ pub(super) fn whom_he_means(rt: &FrontRuntime, cfg: &FrontConfig, digest: &LiveD
 /// Resolve `@pass` (Contract §5):
 /// - Strictly matches active non-resting seats in the routing table / roster (including phonetic
 ///   mishearings like `"arbor neon"` -> `"harbor-neon"`, `"LeadClaud"` -> `"lead-claude-next"`),
-///   never nonexistent names like `"fleet-demofc-expert"`.
+///   never nonexistent names like `"fleet-demogc-expert"`.
 /// - ONE agent; NO `cc` unless the owner explicitly named a second active non-resting agent in
 ///   his own utterance! Never cc a resting seat or another project's seat without his naming it.
 pub(super) fn resolve_talk_pass(
@@ -351,10 +351,7 @@ pub(super) fn execute_talk_asks(
             .as_deref()
             .map(|p| format!(" about {p}"))
             .unwrap_or_default();
-        let text = format!(
-            "@{target_seat} [ACT] voice-front, on the line with the owner. {} (question only, not an order of his).",
-            his.quoted()
-        );
+        let text = quoted_row(target_seat, his, "question only, not an order of his");
         let opts = PostOptions { origin: Some("voice-front".into()), ..Default::default() };
         match his.post(store, &resolved.room, &cfg.seat, &text, &opts) {
             Ok(row) => {
@@ -422,33 +419,136 @@ pub(super) fn execute_talk_asks(
     if posted.is_empty() {
         return;
     }
-    let report = asks_for_overall_report(utterance);
-    // Watch all posted @ask rows side by side; each reply feeds back to the model (NO @pass / @ask allowed!).
+    watch_all(store, owner_name, posted, my_seq, system_prefix, briefing_block, cfg, rt, asks_for_overall_report(utterance));
+}
+
+/// Watches the rows that are out, side by side: (room, row, seat, what it is about, item). Each reply goes back to the model, which
+/// gives nothing on (no @pass, no @ask).
+#[allow(clippy::too_many_arguments)]
+fn watch_all(store: &ChatStore, owner_name: &str, posted: Vec<(String, String, String, String, usize)>, my_seq: u64, system_prefix: &str, briefing_block: &str, cfg: &FrontConfig, rt: &FrontRuntime, report: bool) {
     let silent = std::thread::scope(|scope| {
-        let mut watches = Vec::new();
-        for (room, fid, _target, question, item_num) in posted {
-            let sys = system_prefix.to_owned();
-            let br = briefing_block.to_owned();
-            watches.push(scope.spawn(move || {
-                deliver_room_reply_talk(
-                    store,
-                    &room,
-                    &fid,
-                    owner_name,
-                    &question,
-                    item_num,
-                    my_seq,
-                    &sys,
-                    &br,
-                    cfg,
-                    rt,
-                    report,
-                )
-            }));
-        }
+        let watches: Vec<_> = posted
+            .into_iter()
+            .map(|(room, fid, _, about, item)| {
+                scope.spawn(move || deliver_room_reply_talk(store, &room, &fid, owner_name, &about, item, my_seq, system_prefix, briefing_block, cfg, rt, ReplyStyle::Ordinary { report }))
+            })
+            .collect();
         watches.into_iter().filter_map(|watch| watch.join().ok().flatten()).collect()
     });
     say_unanswered(store, cfg, rt, silent);
+}
+
+/// The voice's own row to an agent: his words quoted, and what they are.
+fn quoted_row(seat: &str, his: &HisWords, what: &str) -> String {
+    let mention = if seat.is_empty() { String::new() } else { format!("@{seat} ") };
+    format!("{mention}[ACT] voice-front, on the line with the owner. {} ({what}).", his.quoted())
+}
+
+/// His order, word for word; what he pointed back to stands behind it.
+fn order_row(seat: Option<&str>, cc: &[String], his: &HisWords) -> String {
+    let before = if his.before.is_empty() { String::new() } else { format!(" (he had just said: \"{}\")", his.before.join("\" \"")) };
+    format!("{}{before}{}", format_verbatim_forward(seat, cc, &his.now), if his.back { TELL_HIM_LATER } else { "" })
+}
+
+/// What a turn of the one loop may send of his: his words, never hers.
+pub(super) struct Giving<'a> {
+    pub(super) his: &'a HisWords,
+    /// He orders it: the row stands in his name, word for word. Else it is hers and quotes him.
+    pub(super) order: bool,
+    pub(super) question: bool,
+    /// He orders it or wants somebody asked: it goes out though she sends nothing.
+    pub(super) must: bool,
+    /// Whom his words name, for an order that she gives to nobody.
+    pub(super) to: Option<String>,
+    /// Why nothing goes out in this turn.
+    pub(super) no: Option<&'static str>,
+    /// Whether he only talks and wants nobody told: the small model's word, asked when she wants to send what he did not ask for.
+    pub(super) only_talk: &'a dyn Fn() -> bool,
+}
+
+/// A row of his that is out, with the name he hears for who has it.
+pub(super) struct Given {
+    room: String,
+    pub(super) row: String,
+    pub(super) seat: String,
+    pub(super) label: String,
+    about: String,
+    item: usize,
+}
+
+/// `fleet dm` of the one loop: his words of this turn go to `to` by the way of [`execute_talk_pass`] and [`execute_talk_asks`], with
+/// their check of the room and of who can answer, their guard against the same order twice and their line on the sheet. What she
+/// wrote herself is at most that line. -> what she reads of it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn give(store: &ChatStore, owner_name: &str, giving: &Giving, digest: &LiveDigest, cfg: &FrontConfig, rt: &FrontRuntime, to: &str, hers: &str, given: &mut Vec<Given>) -> Result<String, String> {
+    if let Some(no) = giving.no {
+        return Err(format!("not sent, and he need not hear that: {no}"));
+    }
+    let his = giving.his;
+    if giving.to.is_none() && (giving.only_talk)() {
+        return Err("not sent yet: he has not asked for it. Answer him, and ask him in the same breath whether the fleet lead should hear of it.".to_owned());
+    }
+    let route = resolve_talk_pass(store, cfg, digest, &his.now, his.to.as_deref().unwrap_or(to)).map_err(|why| format!("not sent: {why}."))?;
+    let instead = match (route.stand_in, route.clarification) {
+        (Some(why), _) => format!("{why}, so it went to the lead. "),
+        (None, Some(which)) => return Err(format!("not sent: {which} Ask him that.")),
+        (None, None) if route.fallback => return Err(format!("not sent: no agent is called {to}. Take a name from the list above, or lead for the fleet lead.")),
+        (None, None) => String::new(),
+    };
+    let Some(seat) = route.target.filter(|seat| !seat.is_empty()) else { return Err("not sent: there is no lead.".to_owned()) };
+    let label = spoken_seat_label(store, &cfg.lead, &seat);
+    if given.iter().any(|one| one.seat == seat) {
+        return Err(format!("{label} has it already."));
+    }
+    let call = || rt.call.lock().unwrap_or_else(|e| e.into_inner());
+    // The same words to another agent are another order.
+    let key = Some(crate::voice::call_record::order_key(&his.now, digest.via)).filter(|key| giving.order && !key.is_empty()).map(|key| format!("{seat}|{key}")).unwrap_or_default();
+    if !call().reserve_order(&key, DUPLICATE_ORDER_WINDOW_MS) {
+        return Err(format!("{label} has it already, since a moment ago."));
+    }
+    // She writes one row for each agent, so nobody is named beside it.
+    let (from, text, origin) = if giving.order {
+        (owner_name, order_row(Some(&seat), &[], his), digest.via.origin())
+    } else {
+        let what = if giving.question { "question only, not an order of his" } else { "passed on by the voice; what he wants stands in his words" };
+        (cfg.seat.as_str(), quoted_row(&seat, his, what), digest.via.seat_origin())
+    };
+    let row = his.post(store, &route.room, from, &text, &PostOptions { origin: Some(origin.into()), ..Default::default() }).map_err(|e| {
+        call().release_order(&key);
+        format!("not sent: {e}.")
+    })?;
+    let row = row.id.unwrap_or_default();
+    call().confirm_order(&key, &row);
+    digest.said_to_her();
+    let about = Some(his.summary(hers)).filter(|line| !line.is_empty()).unwrap_or_else(|| his.subject().to_owned());
+    let item = call().add_item(&about, &format!("{} {seat}", if giving.order { "passed to" } else { "asked" }), "", &digest.ask_id, Some(row.clone()));
+    // She sometimes reads it out as it stands, so it is said to him.
+    let read = format!("sent: {label} has it, in your own words. {instead}You hear the answer when it comes.");
+    given.push(Given { room: route.room, row, seat, label, about, item });
+    Ok(read)
+}
+
+/// What the code gave on by itself stands in the talk of the one loop as her own command does. Without it she sent
+/// the same once more when he said "go on".
+fn stands_as_sent(rt: &FrontRuntime, cfg: &FrontConfig, digest: &LiveDigest, seat: &str, about: &str) {
+    if cfg.one_loop {
+        let line = format!("fleet dm {seat} '{}'", super::text::clip_chars(about, 60));
+        rt.call.lock().unwrap_or_else(|e| e.into_inner()).note_runs(&digest.ask_id, vec![(line, format!("sent: {seat} has it, in your own words."))]);
+    }
+}
+
+/// Waits for the answers to what [`give`] sent and reads them to him.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn watch_given(store: &ChatStore, owner_name: &str, utterance: &str, given: Vec<Given>, spoken_names: &[String], digest: &LiveDigest, cfg: &FrontConfig, rt: &FrontRuntime, my_seq: u64) {
+    let posted: Vec<_> = given.into_iter().filter(|one| !one.row.is_empty()).map(|one| (one.room, one.row, one.seat, one.about, one.item)).collect();
+    if posted.is_empty() {
+        return;
+    }
+    let (prefix, block) = {
+        let call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
+        (talk_prefix(digest, &call, spoken_names, cfg.tone), call.status_now(digest))
+    };
+    watch_all(store, owner_name, posted, my_seq, &prefix, &block, cfg, rt, asks_for_overall_report(utterance));
 }
 
 const TELL_HIM_LATER: &str = " (voice-front: he wants to be told at that time or when that happens; reach him with a message to his phone, fleet notify push, or in his DM.)";
@@ -476,7 +576,7 @@ pub(super) fn execute_talk_pass(
     digest.said_to_her();
     let utterance = his.now.as_str();
     let summary = his.summary(&cmd.reason);
-    let of_voice = his.fault.is_none() && wishes_for_the_voice(utterance);
+    let of_voice = his.line.is_none() && his.fault.is_none() && wishes_for_the_voice(utterance);
     let keeper = his.fault.as_deref().or(of_voice.then_some("your voice")).and_then(|part| keeper_of_fault(store, part));
     // The name he said holds over the model's.
     let wanted = his.to.as_deref().unwrap_or(if cmd.target == FAULT { "lead" } else { &cmd.target });
@@ -596,12 +696,6 @@ pub(super) fn execute_talk_pass(
         // Contract §0f + Item (11): downgraded non-order questions go to the lead in voice-front's
         // own name with the owner's sentence quoted, "not an order of his", and '@' stripped from
         // the model's reason so it cannot wake unintended seats.
-        let target_seat = actual_target.as_deref().unwrap_or("");
-        let mention = if target_seat.is_empty() {
-            String::new()
-        } else {
-            format!("@{target_seat} ")
-        };
         let what = match (&his.fault, &keeper) {
             (Some(_), Some((_, why))) => format!("a fault he tells, given to you as its keeper: {why}; "),
             (Some(_), None) => "a fault he tells; nobody who keeps that part was found, so hand it on; ".to_owned(),
@@ -609,15 +703,10 @@ pub(super) fn execute_talk_pass(
         };
         (
             cfg.seat.as_str(),
-            format!("{mention}[ACT] voice-front, on the line with the owner. {} ({what}not an order of his).", his.quoted()),
+            quoted_row(actual_target.as_deref().unwrap_or(""), his, &format!("{what}not an order of his")),
         )
     } else {
-        // His order goes out word for word; what he pointed back to stands behind it.
-        let before = if his.before.is_empty() { String::new() } else { format!(" (he had just said: \"{}\")", his.before.join("\" \"")) };
-        (
-            owner_name,
-            format!("{}{before}{}", format_verbatim_forward(actual_target.as_deref(), &resolved.cc, utterance), if his.back { TELL_HIM_LATER } else { "" }),
-        )
+        (owner_name, order_row(actual_target.as_deref(), &resolved.cc, his))
     };
     let origin = if downgrade_to_front_question { digest.via.seat_origin() } else { digest.via.origin() };
     let opts = PostOptions { origin: Some(origin.into()), ..Default::default() };
@@ -666,17 +755,19 @@ pub(super) fn execute_talk_pass(
         about,
         &format!(
             "{} {actual_name}",
-            if downgrade_to_front_question { "asked" } else { "passed to" }
+            if his.line.is_some() { "on the line with" } else if downgrade_to_front_question { "asked" } else { "passed to" }
         ),
         "",
         &digest.ask_id,
         row.id.clone(),
     );
+    stands_as_sent(rt, cfg, digest, actual_name, about);
     // What he wants to be told later is given away, not out for an answer: no notice that none came. A reply is still read.
     if his.back {
         rt.call.lock().unwrap_or_else(|e| e.into_inner()).finish_item(item_num, ItemState::Told, None, "");
     }
 
+    let mut notice = None;
     if his.fault.is_some() || his.asked_back.is_some() || of_voice {
         // One short sentence: who has it. Of a wish the question to him stands behind it, of a fault what she says of it herself.
         let msg = format!("{} has it. {}", spoken_seat_label(store, &cfg.lead, actual_name), his.asked_back.as_deref().unwrap_or(""));
@@ -698,7 +789,11 @@ pub(super) fn execute_talk_pass(
         say_front_spoken(store, cfg, digest, rt, started, row1_ms, spoken_log, &msg);
     } else if !held_ask_sentences.is_empty() {
         let spoken = held_ask_sentences.join(" ");
+        let epoch = his.line.as_ref().map(|_| rt.call.lock().unwrap_or_else(|e| e.into_inner()).line_epoch);
         say_front_spoken(store, cfg, digest, rt, started, row1_ms, spoken_log, &spoken);
+        if row1_ms.is_some() {
+            notice = epoch.map(|epoch| LineNotice { sent: Instant::now(), epoch, turn: digest.ask_id.clone(), via: digest.via });
+        }
     } else if row1_ms.is_none() {
         let ack_route = ResolvedRoute { target: actual_target.clone(), ..resolved.clone() };
         let ack = format_destination_ack(&ack_route, &summary, &format!("Asking {actual_name}."));
@@ -738,7 +833,10 @@ pub(super) fn execute_talk_pass(
         briefing_block,
         cfg,
         rt,
-        asks_for_overall_report(utterance),
+        match &his.line {
+            Some(line) => ReplyStyle::Line { seat: line.seat.clone(), notice },
+            None => ReplyStyle::Ordinary { report: asks_for_overall_report(utterance) },
+        },
     );
     say_unanswered(store, cfg, rt, silent.into_iter().collect());
 }
@@ -880,19 +978,7 @@ pub(super) fn talk_fallback_to_lead(
             format_verbatim_forward(resolved.target.as_deref(), &resolved.cc, utterance),
         )
     } else {
-        let target_seat = resolved.target.as_deref().unwrap_or("");
-        let mention = if target_seat.is_empty() {
-            String::new()
-        } else {
-            format!("@{target_seat} ")
-        };
-        (
-            cfg.seat.as_str(),
-            format!(
-                "{mention}[ACT] voice-front, on the line with the owner. {} ({why}; not an order of his).",
-                his.quoted()
-            ),
-        )
+        (cfg.seat.as_str(), quoted_row(resolved.target.as_deref().unwrap_or(""), &his, &format!("{why}; not an order of his")))
     };
     let origin = if policy == PassPolicy::OwnerPass { digest.via.origin() } else { digest.via.seat_origin() };
     let opts = PostOptions { origin: Some(origin.into()), ..Default::default() };
@@ -967,6 +1053,7 @@ pub(super) fn talk_fallback_to_lead(
         &digest.ask_id,
         row.id.clone(),
     );
+    stands_as_sent(rt, cfg, digest, resolved.target.as_deref().unwrap_or("lead"), utterance);
     let Some(forwarded_id) = row.id.as_deref().filter(|s| !s.is_empty()) else {
         return;
     };
@@ -988,7 +1075,7 @@ pub(super) fn talk_fallback_to_lead(
         &briefing_block,
         cfg,
         rt,
-        asks_for_overall_report(utterance),
+        ReplyStyle::Ordinary { report: asks_for_overall_report(utterance) },
     );
     say_unanswered(store, cfg, rt, silent.into_iter().collect());
 }
@@ -1118,6 +1205,7 @@ mod tests {
             assistant_name: String::new(),
             timeout_s: 2.0,
             wait_s: 15.0,
+            one_loop: false,
             tone: Tone::Plain,
         };
         let digest = LiveDigest {

@@ -45,7 +45,7 @@ references/presence.md.
   When the news is a post in a team chat outside fleet (a room he is in), @-mention his handle there in that
   post: that app's native push is the primary rail. `fleet chat post --room seats` + `fleet notify push --kind K`
   (decision, release, login, storm or milestone) is the backup, and the rail for fleet-internal news. Never @-mention the operator in a fleet chat room.
-  Route shared hub/estate logins (GitHub, CLI accounts, shared keys) to `fleet-demolc` instead of pushing or asking the
+  Route shared hub/estate logins (GitHub, CLI accounts, shared keys) to `fleet-demomc` instead of pushing or asking the
   owner directly from a project seat so one card goes out; never repeat an already-open card.
 - Before stopping, `fleet chat read` your addressed rows and act on them.
 - No surprises: he returns to completed work, active work with durable state,

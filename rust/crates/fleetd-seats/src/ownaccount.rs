@@ -112,6 +112,18 @@ pub(crate) fn meant(global: &Path, path: &str) -> impl Fn(&str) -> Option<bool> 
     }
 }
 
+/// The names (as [`project_folder`] writes them) and the checkouts of the projects a seat's `word` means, the word's own name
+/// among them; Err where a list of projects does not read.
+pub(crate) fn known(global: &Path, word: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    crate::team::authored_doc_shared(global)?;
+    let Listed { rows, scan, .. } = listed(global, true);
+    if let Some(why) = scan { return Err(format!("the list of projects does not read ({why})")); }
+    let hits = answering(&rows, word).1;
+    let names = hits.iter().flat_map(|row| &row.names).map(String::as_str).chain([word]).map(project_folder).filter(|n| !n.is_empty()).collect();
+    let paths: std::collections::BTreeSet<_> = hits.iter().filter_map(|row| row.path.clone()).collect();
+    Ok((names, paths.into_iter().collect()))
+}
+
 /// What [`listed`] found, and why the scan's list, or the folder of the account folders, does not read.
 struct Listed { rows: Vec<Row>, scan: Option<String>, store: Option<String> }
 

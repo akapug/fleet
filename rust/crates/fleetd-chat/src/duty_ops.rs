@@ -16,6 +16,12 @@ pub(crate) fn caller_has_capability(call: &Call<'_>, cap: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| matches!(v.as_str(), Some(s) if s == cap || s == "*")))
 }
 
+/// Whether the caller's key carries the mark of one that only reads.
+pub(crate) fn caller_only_reads(call: &Call<'_>) -> bool {
+    let held = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array);
+    held.is_some_and(|held| fleetd_seats::identity::only_reads(&held.iter().filter_map(Value::as_str).collect::<Vec<_>>()))
+}
+
 /// The writer refused a row this front had already taken: the sender gets one row in its own lane.
 pub(crate) fn tell_not_delivered(store: &crate::store::ChatStore, wake: &crate::wait::WakePlane, seat: &str, row: &Value, why: &str) {
     let word = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
@@ -111,6 +117,7 @@ impl ChatDuty {
             .with_rows(self.rows.as_deref())
             .with_shared(self.shared.as_deref())
             .with_questions(self.questions.get())
+            .with_elsewhere(self.elsewhere.get())
             .with_read_any_lane(caller_has_capability(call, "chat.read_any_lane")))
     }
 
@@ -141,7 +148,7 @@ impl ChatDuty {
         let client = req.get("client");
         let home = match room {
             Some(r) => r.to_string(),
-            None => crate::readop::home_room(&self.reader(&poster.me.name), client)
+            None => crate::readop::home_room(&self.reader(call, &poster.me.name), client)
                 .map_err(|why| Refusal::with("internal_error", format!("chat.post_prepare: the caller's checkout does not read ({why})")))?,
         };
         let got = match key.and_then(Value::as_str) {
@@ -624,7 +631,7 @@ impl ChatDuty {
         // notes. Read, post and verify keep refusing — their caller sees the reason at once.
         let (primary, home_note) = match room.clone() {
             Some(r) => (r, None),
-            None => match crate::readop::home_room(&self.reader(&seat), client) {
+            None => match crate::readop::home_room(&self.reader(call, &seat), client) {
                 Ok(home) => (home, None),
                 Err(why) => (
                     "main".to_string(),
@@ -852,7 +859,7 @@ impl ChatDuty {
             .unwrap_or(crate::settings::ROWS_PAGE_BYTES)
             .max(crate::settings::ROWS_PAGE_FLOOR_BYTES);
         let marks = call.request.get("redacted").and_then(Value::as_object);
-        let own_lanes = crate::readop::own_dm_lanes(&self.store, &seat);
+        let (own_lanes, reader) = (crate::readop::own_dm_lanes(&self.store, &seat), self.reader(call, &seat));
 
         let mut out_rooms = Map::new();
         let mut refused = Map::new();
@@ -864,7 +871,7 @@ impl ChatDuty {
                 continue;
             }
             let auth = match crate::readop::resolve_room_auth(&self.store, &own_lanes, room) {
-                Ok(a) if a.own_lane => a,
+                Ok(a) if a.own_lane && !reader.his_room(&a.target, &a.path) => a,
                 Ok(_) => {
                     refused.insert(room.clone(), json!("another seat's lane"));
                     continue;

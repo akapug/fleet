@@ -1,7 +1,7 @@
 
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
+use crate::store::{agent_lane, dm_room, is_person_lane, slug, ChatStore, DM_PREFIX};
 use crate::wait::WakePlane;
 use fleetd_infra::wait::{Signal, Waiter, Waker};
 use serde_json::{json, Map, Value};
@@ -382,7 +382,7 @@ fn recent(store: &ChatStore, room: &str, window: f64) -> bool {
     now - mtime <= window
 }
 
-/// `wake.scan_rooms`: the seat's lane, its primary room, its home and main, then every other room and former lane of its
+/// `wake.scan_rooms`: the seat's lane, those it keeps with people, its primary room, its home and main, then every other room and former lane of its
 /// own (those written within `chat.wake_walk_recent_s`), or only those `hint` names. Never another seat's lane: its rows
 /// are private to it, and each room walked gets a read position.
 pub fn scan_rooms(
@@ -413,9 +413,9 @@ pub fn scan_rooms(
             let window = WAKE_WALK_RECENT_S;
             let mut out = rooms;
             let own = crate::readop::own_dm_lanes(store, seat);
-            let lanes = self::rooms(store, "dm").into_iter().filter(|n| own.contains(n));
+            let lanes = self::rooms(store, "dm").into_iter().filter(|n| own.contains(agent_lane(n)));
             for n in self::rooms(store, "room").into_iter().chain(lanes) {
-                if !seen.contains(&n) && recent(store, &n, window) {
+                if !seen.contains(&n) && (is_person_lane(&n) || recent(store, &n, window)) {
                     out.push(n);
                 }
             }
@@ -432,7 +432,7 @@ pub fn scan_rooms(
             // slug is one room, not two.
             let mut extra: Vec<String> = Vec::new();
             for r in hint {
-                if !seen.contains(&slug(r)) && (listed(store, r) || own.contains(&slug(r)) && has_log(store, r)) {
+                if !seen.contains(&slug(r)) && (listed(store, r) || own.contains(agent_lane(&slug(r))) && has_log(store, r)) {
                     seen.insert(slug(r));
                     extra.push(r.clone());
                 }
@@ -516,20 +516,24 @@ pub(crate) fn render_delivery_to(
 ) -> (String, bool) {
     let header = speaker_header_to(row, settings, names);
     let proven_owner = header.starts_with(crate::names::OWNER_HEADER);
+    // What a person said to this agent alone names the way back, or the answer looks for one and ends in a room.
+    let back = crate::render::way_back(row).map(|way| format!(" [{way}]")).unwrap_or_default();
     let cap = if proven_owner {
         owner_row_bytes(settings)
     } else {
         match room {
             Some(room) => room,
             None if crate::pending::is_ask(row, names) => act_row_bytes(settings),
+            // Its last line is the one command by which the answer goes out to that room.
+            None if crate::post::brings_a_person(row) || !back.is_empty() => owner_row_bytes(settings),
             None => crate::names::MAX_BYTES,
         }
     };
     // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words. One that
     // names his record, or his name alone, spends no more than a seat's plain one: the row shows as many of its words.
     let spent = if header == crate::names::UNPROVEN_HEADER || !crate::names::backed_header(&header).is_empty() { crate::names::PEER_HEADER.len() } else { header.len() };
-    let cap = if proven_owner { cap } else { cap.saturating_sub(spent).max(1) };
-    let text = crate::render::shown(row);
+    let cap = if proven_owner { cap } else { cap.saturating_sub(spent + back.len()).max(1) };
+    let text = crate::render::shown(settings, row);
     let body = crate::needs_act::lead_mention(&text, names, cap);
     let rid = row.get("id").and_then(Value::as_str);
     let ts = match row.get("ts") {
@@ -551,7 +555,7 @@ pub(crate) fn render_delivery_to(
     let his = crate::ownerclock::OwnerClock::of(settings).beside(&ts);
     let id = rid.filter(|r| !r.is_empty()).map_or(String::new(), |r| format!(" {}", crate::ackop::short_id(r)));
     let asked = fleetd_infra::outside::label(row).map(|who| format!("(asked from outside by {who}) ")).unwrap_or_default();
-    (format!("[fleet chat{where_}{id} \u{2192} {seat} {his}@{ts}] {from}: {header}{asked}{shown}{}", crate::render::shared_note(row)), !cut)
+    (format!("[fleet chat{where_}{id} \u{2192} {seat} {his}@{ts}] {from}: {header}{asked}{shown}{back}{}", crate::render::shared_note(row)), !cut)
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,6 +1619,10 @@ mod tests {
         assert!(da.starts_with("[fleet chat a1 \u{2192} seat-b "), "{da:?}");
         assert_eq!(da.len(), 1553 + " a1".len() + "Dec 2, 5:00 PM PT ".len(), "an ask arrives whole: {da:?}");
         assert!(da.ends_with("\u{2026} [fleet chat read --id a1 --full]"));
+        // A question from a room elsewhere, as fleetd-line writes it, ends with the command that carries its answer out.
+        let command = "fleet chat post --room box --reply-to q1 <<'EOF'\nyour answer\nEOF";
+        let asked = row(json!({"id":"q1","ts":"2026-12-03T01:00:00Z","from":crate::post::RELAY,"foreign":{"service":"room","author":"Mia","channel":"shelf","remote_id":"e1"},"text":format!("@seat-b From Mia, in shelf. {}\n{command}", "w ".repeat(900))}));
+        assert!(delivery_line(&asked, "", "seat-b", &names, &st).contains(&command.replace('\n', " \u{23ce} > ")));
         // an owner-rail row loses its header, so its body has the whole clip.
         let own = row(json!({"id":"o1","ts":"2026-12-03T01:00:00Z","from":"owner","origin":"tui","text":"z".repeat(250)}));
         let do_ = delivery_line(&own, " dm", "seat-b", &names, &st);
@@ -1626,7 +1634,7 @@ mod tests {
         let (line, said) = (delivery_line(&two, " dm", "seat-b", &names, &st), "[ACT] do not \u{23ce} delete");
         assert!(line.ends_with(said), "beside a call: {line}");
         assert!(crate::doorbell::headline(&st, &line, std::slice::from_ref(&two)).0.ends_with(said), "by the watch: {line}");
-        let inbox = crate::pending::Pending { store: &store, settings: &st }.inbox_shown("seat-b", &Default::default(), false, None, "fleet chat inbox", None).0.join("\n");
+        let inbox = crate::pending::Pending { store: &store, settings: &st }.inbox_shown("seat-b", &Default::default(), false, None, "fleet chat inbox", None, &|_| false).0.join("\n");
         assert!(inbox.contains(said), "in the inbox: {inbox}");
         let _ = fs::remove_dir_all(&dir);
     }

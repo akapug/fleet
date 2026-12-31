@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 // (scripts/package-release) keep it. The word is part of BUILD, so of the key, and [`BUILT_WITH`] is what the
 // release's record says.
 pub(super) const BUILT_WITH: &str = "CARGO_PROFILE_RELEASE_LTO=off";
-const BUILD: &str = "cd rust && CARGO_PROFILE_RELEASE_LTO=off cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/";
+const BUILD: &str = "cd rust && CARGO_PROFILE_RELEASE_LTO=off cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/ || exit; [ ! -f \"$T/release/fleetc-hook\" ] || cp \"$T/release/fleetc-hook\" ../out/";
 pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
 pub(super) const ARTIFACTS_GONE: &str = "SUCCEEDED, and fab no longer holds its artifacts";
@@ -530,7 +530,7 @@ mod tests {
         assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "the release reads rust/ships.args");
         // The follower's own builds skip LTO; the public build and Cargo.toml do not.
         assert!(super::BUILD.starts_with("cd rust && CARGO_PROFILE_RELEASE_LTO=off cargo build "), "{}", super::BUILD);
-        for name in ["fleetd", "fabd", "fleet-land"] {
+        for name in ["fleetd", "fabd", "fleet-land", "fleetc-hook"] {
             assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
         }
     }

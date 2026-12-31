@@ -312,31 +312,24 @@ pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: 
             return out;
         }
     };
-    let mut last_save = std::time::Instant::now();
+    let mut last_save: Option<std::time::Instant> = None;
     let total_roots = repos.roots.len();
     for (idx, root) in repos.roots.iter().enumerate() {
         let key = root.display().to_string();
         if done.contains(&key) {
             continue;
         }
-        let prev_acts = out.acts.len();
-        let prev_would = out.would.len();
-        let prev_errors = out.errors;
+        let (prev_acts, prev_errors) = (out.acts.len(), out.errors);
         let got = fleetd_tasks::workgc::pass_in_step(state_root, root, &settings, apply, now_s, panes, Some(&mut forecast));
-        let repo_git_calls = got.as_ref().ok().and_then(|v| v.get("git_calls")).and_then(Value::as_u64).unwrap_or(1);
-        let repo_wall_s = got.as_ref().ok().and_then(|v| v.get("wall_s")).and_then(Value::as_f64).unwrap_or(0.0);
         repository(&mut out, &key, got);
         done.push(key);
-        let repo_did_work = repo_git_calls > 0
-            || repo_wall_s >= 0.5
-            || out.acts.len() != prev_acts
-            || out.would.len() != prev_would
-            || out.errors != prev_errors;
-        let is_last = idx + 1 == total_roots;
+        // The cursor is the step's whole record, rewritten each time: at once after this run's first repository, one
+        // that moved or failed something, and the last; else every ten seconds, which is what a cut then reads again.
+        let moved = out.acts.len() != prev_acts || out.errors != prev_errors;
         if let Some(w) = walk.as_mut() {
-            if repo_did_work || is_last || last_save.elapsed() >= std::time::Duration::from_secs(2) {
+            if moved || idx + 1 == total_roots || last_save.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10)) {
                 (w.save)(&walk_doc(&out, &done, started_at, apply, &forecast.sources));
-                last_save = std::time::Instant::now();
+                last_save = Some(std::time::Instant::now());
             }
         }
     }

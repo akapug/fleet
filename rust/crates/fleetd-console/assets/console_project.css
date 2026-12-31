@@ -3,6 +3,7 @@
 .proj .say{margin:0;font-size:var(--t-md);overflow-wrap:anywhere}.proj .say+.sub{margin:2px 0 0}
 .proj ul{margin:0;padding-left:18px}.proj h2+p,.proj ul+p{margin:0}
 .proj #write textarea{display:block;width:100%;min-height:4rem;field-sizing:content;max-height:40dvh;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line2);border-radius:6px}
+.proj .rule{margin:0;padding:14px 0;border-top:1px solid var(--line)}.proj .rule>h3{margin:0 0 6px}.proj .rule p{margin:4px 0 8px;overflow-wrap:anywhere}.rule form:not(:has([value=named]:checked)) .who,.rule form:not(:has(:is([value=day],[value=week]):checked)) .calls{display:none}.proj .press label.tick{display:flex;align-items:center;gap:8px;min-height:36px;margin:0;color:var(--fg)}.proj .press .tick input{width:auto;min-height:0;margin:0}
 .proj .button{background:none;font:inherit;cursor:pointer}
 .proj>details{margin-top:24px;padding-top:12px;border-top:1px solid var(--line)}.proj .asked-form{margin:12px 0;border-color:var(--line2)}.proj dd{text-align:left}
 @media (max-width:760px){.proj #write textarea{font-size:16px}}

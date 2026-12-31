@@ -180,10 +180,12 @@ func main() {
 	timeoutMs := fs.Int("timeout", -1, "per-call deadline ms (default: the op's client.op_deadline_ms)")
 	helloMs := fs.Int("hello", 0, "hook: connect and hello deadline ms (default: --timeout)")
 	event := fs.String("event", "", "hook event name override")
+	pinsDir := fs.String("pins", "", "hook: per-seat pin links directory (default: estate front-seats)")
+	lost := fs.String("lost", "", "hook: fleetc-hook sent this call and got no answer it could use; judge it by this code, ask nothing")
 	fs.Parse(os.Args[2:])
 
 	path := *sockPath
-	if path == "" {
+	if path == "" && verb != "hook" {
 		path = sock.Resolve()
 	}
 	switch verb {
@@ -206,12 +208,9 @@ func main() {
 		}
 		fmt.Printf("%s server=%s\n", version, c.ServerVersion())
 	case "hook":
-		timeout := time.Duration(opTimeoutMs(path, "hook", *timeoutMs)) * time.Millisecond
-		hello := timeout
-		if *helloMs > 0 {
-			hello = time.Duration(*helloMs) * time.Millisecond
-		}
-		runHook(path, timeout, hello, *event, fs.Args())
+		sockResolved, timeout, hello, stopWait := resolveHookDefaults(*sockPath, *timeoutMs, *helloMs, *event)
+		followHookPin(*pinsDir, sockResolved, timeout, hello, stopWait, *event, *lost, fs.Args())
+		runHook(sockResolved, timeout, hello, stopWait, *event, *lost, fs.Args())
 	default:
 		fmt.Fprintln(os.Stderr, "fleetc: unknown verb", verb)
 		os.Exit(2)
@@ -232,7 +231,7 @@ func runProjectMap(args []string) { os.Exit(projectmap.Run(args, os.Stdout, os.S
 // is none. hello bounds the connect and the handshake: bodies run in forked
 // children, so a healthy fleetd says hello at once whatever they cost, and only
 // a hung one spends this. timeout bounds the call itself.
-func runHook(path string, timeout, hello time.Duration, eventOverride string, tail []string) {
+func runHook(path string, timeout, hello, stopWait time.Duration, eventOverride, lost string, tail []string) {
 	began := time.Now()
 	sock.PlainDials = true
 	// NO REFUSAL IS SILENT: every row this call writes says how long it had waited (waited_ms), and every way it can
@@ -356,6 +355,19 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	// that backlog is a call that was coming, not an outage. It is still bounded
 	// by the caller's own deadline, and DialWait now keeps each attempt inside
 	// it, so the call never outlives the caller's patience.
+	// fleetc-hook sent this call and got no ok (rust/crates/fleetc-hook): it may have been evaluated, so it is judged
+	// here as a call of this client's own would be, holds and rows included, and never asked again.
+	if lost != "" {
+		// The harness stopped the small client while it waited: the row its own kill handler would have written.
+		if lost == "killed" {
+			hookcount.AppendFromFront(path, event, "killed", "the caller stopped the call; asked by fleetc-hook", nil)
+			exitMiss(event)
+		}
+		if coldNoAnswer[lost] || lost == "call_failed" {
+			unreadHook(lost, "asked by fleetc-hook")
+		}
+		miss(lost, "asked by fleetc-hook", lost, false)
+	}
 	patience := restartWait()
 	if timeout < patience {
 		patience = timeout
@@ -367,7 +379,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	mayWait := func() bool { return sock.Starting(path) || sock.ComingBack(path) > 0 || !downRecently(path) }
 	c, waited, tries, err := sock.DialWaitForHook(path, event, hello, patience, dialStep(), mayWait)
 	if err != nil && !sock.IsNativePostConnect(err) {
-		beyond := envMs(stopWaitEnv, 0)
+		beyond := stopWait
 		left := min(max(timeout, beyond)-time.Since(began), sock.ComingBack(path))
 		if sock.Starting(path) {
 			left = max(left, timeout-waited)
@@ -2108,7 +2120,6 @@ func runChatPost(verb string, args []string) {
 	if session := chatSession(); session != "" {
 		fields["session"] = session
 	}
-	chatStdinBody(&t, verb)
 	var bodyText *string
 	if body, given := chatBodyOrExit(t, verb); given {
 		fields["body"] = body
@@ -2297,6 +2308,10 @@ func chatStdinBody(t *chatTransport, verb string) {
 
 func chatStdinAfterOperand(t chatTransport, verb string) chatTransport {
 	n := len(t.rest)
+	if n > 0 && t.rest[n-1] == "-" && !slices.Contains(t.rest, "--") && chatNoText(t.rest[:n-1], verb) {
+		t.rest, t.stdin = t.rest[:n-1], true
+		return t
+	}
 	if n < 2 || t.rest[n-1] != "--stdin" || (verb == "post" && t.rest[0] == "--") {
 		return t
 	}
@@ -2876,7 +2891,7 @@ func runIdentityAdd(args []string) {
 	kind := fs.String("kind", "seat", "seat or human")
 	name := fs.String("name", "", "the label")
 	public := fs.String("public-key", "", "the seat's public_key_hex")
-	caps := fs.String("capabilities", "", "comma list (default: the setting seats.default_grants)")
+	caps := fs.String("capabilities", "", "comma list (default: the setting seats.default_grants); reads.only among them marks a key that only reads")
 	role := fs.String("role", "", "immutable intended seat role; custom capability enrollment without one stays untyped")
 	fs.Parse(args)
 	noPositional(fs, "usage: fleetc identity-add --name N --public-key HEX [--kind seat|human] [--role ROLE] [--capabilities A,B] [--sock PATH] [--timeout MS] [--key-file PATH]")

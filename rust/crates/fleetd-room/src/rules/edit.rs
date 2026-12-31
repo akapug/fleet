@@ -117,6 +117,7 @@ pub(super) fn fold(look: Look, entry: &Entry) -> Look {
         Look {
             body: entry.said.body.clone(),
             edited_at: Some(entry.at),
+            mentions: Some(entry.said.mentions.clone().unwrap_or_default()),
             ..look
         }
     } else {

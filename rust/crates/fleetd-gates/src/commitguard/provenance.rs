@@ -12,7 +12,7 @@ use fleetd_store::settings::products::Product;
 use serde_json::Value;
 
 use super::git::Repo;
-use fleetd_infra::{seat_name::valid_name, transcript};
+use fleetd_infra::{seat_name::{valid_model as model_id, valid_name}, transcript};
 
 pub const RECORDS: &str = "fleet-commit-provenance";
 pub const PRIVATE_REPOS_KEY: &str = "pushhook.provenance_private_repos";
@@ -44,14 +44,6 @@ pub fn private_repos_of<'a>(global: &'a Path, repo: &'a Repo) -> impl Fn() -> Re
 fn valid_session(s: &str) -> bool {
     let n = s.chars().count();
     (1..=160).contains(&n) && !s.chars().any(|c| c.is_whitespace() || matches!(c, '=' | ':' | ';' | ','))
-}
-
-fn model_id(s: &str) -> bool {
-    let core = s.strip_suffix("[1m]").unwrap_or(s);
-    !core.is_empty()
-        && core.len() <= 100
-        && core.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 
 fn session_and_harness(repo: &Repo) -> Option<(String, &'static str)> {

@@ -1,11 +1,11 @@
 //! What the lead is given: a question of his that nobody answered, and after a call what of it was passed to nobody.
 
-use super::answers::park_or_say;
+use super::answers::emit_returning_answer;
 use super::call_record::{CallItem, CallRecord, CallTurn, HeardState, ItemState, OpenQuestion, TurnSource};
 use super::call_sheet::CallSheetStore;
 use super::front::{gate_of, CallGates, FrontRuntime};
 use super::her_words::promises_lookup_or_check;
-use super::his_words::{begins_with, is_hold_phrase, is_pure_small_talk, is_question, is_question_change_or_drop, wants_the_rest};
+use super::his_words::{begins_with, is_hold_phrase, is_pure_small_talk, is_question, is_question_change_or_drop};
 use super::look_rounds::STILL_LOOKING;
 use super::outgoing::{require_forward_room, resolve_lead, HisWords};
 use super::restart::{watch_question, ResumePaths, RESTARTED_NOTICE};
@@ -149,13 +149,12 @@ fn fate_of(calls: &[CallRecord], turn: &CallTurn, turn_over: bool, now_ms: u64) 
     }
 }
 
-/// Small talk, "go on", "stop", a number of the sheet, or a few words that ask nothing.
+/// Small talk, "stop", a number of the sheet, or a few words that ask nothing.
 fn never_an_ask(text: &str, norm: &str) -> bool {
     const COUNTS: &[&str] = &["number", "item", "the", "and", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "first", "second", "third", "last"];
     (norm.split(' ').count() <= 3 && !text.contains('?'))
         || is_pure_small_talk(text)
         || is_hold_phrase(text)
-        || wants_the_rest(text)
         || norm.split(' ').all(|w| COUNTS.contains(&w) || w.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -184,6 +183,11 @@ pub(super) fn pass_on_unanswered(store: &ChatStore, cfg: &FrontConfig, rt: &Fron
     let (calls, over) = sheet().untold();
     let mut said = false;
     for (rec, turn) in calls.iter().flat_map(|c| c.turns.iter().filter(|t| t.role == "user").map(move |t| (c, t))) {
+        // While the call runs the one loop has each turn, and ends it with an answer of its own unless he speaks over it. Only what
+        // he asked last, before he hung up, has nobody.
+        if cfg.one_loop && !(rec.ended && rec.turns.iter().rfind(|t| t.role == "user").is_some_and(|last| last.row_id == turn.row_id)) {
+            continue;
+        }
         let Fate::Unanswered(failed) = fate_of(&calls, turn, over.contains(&turn.row_id), crate::voice::call_record::now_epoch_ms()) else { continue };
         // By phone only while its window stands, as after the call.
         let window = rec.by_call.get(&turn.row_id);
@@ -219,9 +223,9 @@ pub(super) fn pass_on_unanswered(store: &ChatStore, cfg: &FrontConfig, rt: &Fron
         let item = sheet().add_item(&turn.text, &format!("asked {lead}"), "", &turn.row_id, Some(row_id.clone()));
         sheet().finish_item(item, ItemState::Out, None, &room);
         if !rec.ended && !std::mem::replace(&mut said, true) {
-            park_or_say(store, cfg, rt, &turn.row_id, "I passed that on to the lead.".to_owned(), String::new());
+            emit_returning_answer(store, cfg, rt, &turn.row_id, "I passed that on to the lead.");
         }
-        let q = OpenQuestion { item, row_id, about: clip_chars(&turn.text, AFTER_CALL_ANSWER_CHARS), window: window.cloned(), room: Some(room) };
+        let q = OpenQuestion { item, line_seat: None, row_id, about: clip_chars(&turn.text, AFTER_CALL_ANSWER_CHARS), window: window.cloned(), room: Some(room) };
         watch_question(at, rt, cfg, "", "", "", q);
     }
 }

@@ -32,7 +32,7 @@ pub(crate) fn look(global: &Path, push: &dyn Fn(&str, &str, &str) -> bool, hold:
         if said.as_deref() == Some(is) || said.as_deref() == Some("goal") && is.is_empty() {
             continue;
         }
-        if said.is_some() && !is.is_empty() {
+        if said.is_some() && !is.is_empty() && c["tell"] == "owner" {
             if hold {
                 continue;
             }
@@ -41,6 +41,7 @@ pub(crate) fn look(global: &Path, push: &dyn Fn(&str, &str, &str) -> bool, hold:
             } else {
                 ("Gain lost", format!("{name}, back at {} from best {}", c["now"]["value"], c["best"]["value"]))
             };
+            let body = c["say"][is].as_str().map_or(body, str::to_owned);
             if !push(title, &body, &format!("/climbs#climb-{id}")) {
                 kept["asked"] = json!(now);
                 whys.push(format!("the owner's push about {id} was not taken"));
@@ -67,9 +68,9 @@ mod tests {
         let heard = std::cell::RefCell::new(Vec::new());
         let push = |title: &str, body: &str, page: &str| { heard.borrow_mut().push(format!("{title}: {body} {page}")); true };
         let read = |state: &str, values: &[f64]| {
-            let climb = |id: &str, state: &str, values: &[f64]| json!({"id": id, "name": id, "unit": "core-hours", "better": "less", "state": state, "goals": [{"value": 0.5}],
+            let climb = |id: &str, state: &str, values: &[f64]| json!({"id": id, "name": id, "tell": if id == "quiet" { "lead" } else { "owner" }, "say": {"lost": "A landing costs more again"}, "unit": "core-hours", "better": "less", "state": state, "goals": [{"value": 0.5}],
                 "start": {"value": 2.0}, "best": {"value": 0.48}, "now": {"value": values.last()}, "curve": values.iter().map(|v| json!(["", v])).collect::<Vec<_>>()});
-            std::fs::write(root.join("climbs/climbs.json"), json!([climb("hours", state, values), climb("old-news", "goal", &[0.48])]).to_string()).unwrap();
+            std::fs::write(root.join("climbs/climbs.json"), json!([climb("hours", state, values), climb("quiet", state, values), climb("old-news", "goal", &[0.48])]).to_string()).unwrap();
             assert!(look(&global, &push, false, 0.0).is_empty());
         };
         read("climbing", &[2.0]);
@@ -78,6 +79,6 @@ mod tests {
             read(if values.last() == Some(&0.48) { "goal" } else { "climbing" }, values);
         }
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(*heard.borrow(), ["Goal reached: hours, 0.48 core-hours, goal 0.5 /climbs#climb-hours", "Gain lost: hours, back at 1.7 from best 0.48 /climbs#climb-hours"]);
+        assert_eq!(*heard.borrow(), ["Goal reached: hours, 0.48 core-hours, goal 0.5 /climbs#climb-hours", "Gain lost: A landing costs more again /climbs#climb-hours"]);
     }
 }

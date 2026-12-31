@@ -29,7 +29,7 @@ pub(super) fn signal(rules: &Rules, role: Role, room: &str, what: Signal) -> Got
     let to: BTreeSet<(Sort, &String)> = people
         .chain(guests)
         .chain(fleets)
-        .filter(|(sort, id)| reads(setup, room, *sort, id))
+        .filter(|(sort, id)| reads(setup, room, *sort, id, rules.ask.now))
         .collect();
     say(Answer::Signal {
         to: to.into_iter().map(|(sort, id)| (sort, id.clone())).collect(),

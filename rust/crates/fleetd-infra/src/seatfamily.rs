@@ -17,6 +17,38 @@ pub fn registered_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Opti
     names_a_family(seat, family).then_some(family)
 }
 
+/// Owner-controlled list of registered families that may accept other people’s work.
+pub const SHARED_FAMILIES: &str = "seat.shared_families";
+
+/// The words that count: his list, or his `{add, drop}` over the shipped one, else the shipped one. A delta read as it
+/// stands is no list, and shares nothing.
+pub fn shared_words(own: Option<&Value>) -> Value {
+    let shipped = crate::settings_read::fleet_default(SHARED_FAMILIES);
+    let over = own.and_then(|own| crate::settings_keyed::resolve_delta(&crate::settings_read::as_words_val(&shipped), own));
+    over.map(Into::into).or_else(|| own.cloned()).unwrap_or(shipped)
+}
+
+/// Why an agent does not take somebody's question: true whether a person's plan pays for it or a server of the owner's own
+/// that he has not opened. What pays is not known here, so it is not said.
+pub const ONLY_ITS_OWNER: &str = "takes work only from its owner, who has not opened it to others";
+
+/// Only a registered billing family can share work. Validate the entire list, even after a match.
+pub fn serves_others(seat: &str, record: &Map<String, Value>, words: &Value) -> bool {
+    let (Some(family), Some(words)) = (registered_family(seat, record), words.as_array()) else { return false };
+    let mut shared = false;
+    for word in words {
+        let Some(word) = word.as_str() else { return false };
+        if let Some(prefix) = word.strip_suffix("-*") {
+            if !family_word(prefix) { return false; }
+            shared |= family.strip_prefix(prefix).and_then(|tail| tail.strip_prefix('-')).is_some_and(|suffix| !suffix.is_empty());
+        } else {
+            if !family_word(word) || word == UNKNOWN_WORD { return false; }
+            shared |= family == word;
+        }
+    }
+    shared
+}
+
 /// The family whose eyes a seat reads with, for a cross-family read: `claude` when the register names a Claude model as the one that answers (`upstream_model`, else `model`), whatever program or key serves it, else its [`registered_family`].
 pub fn reading_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
     let model = ["upstream_model", "model"].iter().find_map(|k| record.get(*k)?.as_str().map(str::trim).filter(|m| !m.is_empty()));
@@ -135,6 +167,19 @@ pub fn antigravity_model_group(record: &Map<String, Value>, model_groups: &[Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sharing_is_by_registered_family_and_a_complete_list() {
+        let shipped = crate::settings_read::fleet_default(SHARED_FAMILIES);
+        let allows = |family: Value, words: &Value| serves_others("agent", json!({"family": family, "model": "claude"}).as_object().unwrap(), words);
+        for family in ["anthropic-api-opus", "openai-api-astra"] { assert!(allows(json!(family), &shipped)); }
+        for family in ["openai-api-", "openai-apix", "claude", "qwen4", "unknown"] { assert!(!allows(json!(family), &shipped)); }
+        assert!(!serves_others("agent", &Map::new(), &shipped));
+        assert!(allows(json!("qwen4"), &json!(["qwen4"])));
+        for words in [Value::Null, json!("qwen4"), json!([]), json!(["qwen4", 42]), json!(["qwen4", "*"])] {
+            assert!(!allows(json!("qwen4"), &words));
+        }
+    }
 
     #[test]
     fn antigravity_model_group_maps_claude_and_gemini_models_from_record_or_cmd() {

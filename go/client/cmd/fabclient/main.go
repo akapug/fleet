@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"bytes"
@@ -57,7 +57,8 @@ const (
 		"  --no-supersede                keep this branch's older queued runs, and this one when its lane or main moves on\n" +
 		"  --no-answer-reuse             job.fabtest_trial's answer reuse never stands in for this run\n" +
 		"  --again JOB, --job-id ID\n" +
-		"  --booking B                 the booking this job draws from (FAB_BOOKING when absent); only its holder may name it\n" +
+		"  --booking B                 the booking this job draws from (FAB_BOOKING when absent): it runs on the booking's node, or waits\n" +
+		"      for it. A seat's booking matches the seat the job declares; a login's, any seat of it\n" +
 		"  not served, and refused by name: --steps, --state, --focus, --plan,\n" +
 		"  --volume, --role, --isolated-toolchain"
 	jobUsage = "usage: fab job <get|show|state|list|log|cancel|kill|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
@@ -71,6 +72,11 @@ const (
 		"  fab job list --failed [--json]   failed jobs with id, lane, seat, and ready log_cmd\n" +
 		"  fab job list --lines        one line a job: id, state, node, seat, age, the command cut at 80 letters (40 unless --limit says more)\n" +
 		"  fab job list --compact      the records' compact form, still JSON on stdout\n" +
+		"  fab job list --since 24h    every job that FINISHED in the last 24h (7d, 14d), from fabd's store, compact; --limit N stops early.\n" +
+		"                              Past job.result_retention_min (7 days) a job is placed by the time it was submitted, not by when it ended\n" +
+		"                              --since takes no --running, --waiting, --before or --submitted-by\n" +
+		"  fab job list               a long command is cut in a list (command_truncated: true in --json): read it whole with\n" +
+		"                              fab job get JOB, and do not filter a list by command text alone\n" +
 		"  fab job list --seat NAME    jobs whose serves.seat equals NAME\n" +
 		"  fab job list --mine         jobs that serve this seat (FLEET_CHAT_NAME)\n" +
 		"  fab job artifacts JOB [--file PATH [--to FILE]]   its result files, or only that one, into FILE or .fab-artifacts/JOB.files/PATH\n" +
@@ -81,11 +87,14 @@ const (
 		"to search a whole log: fab job log JOB_ID --offset 0 | grep -n PATTERN"
 )
 
-func main() {
-	if len(os.Args) == 3 && os.Args[1] == fabd.WaitCarrierVerb { // started by a follow (go/client/internal/fabd/waitcarrier.go)
-		os.Exit(fabd.ServeWaitCarrier(os.Args[2], os.Stdin))
+// Run is what bin/fabclient's main did, and the one entry the kept client calls for the verbs only this tree serves
+// (fab book, maint, gc, input and the job list cmd/fabc does not answer). It takes the words after the program name.
+// The wait-carrier arm is here too: a follow's carrier is this package's process once one client stands beside fabd.
+func Run(argv []string) int {
+	if len(argv) == 2 && argv[0] == fabd.WaitCarrierVerb { // started by a follow (go/client/internal/fabd/waitcarrier.go)
+		return fabd.ServeWaitCarrier(argv[1], os.Stdin)
 	}
-	os.Exit(runRouted(os.Args[1:]))
+	return runRouted(argv)
 }
 
 func run(args []string) int {
@@ -1216,6 +1225,11 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 		command = built
 		say("test: by name:\n  " + strings.Join(lines, "\n  "))
+	} else if !lane.againNamed && len(command) > 0 {
+		if narrowed, note := byname.NarrowCargoTest(repoDir, tip, command); note != "" {
+			command = narrowed
+			say(note)
+		}
 	}
 	// A rerun keeps its source job's command.
 	if !lane.againNamed {
@@ -1507,6 +1521,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				suffix = " REPLAYED"
 			}
 			fmt.Fprintf(os.Stderr, "fab: job %s %s%s\n", jobID, fabd.PyStr(reply["state"]), suffix)
+			if reply["fabtest_reuse"] == nil {
+				rec, _ := reply["job_record"].(map[string]any)
+				fmt.Fprintf(os.Stderr, "fab: %s\n", fabd.CutSentence(jobID, rec, true))
+			}
 		}
 		return 0
 	}
@@ -1536,7 +1554,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			fabd.Str(receipt["receipt_id"]), commit, suffix)
 		if reply["fabtest_reuse"] == nil {
 			rec, _ := reply["job_record"].(map[string]any)
-			fmt.Fprintf(os.Stderr, "fab: %s\n", fabd.CutSentence(jobID, rec))
+			fmt.Fprintf(os.Stderr, "fab: %s\n", fabd.CutSentence(jobID, rec, false))
 		}
 	}
 	held := fabd.HoldJob(b, projectID, jobID, key, os.Stdout, cancelOnExit)
@@ -1637,6 +1655,7 @@ func cmdJob(args []string) int {
 	var running, waiting, failed, compact, linesFlag, sizeOnly, follow, asJSON, hasGeneration, pushQualOnly bool
 	var limit int
 	var before *int64
+	var since time.Duration
 	var offset int64
 	var hasOffset bool
 	var hasBytes bool
@@ -1809,6 +1828,17 @@ func cmdJob(args []string) int {
 				return 1
 			}
 			limit = n
+		case "--since":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			age, err := sinceAge(v)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			since = age
 		case "--before":
 			v, ok := needVal(flagName)
 			if !ok {
@@ -1888,6 +1918,10 @@ func cmdJob(args []string) int {
 		}
 		resize = fields
 	}
+	if since != 0 && (verb != "list" || running || waiting || before != nil || submittedBy != "") {
+		fmt.Fprintln(os.Stderr, "fab job list --since reads finished jobs: it takes no --running, --waiting, --before or --submitted-by")
+		return 1
+	}
 	if waiting && (verb != "list" || running || failed || compact || linesFlag || limit > 0 || before != nil || submittedBy != "" || treeFilter != "" || laneFilter != "" || seatFilter != "") {
 		fmt.Fprintln(os.Stderr, "fab job list --waiting names every waiting job of the project; it takes --project and --json only")
 		return 1
@@ -1944,10 +1978,10 @@ func cmdJob(args []string) int {
 			stateFilter = "FAILED"
 		}
 		pageLimit := limit
-		if linesFlag && pageLimit <= 0 {
+		if linesFlag && pageLimit <= 0 && since == 0 {
 			pageLimit = 40
 		}
-		reply, err := fabd.JobListWithOptions(b, fabd.JobListOptions{
+		options := fabd.JobListOptions{
 			Project:     project,
 			Live:        running,
 			State:       stateFilter,
@@ -1958,7 +1992,13 @@ func cmdJob(args []string) int {
 			Lane:        laneFilter,
 			Seat:        seatFilter,
 			Compact:     compact,
-		})
+		}
+		var reply map[string]any
+		if since != 0 {
+			reply, err = listSince(b, options, since)
+		} else {
+			reply, err = fabd.JobListWithOptions(b, options)
+		}
 		if err != nil {
 			return exitForErr(err)
 		}
@@ -1974,7 +2014,9 @@ func cmdJob(args []string) int {
 			doc := map[string]any{"jobs": reply["jobs"], "next_before": reply["next_before"]}
 			if held, cut := reply["held_since"]; cut {
 				doc["held_since"] = held
-				doc["held_where"] = fabd.HeldWhere(reply)
+			}
+			if since != 0 {
+				doc = map[string]any{"jobs": reply["jobs"], "since": reply["since"], "until": reply["until"], "whole": reply["whole"]}
 			}
 			out, _ := json.Marshal(doc)
 			fmt.Println(string(out))
@@ -2009,11 +2051,10 @@ func cmdJob(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "fab job list: cut at %d jobs, %s; older ones: --before %d\n", len(jobs), why, row)
 		} else if held, cut := fabd.NumIntOK(reply["held_since"]); cut && !more && !(limit > 0 && len(jobs) >= limit) {
-			where := "No copy of them is named; a job older than the record reads by its id alone."
-			if w := fabd.HeldWhere(reply); w != "" {
-				where = "What fabd keeps of them: " + w + " under its state root."
-			}
-			fmt.Fprintf(os.Stderr, "fab job list: the record of finished jobs begins at %s; older ones are not listed here. %s; an older one reads by its id (fab job get JOB)\n", dayClockZ(held+1), where)
+			fmt.Fprintf(os.Stderr, "fab job list: the record of finished jobs begins at %s; older ones: --since 24h (or 7d, 14d); one reads by its id (fab job get JOB)\n", dayClockZ(held+1))
+		}
+		if said, ok := reply["said"].(string); ok {
+			fmt.Fprintln(os.Stderr, said)
 		}
 		if len(outBuf) > 200*1024 {
 			fmt.Fprintln(os.Stderr, "fab job list --lines is one line a job")

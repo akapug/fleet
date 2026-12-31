@@ -9,7 +9,6 @@ use super::names::{is_name_of, seats_by_sound};
 use super::outgoing::{execute_talk_pass, resolve_talk_pass, HisWords, ResolvedRoute};
 use super::parser::PassCmd;
 use super::projects::spoken_seat_label;
-use super::prompt::talk_prefix;
 use super::say::{append_front_reply_or_dm, say_without_model};
 use super::settings::FrontConfig;
 use fleetd_chat::store::ChatStore;
@@ -139,14 +138,10 @@ pub(super) fn straight_line(store: &ChatStore, owner_name: &str, words: String, 
     };
     let send = |line: &Line, words: &str, said: String| {
         let my_seq = rt.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (prefix, status) = {
-            let call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
-            (talk_prefix(digest, &call, &rt.names.get(store, &cfg.lead).spoken, cfg.tone), call.status_now(digest))
-        };
         let his = HisWords { now: words.to_owned(), before: Vec::new(), fault: None, asked_back: None, beside: None, adds_to: None, via: digest.via, line: Some(line.clone()), to: None, back: false };
         let to = PassCmd { target: line.seat.clone(), reason: String::new() };
         execute_talk_pass(
-            store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &[said], &prefix, &status, &to, &[], false, &mut Vec::new(), &[],
+            store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &[said], "", "", &to, &[], false, &mut Vec::new(), &[],
         );
     };
     let asked = line_word(&words, &names);

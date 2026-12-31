@@ -35,7 +35,7 @@ func cmdAgreement(argv []string) int {
 	argv = argv[1:]
 	values := map[string]string{}
 	var err error
-	for _, name := range []string{"--client-root", "--file", "--project", "--fabd-repo"} {
+	for _, name := range []string{"--client-root", "--file", "--project", "--fabd-repo", "--repo-id"} {
 		var value string
 		if value, _, argv, err = take(argv, name); err != nil {
 			return die(err.Error())
@@ -64,6 +64,9 @@ func cmdAgreement(argv []string) int {
 		return die("fab: " + values["--file"] + " lacks a non-empty \"record\" or \"signature\"\n" + agreementFormat)
 	}
 	project, repoID := values["--project"], values["--fabd-repo"]
+	if repoID == "" {
+		repoID = values["--repo-id"]
+	}
 	if project == "" {
 		project = binding.Project
 	}

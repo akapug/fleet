@@ -290,8 +290,9 @@ pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
 /// FIFO-trim a JSONL state file to its newest whole lines. Keeps the smallest suffix that is at most `max_bytes`
 /// AND holds at least `min_lines` complete lines; when even `min_lines` lines would exceed `max_bytes` the floor
 /// wins and exactly `min_lines` lines are kept. A file already within the bound, missing, or holding fewer complete
-/// lines than the floor is left alone (`Ok(false)`). The kept bytes start on a line boundary, so no reader ever
-/// sees half a row; the file's mode is preserved. The rewrite is a temp file renamed over `path` in the same
+/// lines than the floor is left alone (`Ok(false)`). A file past the bound is cut to seven eighths of it, so a full
+/// ledger is rewritten once in many appends, not on each. The kept bytes start on a line boundary, so no reader
+/// ever sees half a row; the file's mode is preserved. The rewrite is a temp file renamed over `path` in the same
 /// directory ([`replace_atomic`]), never a truncate in place, so a reader's fold sees the new inode whole. The
 /// caller owns the path's parent and any writer lock shared with appenders.
 // writes: fleet's own
@@ -326,7 +327,7 @@ pub fn trim_jsonl_tail(path: &Path, max_bytes: u64, min_lines: usize) -> io::Res
     // byte_start: the earliest offset whose suffix fits `max_bytes`, advanced to the next line boundary. It can
     // reach `n` when no line boundary sits inside the last `max_bytes` (one giant tail line): the byte bound is then
     // infeasible and the floor's own start governs.
-    let mut byte_start = n.saturating_sub(max_bytes as usize);
+    let mut byte_start = n.saturating_sub((max_bytes - max_bytes / 8) as usize);
     while byte_start > 0 && byte_start < n && data[byte_start - 1] != b'\n' {
         byte_start += 1;
     }
@@ -1327,6 +1328,17 @@ pub fn take_inherited_pipe(fd: i32) -> io::Result<File> {
         return Err(bad_input("the descriptor is not a pipe"));
     }
     Ok(file)
+}
+
+/// For the rest of this process its standard output is a pipe whose reading end is closed, as after `| head`: every write
+/// from here on meets a broken pipe. For a test's own child process, which has to end by itself.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(unsafe_code)]
+pub fn stdout_onto_closed_pipe() -> io::Result<()> {
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    // SAFETY: both descriptors are open; dup2 only makes number 1 another name of the writing end.
+    if unsafe { libc::dup2(writer.as_raw_fd(), 1) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Open an existing FIFO write-only non-blocking with `O_CLOEXEC | O_NOFOLLOW` (a dedicated stopper wake end).

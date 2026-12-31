@@ -49,8 +49,9 @@ interface Reading {
 
 const LINE_HEAD = "MOOD: last check-in: ";
 const LINE_TAIL =
-  ". How is work, really? Run `fleet seat mood set <word> --rating 1-5` (1 very unhappy, 5 nothing missing); " +
-  "under 5 add `--blocker \"what would make it a 5 pain:slow-build\"`. Then carry on.";
+  ". Check in now, even if unchanged. Run this before your final text (even `.`): " +
+  "`fleet seat mood set <word> --rating 1-5` (1 very unhappy, 5 nothing missing); " +
+  "under 5 add `--blocker \"what would make it a 5 pain:slow-build\"`.";
 
 /** `mood._ago(seconds)`: whole days, hours or minutes, else seconds; `int()` truncates toward zero. */
 function ago(seconds: number): string {

@@ -18,6 +18,17 @@ const ADD_RECORD_FLAGS: [&str; 32] = [
 ];
 const ADD_PROVENANCE: [&str; 4] = ["--provider", "--upstream-model", "--model", "--plan"];
 
+/// An agent on a server of the owner's own answers him alone until he says that no person's plan pays for it. The address
+/// does not show that (a gate on this computer may spend one), so the add gives him the line instead of writing it.
+fn members_wait(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Option<String> {
+    use fleetd_infra::seatfamily::{registered_family, serves_others, shared_words, SHARED_FAMILIES};
+    if !record.contains_key("endpoint") || record.contains_key("token_file") { return None; }
+    let family = registered_family(seat, record).filter(|family| !["claude", "codex"].contains(family))?;
+    let own = read_settings_file(&duty.global_dir).ok()?;
+    if serves_others(seat, record, &shared_words(own.get(SHARED_FAMILIES))) { return None; }
+    Some(format!("  other people you let in: it takes no work from them yet. If no person's plan pays for the {family} agents here: `fleet settings set {SHARED_FAMILIES} --add {family} --because \"my own model server\"`"))
+}
+
 fn provenance(flags: &BTreeMap<String, String>) -> Result<Map<String, Value>, crate::Error> {
     let mut fields = Map::new();
     for flag in ADD_PROVENANCE {
@@ -156,14 +167,15 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         return CliAnswer::refuse(2, ADD_USAGE.into());
     };
     let seat = seat.as_str();
+    let dry = flags.contains_key("--dry-run");
     if let Some(path) = flags.get("--adopt-launch") {
         if flags.keys().any(|k| !matches!(k.as_str(), "--adopt-launch" | "--replace" | "--dry-run") && !ADD_PROVENANCE.contains(&k.as_str())) {
             return CliAnswer::refuse(2, ADOPT_USAGE.into());
         }
-        if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
+        if let Some(denied) = add_may_act(duty, call, seat, dry) { return denied; }
         return adopt_launch(duty, seat, path, &flags);
     }
-    if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
+    if let Some(denied) = add_may_act(duty, call, seat, dry) { return denied; }
     let mut took = Vec::new();
     if addfill::applies(&flags) {
         if !flags.contains_key("--replace") && matches!(duty.register().add_slot(seat), Ok(record::AddSlot::Held)) {
@@ -366,6 +378,12 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         }
         record.insert("config_home".into(), json!(shown));
     }
+    if let Some(cli) = crate::cliprompt::cli_of(&record) {
+        if let Some((_, _, way)) = crate::cliprompt::SIGNIN_PAGES.iter().find(|(word, _, _)| *word == cli) {
+            took.push(format!("sign in: {} signs in in its own window, the first time it runs with no login. {} After `fleet seat spawn {seat}` do that there: `{}`",
+                cli, way, crate::cliprompt::window_word(record.get("pane_host").and_then(Value::as_str), seat)));
+        }
+    }
     let folder_port = matches!(&slot, record::AddSlot::Folder(base) if crate::proxytriple::start_port(base).is_some());
     if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY)
         && crate::proxytriple::start_port(&record).is_none()
@@ -404,6 +422,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             record.get("harness").and_then(Value::as_str).unwrap_or(""),
             record.get("pane_host").and_then(Value::as_str).unwrap_or(""),
         )];
+        if let Some(note) = super::identity_admin::dry_run_plan_note(duty, call, seat) { lines.insert(0, note); }
         let carries = crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str));
         if carries {
             let bytes = crate::carryoptin::DEFAULT_OPTIN_CARRY_BYTES;
@@ -434,10 +453,12 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             lines.extend(room.iter().map(|dir| format!("  {}", make_own_room(seat, dir))));
             lines.extend(no_room.iter().map(|why| format!("  {why}")));
             lines.extend(super::windows::window_from_server(duty, call, seat, &record));
+            lines.extend(members_wait(duty, seat, &record));
             lines.extend(crate::team::join_at_open(&duty.global_dir, seat, &record, call.caller).into_iter().map(|words| format!("  {words}")));
             if let Some(dir) = record.get("worktree").and_then(Value::as_str) {
                 lines.extend(duty.start_trust_warning(seat, &record, Path::new(dir), true).map(|words| format!("  {words}")));
             }
+            lines.push(format!("next: fleet seat start {seat} opens it in a pane of its own; fleet seat launch {seat} runs it in this terminal (this shell becomes the seat's)"));
             let mut answer = CliAnswer::out(0, lines);
             agentmint_on_add(duty, &register, seat, &record, &mut answer);
             answer

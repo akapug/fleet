@@ -3,15 +3,17 @@
 //! Every file read uses `owner_reads::read_regular` (`open_no_follow` + byte bound) and every
 //! state update writes atomically via `fleetd_infra::fs::replace_atomic` under `LockGuard`.
 
+use crate::registry::post;
 use crate::decisions::DecisionStore;
 use crate::owner_writes_b2::{ask_seat_verb, said_refused};
 use crate::owner_reads::{
     burn_family_names, cap_day_end, cap_day_moment, config_backups_dir, find_codex_member, format_utc_min,
-    has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_doc, load_accounts_state,
+    has_parent_dir, inspect_home_auth, estate_config_roots, load_accounts_doc, load_accounts_state,
     now_epoch, read_config_backups, read_friction_dial, read_json_opt, read_regular,
-    resolve_estate_config_path, sorted_json_paths, valid_word_token,
+    sorted_json_paths, valid_word_token,
     ACCOUNT_FIELDS, DIAL_KEY, DIAL_MAX, DIAL_MIN,
 };
+use fleetd_store::estate_config;
 use crate::settings::DEFAULT_MOOD_STICKERS;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256};
 use fleetd_infra::fs::{configwrite, open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
@@ -35,22 +37,22 @@ const LOCK_POLL: Duration = Duration::from_millis(20);
 
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
     let res = match path {
-        "/api/owner/accounts" => post_accounts(store, payload),
-        "/api/owner/actuators" => post_actuators(store, payload),
-        "/api/owner/burn/declare" => post_burn_declare(store, payload),
-        "/api/owner/capacity/set" => post_capacity_set(store, payload),
-        "/api/owner/codex-reset" => post_codex_reset(store, payload),
-        "/api/owner/config" => post_config(store, payload),
-        "/api/owner/config/restore" => post_config_restore(store, payload),
-        "/api/owner/cwd" => post_cwd(store, payload),
-        "/api/owner/experts" => post_experts(store, payload),
-        "/api/owner/force-move" => post_force_move(store, payload),
-        "/api/owner/friction/dial" => post_friction_dial(store, payload),
-        "/api/owner/furlough/recall" => post_furlough_recall(store, payload),
-        "/api/owner/homes" => post_homes(store, payload),
-        "/api/owner/kudos" => post_kudos(store, payload),
-        "/api/owner/launch" => post_launch(store, payload),
-        "/api/owner/models" => post_models(store, payload),
+        post::ACCOUNTS => post_accounts(store, payload),
+        post::ACTUATORS => post_actuators(store, payload),
+        post::BURN_DECLARE => post_burn_declare(store, payload),
+        post::CAPACITY_SET => post_capacity_set(store, payload),
+        post::CODEX_RESET => post_codex_reset(store, payload),
+        post::CONFIG => post_config(store, payload),
+        post::CONFIG_RESTORE => post_config_restore(store, payload),
+        post::CWD => post_cwd(store, payload),
+        post::EXPERTS => post_experts(store, payload),
+        post::FORCE_MOVE => post_force_move(store, payload),
+        post::FRICTION_DIAL => post_friction_dial(store, payload),
+        post::FURLOUGH_RECALL => post_furlough_recall(store, payload),
+        post::HOMES => post_homes(store, payload),
+        post::KUDOS => post_kudos(store, payload),
+        post::LAUNCH => post_launch(store, payload),
+        post::MODELS => post_models(store, payload),
         _ => return None,
     };
     Some(match res { Ok(v) => (200, v), Err(e) => e })
@@ -142,8 +144,8 @@ pub(crate) fn settings_product(store: &DecisionStore) -> Result<Product, (u16, V
 pub(crate) fn owner_admit(product: &Product) -> impl Fn(&str) -> Result<(), String> + '_ {
     move |key: &str| match product.cat.authority_of(key).and_then(|a| a.get("write")).and_then(val::Value::as_str) {
         None | Some("identity.add" | "settings.set") => Ok(()),
-        // The guard kinds a turn he opened passes, what a guest's turn may do, the machines agents administer, and cross-repo task grant scope are set by his own page alone (Guards).
-        Some(_) if matches!(key, crate::guards_page::TURN_KEY | crate::guards_page::GUEST_KEY | crate::guards_page::HOSTS_KEY | crate::guards_page::GRANT_SCOPE_KEY) => Ok(()),
+        // The guard kinds a turn he opened passes, what a guest's turn may do, the machines agents administer, cross-repo task grant scope, whose members count as members, whether a project's people answer its cards, which project's home shows this Fleet to him, which project's home may keep a private copy of his own talk with agents, whose members may sign in here, and console visitors are set by his own page alone (Guards).
+        Some(_) if matches!(key, crate::guards_page::TURN_KEY | crate::guards_page::GUEST_KEY | crate::guards_page::HOSTS_KEY | crate::guards_page::GRANT_SCOPE_KEY | crate::guards_page::MEMBERS_KEY | fleetd_chat::owner_cards::PEOPLE_ANSWER | fleetd_line::LOOK_KEY | fleetd_line::OWN_TALK_KEY | crate::linked::KEY | crate::people::KEY) => Ok(()),
         Some("seats.manage") if product.cat.entry(key).is_some_and(|e| e.get("choice").is_some()) => Ok(()),
         Some(grant) => Err(format!("{key} needs the {grant} grant: set it with `fleet settings set`")),
     }
@@ -374,18 +376,20 @@ fn post_codex_reset(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
     ))
 }
 
-fn classify_editable_config(store: &DecisionStore, raw_path: &str) -> Result<(PathBuf, PathBuf, &'static str), (u16, Value)> {
-    let (path, canon, kind) = resolve_estate_config_path(
-        store,
-        raw_path,
-        "Not saved",
-        "path (the file's full path) is required",
-    )
-    .map_err(|(st, msg)| (st, json!({"error": msg})))?;
-    if is_project_modules_json(store, &path) || is_project_modules_json(store, &canon) {
-        return Err(e400("Not saved: this file is read only here (per-project modules.json)"));
+/// Where a save through the door lands, and the family it writes as.
+///
+/// A file the door has never shown him is not saved over: the gate can name one that is not there
+/// yet (which `fleet configs edit` needs to create a new file), and a save here would create it.
+fn classify_editable_config(store: &DecisionStore, raw_path: &str) -> Result<(PathBuf, &'static str), (u16, Value)> {
+    let got = estate_config(&estate_config_roots(store)[..], raw_path.trim())
+        .map_err(|why| (400, json!({"error": format!("Not saved: {why}")})))?;
+    if !got.read.exists {
+        return Err(e400(format!("Not saved: {} does not exist", got.path.display())));
     }
-    Ok((path, canon, kind))
+    if let Some(why) = got.readonly {
+        return Err(e400(format!("Not saved: {why}")));
+    }
+    Ok((got.path, got.kind))
 }
 
 /// A configwrite refusal as the door's answer: the retryable conflict keeps its `conflict` code,
@@ -405,9 +409,9 @@ fn config_write_refusal(err: &configwrite::CwError) -> (u16, Value) {
 }
 
 // writes: the config file the owner's form names; asked fleetd owner door
-fn save_config_locked(store: &DecisionStore, canon_path: &Path, kind: &str, new_bytes: &[u8], revision: &str, done: String) -> WriteRes {
+fn save_config_locked(store: &DecisionStore, path: &Path, kind: &str, new_bytes: &[u8], revision: &str, done: String) -> WriteRes {
     let new_str = std::str::from_utf8(new_bytes).map_err(|_| e400("Not saved: content is not valid UTF-8"))?;
-    match configwrite::write(canon_path, new_str, revision, kind, &config_backups_dir(store)) {
+    match configwrite::write(path, new_str, revision, kind, &config_backups_dir(store)) {
         Ok(wrote) => Ok(json!({"ok": true, "said": done, "revision": wrote.revision})),
         Err(err) => Err(config_write_refusal(&err)),
     }
@@ -418,9 +422,9 @@ fn post_config(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     if content.is_empty() { return Err(e400("path and non-empty content are required")); }
     let rev = trim_s(payload.get("revision"));
     if rev.is_empty() { return Err(e409("the editor's revision is required; reload it. Nothing was saved.", "conflict")); }
-    let (path, canon, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
+    let (path, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
     let done = format!("Saved {}.", path.display());
-    save_config_locked(store, &canon, kind, content.as_bytes(), rev, done)
+    save_config_locked(store, &path, kind, content.as_bytes(), rev, done)
 }
 
 fn post_config_restore(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -430,16 +434,16 @@ fn post_config_restore(store: &DecisionStore, payload: &Map<String, Value>) -> W
     }
     let rev = trim_s(payload.get("revision"));
     if rev.is_empty() { return Err(e409("the editor's revision is required; reload it. Nothing was put back.", "conflict")); }
-    let (path, canon, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
+    let (path, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
     let path_str = path.display().to_string();
-    if !read_config_backups(store, &path_str, &canon).iter().any(|b| b.get("backup").and_then(Value::as_str) == Some(backup)) {
+    if !read_config_backups(store, &path_str, &path).iter().any(|b| b.get("backup").and_then(Value::as_str) == Some(backup)) {
         return Err(e400("not a backup of that file"));
     }
     let bbytes = read_regular(Path::new(backup), store.max_bytes()).map_err(e503)?.ok_or_else(|| e400("backup file no longer exists"))?;
     // A backup holds the file's raw bytes; the writer's contract is the decoded text — a UTF-8
     // BOM comes off the way configwrite::read takes it, or encode would write it twice.
     let bbytes = bbytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bbytes.as_slice());
-    save_config_locked(store, &canon, kind, bbytes, rev, format!("Put back the backup over {path_str}; what was there is backed up."))
+    save_config_locked(store, &path, kind, bbytes, rev, format!("Put back the backup over {path_str}; what was there is backed up."))
 }
 
 fn post_cwd(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -688,7 +692,20 @@ fn post_launch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
 
 fn post_models(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_s(payload.get("action"));
-    let because = plain_text(payload.get("because"), 2000).ok_or_else(|| e400("because is required"))?;
+    // A press left empty says what to write, in the words of the page's own forms.
+    let missing = match action {
+        "set" if ["name", "role"].iter().any(|k| trim_s(payload.get(*k)).is_empty()) => Some("Name the model and pick its role."),
+        "tree-set" if payload.get("tree").is_none() || trim_s(payload.get("because")).is_empty() => Some("Write who is asked, in order, with commas between them, and say why."),
+        "tree-add" | "tree-rm" if ["word", "because"].iter().any(|k| trim_s(payload.get(*k)).is_empty()) => Some("Write who is asked and say why."),
+        _ => None,
+    };
+    if let Some(say) = missing { return Err(e400(say)); }
+    let because = plain_text(payload.get("because"), 2000).ok_or_else(|| e400(match action {
+        "set" => "Say why: the ledger keeps it.",
+        "drop" => "Say why it is disqualified: the ledger keeps it.",
+        "trial" => "Say why it comes back: the ledger keeps it.",
+        _ => "because is required",
+    }))?;
     // A rung is free text on purpose (a seat or a family, `fleet models`), so only its shape is checked.
     let shape = "letters, digits and . _ / @ + - only, no spaces, starting with a letter or digit";
     let word = |k: &str| match trim_s(payload.get(k)) {

@@ -1786,7 +1786,7 @@ impl Merger {
     }
 
     /// Raw diff entries `[src_mode, dst_mode, src_oid, dst_oid]` per path for `place.parent..place.commit`.
-    fn raw_diff(&self, place: &Place) -> Said<RawDiff> {
+    pub(crate) fn raw_diff(&self, place: &Place) -> Said<RawDiff> {
         let out = self.run(
             self.command(&["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "--no-commit-id", "-z", place.parent.as_str(), place.commit.as_str()]),
             None,

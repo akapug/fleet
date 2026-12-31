@@ -96,11 +96,12 @@ func Write(path, jobID, root string, bound map[string]string) error {
 	if err != nil {
 		return err
 	}
-	kept = append(kept, Entry{jobID, value})
+	added := Entry{jobID, value}
+	kept = append(kept, added)
 	if len(kept) > Max {
 		kept = kept[len(kept)-Max:]
 	}
-	return Replace(path, kept)
+	return Store(path, kept, added)
 }
 
 // Replace serialises kept into a temp file, fsyncs it and swaps it in for path. Any error before
@@ -149,9 +150,14 @@ func Replace(path string, kept []Entry) error {
 	return nil
 }
 
-// Read reads the cache in its key order; a file that is missing or not one JSON object reads as empty, as
-// routewrap.py's writer takes it.
+// Read reads the cache in its key order, the appended records newest; an index file that is missing or not one
+// JSON object reads as empty, as routewrap.py's writer takes it.
 func Read(path string) []Entry {
+	pending := Pending(path)
+	return Apply(readIndex(path), pending)
+}
+
+func readIndex(path string) []Entry {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil

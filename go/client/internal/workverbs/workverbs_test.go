@@ -95,6 +95,17 @@ var indexCures = [][2]string{
 		"release <lane> --stale",
 		"release <lane> --stale | release <branch> --superseded REASON --tip SHA --by SHA",
 	},
+	{
+		"`fab work reap` is the same pass\n  install-guard",
+		"`fab work reap` is the same pass\n" +
+			"  repair-remote [--dry-run]              put back a turned remote origin address of a shared checkout, read from\n" +
+			indent + "the records that hold it, never from the caller; --dry-run only says what it would write\n" +
+			"  install-guard",
+	},
+	{
+		"fleetd serves list, claim, release, stash and gc; peek runs locally.",
+		"fleetd serves list, claim, release, stash, gc and repair-remote; peek runs locally.",
+	},
 }
 
 // indent is where a row's gloss starts, on the row or on the continuation line beneath a row too long for the column.
@@ -149,6 +160,17 @@ var helpCures = [][2]string{
 	{
 		"gc [--apply]\n",
 		"gc [--apply] | clone SRC [DST]\n",
+	},
+	{
+		"gc [--apply] | clone SRC [DST]\n",
+		"gc [--apply] | repair-remote [--dry-run] | clone SRC [DST]\n",
+	},
+	{
+		"and claim, release, stash and gc are one call to the resident, which holds the claims lock and the one lease store the list reads; gc moves finished rooms to the trash, dry by default. Peek runs locally.",
+		"and claim, release, stash, gc and repair-remote are one call to the " +
+			"resident, which holds the claims lock and the one lease store the list reads; gc moves finished rooms to the trash, " +
+			"dry by default; repair-remote puts back a turned remote origin address of a shared checkout, read from the records " +
+			"that hold it, never from the caller. Peek runs locally.",
 	},
 }
 

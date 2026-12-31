@@ -830,6 +830,9 @@ mod tierguard_tick_tests {
             Some(0)
         );
 
+        let status = global.join(".state/tierguard.json");
+        let stood = std::fs::read(&status).unwrap();
+
         // 40 warm ticks over unchanged scopes must not re-read the 20 x 3 x 16 KiB environ files (~38 MB if uncached).
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         for _ in 0..40 {
@@ -839,6 +842,7 @@ mod tierguard_tick_tests {
             );
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        assert_eq!(std::fs::read(&status).unwrap(), stood, "40 looks that moved nothing wrote the status anew");
         eprintln!("[METRIC tierguard_tick_40x_warm] warm_rchar={warm_rchar}");
         assert!(
             warm_rchar < 512 * 1024,
@@ -881,6 +885,8 @@ mod tierguard_tick_tests {
             Some(1)
         );
         assert_eq!(calls, 1, "new agent-marked scope must be adopted on the next tick");
+        let status: serde_json::Value = serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+        assert_eq!(status["moved"], 1, "a move is written at once: {status}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -65,11 +65,10 @@ func TestNativeComputeHasNoOldEntryCapability(t *testing.T) {
 		word := strings.TrimPrefix(verb, "fab ")
 		for _, argv := range [][]string{{word, "--help"}, {word, "--min-core-speed", "1"}, {word, "--", "--help"}} {
 			out, stderr, code := runEntry(t, home, fab, nil, argv...)
-			prefix := "client runner "
-			if !asksHelp(argv[1:]) && argv[1] == "--min-core-speed" {
-				prefix = "shim runner " // the Python client's own option, said on stderr
-			}
-			want := prefix + strings.Join(argv, " ")
+			// A release carries ONE fab client, so every verb and flag lands on it (--min-core-speed included: the
+			// Python client that used to own it is a second parser, not a second client, and a native compute call
+			// binds its own root here, so nodeRead answers it before the picker is ever asked).
+			want := "client runner " + strings.Join(argv, " ")
 			if code != 0 || strings.TrimSpace(out) != want || strings.Contains(stderr, testOld) {
 				t.Fatalf("%v: code %d out %q err %q; want %q", argv, code, out, stderr, want)
 			}

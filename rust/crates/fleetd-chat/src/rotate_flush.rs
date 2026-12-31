@@ -905,7 +905,7 @@ pub fn log_flush(store: &ChatStore, date_override: Option<&str>, room: Option<&s
         // A post journals its own row (`journal_posted`): the pass writes only the records the journal does not hold, which a
         // failed append left out, and moves its marks over all of them.
         let new = unheld(&buffer, &journaled_since(store, &journal_file)?);
-        append_records(&journal_file, new, Some(&mut began))?;
+        append_records(&journal_file, new, Some(&mut began), false)?;
         save_flush_marks(store, &marks)?;
         if !pending_clean.is_empty() {
             let mut guard = flush_clean().lock().unwrap_or_else(|e| e.into_inner());
@@ -1123,6 +1123,149 @@ impl Iterator for JournalLines {
 
 pub const LIVE_BUS: &str = "/dev/shm/fleet-chat";
 
+/// Minimum total physical RAM (2 GiB) required to place a fresh Linux estate's chat rooms in RAM.
+pub const RAM_BUS_MIN_TOTAL_RAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Minimum available space on `/dev/shm` (256 MiB) required to place a fresh Linux estate's chat
+/// rooms in RAM (keeps Docker's 64 MiB default `/dev/shm` and nearly-full RAM mounts on disk).
+pub const RAM_BUS_MIN_SHM_AVAIL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Whether this host can keep a fresh estate's chat rooms in RAM, or why they stay on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RamBusEligibility {
+    UseRam {
+        shm_avail_bytes: u64,
+        total_ram_bytes: u64,
+    },
+    StayOnDisk {
+        reason: String,
+    },
+}
+
+/// Parse `MemTotal` (in bytes) from Linux `/proc/meminfo` text.
+pub fn parse_memtotal_bytes(meminfo: &str) -> Option<u64> {
+    let kb = meminfo.lines().find_map(|line| {
+        line.strip_prefix("MemTotal:")?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })?;
+    kb.checked_mul(1024)
+}
+
+/// Pure host-eligibility decision for automatic RAM chat rooms (all OS/mount/memory readings passed
+/// in so Linux enough-RAM, low-RAM, small `/dev/shm`, non-tmpfs `/dev/shm`, and macOS are all tested
+/// deterministically).
+pub fn evaluate_ram_bus_host(
+    is_linux: bool,
+    os_label: &str,
+    shm_root: &Path,
+    shm_fstype: Option<Option<&str>>,
+    total_ram_bytes: Option<u64>,
+    shm_avail_bytes: std::result::Result<u64, String>,
+) -> RamBusEligibility {
+    if !is_linux {
+        return RamBusEligibility::StayOnDisk {
+            reason: format!("{os_label} has no {} RAM filesystem", shm_root.display()),
+        };
+    }
+    match shm_fstype {
+        Some(Some("tmpfs" | "ramfs")) => {}
+        Some(Some(other)) => {
+            return RamBusEligibility::StayOnDisk {
+                reason: format!("{} is mounted as {other}, not tmpfs/ramfs", shm_root.display()),
+            };
+        }
+        Some(None) => {
+            return RamBusEligibility::StayOnDisk {
+                reason: format!("{} has no tmpfs/ramfs mount entry", shm_root.display()),
+            };
+        }
+        None => {
+            return RamBusEligibility::StayOnDisk {
+                reason: format!("mount table unreadable; cannot confirm {} is in RAM", shm_root.display()),
+            };
+        }
+    }
+    let Some(total_ram) = total_ram_bytes else {
+        return RamBusEligibility::StayOnDisk {
+            reason: "total RAM unreadable (/proc/meminfo)".into(),
+        };
+    };
+    if total_ram < RAM_BUS_MIN_TOTAL_RAM_BYTES {
+        return RamBusEligibility::StayOnDisk {
+            reason: format!(
+                "total RAM is {} MiB (need at least {} MiB)",
+                total_ram >> 20,
+                RAM_BUS_MIN_TOTAL_RAM_BYTES >> 20
+            ),
+        };
+    }
+    let avail = match shm_avail_bytes {
+        Ok(bytes) => bytes,
+        Err(why) => {
+            return RamBusEligibility::StayOnDisk {
+                reason: format!("{} unavailable: {why}", shm_root.display()),
+            };
+        }
+    };
+    if avail < RAM_BUS_MIN_SHM_AVAIL_BYTES {
+        return RamBusEligibility::StayOnDisk {
+            reason: format!(
+                "{} has {} MiB free (need at least {} MiB)",
+                shm_root.display(),
+                avail >> 20,
+                RAM_BUS_MIN_SHM_AVAIL_BYTES >> 20
+            ),
+        };
+    }
+    RamBusEligibility::UseRam {
+        shm_avail_bytes: avail,
+        total_ram_bytes: total_ram,
+    }
+}
+
+/// Probe the current machine for automatic RAM chat room eligibility.
+pub fn probe_ram_bus() -> RamBusEligibility {
+    let shm_root = Path::new(LIVE_BUS).parent().unwrap_or_else(|| Path::new("/"));
+    let is_linux = cfg!(target_os = "linux");
+    let os_label = if cfg!(target_os = "macos") { "macOS" } else { std::env::consts::OS };
+    if !is_linux {
+        return evaluate_ram_bus_host(false, os_label, shm_root, None, None, Err(String::new()));
+    }
+    let mounts = fleetd_infra::gcmounts::mounts_at(Path::new("/proc/self/mountinfo"));
+    let fstype_owned = mounts
+        .as_deref()
+        .map(|table| fleetd_infra::gcmounts::mount_of(shm_root, table).map(|(_, fs)| fs));
+    let shm_fstype = fstype_owned.as_ref().map(|opt| opt.as_deref());
+    let total_ram = fleetd_infra::fs::read_regular(Path::new("/proc/meminfo"))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| parse_memtotal_bytes(&text));
+    let shm_avail = fleetd_infra::fs::statvfs(shm_root)
+        .map(|space| space.avail)
+        .map_err(|e| e.to_string());
+    evaluate_ram_bus_host(true, os_label, shm_root, shm_fstype, total_ram, shm_avail)
+}
+
+/// Deterministic per-estate RAM bus directory beside `live_bus` (e.g.
+/// `/dev/shm/fleet-chat-<uid>-<12hex>`), keyed on `(uid, canonical state_root, chat_dir_rel)` so
+/// two estates or two users on one host never collide and a reboot recreates the exact same path.
+pub fn estate_ram_bus_path_against(
+    state_root: &Path,
+    chat_dir_rel: &str,
+    uid: u32,
+    live_bus: &Path,
+) -> PathBuf {
+    let canon = resolve_realpath_lenient(state_root).unwrap_or_else(|| state_root.to_path_buf());
+    let key = format!("{uid}\0{}\0{chat_dir_rel}", canon.to_string_lossy());
+    let hash = blake2b_hex(key.as_bytes(), 6);
+    let parent = live_bus.parent().unwrap_or_else(|| Path::new("/"));
+    let base = live_bus.file_name().and_then(|n| n.to_str()).unwrap_or("fleet-chat");
+    parent.join(format!("{base}-{uid}-{hash}"))
+}
+
 /// Resolve `path` like Python's `os.path.realpath`: follows symlinks even when the target leaf does
 /// not exist yet (e.g. a dangling `<state_root>/chat -> /dev/shm/fleet-chat` symlink right after a
 /// tmpfs reboot). Bounded to 40 symlink hops so a loop never hangs.
@@ -1186,16 +1329,44 @@ pub fn is_live_bus_against(chat_dir: &Path, live_bus: &Path) -> bool {
     }
 }
 
-/// Whether `chat_dir` is the live bus, both sides through lenient realpath (the front's `chat` is a
-/// symlink to `/dev/shm/fleet-chat`, which does not exist right after a tmpfs reboot).
+/// Whether `chat_dir` resolves (leniently, including across a dangling symlink after a tmpfs reboot)
+/// to `live_bus` itself or to a per-estate RAM bus directory beside it (`<live_bus>-<uid>-<hash>`).
+pub fn is_ram_bus_against(chat_dir: &Path, live_bus: &Path) -> bool {
+    let (Some(a), Some(b)) = (resolve_realpath_lenient(chat_dir), resolve_realpath_lenient(live_bus)) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    let (Some(ap), Some(bp), Some(an), Some(bn)) = (
+        a.parent(),
+        b.parent(),
+        a.file_name().and_then(|n| n.to_str()),
+        b.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    if ap != bp {
+        return false;
+    }
+    an.strip_prefix(bn)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+}
+
+/// Whether `chat_dir` is a RAM bus (the hub's `/dev/shm/fleet-chat` or an auto-linked per-estate
+/// `/dev/shm/fleet-chat-<uid>-<hash>`), both sides through lenient realpath so a dangling symlink
+/// after a tmpfs reboot still triggers boot restore.
 pub fn is_live_bus(chat_dir: &Path) -> bool {
-    is_live_bus_against(chat_dir, Path::new(LIVE_BUS))
+    is_ram_bus_against(chat_dir, Path::new(LIVE_BUS))
 }
 
 /// Synchronous boot-restore gate called by `fleetd-front` before binding its listening socket on the
 /// live bus: if `.restored-this-boot` is absent, runs [`restore_journal`] now and returns `Err` on
 /// any I/O failure or refused room lock so the front never serves an empty wiped bus.
 pub fn ensure_boot_restored(store: &ChatStore) -> std::result::Result<Option<RestoreReport>, String> {
+    // At every start: a release that keeps them on disk may follow one that did not without a restart of the computer.
+    crate::shared_kept::keep_on_disk(store).map_err(|e| format!("the shared rooms are not on disk: {e}"))?;
     if store.restored_sentinel().exists() {
         return Ok(None);
     }
@@ -1261,26 +1432,98 @@ fn flush_state_lock(store: &ChatStore) -> Result<fleetd_infra::fs::LockGuard> {
     flush_state_lock_until(store, std::time::Instant::now() + wait)
 }
 
-pub(crate) fn journal_posted(store: &ChatStore, room: &str, row: &ChatRow) {
-    if write_refusal(store).is_some() {
-        return;
+pub(crate) mod durable;
+
+/// Flush only this process's dirty journals after a socket handover. The successor
+/// owns the clock now; do not run normal-stop retry repair or advance any marks.
+pub fn drain_handed_journals() -> std::io::Result<()> {
+    durable::drain()
+}
+
+pub(crate) fn journal_posted(store: &ChatStore, room: &str, row: &ChatRow, immediate: bool) -> Result<()> {
+    if let Some(why) = write_refusal(store) {
+        return if immediate { Err(ChatError::FlushFault(why)) } else { Ok(()) };
     }
     let retry = journal_retry(store, room);
-    let append = || -> Result<()> {
+    let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
+    let append = || -> Result<Option<(fs::File, fs::Metadata)>> {
         fs::create_dir_all(store.journal_dir())?;
-        let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
         if retry.try_exists()? {
-            // The room already includes this post. Do not put it ahead of the missed row, even within one second.
-            return repair_room(store, room, &retry, &path);
+            // The room already includes this post. Do not put it ahead of the missed row.
+            repair_room(store, room, &retry, &path)?;
+            return Ok(None);
         }
-        append_records(&path, format!("{}\n", framed_record(&row_line(row, room)?)), None)
+        write_records(&path, format!("{}\n", framed_record(&row_line(row, room)?)), None).map(Some)
     };
-    if let Err(e) = append() {
-        if let Err(err) = crate::store::atomic_write(&retry, b"") {
-            eprintln!("fleet chat: could not mark the journal gap in {room}: {err}");
+    // A sync error is NOT a gap. Marking it as one would let a later day's
+    // repair append a duplicate when the original is behind the flush cursor.
+    match append() {
+        Ok(Some((file, meta))) => {
+            if let Err(e) = durable::written(&path, file, &meta, immediate) {
+                if immediate { return Err(e.into()); }
+                eprintln!("fleet chat: cannot schedule journal sync for {room}: {e}");
+            }
         }
-        eprintln!("fleet chat: a row of {room} is posted but not yet journaled; the next post or flush pass takes it: {e}");
+        Ok(None) if immediate => return journal_replayed(store, room, row),
+        Ok(None) => (),
+        Err(e) => {
+            if let Err(err) = crate::store::atomic_write(&retry, b"") {
+                eprintln!("fleet chat: could not mark the journal gap in {room}: {err}");
+            }
+            if immediate { return Err(e); }
+            eprintln!("fleet chat: a row of {room} is posted but not yet journaled; the next post or flush pass takes it: {e}");
+        }
     }
+    Ok(())
+}
+
+/// A key hit proves only the room write. The retry can be after midnight or
+/// after the flush cursor passed this record. Search newest first and sync the
+/// same descriptor that proved the complete frame, not a reopened pathname.
+/// A miss reads all retained journals under the room lock: a repair may have
+/// written the row days after its timestamp, so the original day is not a bound.
+pub(crate) fn journal_replayed(store: &ChatStore, room: &str, row: &ChatRow) -> Result<()> {
+    if let Some(why) = write_refusal(store) { return Err(ChatError::FlushFault(why)); }
+    let dir = store.journal_dir();
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("chat-{}.log", today_utc_date()));
+    let retry = journal_retry(store, room);
+    if retry.try_exists()? { repair_room(store, room, &retry, &path)?; }
+    let record = format!("{}\n", framed_record(&row_line(row, room)?));
+    let mut files = journal_files(&dir)?;
+    files.sort_unstable();
+    for candidate in files.into_iter().rev() {
+        let Some((file, meta)) = fleetd_infra::fs::open_regular(&candidate)? else { continue };
+        if holds_frame(&file, meta.len(), record.as_bytes())? {
+            return Ok(durable::written(&candidate, file, &meta, true)?);
+        }
+    }
+    // A failed append can outlive even its retry marker (or the room window).
+    append_records(&path, record, None, true)
+}
+
+/// Work back from EOF in bounded blocks. Check the close digest first, then
+/// the entire frame (including the line boundary) even across block edges.
+fn holds_frame(file: &fs::File, mut end: u64, record: &[u8]) -> Result<bool> {
+    use fleetd_infra::lines::read_span;
+    let size = record.len() as u64;
+    while end >= size {
+        let start = end.saturating_sub(128 * 1024);
+        let block = read_span(file, start, end - start)?;
+        for (i, &byte) in block.iter().enumerate().rev() {
+            if byte != b'\n' { continue; }
+            let after = start + i as u64 + 1;
+            if after < size { break; }
+            if i >= 16 && block[i-16..i] != record[record.len()-17..record.len()-1] { continue; }
+            let at = after - size;
+            if at > 0 {
+                let bytes = read_span(file, at - 1, size + 1)?;
+                if bytes[0] == b'\n' && &bytes[1..] == record { return Ok(true); }
+            }
+        }
+        end = start;
+    }
+    Ok(false)
 }
 
 // Beside the room lock in RAM, not in the unavailable journal. Survives changing posters, not wiping the room bus.
@@ -1288,27 +1531,66 @@ fn journal_retry(store: &ChatStore, room: &str) -> PathBuf {
     store.lock_path(room).with_extension("journal-retry")
 }
 
+/// The clock has stopped and there may be no next poster. Inspect only the lock directory:
+/// no room walk, flush-state lock or mark advancement on the front's stop budget.
+pub(crate) fn repair_at_stop(store: &ChatStore) -> Result<()> {
+    let entries = match fs::read_dir(store.state_family_dir(crate::store::LOCK_FAMILY)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let retry = entry?.path();
+        let Some(room) = retry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".journal-retry")) else { continue };
+        if journal_retry(store, room) != retry { continue; }
+        let repair = || -> Result<()> {
+            // One immediate attempt: never spend the shared stop budget waiting on another writer.
+            let _posting = store.room_lock_until(room, std::time::Instant::now())?;
+            if !retry.try_exists()? { return Ok(()); }
+            if let Some(why) = write_refusal(store) { return Err(ChatError::InvalidInput(why)); }
+            fs::create_dir_all(store.journal_dir())?;
+            let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
+            repair_room(store, room, &retry, &path)
+        };
+        if let Err(e) = repair() {
+            eprintln!("fleet chat: journal retry for {room} not repaired at the stop: {e}");
+        }
+    }
+    Ok(())
+}
+
 /// The room lock is held. Only read the last atomic marks here: never take the flush lock under a room lock.
 fn repair_room(store: &ChatStore, room: &str, retry: &Path, path: &Path) -> Result<()> {
     let rows = read_checked_with_tail(&store.room_path(room))?.checked.rows;
+    if rows.is_empty() {
+        return Err(ChatError::InvalidInput(format!("no readable rows for journal retry in {room}")));
+    }
     let mut buffer = String::new();
     flush_one_room(room, &rows, load_flush_marks(store)?.get(room), &mut buffer, &mut 0)?;
-    append_records(path, unheld(&buffer, &journaled_since(store, path)?), None)?;
+    append_records(path, unheld(&buffer, &journaled_since(store, path)?), None, false)?;
     fs::remove_file(retry)?;
     Ok(())
 }
 
-fn append_records(path: &Path, mut records: String, began: Option<&mut Upto>) -> Result<()> {
+fn append_records(path: &Path, records: String, began: Option<&mut Upto>, immediate: bool) -> Result<()> {
     if records.is_empty() { return Ok(()); }
+    let (file, meta) = write_records(path, records, began)?;
+    Ok(durable::written(path, file, &meta, immediate)?)
+}
+
+fn write_records(path: &Path, mut records: String, began: Option<&mut Upto>) -> Result<(fs::File, fs::Metadata)> {
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, false)?;
+    opts.create(true).read(true).append(true);
+    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true)?;
     let meta = fh.metadata()?;
     if !meta.is_file() {
         return Err(ChatError::InvalidInput("journal file must be a regular file".into()));
     }
     if meta.len() == 0 {
         records.insert_str(0, &format!("{JFRAME_HEAD}\n"));
+    } else if fleetd_infra::lines::read_span(&fh, meta.len() - 1, 1)? != b"\n" {
+        // Do not graft a repair onto a short write's unterminated line.
+        records.insert(0, '\n');
     }
     fh.write_all(records.as_bytes())?;
     // Nothing but this write since the pass began: the next pass need not read its own records back.
@@ -1319,7 +1601,7 @@ fn append_records(path: &Path, mut records: String, began: Option<&mut Upto>) ->
             start.2 = end;
         }
     }
-    Ok(())
+    Ok((fh, meta))
 }
 
 /// A journal file and how far into it: its name, inode and length.
@@ -1782,9 +2064,8 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     // A lane its seat held no place in: rows younger than `reach_max_age_s` (72 h) are told once, older history is nobody's
     // news. Outside the loop's locks, which the cursor commit takes itself.
     for seat in crate::roster::roster_checked_shared(store).0.keys() {
-        let lane = dm_room(seat);
-        if unplaced.contains(&lane) {
-            crate::rotate::place_since(store, &lane, seat, &since)?;
+        for lane in unplaced.iter().filter(|lane| crate::store::is_lane_of(lane, seat)) {
+            crate::rotate::place_since(store, lane, seat, &since)?;
         }
     }
 
@@ -2425,6 +2706,50 @@ mod flush_crash_tooth {
 
     fn journal(store: &ChatStore) -> String {
         fs::read_to_string(store.journal_dir().join(format!("chat-{}.log", today_utc_date()))).unwrap_or_default()
+    }
+
+    #[test]
+    fn critical_sync_failure_retries_the_original_frame_even_after_midnight() {
+        let (d, store) = store("critical-sync");
+        post(&store, "00000002a89b", "before midnight");
+        let row: ChatRow = serde_json::from_slice(&fs::read(store.room_path("ops")).unwrap()).unwrap();
+        durable::FAIL_SYNC.set(true);
+        assert!(journal_posted(&store, "ops", &row, true).is_err());
+        assert!(!journal_retry(&store, "ops").exists());
+        let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
+        let previous = store.journal_dir().join("chat-2026-12-11.log");
+        fs::rename(&path, &previous).unwrap();
+        fs::write(&path, format!("{JFRAME_HEAD}\n")).unwrap();
+        read_to().lock().unwrap().insert(store.journal_dir(), journal_end(&path));
+        assert!(journal_replayed(&store, "ops", &row).is_err());
+        durable::FAIL_SYNC.set(false);
+        journal_replayed(&store, "ops", &row).unwrap();
+        assert_eq!(fs::read_to_string(previous).unwrap().matches("before midnight").count(), 1);
+        assert!(!journal(&store).contains("before midnight"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn an_ordinary_gap_precedes_the_next_critical_post_once() {
+        let (d, store) = store("ordinary-gap");
+        fs::create_dir_all(store.journal_dir()).unwrap();
+        let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
+        fs::create_dir(&path).unwrap();
+        let latest = || read_checked_with_tail(&store.room_path("ops")).unwrap().checked.rows.pop().unwrap();
+        post(&store, "00000002a89b", "ordinary gap");
+        journal_posted(&store, "ops", &latest(), false).unwrap();
+        assert!(journal_retry(&store, "ops").exists());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, format!("{JFRAME_HEAD}\nshort write")).unwrap();
+        post(&store, "000000020df0", "critical follow-up");
+        journal_posted(&store, "ops", &latest(), true).unwrap();
+        journal_replayed(&store, "ops", &latest()).unwrap();
+        let got = journal(&store);
+        assert!(got.contains("short write\n"));
+        assert!(got.find("ordinary gap").unwrap() < got.find("critical follow-up").unwrap());
+        assert_eq!(got.matches("critical follow-up").count(), 1);
+        assert!(!journal_retry(&store, "ops").exists());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

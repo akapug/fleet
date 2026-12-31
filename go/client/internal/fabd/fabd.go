@@ -244,8 +244,13 @@ func CallParts(b *Binding, request proto.Request, parts []StreamPart, timeout ti
 // CallSink reads the raw stream after a successful reply, retaining at most limit bytes
 // (zero means unbounded). A one-byte overrun probe never writes the crossing byte.
 func CallSink(b *Binding, request proto.Request, sinkPath string, limit int64, timeout time.Duration) (map[string]any, error) {
+	return callSinkKept(b, request, sinkTo{path: sinkPath, limit: limit}, timeout)
+}
+
+// callSinkKept is CallSink with a first place for a stream of at most keep bytes (sinkTo.first).
+func callSinkKept(b *Binding, request proto.Request, to sinkTo, timeout time.Duration) (map[string]any, error) {
 	return resending(request.Op, b.Gateway, func() (map[string]any, error) {
-		return dial(b, request, "", 0, -1, sinkTo{sinkPath, limit}, timeout)
+		return dial(b, request, "", 0, -1, to, timeout)
 	})
 }
 
@@ -262,20 +267,47 @@ func (e *SinkFull) Error() string {
 type sinkTo struct {
 	path  string
 	limit int64
+	// first, when named, takes the stream while it is at most keep bytes (a file in memory); a longer one moves to
+	// path, so a stream is on disk only when path then exists.
+	first string
+	keep  int64
 }
 
 // drain copies a streaming op's raw bytes from conn into s.path up to the close, or stops at s.limit, deletes the partial
 // file, and returns full=true.
 func (s sinkTo) drain(conn io.Reader) (bool, error) {
-	out, err := os.Create(s.path)
-	if err != nil {
-		return false, err
-	}
 	from := conn
 	if s.limit > 0 {
 		from = io.LimitReader(conn, s.limit)
 	}
-	n, err := io.Copy(out, from)
+	at := s.path
+	if s.first != "" {
+		at = s.first
+		// A call sent again starts over: what an earlier try moved to disk is not this stream's.
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	out, err := os.Create(at)
+	if err != nil {
+		return false, err
+	}
+	var n int64
+	if s.first != "" {
+		if n, err = io.CopyN(out, from, s.keep); err == nil {
+			out, err = moveSink(out, s.path)
+			at = s.path
+			if err == nil {
+				var rest int64
+				rest, err = io.Copy(out, from)
+				n += rest
+			}
+		} else if errors.Is(err, io.EOF) {
+			err = nil
+		}
+	} else {
+		n, err = io.Copy(out, from)
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -283,7 +315,7 @@ func (s sinkTo) drain(conn io.Reader) (bool, error) {
 		// The bound reached: one byte more is a stream past it, and that byte is never written.
 		var one [1]byte
 		if k, rerr := io.ReadFull(conn, one[:]); k > 0 {
-			if err := os.Remove(s.path); err != nil {
+			if err := os.Remove(at); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -292,6 +324,23 @@ func (s sinkTo) drain(conn io.Reader) (bool, error) {
 		}
 	}
 	return false, err
+}
+
+// moveSink carries what out holds to a new file at path and removes out; the file it returns stands at its end.
+func moveSink(out *os.File, path string) (*os.File, error) {
+	from, err := os.Open(out.Name())
+	if err != nil {
+		return out, err
+	}
+	defer from.Close()
+	to, err := os.Create(path)
+	if err != nil {
+		return out, err
+	}
+	if _, err := io.Copy(to, from); err != nil {
+		return to, errors.Join(err, out.Close())
+	}
+	return to, errors.Join(out.Close(), os.Remove(out.Name()))
 }
 
 const codeDraining = "DRAINING"
@@ -638,10 +687,15 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 	if b.Token != nil {
 		hello["token"] = *b.Token
 	}
-	if err := proto.WriteFrame(greet, hello); err != nil {
-		return nil, greetErr(err)
+	wrote := proto.WriteFrame(greet, hello)
+	if wrote != nil && gw != nil {
+		return nil, greetErr(wrote)
 	}
+	// A full fabd refuses and hangs up before it reads: the write then fails, and its answer already waits here.
 	ack, err := readDoc(greet)
+	if wrote != nil && (err != nil || replyOK(ack)) {
+		return nil, greetErr(wrote)
+	}
 	if err != nil {
 		return nil, greetErr(err)
 	}
@@ -707,7 +761,7 @@ func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Reque
 			return nil, &SinkFull{Op: op, Limit: sink.limit}
 		} else if err != nil {
 			var local *os.PathError
-			if errors.As(err, &local) && local.Path == sink.path {
+			if errors.As(err, &local) && (local.Path == sink.path || sink.first != "" && local.Path == sink.first) {
 				return nil, err // Local file errors are not broken channels.
 			}
 			return nil, failure(err)
@@ -1039,11 +1093,8 @@ func NumInt(v any) int64 {
 	return n
 }
 
-func HeldWhere(reply map[string]any) string {
-	where, _ := reply["held_where"].(string)
-	return strings.TrimSpace(where)
-}
-
+// NumIntOK is NumInt with presence: ok=false when the field is absent or
+// not a number, for fields like exit_code where absent and 0 differ.
 func NumIntOK(v any) (int64, bool) {
 	switch n := v.(type) {
 	case json.Number:

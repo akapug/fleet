@@ -836,6 +836,12 @@ pub fn systemd_run_for_slice(slice: &str) -> Result<PathBuf, &'static str> {
     find_executable(OsStr::new("systemd-run")).ok_or("no_systemd_run")
 }
 
+/// No systemd, no slice: a Mac holds no job to one.
+#[cfg(not(target_os = "linux"))]
+pub fn systemd_run_for_slice(_slice: &str) -> Result<PathBuf, &'static str> {
+    Err("no_systemd_run")
+}
+
 #[cfg(target_os = "linux")]
 const UNIT_LABEL_MAX_CHARS: usize = 48;
 #[cfg(target_os = "linux")]

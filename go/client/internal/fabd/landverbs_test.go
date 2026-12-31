@@ -328,6 +328,7 @@ func TestExtractDataRefusesTwoHopSymlinkEscapeAndBadJobID(t *testing.T) {
 
 // LaneHead names the branch's own head and the remote's main before the local one; a shared or detached checkout says nothing.
 func TestLaneHeadIsWhereTheLaneAndMainStand(t *testing.T) {
+	ResetBranchCache()
 	repo, _, _, _ := shallowPair(t)
 	git := func(args ...string) string {
 		out, err := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...).CombinedOutput()
@@ -338,6 +339,7 @@ func TestLaneHeadIsWhereTheLaneAndMainStand(t *testing.T) {
 	}
 	first := git("rev-parse", "HEAD")
 	git("checkout", "-q", "-B", "main")
+	ResetBranchCache()
 	if at := LaneHead(repo, ""); at != nil {
 		t.Fatalf("a shared branch said %v", at)
 	}
@@ -345,6 +347,7 @@ func TestLaneHeadIsWhereTheLaneAndMainStand(t *testing.T) {
 	git("commit", "-q", "--allow-empty", "-m", "second")
 	head := git("rev-parse", "HEAD")
 	want := map[string]any{"lane": "lane/x", "head": head, "trunk": first}
+	ResetBranchCache()
 	if at := LaneHead(repo, ""); !reflect.DeepEqual(at, want) {
 		t.Fatalf("%v, want %v", at, want)
 	}
@@ -366,11 +369,13 @@ func TestLaneHeadIsWhereTheLaneAndMainStand(t *testing.T) {
 		}
 		serves, err := ServesWords(nil, repo, ref)
 		lane, _ := serves["lane"].(string)
+		ResetBranchCache()
 		if at := LaneHead(repo, ref); err != nil || !reflect.DeepEqual(at, wantAt) || lane != stands[0] {
 			t.Errorf("--ref %s: lane_head %v and serves.lane %q (%v), want %v and %q", ref, at, lane, err, wantAt, stands[0])
 		}
 	}
 	git("update-ref", "refs/heads/lane/also", head)
+	ResetBranchCache()
 	if at := LaneHead(repo, head); at != nil {
 		t.Fatalf("two branches at the room's own commit: %v", at)
 	}
@@ -378,10 +383,12 @@ func TestLaneHeadIsWhereTheLaneAndMainStand(t *testing.T) {
 	git("update-ref", "refs/remotes/origin/main", head)
 	git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/lane/z")
 	want["trunk"] = head
+	ResetBranchCache()
 	if at := LaneHead(repo, ""); !reflect.DeepEqual(at, want) {
 		t.Fatalf("%v, want %v", at, want)
 	}
 	git("checkout", "-q", "--detach")
+	ResetBranchCache()
 	if at := LaneHead(repo, ""); at != nil {
 		t.Fatalf("a detached checkout said %v", at)
 	}

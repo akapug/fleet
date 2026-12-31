@@ -22,6 +22,12 @@ use crate::facts::ownerwords::{with_index, Row};
 
 /// How many days of the owner's words to this seat a carry holds across its sessions.
 pub(super) const DAYS_DEFAULT: i64 = 14;
+/// The seats that also carry his words to the other agents.
+const OTHERS_KEY: &str = "compaction.words_to_others";
+const OTHERS_S: f64 = 2.0 * DAY_S;
+const OTHERS_IDS_S: f64 = 7.0 * DAY_S;
+/// The lane of what he says by voice: the voice hands it on, so it is no one agent's private message.
+const VOICE: &str = "voice-front";
 /// How a carry opens that lacks the seat's earlier sessions.
 pub(super) const SHORT_MARK: &str = "CARRY SHORT:";
 /// The `family` of a word that no program's transcript holds: it was heard by phone, and he typed it nowhere.
@@ -95,6 +101,8 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
         taken.take(w);
     }
     let since = now - days as f64 * DAY_S;
+    let to_others = settings.get(OTHERS_KEY).and_then(Value::as_array).is_some_and(|a| a.iter().filter_map(Value::as_str).any(is_me));
+    let local = crate::localread::LocalRead::read(settings, &global_dir.join("fleetd-front"));
     let read = with_index(record.clone(), |index| {
         index.refresh(settings);
         let index = index.earlier(!last_text("oldest").is_empty())?;
@@ -116,19 +124,37 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
                 }
             }
         }
-        Ok((older.map(str::to_owned), oldest.unwrap_or("").to_owned(), heard))
+        let (mut others, mut ids) = (Vec::new(), BTreeMap::<String, Vec<String>>::new());
+        for row in index.recorded().filter(|r| to_others && r.heard && r.session() != session && !mine(r)) {
+            let to = row.said_at();
+            let Some(age) = row.epoch.map(|at| now - at).filter(|age| *age < OTHERS_IDS_S) else { continue };
+            if (row.private() && to != Some(VOICE)) || local.keeps(to) { continue; }
+            let to = to.unwrap_or("an agent the record does not name");
+            let Some(mut w) = word(row).filter(|w| taken.take(w)) else { continue };
+            if age < OTHERS_S {
+                w.text = format!("[said to {to}, not to you] {}", w.text);
+                others.push(w);
+            } else {
+                ids.entry(to.to_owned()).or_default().push(w.id.chars().take(8).collect());
+            }
+        }
+        Ok((older.map(str::to_owned), oldest.unwrap_or("").to_owned(), heard, others, ids))
     });
-    let (older, oldest, heard): (Option<String>, String, Vec<(String, OwnerWord)>) = match read {
+    let (older, oldest, heard, mut others, ids): (Option<String>, String, Vec<(String, OwnerWord)>, Vec<OwnerWord>, BTreeMap<String, Vec<String>>) = match read {
         Ok(read) => read,
         Err(why) => return Lineage { words: own, short: Some(why), ..Lineage::default() },
     };
     let older = older.map_or_else(String::new, |at| format!("OLDER WORDS NOT HERE: of what the owner said to this seat in its other sessions this carry holds the last {days} days. What they said before, back to {at}, is verbatim in {} (each row names its seat or session).", record.display()));
+    let ids: Vec<String> = ids.iter().map(|(to, ids)| format!("{to}: {}", ids.join(" "))).collect();
+    let by_id = (!ids.is_empty()).then(|| format!("HIS WORDS TO OTHER AGENTS, two to seven days old, by id in {}: {}", record.display(), ids.join("; ")));
+    let older = [older, by_id.unwrap_or_default()].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
     let said_in: BTreeMap<String, String> = heard.iter().map(|(session, w)| (w.id.clone(), session.clone())).collect();
     let mut earlier: Vec<OwnerWord> = heard.into_iter().map(|(_, w)| w).collect();
     let count = earlier.len();
     let mut words = own;
-    if count > 0 {
+    if count + others.len() > 0 {
         words.append(&mut earlier);
+        words.append(&mut others);
         words.sort_by_cached_key(|w| std::cmp::Reverse(stamp_epoch(&w.ts).map_or(0, |t| (t * 1000.0) as i64)));
     }
     if mark_replies {

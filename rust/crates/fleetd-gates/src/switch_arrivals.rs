@@ -929,12 +929,12 @@ pub fn landings(
         let Some(release) = commit else { continue };
         let (path, range) = match key.as_str() {
             "planner.promise" => (
-                "rust/crates/fleetd-planner/src/modes.rs",
+                "rust/crates/fleetd-planner/src/modes/judge.rs",
                 "/events.extend(seen.notes.iter()/,+1",
             ),
             _ => continue,
         };
-        if let Ok(text) = read.git(&["blame", "--porcelain", "-L", range, release, "--", path]) {
+        if let Ok(text) = read.git(&["blame", "--porcelain", "-L", range, "-C5", "-C5", release, "--", path]) {
             if let Some(id) = text.split_whitespace().next() {
                 *origin = arrived.get(id).map(|&at| Origin {
                     at,

@@ -1,6 +1,7 @@
 package fabd
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -33,6 +34,49 @@ func sameAddressOf(words []string) SameAddress {
 		}
 	}
 	return known
+}
+
+// FormatSameAddressPair writes one word of projects.same_address — OLD=NEW — from two repository addresses, and says why
+// it cannot. Each side is trimmed of surrounding space and normalized the way NormalizeRemote writes it (no https://, no
+// user, no .git at the end, lower case), so the pair reads the same way sameAddressOf reads a stored word. A side that is
+// empty or no full address, and a pair whose two sides name one address, is refused; the answer is the word itself.
+func FormatSameAddressPair(oldRepo, newRepo string) (string, error) {
+	old, err := addressSide(oldRepo)
+	if err != nil {
+		return "", err
+	}
+	renamed, err := addressSide(newRepo)
+	if err != nil {
+		return "", err
+	}
+	if old == renamed {
+		return "", fmt.Errorf("both sides are the same address: %s", old)
+	}
+	return old + "=" + renamed, nil
+}
+
+// addressSide is one side of a pair, normalized to a full address, or why it is not. A scheme is stripped first so a
+// user@ never trips the SCP rewrite of NormalizeRemote; an empty host and embedded credentials are refused before
+// NormalizeRemote could silently drop them. The answer is NormalizeRemote's own output, so fullAddress accepts it as it is.
+func addressSide(side string) (string, error) {
+	low := strings.ToLower(strings.TrimSpace(side))
+	if low == "" {
+		return "", fmt.Errorf("an address is empty")
+	}
+	if remoteScheme.MatchString(low) {
+		low = remoteScheme.ReplaceAllString(low, "")
+		if strings.HasPrefix(low, "/") {
+			return "", fmt.Errorf("%q has an empty host", side)
+		}
+	}
+	if strings.Contains(low, "@") {
+		return "", fmt.Errorf("%q has embedded credentials", side)
+	}
+	normalized := NormalizeRemote(low)
+	if normalized == "" || !fullAddress(normalized) {
+		return "", fmt.Errorf("%q is no full address (HOST/OWNER/NAME, or the whole path of a folder)", side)
+	}
+	return normalized, nil
 }
 
 // fullAddress is whether low is written as HOST/OWNER/NAME, or as the whole path of a folder.

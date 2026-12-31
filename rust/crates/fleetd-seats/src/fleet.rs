@@ -29,7 +29,7 @@ const CUT_EXIT_S: f64 = 6.0;
 /// And how long a command left behind has after each signal.
 const LEFT_EXIT_S: f64 = 1.0;
 /// Programs that serve more than the agent whose shell happened to start them, and so are never ended as its own.
-const SHARED: &[&str] = &["tmux", "fleetd", "sccache"];
+const SHARED: &[&str] = &["tmux", "fleetd", "fabd", "sccache", "gpg-agent"];
 /// How long after its answer an agent that stopped itself is cut.
 const SELF_CUT_AFTER_S: f64 = 4.0;
 const DRAIN_USAGE: &str = "usage: fleet fleet drain [--because TEXT] [--until T] [--soft-until T] [--seat S]... [--family F]... [--dry-run] [--json] [--status]\n--soft-until T: from now no seat of the scope starts a new helper and running ones go on; the drain comes when none runs, at T at the latest. `fleet fleet wake` calls it off.";
@@ -693,7 +693,7 @@ fn of_agents(duty: &crate::duty::SeatsDuty, seats: &[&str]) -> Vec<(String, u32,
         let Ok((_, born)) = fleetd_infra::proc::process_state_and_starttime(pid) else { continue };
         // fail-open-allow: an unread name is one of a process that is gone, and the start-time check signals none
         let program = std::fs::read_to_string(dir.join("comm")).map(|c| c.trim().to_owned()).unwrap_or_default();
-        if SHARED.iter().any(|shared| program.starts_with(shared)) {
+        if SHARED.iter().any(|shared| program.starts_with(shared)) || crate::relaunchstop::is_ssh_control_master(&dir) {
             continue;
         }
         found.push((seat, pid, born, program));
@@ -1300,5 +1300,64 @@ mod one_walk_tests {
             found.iter().any(|(seat, p, _, _)| seat == "new-cut" && *p == cpid),
             "of_agents missed renamed seat's child process: {found:?}"
         );
+    }
+
+    #[test]
+    fn of_agents_spares_gpg_agent_and_ssh_control_master() {
+        if !std::path::Path::new("/proc/self/environ").exists() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        // Ended on drop, so a wait or a later spawn that panics leaves no child waiting on the pipe for good.
+        struct Ended(std::process::Child);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("fleet-of-agents-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let state_root = global.join("fleetd-front");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let pipe = dir.join("pipe");
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        let gpg = dir.join("gpg-agent");
+        std::fs::write(&gpg, "#!/bin/sh\nread -r _ <\"$1\"\n").unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gpg_child = Ended(std::process::Command::new(&gpg)
+            .arg(&pipe)
+            .env("FLEET_CHAT_NAME", "cut-shared")
+            .env("FLEET_STATE_ROOT", &state_root)
+            .spawn()
+            .unwrap());
+        // Simulate OpenSSH ControlMaster's setproctitle("ssh: /tmp/cm [mux]") by argv[0] of a shell that waits by itself:
+        // uutils' sleep refuses a name that is not its own.
+        let mux_child = Ended(std::os::unix::process::CommandExt::arg0(&mut std::process::Command::new("bash"), "ssh: /tmp/cm [mux]")
+            .args(["-c", "read -r _ <\"$0\""])
+            .arg(&pipe)
+            .env("FLEET_CHAT_NAME", "cut-shared")
+            .env("FLEET_STATE_ROOT", &state_root)
+            .spawn()
+            .unwrap());
+        let plain_child = Ended(std::process::Command::new("sleep")
+            .arg("30")
+            .env("FLEET_CHAT_NAME", "cut-shared")
+            .env("FLEET_STATE_ROOT", &state_root)
+            .spawn()
+            .unwrap());
+        let (gpg_pid, mux_pid, plain_pid) = (gpg_child.0.id(), mux_child.0.id(), plain_child.0.id());
+        crate::testwait::until("fake gpg-agent runs", || {
+            std::fs::read_to_string(format!("/proc/{gpg_pid}/comm")).is_ok_and(|c| c.trim_end() == "gpg-agent").then_some(())
+        });
+        crate::testwait::until("fake ssh mux runs", || {
+            std::fs::read(format!("/proc/{mux_pid}/cmdline")).is_ok_and(|c| c.starts_with(b"ssh:")).then_some(())
+        });
+        let duty = crate::duty::SeatsDuty::new(&global, &state_root, None);
+        let found = of_agents(&duty, &["cut-shared"]);
+        drop((gpg_child, mux_child, plain_child));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!found.iter().any(|(_, p, _, _)| *p == gpg_pid), "of_agents must spare gpg-agent: {found:?}");
+        assert!(!found.iter().any(|(_, p, _, _)| *p == mux_pid), "of_agents must spare ssh ControlMaster: {found:?}");
+        assert!(found.iter().any(|(_, p, _, _)| *p == plain_pid), "of_agents must still find plain child: {found:?}");
     }
 }

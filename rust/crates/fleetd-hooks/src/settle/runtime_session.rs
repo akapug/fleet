@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
+use fleetd_infra::filecache::{settled_stamp, StatCache};
 use fleetd_infra::fs::{read_no_follow_meta, replace_atomic, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::Value;
@@ -26,13 +26,6 @@ fn runtime_session_cache() -> &'static Mutex<StatCache<PathBuf, String>> {
     RUNTIME_SESSION_CACHE.get_or_init(|| Mutex::new(StatCache::new(CACHE_CAP)))
 }
 
-fn settled_link_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let (stamp, settled) = meta_stamp(meta);
-    settled.then_some(stamp)
-}
 
 pub fn canonical_of(caller: Option<&Value>) -> Option<String> {
     let caller = caller?;
@@ -51,7 +44,7 @@ pub fn note(global_dir: &Path, canonical: &str, runtime: &str) -> bool {
     let pre_stamp = std::fs::symlink_metadata(&path)
         .ok()
         .as_ref()
-        .and_then(settled_link_stamp);
+        .and_then(settled_stamp);
     if let Some(stamp) = pre_stamp {
         if let Ok(mut guard) = runtime_session_cache().lock() {
             if guard.get_matching(&path, &stamp).is_some_and(|sid| sid == runtime) {
@@ -70,7 +63,7 @@ pub fn note(global_dir: &Path, canonical: &str, runtime: &str) -> bool {
             Some((sid, meta))
         });
     if let Some((cur_sid, meta)) = current {
-        if let Some(stamp) = settled_link_stamp(&meta) {
+        if let Some(stamp) = settled_stamp(&meta) {
             if let Ok(mut guard) = runtime_session_cache().lock() {
                 guard.put(path.clone(), stamp, cur_sid.clone(), 0);
             }

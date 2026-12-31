@@ -2363,6 +2363,8 @@ pub mod live_set {
     pub struct LiveSet {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub boot_id: Option<String>,
         #[serde(default)] pub seats: std::collections::BTreeMap<String, serde_json::Value>,
+        /// The members a look found dead and dropped, not live since; whether somebody stopped them their own records say.
+        #[serde(default)] pub ended: std::collections::BTreeMap<String, serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub recipes: Option<serde_json::Value>,
     }
     pub fn parse(bytes: Result<Option<Vec<u8>>, String>) -> Result<Option<LiveSet>, String> {

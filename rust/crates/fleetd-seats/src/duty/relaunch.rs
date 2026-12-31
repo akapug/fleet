@@ -12,7 +12,7 @@ pub(super) fn build_relaunch_start(duty: &SeatsDuty, seat: &str, record: &Map<St
     };
     let mut f = turn.clone();
     if let Some(s) = resumes { f.insert("--resume", s); }
-    let (mut start, _) = build_start(duty, seat, record, cwd, StartReq { flags: &f, tail: &[], mode: StartMode::Relaunch, inherited: None, exec: false, dry, timers, helper: false })?;
+    let (mut start, _) = build_start(duty, seat, record, cwd, StartReq { flags: &f, tail: &[], mode: StartMode::Relaunch, inherited: None, exec: false, dry, timers, helper: false, restores: false })?;
     // A fresh relaunch keeps the id build_start minted for it; a resume keeps the one it was given.
     let kept = start.session.clone().or_else(|| resumes.map(str::to_owned));
     (start.session, start.node) = (kept, node.map(str::to_owned));
@@ -1720,7 +1720,7 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     let back: String = landed.said.into_iter().chain(grouped).map(|words| format!("; {words}")).collect();
     let note = format!("{note}{old_window}{back}{typed}{}{}", start.mode_note(), helpers.map(|h| format!("; {h}")).unwrap_or_default());
     // The rc stays 0: the seat was replaced, and its callers queue another start on a refusal.
-    let note = super::start::waits_at_page(duty, host, seat, &handle).map(|w| format!("{w}; ")).unwrap_or_default() + &note;
+    let note = super::start::waits_at_page(duty, host, seat, &handle, &record).map(|w| format!("{w}; ")).unwrap_or_default() + &note;
     crate::wake::relaunch::append_log(&records_dir, seat, &format!("{note} (asked by {by})"));
     let mut lines = cuts;
     lines.push(format!("fleet seat relaunch: {seat}: {note}"));

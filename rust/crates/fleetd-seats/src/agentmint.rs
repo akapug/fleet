@@ -11,7 +11,9 @@
 //! {agent_id, kaomoji} (the agent service's workers/mcp-server/src/tools/grouped/identity.ts:74): claim-once there,
 //! as on fleet. `fleet seat agent-mint` mirrors the face a seat already holding a key wears, and `--faces` does that
 //! for every seat, so a face claimed before the mirror was on reaches its agent too. A face the service refuses never fails
-//! the seat ([`Unsent`]): one it may take later is kept in the record ([`UNSENT_FIELD`]) and sent again (crate::facemirror).
+//! the seat ([`Unsent`]): one it may take later (no answer, a timeout, a server fault) is kept in the record
+//! ([`UNSENT_FIELD`]) and sent again (crate::facemirror); one it answers for good (kaomoji_taken, kaomoji_immutable,
+//! scope_globs_denied) is said once and kept for nothing.
 //!
 //! The agent a key belongs to is stored in the seat record ([`AGENT_ID_FIELD`]) when the key is minted or first found
 //! held, and every read takes it before the id the seat's name derives: a rename moves the record whole and links the
@@ -383,9 +385,10 @@ pub const UNSENT_FIELD: &str = "face_unsent";
 /// Why a face did not reach the seat's agent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsent {
-    /// It may be taken later: another agent holds it there, or the call did not go through.
+    /// It may be taken later: the call did not go through (no answer, a timeout, a server fault).
     ForNow(String),
-    /// It never will be: an agent's first face there is kept for good, so a face re-chosen here stays fleet's alone.
+    /// It never will be under the key it was sent with: the agent service answers for good, so the seat keeps the
+    /// face in fleet alone and nothing is kept to send it again.
     ForGood(String),
 }
 
@@ -412,7 +415,9 @@ pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face:
             if why.ends_with(": kaomoji_immutable") {
                 Unsent::ForGood(format!("{not}: {agent} keeps the first face it was given there (kaomoji_immutable), so {seat} wears {face} in fleet alone and it is not sent again"))
             } else if why.ends_with(": kaomoji_taken") {
-                Unsent::ForNow(format!("{not}: another agent there wears {face} and the service does not let this one share it (kaomoji_taken); {seat} wears it in fleet all the same"))
+                Unsent::ForGood(format!("{not}: another agent there wears {face}; the agent keeps it in fleet, or picks another with `fleet seat face` (kaomoji_taken); {seat} wears {face} in fleet alone and it is not sent again"))
+            } else if why.ends_with(": scope_globs_denied") {
+                Unsent::ForGood(format!("{not}: the seat's key lacks the right {why} (scope_globs_denied); it is not sent again, so claim it again once the key holds the right"))
             } else {
                 Unsent::ForNow(format!("{not}: {why}"))
             }

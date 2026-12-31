@@ -1,5 +1,6 @@
 
-use crate::backing::{open_read, read_bounded_unheld, settled_file_stamp, FileStamp, ReadError};
+use crate::backing::{open_read, read_bounded_unheld, settled_file_stamp, whole_tail_lines, FileStamp, ReadError};
+use crate::byte_cache::ByteCache;
 use crate::seat_card::{badge, badge_standing, read_json_doc, regular_file_present, str_opt};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +36,6 @@ type OptinResult = Option<Result<BTreeMap<String, Value>, String>>;
 
 #[derive(Clone)]
 struct CachedScores {
-    tick: u64,
     stamp: FileStamp,
     cursor_end: u64,
     tail_probe: Vec<u8>,
@@ -43,19 +43,60 @@ struct CachedScores {
     by_session: HashMap<String, CarryScore>,
 }
 
-#[derive(Default)]
+/// The carry caches' one memory of files read (`crate::byte_cache::ByteCache`): at most
+/// `CARRY_OPTIN_CACHE_MAX` / `CARRY_SCORES_CACHE_MAX` entries each, the longest unused goes first.
+/// Neither ever had a byte budget, so the byte side of the rule is `usize::MAX` and only the count binds.
 struct CarryCache {
-    tick: u64,
-    optin: HashMap<(PathBuf, usize), (u64, FileStamp, OptinResult)>,
-    scores: HashMap<PathBuf, CachedScores>,
+    optin: ByteCache<(PathBuf, usize), (FileStamp, OptinResult)>,
+    scores: ByteCache<PathBuf, CachedScores>,
 }
 
 static CARRY_CACHE: OnceLock<Mutex<CarryCache>> = OnceLock::new();
 
 fn carry_cache() -> &'static Mutex<CarryCache> {
     CARRY_CACHE.get_or_init(|| {
-        Mutex::new(CarryCache::default())
+        Mutex::new(CarryCache {
+            optin: ByteCache::new(CARRY_OPTIN_CACHE_MAX, usize::MAX),
+            scores: ByteCache::new(CARRY_SCORES_CACHE_MAX, usize::MAX),
+        })
     })
+}
+
+/// The heap a held opt-in answer counts: the path, the stamp and result shell, and the map's keys and
+/// values (or the error's bytes).
+fn optin_held_bytes(key: &(PathBuf, usize), held: &(FileStamp, OptinResult)) -> usize {
+    key.0
+        .as_os_str()
+        .len()
+        .saturating_add(std::mem::size_of::<(FileStamp, OptinResult)>())
+        .saturating_add(match &held.1 {
+            Some(Ok(map)) => map.iter().fold(0usize, |acc, (name, entry)| {
+                acc.saturating_add(std::mem::size_of::<(String, Value)>() + 32)
+                    .saturating_add(name.capacity())
+                    .saturating_add(fleetd_infra::filecache::json_value_heap_bytes(entry))
+            }),
+            Some(Err(why)) => why.capacity(),
+            None => 0,
+        })
+}
+
+/// The heap a held scores fold counts: the path, the entry shell, the probe and both score maps.
+fn scores_held_bytes(path: &Path, held: &CachedScores) -> usize {
+    fn map_bytes(map: &HashMap<String, CarryScore>) -> usize {
+        map.iter().fold(0usize, |acc, (seat, score)| {
+            acc.saturating_add(std::mem::size_of::<(String, CarryScore)>() + 32)
+                .saturating_add(seat.capacity())
+                .saturating_add(score.session_id.capacity())
+                .saturating_add(score.status.capacity())
+                .saturating_add(score.reason.capacity())
+        })
+    }
+    path.as_os_str()
+        .len()
+        .saturating_add(std::mem::size_of::<CachedScores>())
+        .saturating_add(held.tail_probe.capacity())
+        .saturating_add(map_bytes(&held.by_seat))
+        .saturating_add(map_bytes(&held.by_session))
 }
 
 fn fold_score_lines(
@@ -111,12 +152,9 @@ fn read_optin_cached(global_dir: &Path, optin_path: &Path, max_bytes: usize) -> 
     let stamp = settled_file_stamp(optin_path);
     if let Some(st) = stamp {
         if let Ok(mut c) = carry_cache().lock() {
-            if c.optin.get(&key).is_some_and(|(_, s, _)| *s == st) {
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                if let Some(entry) = c.optin.get_mut(&key) {
-                    entry.0 = tick;
-                    return entry.2.clone();
+            if c.optin.peek(&key).is_some_and(|(s, _)| *s == st) {
+                if let Some((_, result)) = c.optin.get(&key) {
+                    return result.clone();
                 }
             }
         }
@@ -138,17 +176,9 @@ fn read_optin_cached(global_dir: &Path, optin_path: &Path, max_bytes: usize) -> 
     if let Some(st) = stamp {
         if settled_file_stamp(optin_path) == Some(st) {
             if let Ok(mut c) = carry_cache().lock() {
-                if !c.optin.contains_key(&key) {
-                    while c.optin.len() >= CARRY_OPTIN_CACHE_MAX {
-                        let Some(oldest) = c.optin.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
-                            break;
-                        };
-                        c.optin.remove(&oldest);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.optin.insert(key, (tick, st, parsed.clone()));
+                let held = (st, parsed.clone());
+                let bytes = optin_held_bytes(&key, &held);
+                c.optin.insert(key, held, bytes);
             }
         }
     }
@@ -161,11 +191,8 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
             let (st, settled) = fleetd_infra::filecache::meta_stamp(&m);
             if settled {
                 if let Ok(mut c) = carry_cache().lock() {
-                    if c.scores.get(path).is_some_and(|e| e.stamp == st) {
-                        c.tick = c.tick.wrapping_add(1);
-                        let tick = c.tick;
-                        if let Some(e) = c.scores.get_mut(path) {
-                            e.tick = tick;
+                    if c.scores.peek(path).is_some_and(|e| e.stamp == st) {
+                        if let Some(e) = c.scores.get(path) {
                             return Some((e.by_seat.clone(), e.by_session.clone()));
                         }
                     }
@@ -181,7 +208,7 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
         }
     };
 
-    let prev = carry_cache().lock().ok().and_then(|c| c.scores.get(path).cloned());
+    let prev = carry_cache().lock().ok().and_then(|c| c.scores.peek(path).cloned());
     let mut file = match open_read(path) {
         Ok(f) => f,
         Err(_) => {
@@ -198,7 +225,10 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
     let len = meta.len();
     let (post_stamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
 
-    // Incremental append fast path on same (dev, ino): verify 64-byte boundary probe and parse only appended bytes.
+    // Fast paths on same (dev, ino): an unchanged file re-proves its boundary probe and returns the
+    // held fold; growth goes through the shared overlap-verified delta read
+    // (`fleetd_infra::filecache::read_append_delta`), which proves the probe and hands back only the
+    // appended bytes — anything it cannot prove falls through to the tail re-read.
     if let Some(mut entry) = prev {
         let probe_len = entry.tail_probe.len();
         let same_inode = entry.stamp.dev == post_stamp.dev && entry.stamp.ino == post_stamp.ino;
@@ -221,46 +251,36 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
             && probe_len > 0
             && entry.cursor_end >= probe_len as u64
         {
-            let read_start = entry.cursor_end - probe_len as u64;
-            if let Ok(need) = usize::try_from(len - read_start) {
-                let mut patch = vec![0u8; need];
-                if file.seek(SeekFrom::Start(read_start)).is_ok()
-                    && file.read_exact(&mut patch).is_ok()
-                    && patch[..probe_len] == entry.tail_probe[..]
-                {
-                    let appended = &patch[probe_len..];
-                    let complete_end = appended.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-                    let complete = &appended[..complete_end];
-                    fold_score_lines(complete, &mut entry.by_seat, &mut entry.by_session);
-                    let mut view_seat = entry.by_seat.clone();
-                    let mut view_sess = entry.by_session.clone();
-                    if complete_end < appended.len() {
-                        fold_score_lines(&appended[complete_end..], &mut view_seat, &mut view_sess);
-                    }
-                    let new_cursor = entry.cursor_end + complete_end as u64;
-                    let new_probe = if complete_end == 0 {
-                        entry.tail_probe
-                    } else {
-                        let plen = (new_cursor as usize).min(CARRY_TAIL_PROBE_BYTES);
-                        let mut pbuf = vec![0u8; plen];
-                        if file.seek(SeekFrom::Start(new_cursor - plen as u64)).is_ok()
-                            && file.read_exact(&mut pbuf).is_ok()
-                        {
-                            pbuf
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    if fs::symlink_metadata(path)
-                        .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp)
-                    {
-                        entry.stamp = post_stamp;
-                        entry.cursor_end = new_cursor;
-                        entry.tail_probe = new_probe;
-                        store_scores_entry(path.to_path_buf(), entry);
-                    }
-                    return Some((view_seat, view_sess));
+            if let Ok(fleetd_infra::filecache::AppendDelta::Delta { buf, probe_len, stamp: after_stamp, .. }) =
+                fleetd_infra::filecache::read_append_delta_retry(path, entry.stamp, entry.cursor_end, &entry.tail_probe)
+            {
+                let appended = &buf[probe_len..];
+                let complete_end = appended.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                fold_score_lines(&appended[..complete_end], &mut entry.by_seat, &mut entry.by_session);
+                let mut view_seat = entry.by_seat.clone();
+                let mut view_sess = entry.by_session.clone();
+                if complete_end < appended.len() {
+                    fold_score_lines(&appended[complete_end..], &mut view_seat, &mut view_sess);
                 }
+                let new_cursor = entry.cursor_end + complete_end as u64;
+                // The probe ending at `new_cursor` is already inside `buf`: it covers
+                // `[cursor_end - probe_len, fmeta.len)` and `consumed` is `new_cursor`'s index in it.
+                let new_probe = if complete_end == 0 {
+                    entry.tail_probe
+                } else {
+                    let consumed = probe_len + complete_end;
+                    let plen = (new_cursor as usize).min(CARRY_TAIL_PROBE_BYTES);
+                    buf[consumed - plen..consumed].to_vec()
+                };
+                if fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == after_stamp)
+                {
+                    entry.stamp = after_stamp;
+                    entry.cursor_end = new_cursor;
+                    entry.tail_probe = new_probe;
+                    store_scores_entry(path.to_path_buf(), entry);
+                }
+                return Some((view_seat, view_sess));
             }
         }
     }
@@ -278,15 +298,8 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
     if raw.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
         fleetd_infra::fs::fadvise_dontneed_range(&file, start, raw.len() as u64);
     }
-    let slice_start = if start > 0 {
-        match raw.iter().position(|&b| b == b'\n') {
-            Some(nl) => nl + 1,
-            None => raw.len(),
-        }
-    } else {
-        0
-    };
-    let slice = &raw[slice_start..];
+    let slice = whole_tail_lines(&raw, start > 0);
+    let slice_start = raw.len() - slice.len();
     let complete_end_rel = slice.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let mut by_seat = HashMap::new();
     let mut by_session = HashMap::new();
@@ -307,7 +320,6 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
         store_scores_entry(
             path.to_path_buf(),
             CachedScores {
-                tick: 0,
                 stamp: post_stamp,
                 cursor_end,
                 tail_probe,
@@ -319,19 +331,10 @@ fn read_scores_cached(path: &Path, since: f64) -> Option<(HashMap<String, CarryS
     Some((view_seat, view_sess))
 }
 
-fn store_scores_entry(path: PathBuf, mut entry: CachedScores) {
+fn store_scores_entry(path: PathBuf, entry: CachedScores) {
     if let Ok(mut c) = carry_cache().lock() {
-        if !c.scores.contains_key(&path) {
-            while c.scores.len() >= CARRY_SCORES_CACHE_MAX {
-                let Some(oldest) = c.scores.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                    break;
-                };
-                c.scores.remove(&oldest);
-            }
-        }
-        c.tick = c.tick.wrapping_add(1);
-        entry.tick = c.tick;
-        c.scores.insert(path, entry);
+        let bytes = scores_held_bytes(&path, &entry);
+        c.scores.insert(path, entry, bytes);
     }
 }
 

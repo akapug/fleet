@@ -59,6 +59,8 @@ impl Verbs {
         verbs
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &str> { self.owner.keys().map(String::as_str) }
+
     pub fn len(&self) -> usize { self.owner.len() }
     pub fn is_empty(&self) -> bool { self.owner.is_empty() }
 }

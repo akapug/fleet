@@ -15,13 +15,15 @@
 
 use crate::ackop_cache::{load_directive_acts, owner_matches, owner_prompts, withdrawn, DirectiveActs, OwnerPrompt, OwnerPrompts};
 use crate::ownerrelay::OwnerRow;
+use crate::post::Sender;
 use crate::render::{launder, Row};
 use crate::settings::Settings;
 use crate::store::ChatStore;
 use crate::types::ChatRow;
 use fleetd_infra::fs::LockGuard;
-use fleetd_infra::ownerwords::{excerpt, find_span, fold, lower_in_place, strip_pasted, Span};
+use fleetd_infra::ownerwords::{excerpt, find_span, fold, lower_in_place, people_path, strip_pasted, Span};
 use fleetd_infra::regex::{python, Regex};
+use fleetd_room::people::{By, Person, Role};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -573,8 +575,31 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
 }
 
 /// Take back the record of a message that was not written after all.
-pub(crate) fn withdraw_typed(store: &ChatStore, settings: &Settings, place: &str) -> Result<(), String> {
-    withdraw_id(&crate::ackop::owner_record_path(store, settings), &record_id(place))
+pub(crate) fn withdraw_typed(store: &ChatStore, settings: &Settings, place: &str, from: &Sender) -> Result<(), String> {
+    let record = crate::ackop::owner_record_path(store, settings);
+    withdraw_id(&if from.is_his() { record } else { people_path(&record) }, &record_id(place))
+}
+
+/// A role as every record and the list of people say it.
+pub fn role_word(role: Role) -> &'static str { match role { Role::Owner => "owner", Role::Admin => "admin", Role::Member => "member", Role::Viewer => "viewer" } }
+
+/// The role of a word; None for any other word.
+pub fn role_of(word: &str) -> Option<Role> { [Role::Owner, Role::Admin, Role::Member, Role::Viewer].into_iter().find(|role| role_word(*role) == word) }
+
+/// Who a person is, as every record says it (`ownerwords::of_another`).
+pub fn person(who: &Person) -> Value {
+    // The owner of a project on this Fleet's own list is not the owner of the computer, and never reads as him.
+    let by = match who.by { By::Local => "local", By::LocalProject { .. } => "local_project", By::Linked { .. } => "linked" };
+    json!({"id": who.id, "name": who.name, "role": role_word(who.role), "by": by})
+}
+
+/// A console row of the record with who wrote it, and the project he holds his role in, when that is not the owner; the owner's
+/// own rows say nothing of it, as before there was anybody else.
+fn signed(mut row: Value, from: &Sender) -> Value {
+    if from.is_his() { return row; }
+    row["person"] = person(&from.who);
+    if let By::Linked { project, .. } | By::LocalProject { project, .. } = &from.who.by { row["project"] = json!(project); }
+    row
 }
 
 fn withdraw_id(record: &Path, id: &str) -> Result<(), String> {
@@ -588,16 +613,28 @@ fn withdraw_id(record: &Path, id: &str) -> Result<(), String> {
 /// device's name proves nothing. The id is the row's own hashed, so an ack of the chat row never reads as a close of a directive, and the row kept twice is one: false when it was there. `seat` stays null: it was typed at no pane.
 pub fn keep_typed(store: &ChatStore, settings: &Settings, row: &ChatRow, room: &str, text: &str, typed: &crate::post::Typed) -> Result<bool, String> {
     let place = row.id.as_deref().ok_or("the posted row has no id")?;
-    let row = json!({"id": record_id(place), "at": row.ts, "session": null, "seat": null, "to": typed.to, "speaker": row.from.to_lowercase(),
+    let row = signed(json!({"id": record_id(place), "at": row.ts, "session": null, "seat": null, "to": typed.to, "speaker": row.from.to_lowercase(),
                      "speaker_by": "console", "device": typed.from.from.word(), "device_name": typed.from.name,
-                     "place": {"room": room, "record": place}, "text": text});
+                     "place": {"room": room, "record": place}, "text": text}), &typed.from);
     let kept = keep_row(&crate::ackop::owner_record_path(store, settings), &row)?;
-    if kept { tell_his_lead(store, &row); }
+    if kept && typed.from.is_his() { tell_his_lead(store, &row); }
     Ok(kept)
 }
 
-/// Write one console row of the record; false when its id stands there.
-fn keep_row(record: &Path, kept: &Value) -> Result<bool, String> {
+pub fn keep_window(store: &ChatStore, settings: &Settings, to: &str, owner: &str, text: &str, from: &Sender) -> Result<(), String> {
+    let (room, ts) = (crate::store::dm_room(to), crate::store::now_ts());
+    let id = record_id(&format!("window/{to}/{ts}/{text}"));
+    let row = signed(json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
+                     "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": id}, "text": text}), from);
+    if keep_row(&crate::ackop::owner_record_path(store, settings), &row)? { tell_his_lead(store, &row); }
+    Ok(())
+}
+
+/// Write one console row of the record, another person's into the file beside it; false when its id stands there.
+pub fn keep_row(record: &Path, kept: &Value) -> Result<bool, String> {
+    let another = kept.as_object().is_none_or(fleetd_infra::ownerwords::of_another);
+    let people = another.then(|| people_path(record));
+    let record = people.as_deref().unwrap_or(record);
     let id = kept["id"].as_str().unwrap_or_default();
     let dir = record.parent().ok_or("the record has no folder")?;
     fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -622,7 +659,7 @@ fn tell_his_lead(store: &ChatStore, kept: &Value) {
 /// that record; a press with no word typed goes into the file of his presses, and the row says what it always said. The row is
 /// fleet's sentence and never reads as his typed message; [`card_header`] tells its reader whose press it is.
 /// -> the row's id, and the record's.
-pub(crate) fn dm_with_did(store: &ChatStore, to: &str, owner: &str, text: &str, from: &fleetd_infra::ownerwords::Sender, did: Did<'_>) -> Result<(String, String), String> {
+pub(crate) fn dm_with_did(store: &ChatStore, to: &str, owner: &str, text: &str, from: &Sender, did: Did<'_>, before: &mut crate::owner_cards::BeforeVerdict<'_>) -> Result<(String, String), String> {
     let settings = store.settings();
     let (room, ts) = (store.resolve_dm_target(&crate::store::dm_room(to)).map_err(|e| e.to_string())?, crate::store::now_ts());
     let id = did.record_id(&room, &ts, text);
@@ -644,8 +681,15 @@ pub(crate) fn dm_with_did(store: &ChatStore, to: &str, owner: &str, text: &str, 
     let kept = keep_row(&record, &row)?;
     if kept && matches!(did, Did::Typed(_)) { tell_his_lead(store, &row); }
     let opts = crate::post::PostOptions { ts_override: Some(ts), row_key: Some(id.clone()), ..Default::default() };
-    let sent = crate::post::dm(store, to, owner, &text, &opts).map(|(_, row)| row.id.unwrap_or_default()).map_err(|e| e.to_string());
-    if kept && sent.is_err() {
+    let sent = crate::post::dm_before(store, to, owner, &text, &opts, |row| {
+        if row.id.as_deref() != Some(&place) {
+            return Err(crate::error::ChatError::Conflict("the card recipient changed lanes".into()));
+        }
+        before(row, matches!(did, Did::Typed(_)).then_some(id.as_str()))
+    }).map(|(_, row)| row.id.unwrap_or_default()).map_err(|e| e.to_string());
+    // A failed journal ACK can follow a complete, already visible DM. Withdraw
+    // its proof only on confirmed absence, never on an unreadable lane.
+    if kept && sent.is_err() && matches!(crate::span_index::has_row_id_fast(store, &room, &place), Ok(false)) {
         if let Err(why) = withdraw_id(&record, &id) {
             eprintln!("chat: the row about {shown} was not written, and its record still stands: {why}");
         }

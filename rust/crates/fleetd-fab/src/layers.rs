@@ -21,13 +21,18 @@ _lay_hold() {  # $1 a base, $2 its lock file
   exec {LAFD}<&-; LAFD=; return 1
 }
 _lay_ram() {  # a folder of this attempt in memory, where $1 KiB are free of the node's, of what its login may hold, of its memory file system
-  # and of the job's own bound, and that file system holds under an eighth of the node's memory: the layers of all jobs are in it
+  # and of the job's own bound, and the layers of all jobs hold under a quarter of the node's memory and an eighth
+  # of it stays available past this one. An eighth was the most until one project's three layers of 12 GB filled it
+  # and 26 jobs of another built on a drive that had 90 GB of memory available beside it. What others keep on that
+  # file system is not theirs: two disks of a virtual machine there, 22 GB, sent every layer of a node to its drive
+  # for an hour
   local S="${FABD_SHM_ROOT:-/dev/shm}" k v ma=0 mt=0 a u m c f D
   [ "$1" -gt 0 ] && [ "$(stat -f -c %T -- "$S" 2>/dev/null)" = tmpfs ] || return 1
   while read -r k v _; do case "$k" in MemTotal:) mt=$v;; MemAvailable:) ma=$v; break;; esac; done 2>/dev/null < "${FABD_PROC_ROOT:-/proc}/meminfo"
-  read -r u a < <(df -Pk -- "$S" 2>/dev/null | awk 'NR == 2 { print $3, $4 }')
+  a=$(df -Pk -- "$S" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  u=$(du -skx -- "$S/fabd-layer-$UID" 2>/dev/null); u=${u%%[!0-9]*}; u=${u:-0}
   case "$mt:$ma:$u:$a" in *[!0-9:]*|:*|*:|*::*) return 1;; esac
-  [ "$ma" -ge "$1" ] && [ "$a" -ge "$1" ] && [ "$u" -lt $((mt / 8)) ] || return 1
+  [ $((ma - mt / 8)) -ge "$1" ] && [ "$a" -ge "$1" ] && [ "$u" -lt $((mt / 4)) ] || return 1
   D="${FAB_CGROUP_ROOT:-/sys/fs/cgroup}/user.slice"
   for D in "$D" "$D/user-$UID.slice" "$D/user-$UID.slice/user@$UID.service" "$D/user-$UID.slice/user@$UID.service/fab.slice"; do
     m=; read -r m 2>/dev/null < "$D/memory.max"; case "$m" in ''|*[!0-9]*) continue;; esac

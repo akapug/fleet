@@ -272,7 +272,7 @@ mod tests {
         let s = fleetd_planner::settings::Settings::from_doc(doc.as_object().unwrap().clone());
         let run = |answer: Result<String, String>| -> Result<String, String> {
             let fetch = move |_url: &str| answer.clone();
-            place_for_seat(&s, Some("qwen4"), "fleet-demotc-qwen-2", &fetch)
+            place_for_seat(&s, Some("qwen4"), "fleet-demovc-qwen-2", &fetch)
         };
         assert_eq!(run(Ok(json!({"second": {"place": "c1"}}).to_string())), Ok("c1".to_owned()));
         for answer in [Ok(json!({"second": {"place": null}}).to_string()), Ok(json!({"cards": []}).to_string()), Ok("no".to_owned()), Err("refused".to_owned())] {
@@ -290,27 +290,27 @@ mod tests {
         });
         let s = fleetd_planner::settings::Settings::from_doc(doc.as_object().unwrap().clone());
         let fetch_second_open = |url: &str| match url {
-            "http://127.0.0.1:45163/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demosc-qwen-1", "second": {"place": null}}).to_string()),
-            "http://127.0.0.1:45164/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demotc-qwen-2", "second": {"place": "c1"}}).to_string()),
+            "http://127.0.0.1:45163/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demotc-qwen-1", "second": {"place": null}}).to_string()),
+            "http://127.0.0.1:45164/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demovc-qwen-2", "second": {"place": "c1"}}).to_string()),
             other => Err(format!("unexpected url {other}")),
         };
         assert_eq!(
-            place_for_seat(&s, Some("Qwen4"), "fleet-demotc-qwen-2", &fetch_second_open),
+            place_for_seat(&s, Some("Qwen4"), "fleet-demovc-qwen-2", &fetch_second_open),
             Ok("c1".to_owned()),
-            "mixed-case family and URL 2 matching fleet_seat must select fleet-demotc-qwen-2's gate"
+            "mixed-case family and URL 2 matching fleet_seat must select fleet-demovc-qwen-2's gate"
         );
         let fetch_second_full = |url: &str| match url {
-            "http://127.0.0.1:45163/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demosc-qwen-1", "second": {"place": "c0"}}).to_string()),
-            "http://127.0.0.1:45164/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demotc-qwen-2", "second": {"place": null}}).to_string()),
+            "http://127.0.0.1:45163/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demotc-qwen-1", "second": {"place": "c0"}}).to_string()),
+            "http://127.0.0.1:45164/engine?for=runners" => Ok(json!({"fleet_seat": "fleet-demovc-qwen-2", "second": {"place": null}}).to_string()),
             other => Err(format!("unexpected url {other}")),
         };
         assert!(
-            place_for_seat(&s, Some("qwen4"), "fleet-demotc-qwen-2", &fetch_second_full).is_err(),
-            "must not borrow fleet-demosc-qwen-1's c0 when fleet-demotc-qwen-2's gate reports place: null"
+            place_for_seat(&s, Some("qwen4"), "fleet-demovc-qwen-2", &fetch_second_full).is_err(),
+            "must not borrow fleet-demotc-qwen-1's c0 when fleet-demovc-qwen-2's gate reports place: null"
         );
         assert!(
-            place_for_seat(&s, Some("qwen4"), "fleet-demosc-qwen-3", &fetch_second_full).is_err(),
-            "must not borrow another seat's gate when no URL matches fleet-demosc-qwen-3"
+            place_for_seat(&s, Some("qwen4"), "fleet-demotc-qwen-3", &fetch_second_full).is_err(),
+            "must not borrow another seat's gate when no URL matches fleet-demotc-qwen-3"
         );
     }
 }

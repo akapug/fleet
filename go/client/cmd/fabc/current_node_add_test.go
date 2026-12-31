@@ -7,16 +7,19 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 // fakeSSH puts a stand-in for ssh on PATH: it goes to 192.0.2.7:2222 as me, keeps the first line of each script it is
 // handed in the file it answers, and says that the check and the way back went well; setup is what the setup says.
-func fakeSSH(t *testing.T, setup ...string) string {
+// check is what the look says: the check ran, and the `layer` word the look's own overlay ask answered.
+func fakeSSH(t *testing.T, check string, setup ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
 	fake := "#!/bin/sh\ncase \" $* \" in\n*' -G '*) printf 'user me\\nhostname 192.0.2.7\\nport 2222\\n'; exit 0;;\n*' -O '*) exit 0;;\nesac\nIFS= read -r s; echo \"$s\" >> " + log +
-		"\ncase $s in check) echo checked=yes;; setup) echo '" + strings.Join(setup, "\n") + "';; leave) echo clean=yes;; esac\n"
+		"\ncase $s in check) echo '" + check + "';; setup) echo '" + strings.Join(setup, "\n") + "';; leave) echo clean=yes;; esac\n"
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -24,10 +27,50 @@ func fakeSSH(t *testing.T, setup ...string) string {
 	return log
 }
 
+// A machine that cannot lay a layer over a shared folder is told once, as it is told in `fab nodes` by the same sentence,
+// and joins all the same: it builds in warm folders as it does today. The look asked it itself, by the very text the node's
+// probe asks (rust/crates/fleetd-fab/src/ask_overlay.sh); a look that never asked says it was not looked at, never that it can.
+func TestNodeAddSaysWhichMachineLaysNoSharedFolder(t *testing.T) {
+	for _, c := range []struct{ layer, want, not string }{
+		{"layer=-", "it " + fabd.NoLayerWords, "was not looked at"},
+		{"layer=bwrap", "", "lays no shared folder"},
+		{"", "was not looked at", "lays no shared folder"},
+	} {
+		fakeSSH(t, "checked=yes\n"+c.layer, "root=/home/op/fab-lent-box")
+		setupEnv(t, func(op string, fields map[string]any) map[string]any {
+			switch action, _ := fields["action"].(string); action {
+			case "ask":
+				return map[string]any{"ok": true, "check_sh": "check\n"}
+			case "key":
+				return map[string]any{"ok": true, "tag": "t", "setup_sh": "setup\n", "leave_sh": "leave\n", "fit": map[string]any{"lines": []string{"Good for: builds."}}}
+			case "join":
+				return map[string]any{"ok": true, "lent": map[string]any{"node": "box", "cores": 2, "ram_gb": 4, "disk_free_gb": 20, "end": "no end"}}
+			}
+			return map[string]any{"ok": true}
+		})
+		said, code := captureStdout(t, []string{"node", "add", "box", "--ssh", "me@somewhere:2222", "--project", "p", "--yes"})
+		if code != 0 {
+			t.Fatalf("%q exited %d:\n%s", c.layer, code, said)
+		}
+		if !strings.Contains(said, "JOINED box") {
+			t.Fatalf("%q joined no machine:\n%s", c.layer, said)
+		}
+		if c.want != "" && !strings.Contains(said, c.want) {
+			t.Errorf("%q said nothing of it:\n%s", c.layer, said)
+		}
+		if c.not != "" && strings.Contains(said, c.not) {
+			t.Errorf("%q said %q:\n%s", c.layer, c.not, said)
+		}
+		if c.layer == "layer=-" && strings.Count(said, "lays no shared folder") != 1 {
+			t.Errorf("%q was said more than once:\n%s", c.layer, said)
+		}
+	}
+}
+
 // A join fabd refuses in the end (it cannot sign in there itself) must not leave fab's key line on a machine that is not
 // ours: the client runs fabd's leave script over the same login and has fabd forget the key.
 func TestNodeAddThatFailsLeavesNoKeyBehind(t *testing.T) {
-	log := fakeSSH(t, "root=/home/op/fab-lent-rented")
+	log := fakeSSH(t, "checked=yes", "root=/home/op/fab-lent-rented")
 	var actions []string
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		action, _ := fields["action"].(string)
@@ -60,7 +103,7 @@ func TestNodeAddThatFailsLeavesNoKeyBehind(t *testing.T) {
 // Several machines at once: with no yes and nobody at the terminal they are only looked at, and with one the machine that
 // cannot be taken stops no other. An agent reads each one's own end in one document.
 func TestNodeAddTakesSeveralMachinesEachWithItsOwnEnd(t *testing.T) {
-	log := fakeSSH(t, "root=/home/op/fab-lent-x", "said=a folder of 40 GB in memory")
+	log := fakeSSH(t, "checked=yes", "root=/home/op/fab-lent-x", "said=a folder of 40 GB in memory")
 	var asked []string
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		action, node := fields["action"].(string), fields["node"].(string)
@@ -101,7 +144,9 @@ func TestNodeAddTakesSeveralMachinesEachWithItsOwnEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Machines) != 3 {
 		t.Fatalf("%v in %s", err, out)
 	}
-	if a, b, c := doc.Machines[0], doc.Machines[1], doc.Machines[2]; !a.Joined || b.Joined || !c.Joined || b.Error == "" || len(a.Notes) != 1 {
+	// Each machine carries the word of its own end: lab-2's refusal, and the one word its setup said. A machine the look
+	// asked nothing of (this fake's look says only that the check ran) carries its own word too: it was not looked at.
+	if a, b, c := doc.Machines[0], doc.Machines[1], doc.Machines[2]; !a.Joined || b.Joined || !c.Joined || b.Error == "" || len(a.Notes) != 2 || a.Notes[1] != "a folder of 40 GB in memory" {
 		t.Fatalf("each its own end: %+v", doc.Machines)
 	}
 }
@@ -139,7 +184,7 @@ func TestNodeAddSaysWhyAMachineDoesNotAnswer(t *testing.T) {
 
 // Preview asks fabd with preview=true and drops nothing when no key was made; --yes mints the key only after the preview.
 func TestNodeAddPreviewDoesNotMintKeyBeforeYes(t *testing.T) {
-	fakeSSH(t, "root=/home/op/fab-lent-box")
+	fakeSSH(t, "checked=yes", "root=/home/op/fab-lent-box")
 	var calls []string
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		action, _ := fields["action"].(string)

@@ -25,9 +25,10 @@ pub(crate) fn draw(body: &mut String) {
 <div id="village-stage" class="vl-stage" data-no-stream="1" data-no-boxmap="1">
 <div id="village-canvas"></div>
 <header id="hud"><div id="hud-title"><span>The Pack Commons</span><small id="hud-hub"></small></div>
-<div id="hud-clock" title="world snapshot time">—</div></header>
+<div id="hud-clock" title="local time">—</div></header>
 <div id="error-ribbon" class="hidden" role="alert"></div>
 <aside id="square" class="board hidden"><div class="board-head">the square</div>
+<div class="sq-find-wrap"><input id="square-find" type="search" placeholder="Find an agent…" aria-label="Find an agent" autocomplete="off" /></div>
 <ul id="square-notices"></ul><div id="square-weather" class="weather"></div></aside>
 <aside id="ticker" class="board idle"><div class="board-head">live · tool-calls</div><ul id="ticker-list"></ul></aside>
 </div>

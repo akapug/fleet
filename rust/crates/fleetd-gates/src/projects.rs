@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// One registered project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,25 +49,23 @@ pub fn all(global: &Path) -> Result<Vec<Project>, String> {
     Ok(all)
 }
 
-/// The number a project's lead set for itself (`<fab home>/<project>/settings.json`), else the one for all (`_global`); None:
-/// neither is set, or neither reads, and the reader takes the shipped default.
-pub fn number(fab_home: &Path, name: &str, key: &str) -> Option<f64> {
-    let of = |folder: &str| -> Option<f64> {
-        let raw = fleetd_infra::fs::read_regular(&fab_home.join(folder).join("settings.json")).ok()?;
-        serde_json::from_slice::<Value>(&raw).ok()?[key].as_f64()
-    };
-    of(name).or_else(|| of("_global"))
-}
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Project {
     fn git(&self, args: &[&str]) -> Result<String, String> {
         let mut git = std::process::Command::new("git");
-        git.arg("-C").arg(&self.checkout).args(args).env("GIT_NO_LAZY_FETCH", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
-        let out = git.output().map_err(|e| format!("git did not start: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        git.arg("-C").arg(&self.checkout).args(args)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let out = fleetd_infra::child::bounded(&mut git, None, GIT_TIMEOUT).map_err(|e| format!("git did not start: {e}"))?;
+        if !out.finished() {
+            return Err(format!("git ran past its bound of {} s and was stopped", GIT_TIMEOUT.as_secs()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        if !out.ok() {
+            return Err(out.err_text().trim().to_owned());
+        }
+        Ok(out.out_text())
     }
 
     /// The ref of its main that moved last: the trunk its row names (else `main`, else `master`), here or at any remote, for a
@@ -94,5 +93,33 @@ impl Project {
         let trunk = self.trunk_ref()?;
         let said = self.git(&["log", "--first-parent", &format!("--since=@{since}"), "--format=%ct", &trunk])?;
         Ok(said.lines().filter_map(|l| l.trim().parse().ok()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The keeper's reads answer through the bounded, prompt-silent git: a checkout's trunk, files and landings.
+    #[test]
+    fn a_projects_git_reads_answer_inside_their_bound() {
+        let root = std::env::temp_dir().join(format!("g5-projgit-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let repo = root.join("store");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"]);
+        let project = Project { name: "store".into(), checkout: repo, trunk: None, lands: false, tests: String::new() };
+        assert_eq!(project.trunk_ref().unwrap(), "refs/heads/main");
+        assert!(project.files().unwrap().contains("a.txt"));
+        assert_eq!(project.landed_since(0).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

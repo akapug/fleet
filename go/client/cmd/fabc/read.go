@@ -715,6 +715,7 @@ func cmdTail(argv []string) int {
 			return die("fab: job.log lines page is not base64")
 		}
 		os.Stdout.Write(data)
+		sayWhyEnded(id, doc)
 		switch {
 		case fabd.Truthy(doc["terminal"]):
 			errf("finished, %s", exitNote(doc))
@@ -735,6 +736,7 @@ func cmdTail(argv []string) int {
 		if err := fabd.PrintLog(binding, project, id, "", os.Stdout, os.Stderr); err != nil {
 			return classifyJobErr(err)
 		}
+		sayWhyEnded(id, doc)
 		return fabd.ExitFor(doc)
 	}
 	// A tail streams: page what exists, wait on the job's revision (the event
@@ -767,6 +769,7 @@ func cmdTail(argv []string) int {
 	if _, err := printLogFrom(binding, project, id, offset, os.Stdout); err != nil {
 		return classifyJobErr(err)
 	}
+	sayWhyEnded(id, final)
 	if fabd.PyStr(final["state"]) == "UNKNOWN" {
 		errf("%s ended without an exit record", id)
 		return 3

@@ -4,7 +4,7 @@
 //! `render::escape_into`, reports unreadable sources as `UNKNOWN`, and draws owner write controls
 //! only as links onto the owner door's origin (`door`), never as dead JS-less buttons.
 
-use crate::{backing::PageData, decisions::free_text, pages_b2::{form_link, qenc, row_window}, registry::Page, render::{esc, pill}, signed::{self, Column, SIGN_IN}};
+use crate::{backing::PageData, decisions::free_text, owner_reads::UNREAD_SWITCHES, pages_b2::{form_link, qenc, row_window}, registry::Page, render::{esc, pill}, signed::{self, Column, SIGN_IN}};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -270,17 +270,10 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
     }
     let d = data.facts.get("document").unwrap_or(&Value::Null);
     let withheld = signed::withheld(data);
-    let said = if write { r#"<p id="said" class="said" role="status"></p>"# } else { "" };
     match page.key {
         "actuators" => {
-            let mut o = format!(r#"<h1>Switches <small>what is on, and what is off</small></h1>{said}"#);
-            if let Some(m) = d.get("toggles").and_then(Value::as_object) { o.push_str(&mktr_a("", &["Switch", "State", ""], m.iter(), |(k, r)| { let (en, st) = (bv(r, "enabled"), if sv(r, "status") == "UNKNOWN" { "UNKNOWN" } else if bv(r, "enabled") { "Enabled" } else { "Off" }); let lbl = switch_said(k); let held = k.starts_with("actuators.") && !en && bv(r, "value"); let (en, st) = (en || held, if held { "Off while All automatic fixes is off" } else { st }); (format!(r#" data-actuator="{}" title="{}""#, esc(k), esc(sv(r, "key"))), vec![esc(&lbl), esc(st), if write && st != "UNKNOWN" { format!(r#"<button type="button" data-toggle="{}">{}</button>"#, if en { "off" } else { "on" }, if en { "Turn off" } else { "Turn on" }) } else { String::new() }]) })); }
-            if let Some(sp) = d.get("sampling").filter(|v| v.is_object()) {
-                let rate = sp.get("rate_pct").map(ToString::to_string).unwrap_or_else(|| "UNKNOWN".into());
-                let origin = [sv(sp, "key"), sv(sp, "source")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
-                o.push_str(&format!(r#"<h2>Sampling</h2><p title="{}">{}% of acts go to an independent reviewer.</p>"#, esc(&origin), esc(&rate)));
-                if write { o.push_str(&format!(r#"<div class="sampling"><label>Review %<input type="number" id="sample-rate" name="sample-rate" min="0" max="100" step="1" value="{}"> of acts</label> <label>Because <input id="sample-why" name="sample-why" placeholder="why this rate"></label> <button type="button" data-actuators="rate">Set the rate</button></div>"#, esc(&rate))); }
-            }
+            let mut o = String::from("<h1>Switches <small>what is on, and what is off</small></h1>");
+            if let Some(m) = d.get("toggles").and_then(Value::as_object) { o.push_str(&mktr_a("", &["Switch", "State", ""], m.iter().filter(|(k, _)| !UNREAD_SWITCHES.contains(&k.as_str())), |(k, r)| { let (en, st) = (bv(r, "enabled"), if sv(r, "status") == "UNKNOWN" { "UNKNOWN" } else if bv(r, "enabled") { "Enabled" } else { "Off" }); let lbl = switch_said(k); let held = k.starts_with("actuators.") && !en && bv(r, "value"); let (en, st) = (en || held, if held { "Off while All automatic fixes is off" } else { st }); (format!(r#" data-actuator="{}" title="{}""#, esc(k), esc(sv(r, "key"))), vec![esc(&lbl), esc(st), if write && st != "UNKNOWN" { format!(r#"{}<button data-busy="Saving…">{}</button>{}"#, crate::press::form("/api/owner/toggle", &format!("toggle:{k}"), &serde_json::json!({"name": k, "action": if en { "off" } else { "on" }, "because": "actuators console switch"})), if en { "Turn off" } else { "Turn on" }, crate::press::END) } else { String::new() }]) })); }
             o
         }
         "burndown" => {
@@ -676,6 +669,9 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
         "models" => {
             let (roles, assigns, props, camps, tree) = (av(d, "roles"), d.get("assignments").and_then(Value::as_object), av(d, "proposals"), d.get("evals").map_or(&[][..], |e| av(e, "campaigns")), av(d, "review_tree"));
             let rlist: Vec<&str> = roles.iter().filter_map(Value::as_str).collect();
+            // Each is a crate::press form: what it names stands in the form, the button names the action.
+            let form = |id: &str, fixed: Value| crate::press::form("/api/owner/models", id, &fixed);
+            let (btn, end) = (|act: &str, word: &str, more: &str| format!(r#"<button name="action" value="{act}" data-busy="Saving…"{more}>{word}</button>"#), crate::press::END);
             let opts = |cur: &str, blank: &str| format!(r#"<option value="">{}</option>{}"#, esc(blank), rlist.iter().map(|r| format!(r#"<option value="{}"{}>{}</option>"#, esc(r), if *r == cur { " selected" } else { "" }, esc(r))).collect::<String>());
             // Only a reader who may write has anything under Change.
             let heads: &[&str] = if write { &["Model", "Role", "Change"] } else { &["Model", "Role"] };
@@ -705,13 +701,13 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 let rs = rv.as_str().unwrap_or("");
                 let mut cells = vec![esc(modl), esc(rs)];
                 if write {
-                    let undo = if rs == "dropped" { r#"<button type="button" data-models="trial">Undo</button>"# } else { r#"<button type="button" data-models="drop" title="disqualify it: its role becomes dropped">Disqualify</button>"# };
-                    cells.push(format!(r#"<select data-role-for="{}" name="role:{}">{}</select><input data-why-for="{}" name="why:{}" placeholder="Why (kept with it)" size="14"><button type="button" data-models="set">Save role</button> {undo} {}"#, esc(modl), esc(modl), opts(rs, "—"), esc(modl), esc(modl), form_link(door, "model", modl, "Move or rank it")));
+                    let undo = if rs == "dropped" { btn("trial", "Undo", r#" data-drop="role""#) } else { btn("drop", "Disqualify", r#" data-drop="role" title="disqualify it: its role becomes dropped""#) };
+                    cells.push(format!(r#"{}<select name="role" aria-label="Role of {}">{}</select><input name="because" placeholder="Why (kept with it)" size="14">{} {undo}{end} {}"#, form(&format!("model:{modl}"), serde_json::json!({"name": modl})), esc(modl), opts(rs, "—"), btn("set", "Save role", ""), form_link(door, "model", modl, "Move or rank it")));
                 }
                 (format!(r#" data-model="{}""#, esc(modl)), cells)
                 })).unwrap_or_default()
             };
-            let newm = if write { format!(r#"<div class="mwrite"><input id="model-name" name="model-name" placeholder="a model's name"><select id="model-role" name="model-role">{}</select><input id="model-why" name="model-why" placeholder="Why (kept with it)"><button type="button" data-models="set">Create it</button></div>"#, opts("", "Pick a role")) } else { String::new() };
+            let newm = if write { format!(r#"{}<input name="name" placeholder="a model's name" aria-label="A new model's name"><select name="role" aria-label="Its role">{}</select><input name="because" placeholder="Why (kept with it)">{}{end}"#, form("model-new", serde_json::json!({})), opts("", "Pick a role"), btn("set", "Create it", "")) } else { String::new() };
             let lifecycle_fold = if ltbl.is_empty() && newm.is_empty() {
                 String::new()
             } else {
@@ -724,7 +720,12 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let tree_meta = if twords.is_empty() { "no order set".to_owned() } else { format!("{} {}", twords.len(), if twords.len() == 1 { "step" } else { "steps" }) };
             let th = format!(
                 r#"<details id="review-tree"><summary>Review fallback <small>{tree_meta}</small></summary><p>{tree_words}</p>{}</details>"#,
-                if write { format!(r#"<div class="mwrite"><label>Order <input id="tree-words" name="tree-words" value="{}" size="46"></label><label>Why <input id="tree-why" name="tree-why" placeholder="Why (kept with it)" size="22"></label><button type="button" data-models="tree-set">Save the order</button></div><div class="mwrite"><label>One rung <input id="tree-word" name="tree-word" placeholder="e.g. fresh"></label><button type="button" data-models="tree-add">Add it</button><button type="button" data-models="tree-rm" title="disqualify a rung from the fallback">Take it out</button></div>"#, esc(&tcsv)) } else { String::new() }
+                // A new rung goes before the last one, the fallback's end, which the verb keeps last.
+                if write {
+                    let at = if twords.is_empty() { serde_json::json!({}) } else { serde_json::json!({"at": twords.len()}) };
+                    format!(r#"{}<label>Order <input name="tree" data-as="list" value="{}" size="46"></label><label>Why <input name="because" placeholder="Why (kept with it)" size="22"></label>{}{end}{}<label>One rung <input name="word" placeholder="e.g. fresh"></label><label>Why <input name="because" placeholder="Why (kept with it)" size="22"></label>{}{}{end}"#,
+                        form("tree-order", serde_json::json!({})), esc(&tcsv), btn("tree-set", "Save the order", ""), form("tree-rung", at), btn("tree-add", "Add it", ""), btn("tree-rm", "Take it out", r#" title="disqualify a rung from the fallback""#))
+                } else { String::new() }
             );
             let why = |p| signed::said(withheld, p, &["why"]);
             let whys = Column::of("Why", props.iter().map(why));
@@ -738,7 +739,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             })) };
             let ch = if camps.is_empty() { String::new() } else { format!(r#"<details id="board-fold"><summary>Eval campaigns <small>{}</small></summary>{}</details>"#, camps.len(), mktr("board", &["Campaign", "Model", "Score", "Status"], camps.iter(), |c| vec![esc(sv(c, "name")), esc(sv(c, "model")), esc(&score_text(c)), esc(sv(c, "status"))])) };
             let lh = local_models_html(d);
-            format!(r#"<h1>Models <small>lifecycle, proposals and evals</small></h1>{said}<div class="tiles">{}{}{}</div>{assigned_summary}{lifecycle_fold}{th}{ph}{ch}{lh}"#, tile("#lifecycle-fold", "Assigned", &assigned_count.to_string(), if assigned_count == 1 { "model" } else { "models" }, false), tile("#proposals-fold", "Proposals", &props.len().to_string(), "waiting", !props.is_empty()), tile("#board-fold", "Campaigns", &camps.len().to_string(), "evals", false))
+            format!(r#"<h1>Models <small>lifecycle, proposals and evals</small></h1><div class="tiles">{}{}{}</div>{assigned_summary}{lifecycle_fold}{th}{ph}{ch}{lh}"#, tile("#lifecycle-fold", "Assigned", &assigned_count.to_string(), if assigned_count == 1 { "model" } else { "models" }, false), tile("#proposals-fold", "Proposals", &props.len().to_string(), "waiting", !props.is_empty()), tile("#board-fold", "Campaigns", &camps.len().to_string(), "evals", false))
         }
         "morning-trend" => {
             let rows = fa(data, "rows");
@@ -794,6 +795,7 @@ fn hw_health_html(b: &Value) -> String {
     let mut notes = Vec::new();
     if !sv(hw, "nvme_slowed").is_empty() { notes.push(esc(sv(hw, "nvme_slowed"))); }
     if !sv(hw, "ecc").is_empty() { notes.push(esc(sv(hw, "ecc"))); }
+    if !sv(hw, "journal").is_empty() { notes.push(format!("ext4 journal {}", esc(sv(hw, "journal")))); }
     let errs: Vec<&str> = av(hw, "errors").iter().filter_map(Value::as_str).collect();
     // A SMART error line is long ("Current_Pending_Sector=1, ...") and ran off a 390px phone, so this pill alone
     // takes `wrap`: `.pill` is nowrap everywhere else and stays so.

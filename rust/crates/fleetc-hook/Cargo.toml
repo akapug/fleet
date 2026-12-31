@@ -1,0 +1,17 @@
+[package]
+name = "fleetc-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The hook call's one-thread client: an ok answer it prints itself, everything else it hands to fleetc."
+
+[lints]
+workspace = true
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+serde_json.workspace = true
+
+[dev-dependencies]
+# The workspace's test build carries it: without it here `-p fleetc-hook` builds fleetd-infra a second way.
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

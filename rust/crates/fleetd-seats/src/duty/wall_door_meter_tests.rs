@@ -77,6 +77,22 @@ impl Estate {
     }
     fn bytes(&self) -> Vec<u8> { fs::read(crate::lifecycle::rest_path(&self.global, SEAT)).unwrap() }
     fn entry(&self) -> Value { Value::Object(Door::new(&self.global).held().unwrap())[SEAT].clone() }
+
+    /// Stand `SEAT` up as a guest on another computer: its gate file at `remote-seat/gates`, naming `node`.
+    fn make_guest(&self, node: &str) {
+        let dir = self.root.join("remote-seat").join("gates");
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({"run": {"node": node}});
+        fs::write(dir.join(format!("{SEAT}.json")), fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+    }
+
+    /// Bind the seat's own inbox door and return a handle to the rows it received.
+    fn listen(&mut self) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        self.duty.seat_tell = Some(Arc::new(move |to: &str, body: &str, _: &str| { sink.lock().unwrap().push(format!("{to}|{body}")); Ok(()) }));
+        log
+    }
 }
 
 #[test]
@@ -136,6 +152,41 @@ fn the_look_that_ends_the_rest_at_the_meters_reset_does_not_rest_it_again() {
     let line = Door::first_line(&entry);
     assert!(line.contains("walled until 2026-12-15T08:44:00Z by your pool's meter"), "{line}");
     assert_eq!(e.told.borrow().iter().filter(|t| t.contains("wall passed at 2026-12-15T08:44:00Z")).count(), 1, "{:?}", e.told.borrow());
+}
+
+#[test]
+fn a_guest_with_a_passed_wall_is_told_in_its_inbox_not_woken_here() {
+    let end = metered() + GRACE;
+    // With the guest's gate file: one message in its own inbox, the entry closed as told, no try, no ask.
+    let mut e = Estate::grok();
+    e.make_guest("node-a");
+    let inbox = e.listen();
+    e.look(ended() + 600.0); // enter the wall
+    let lines = e.look(end + 1.0); // the wall has passed
+    let rows = inbox.lock().unwrap().clone();
+    assert_eq!(rows.len(), 1, "one message in its own inbox: {rows:?}");
+    assert!(rows[0].starts_with(SEAT) && rows[0].contains("your limit has passed") && rows[0].contains("go on with your work"), "{:?}", rows[0]);
+    assert!(e.entry()["resumed"].is_number(), "the entry closed as resumed: {}", e.entry());
+    assert!(e.entry()["resume_said"].as_str().is_some_and(|s| s.contains("told on node-a")), "{}", e.entry());
+    assert_eq!(e.entry()["resume_tries"].as_i64().unwrap_or(0), 0, "no start was tried here: {}", e.entry());
+    assert!(!lines.iter().any(|l| l.contains("[ACT]")), "no ask went out: {lines:?}");
+    // The rest it held is ended too, as a normal resume ends it.
+    assert!(rest::over(&e.rest(), end + 1.0), "its wall rest is ended: {:?}", e.rest());
+}
+
+/// The same passed wall with no gate file goes exactly as now: tried and, after five tries, asked; nothing in the inbox.
+#[test]
+fn a_seat_with_no_gate_file_and_a_passed_wall_goes_as_now_five_tries_and_the_ask() {
+    let end = metered() + GRACE;
+    let mut e = Estate::grok();
+    let inbox = e.listen();
+    e.look(ended() + 600.0);
+    for now in (0..6).map(|n| end + 1.0 + 600.0 * f64::from(n)) {
+        e.look(now);
+    }
+    assert!(inbox.lock().unwrap().is_empty(), "a seat on this computer is not told in an inbox");
+    assert!(e.entry()["resumed"].is_null(), "it is not closed as resumed: {}", e.entry());
+    assert!(e.entry()["release_why"].as_str().is_some_and(|w| w.contains("no answer after 5 tries")), "{}", e.entry());
 }
 
 #[test]

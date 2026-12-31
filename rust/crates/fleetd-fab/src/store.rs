@@ -526,6 +526,9 @@ impl NodeBooking {
     pub fn is_own_of_in(&self, global: Option<&std::path::Path>, actor: &str, from: &Value) -> bool {
         self.held_by_in(global, actor) || self.made_by(actor) || self.made_from_in(global, from)
     }
+    pub fn holder_inferred(&self) -> bool {
+        self.extra.get(crate::placement_health::HOLDER_INFERRED_KEY).and_then(Value::as_bool).unwrap_or(false)
+    }
     /// Asked with `--whole WHY`: a restart, a cool-down or a reading that wants the node empty. Idle is what it is for,
     /// so it is lent to nobody and stands until its hours end or its holder ends it.
     pub fn asked_whole(&self) -> bool { self.extra.get("whole").and_then(Value::as_str).is_some() }
@@ -739,6 +742,8 @@ pub struct StoreSnapshot {
     #[serde(default)] pub booking_ends: Vec<BookingEndRecord>,
     /// The project names an admin removed ({by, at_ms}), until one adds the name again: no onboarding brings one back.
     #[serde(default)] pub removed_projects: BTreeMap<String, Value>,
+    /// Each computer's drive readings by node name (engine::drive_wear); "local" also where this computer is no node.
+    #[serde(default)] pub drive_wear: BTreeMap<String, Value>,
     #[serde(default)] pub room_grants: Vec<RoomGrant>, #[serde(default)] pub room_deliveries: Rows<RoomDelivery>,
     #[serde(default)] pub room_ops: Vec<RoomOp>, pub state_leases: BTreeMap<String, StateLease>,
     pub witness_heads: BTreeMap<String, WitnessHead>, pub witness_history: BTreeMap<String, Vec<WitnessHead>>,
@@ -763,7 +768,7 @@ impl StoreSnapshot {
             audit_seq: 0, audit_head_hash: ZERO_HASH.to_owned(), settings: BTreeMap::new(), principals,
             projects: BTreeMap::new(), repos: BTreeMap::new(), grants: Vec::new(), forge_keys: BTreeMap::new(),
             jobs: Rows::default(), attempts: Rows::default(), nodes: BTreeMap::new(), node_holds: BTreeMap::new(),
-            red_holds: BTreeMap::new(), under_holds: BTreeMap::new(), removed_projects: BTreeMap::new(),
+            red_holds: BTreeMap::new(), under_holds: BTreeMap::new(), removed_projects: BTreeMap::new(), drive_wear: BTreeMap::new(),
             bookings: Bookings::default(), displaced_bookings: Bookings::default(), booking_ends: Vec::new(), room_grants: Vec::new(), room_deliveries: Rows::default(),
             room_ops: Vec::new(), state_leases: BTreeMap::new(), witness_heads: BTreeMap::new(),
             witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: RunHistory::default(), finished_held_since_ms: None,
@@ -981,6 +986,12 @@ pub trait FabStore: Send {
 
     fn job_beyond_snapshot(&self, _job_id: &str) -> Result<Option<StoreSnapshot>, FabError> {
         Ok(None)
+    }
+
+    /// The database whose `finished_jobs` rows this store keeps, and the state root its jobs are read under: what
+    /// `job.list` with `since` opens a connection of its own on (finished_read.rs). None: the store keeps no rows.
+    fn finished_db(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        None
     }
 
     /// Read `job_id` directly from durable backing storage (not in-memory cache alone) to verify persistence

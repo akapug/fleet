@@ -496,7 +496,7 @@ fn cached_always_row(path: &Path, default_type: &'static str) -> Option<CachedAl
     } else {
         let raw = read_store_md_no_cache(path)?;
         let text = String::from_utf8_lossy(&raw);
-        let always = text.lines().any(|l| l.trim_start().starts_with("load_class:") && l.contains("always"));
+        let always = declared_load_class(&text).as_deref() == Some("always");
         (std::str::from_utf8(&raw).ok().and_then(|t| parse_always_row_raw(t, default_type)), always)
     };
     if settled && FileStamp::of_file(path) == Some(stamp) {
@@ -520,18 +520,40 @@ fn cached_always_row(path: &Path, default_type: &'static str) -> Option<CachedAl
     parsed
 }
 
-fn parse_always_row_raw(text: &str, default_type: &str) -> Option<CachedAlwaysRow> {
-    if !text.contains("load_class:") || !text.contains("always") {
-        return None;
-    }
+/// The frontmatter block of a store file: the text between the opening `---` fence and the next `\n---`.
+fn frontmatter(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
     let end = rest.find("\n---")?;
-    let fm = &rest[..end];
+    Some(&rest[..end])
+}
+
+/// One frontmatter line as (trimmed key, raw value) split at the first ':', or None — the extraction
+/// [`parse_always_row_raw`] applies to every field.
+fn fm_field(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.trim().split_once(':')?;
+    Some((k.trim(), v))
+}
+
+/// The `load_class` a file's frontmatter declares, the last `load_class` line winning as the field map does —
+/// what the `always` scan in [`cached_always_row`] and [`parse_always_row_raw`] must agree on.
+fn declared_load_class(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in frontmatter(text)?.lines() {
+        if let Some(("load_class", v)) = fm_field(line) {
+            found = Some(unquote_fm_value(v));
+        }
+    }
+    found
+}
+
+fn parse_always_row_raw(text: &str, default_type: &str) -> Option<CachedAlwaysRow> {
+    if declared_load_class(text).as_deref() != Some("always") {
+        return None;
+    }
+    let fm = frontmatter(text)?;
     let mut fields: BTreeMap<&str, String> = BTreeMap::new();
     for line in fm.lines() {
-        let trimmed = line.trim();
-        let Some((k, v)) = trimmed.split_once(':') else { continue };
-        let key = k.trim();
+        let Some((key, v)) = fm_field(line) else { continue };
         if matches!(
             key,
             "id" | "type" | "statement" | "gloss" | "confidence" | "status" | "load_class" | "project" | "keywords" | "last_updated" | "stated_ts" | "valid_until" | "supersedes"
@@ -1007,6 +1029,60 @@ mod pinned_rules_cache_tests {
         let _clk2 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
         assert!(pinned_rules_slot_at(&settings, &dir, "2098-12-31T23:59:59Z").contains("exp-1"));
         assert!(!pinned_rules_slot_at(&settings, &dir, "2099-01-02T00:00:00Z").contains("exp-1"), "valid_until must expire live on cached entry");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `always` flag the cache carries and whether the row parsed, by file name.
+    fn verdict(premises: &Path, name: &str) -> Option<(bool, bool)> {
+        let path = premises.join(name);
+        pinned_rules_cache().lock().unwrap().entries.get(&path).map(|e| (e.parsed.is_some(), e.always))
+    }
+
+    /// The `always` scan and [`parse_always_row_raw`] must read `load_class` the same way: a frontmatter
+    /// `load_class : always` (space before the colon) the parser accepts must also call itself always-on, or the
+    /// file is carried in `without_rule` and its rule drops on every later front.
+    #[test]
+    fn the_always_flag_and_the_parser_read_load_class_the_same_way() {
+        let dir = std::env::temp_dir().join(format!("fleet-guide-always-class-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let premises = dir.join("premises");
+        std::fs::create_dir_all(&premises).unwrap();
+        let rule = |name: &str, load_class: &str, body: &str| {
+            format!("---\nid: {name}\ntype: prior\nconfidence: 1.0\nstatus: live\n{load_class}\nstatement: rule of {name}\n---\n{body}")
+        };
+        std::fs::write(premises.join("spaced.md"), rule("spaced", "load_class : always", "the body says load_class: on_demand\n")).unwrap();
+        std::fs::write(premises.join("plain.md"), rule("plain", "load_class: always", "")).unwrap();
+        std::fs::write(premises.join("draft.md"), rule("drafted", "load_class: draft", "")).unwrap();
+        std::fs::write(premises.join("draft-spaced.md"), rule("drafted-spaced", "load_class : draft", "")).unwrap();
+        std::fs::write(premises.join("body-only.md"), rule("body-only", "load_class: on_demand", "a body line\nload_class: always\n")).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let settings = Map::new();
+        let first = pinned_rules_slot(&settings, &dir);
+        assert!(first.contains("rule of spaced") && first.contains("rule of plain"), "first front: {first}");
+        assert!(!first.contains("rule of drafted") && !first.contains("rule of body-only"), "first front: {first}");
+
+        assert_eq!(verdict(&premises, "spaced.md"), Some((true, true)), "load_class : always parses and calls itself always-on");
+        assert_eq!(verdict(&premises, "plain.md"), Some((true, true)), "load_class: always parses and calls itself always-on");
+        assert_eq!(verdict(&premises, "draft.md"), Some((false, false)));
+        assert_eq!(verdict(&premises, "draft-spaced.md"), Some((false, false)));
+        assert_eq!(verdict(&premises, "body-only.md"), Some((false, false)), "a body line is no frontmatter declaration");
+
+        // The carry itself: held as rule-less, an always-on file's rule is gone on the next front.
+        let marks = files_without_rule();
+        let mark = |name: &str| {
+            let path = premises.join(name);
+            file_mark(&path, &FileStamp::of_file(&path).unwrap())
+        };
+        assert!(!marks.contains(&mark("spaced.md")), "an always-on file is never carried as rule-less");
+        assert!(marks.contains(&mark("draft.md")), "a file that does not call itself always-on is carried");
+        hold_files_without_rule(marks);
+        for name in ["spaced.md", "plain.md"] {
+            pinned_rules_cache().lock().unwrap().entries.remove(&premises.join(name));
+        }
+        let second = pinned_rules_slot(&settings, &dir);
+        assert!(second.contains("rule of spaced") && second.contains("rule of plain"), "the next front still delivers them: {second}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

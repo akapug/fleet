@@ -1063,15 +1063,30 @@ impl LaneFillState {
         let flat = |s: &str| s.replace(['\r', '\n'], " ");
         let mut out = Vec::new();
         if !self.seats.is_empty() {
-            out.push(format!(
-                "lane-fill: {} seat(s) under their lane budget with owned rows queued",
-                self.seats.len()
-            ));
+            let startable_n = self.seats.values().filter(|r| r.queued_n > 0).count();
+            let room_n = self.seats.len() - startable_n;
+            let head = if startable_n == 0 {
+                format!(
+                    "lane-fill: no seat is under its lane budget with rows queued; {} seat(s) have room and nothing to start",
+                    room_n
+                )
+            } else if room_n > 0 {
+                format!(
+                    "lane-fill: {} seat(s) under their lane budget with owned rows queued, {} more with room and nothing to start",
+                    startable_n, room_n
+                )
+            } else {
+                format!(
+                    "lane-fill: {} seat(s) under their lane budget with owned rows queued",
+                    startable_n
+                )
+            };
+            out.push(head);
             let mut ranked: Vec<(&String, &LaneFillRow)> = self.seats.iter().collect();
             ranked.sort_by(|(sa, a), (sb, b)| a.since.total_cmp(&b.since).then_with(|| sa.cmp(sb)));
             for (seat, r) in ranked.iter().take(limit) {
-                let r_s = r.running.map_or_else(|| "None".into(), |n| n.to_string());
-                let c_s = r.cap.map_or_else(|| "None".into(), |n| n.to_string());
+                let r_s = r.running.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
+                let c_s = r.cap.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
                 let why_s = r.why.as_deref().map_or_else(String::new, |w| format!(" ({})", flat(w)));
                 out.push(format!(
                     "  {seat:<20} {r_s}/{c_s} lanes, {} row(s) queued since {}{why_s}",
@@ -1096,8 +1111,8 @@ impl LaneFillState {
             let mut ranked: Vec<(&String, &LaneFillBlocked)> = self.blocked.iter().collect();
             ranked.sort_by(|(sa, a), (sb, b)| a.since.total_cmp(&b.since).then_with(|| sa.cmp(sb)));
             for (seat, b) in ranked.iter().take(limit) {
-                let r_s = b.running.map_or_else(|| "None".into(), |n| n.to_string());
-                let c_s = b.cap.map_or_else(|| "None".into(), |n| n.to_string());
+                let r_s = b.running.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
+                let c_s = b.cap.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
                 let queued_s = if b.queued_n > 0 { format!("{} row(s) queued ", b.queued_n) } else { String::new() };
                 out.push(format!(
                     "  {seat:<20} {r_s}/{c_s} lanes, {queued_s}since {}: {}",
@@ -1110,6 +1125,58 @@ impl LaneFillState {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod lane_fill_head_tests {
+    use super::*;
+
+    fn sample(seat: &str, rows: &[&str]) -> Value {
+        json!({
+            "seat": seat, "under": true, "queued": true, "cap": 12, "running": 0,
+            "rows": rows, "why": null,
+        })
+    }
+
+    #[test]
+    fn head_counts_only_seats_with_a_row_to_start_and_names_the_rest() {
+        let mut lf = LaneFillState::default();
+        lf.apply(100.0, &sample("seat-busy", &["task/1", "task/2"]));
+        lf.apply(101.0, &sample("seat-idle", &[]));
+        let out = lf.query_capped(LANEFILL_SHOWN);
+        assert_eq!(
+            out.first().map(String::as_str),
+            Some("lane-fill: 1 seat(s) under their lane budget with owned rows queued, 1 more with room and nothing to start"),
+            "head must count only seats with a row to start, and name the rest: {out:?}"
+        );
+        assert!(
+            out.iter().any(|l| l.contains("seat-busy")),
+            "the seat lines stay: {out:?}"
+        );
+    }
+
+    #[test]
+    fn unread_counts_print_unknown_not_none() {
+        let mut lf = LaneFillState::default();
+        lf.apply(
+            100.0,
+            &json!({"seat": "seat-unread", "under": true, "queued": true, "rows": ["task/1"], "why": null}),
+        );
+        lf.apply(
+            101.0,
+            &json!({"seat": "seat-blocked", "under": false, "queued": false, "cap": 12, "why": "unread lanes"}),
+        );
+        let out = lf.query_capped(LANEFILL_SHOWN);
+        assert!(
+            out.iter().any(|l| l.contains("seat-unread") && l.contains("UNKNOWN/UNKNOWN lanes")),
+            "a seat line without a read count must print UNKNOWN: {out:?}"
+        );
+        assert!(
+            out.iter().any(|l| l.contains("seat-blocked") && l.contains("UNKNOWN/12 lanes")),
+            "a blocked line without a running count must print UNKNOWN: {out:?}"
+        );
+        assert!(!out.iter().any(|l| l.contains("None")), "None must not print: {out:?}");
     }
 }
 

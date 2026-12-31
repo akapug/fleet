@@ -146,7 +146,7 @@ fn lane_owner(store: &ChatStore, lane: &str, row: &ChatRow) -> Option<String> {
     let named = row.extra.get("dm").and_then(Value::as_str).map(str::to_owned).into_iter().chain(row.to.iter().flatten().cloned());
     let (rows, failed) = crate::roster::roster_checked_shared(store);
     let roster: Vec<String> = if failed { Vec::new() } else { rows.keys().cloned().collect() };
-    named.chain(roster).find(|n| !n.trim().is_empty() && dm_room(n) == lane)
+    named.chain(roster).find(|n| !n.trim().is_empty() && crate::store::is_lane_of(lane, n))
 }
 
 /// The store writer's routing, called on a row before it is signed and appended to `lane` (its resolved room). A room
@@ -228,7 +228,9 @@ pub(crate) fn deliver(store: &ChatStore, lane: &str, stored: &Map<String, Value>
         ..Default::default()
     };
     let copy_id = crate::post::keyed_id(SENDER, &key);
-    let there = || crate::span_index::find_last_by_id(store, &dm_room(to), &copy_id).ok().flatten();
+    // What a person wrote in his lane is copied to his lane with that agent: the agent's own is the owner's to read.
+    let there_lane = fleetd_infra::text::person_lane(lane).map_or_else(|| dm_room(to), |(_, key)| format!("{}--{key}", dm_room(to)));
+    let there = || crate::span_index::find_last_by_id(store, &there_lane, &copy_id).ok().flatten();
     if let Some(copy) = shared.as_ref().and_then(|_| there()) {
         return Some(Ok(copy));
     }
@@ -239,8 +241,8 @@ pub(crate) fn deliver(store: &ChatStore, lane: &str, stored: &Map<String, Value>
     row.extra.insert("dm".into(), json!(to));
     row.extra.insert(ROUTED_FROM.into(), json!(seat));
     row.extra.insert(ROUTED_ROW.into(), json!(id));
-    let Some((digest, _)) = shared else { return Some(crate::post::commit_row(store, &dm_room(to), row, &opts)) };
+    let Some((digest, _)) = shared else { return Some(crate::post::commit_row(store, &there_lane, row, &opts)) };
     row.extra.insert(ROUTED_DIGEST.into(), json!(digest));
     // Two originals at once: the second finds the first's words under the key.
-    Some(crate::post::commit_row(store, &dm_room(to), row, &opts).or_else(|e| there().ok_or(e)))
+    Some(crate::post::commit_row(store, &there_lane, row, &opts).or_else(|e| there().ok_or(e)))
 }

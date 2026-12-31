@@ -49,14 +49,15 @@ const (
 	carrierSays   = 10 * time.Second      // a carrier that does not say hello within this is passed by
 )
 
-// carrierExe is the fabclient beside this program, the one binary that carries waits, or "" where none stands. The kept
-// client starts the same one. A var so a test names its own.
+// carrierExe is the fabc-client beside this program, the one binary that carries waits, or "" where none stands.
+// Both bin/fabc-client and bin/fleetc find it in the same release bin/ directory, while go test binaries (which have no
+// sibling fabc-client) return "" instead of execing themselves recursively. A var so a test names its own.
 var carrierExe = func() string {
 	self, err := os.Executable()
 	if err != nil {
 		return ""
 	}
-	exe := filepath.Join(filepath.Dir(self), "fabclient")
+	exe := filepath.Join(filepath.Dir(self), "fabc-client")
 	if st, err := os.Stat(exe); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
 		return ""
 	}

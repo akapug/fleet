@@ -281,13 +281,130 @@ func TestByNameJobFailsWhenNothingRan(t *testing.T) {
 		"shell":           {[]testRun{start("shell", "true")}, 0},
 		"red then a pass": {[]testRun{start("shell", "exit 7"), cargo("1 passed; 0 failed; 0 ignored")}, 7},
 	} {
-		err := exec.Command("bash", "-c", jobScript(tc.runs)).Run()
+		err := exec.Command("bash", "-c", jobScript(tc.runs, false)).Run()
 		got := 0
 		if exit, ok := err.(*exec.ExitError); ok {
 			got = exit.ExitCode()
 		}
 		if got != tc.want {
 			t.Errorf("%s: exit %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+func TestByNameVitestFileRuns(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"package.json":                         `{"name":"root","devDependencies":{"typescript":"5"}}`,
+		"pnpm-lock.yaml":                       "lockfileVersion: '9.0'\n",
+		"apps/web/package.json":                `{"name":"@g/web","devDependencies":{"vitest":"3"}}`,
+		"apps/web/src/lib/app-results.test.ts": "import { test, expect } from 'vitest'\ntest('a row holds', () => { expect(1).toBe(1) })\n",
+		"apps/api/package.json":                `{"name":"@g/api","devDependencies":{"vitest":"3"}}`,
+		"apps/api/src/rows.test.ts":            "import { test, expect } from 'vitest'\ntest('a row holds', () => { expect(1).toBe(1) })\n",
+		"packages/db/package.json":             `{"name":"@g/db","devDependencies":{"drizzle-orm":"0.3"}}`,
+		"packages/db/schema.test.ts":           "import { test, expect } from 'vitest'\ntest('a row holds', () => { expect(1).toBe(1) })\n",
+	})
+	for _, tc := range []struct{ word, prefix, want string }{
+		{"apps/web/src/lib/app-results.test.ts", "", "cd apps/web && npx vitest run src/lib/app-results.test.ts"},
+		{"app-results.test.ts", "apps/web/src/lib/", "cd apps/web && npx vitest run src/lib/app-results.test.ts"},
+		{"apps/api/src/rows.test.ts", "", "cd apps/api && npx vitest run src/rows.test.ts"},
+		{"apps/web/package.json", "", "fab test: apps/web/package.json: this file is there"},
+	} {
+		_, lines, err := Command(repo, "HEAD", tc.prefix, []string{tc.word})
+		if strings.HasPrefix(tc.want, "fab test: ") {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: %v, want a refusal naming the file", tc.word, err)
+			}
+			continue
+		}
+		if err != nil || strings.Join(lines, "; ") != tc.want {
+			t.Errorf("%s: got %q %v, want %q", tc.word, lines, err, tc.want)
+		}
+	}
+}
+
+func TestByNameNoVitestSaysTheNewWords(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"package.json":               `{"name":"root"}`,
+		"packages/db/package.json":   `{"name":"@g/db","devDependencies":{"drizzle-orm":"0.3"}}`,
+		"packages/db/schema.test.ts": "import { test, expect } from 'vitest'\n",
+	})
+	_, _, err := Command(repo, "HEAD", "", []string{"packages/db/schema.test.ts"})
+	if err == nil || !strings.Contains(err.Error(), "fab test runs it only with vitest") || !strings.Contains(err.Error(), "fab test -- COMMAND") {
+		t.Errorf("%v, want the vitest words and the -- form", err)
+	}
+}
+
+func TestByNameTwoFilesOfOneFolderAreOneRun(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"package.json":                `{"name":"root"}`,
+		"apps/web/package.json":       `{"name":"@g/web","devDependencies":{"vitest":"3"}}`,
+		"apps/web/src/lib/a.test.ts":  "import { test } from 'vitest'\n",
+		"apps/web/src/lib/b.test.ts":  "import { test } from 'vitest'\n",
+		"apps/web/src/lib/b.spec.ts":  "import { test } from 'vitest'\n",
+		"apps/web/src/lib/c.test.tsx": "import { test } from 'vitest'\n",
+	})
+	_, lines, err := Command(repo, "HEAD", "", []string{"apps/web/src/lib/a.test.ts", "apps/web/src/lib/b.test.ts", "apps/web/src/lib/b.spec.ts", "apps/web/src/lib/c.test.tsx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "cd apps/web && npx vitest run src/lib/a.test.ts src/lib/b.test.ts src/lib/b.spec.ts src/lib/c.test.tsx"
+	if strings.Join(lines, "; ") != want {
+		t.Errorf("got %q, want %q", lines, want)
+	}
+	// The job script judges every word against the one run: each of the four words is a group of the run.
+	script := jobScript([]testRun{{count: "js", label: "apps/web/src/lib/a.test.ts", dir: "apps/web",
+		more: []string{"apps/web/src/lib/b.test.ts", "apps/web/src/lib/b.spec.ts", "apps/web/src/lib/c.test.tsx"},
+		argv: []string{"npx", "vitest", "run", "src/lib/a.test.ts", "src/lib/b.test.ts"}}}, false)
+	for _, word := range []string{"a.test.ts", "b.test.ts", "b.spec.ts", "c.test.tsx"} {
+		if !strings.Contains(script, "group apps/web/src/lib/"+word+" 0") {
+			t.Errorf("script %q has no group of the run for %s", script, word)
+		}
+	}
+}
+
+func TestByNameFileNotThereKeepsOldWords(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"package.json":               `{"name":"root"}`,
+		"apps/web/package.json":      `{"name":"@g/web","devDependencies":{"vitest":"3"}}`,
+		"apps/web/src/lib/a.test.ts": "import { test } from 'vitest'\n",
+	})
+	_, _, err := Command(repo, "HEAD", "", []string{"apps/web/src/lib/gone.test.ts"})
+	if err == nil || !strings.Contains(err.Error(), "no test or test file is called") {
+		t.Errorf("%v, want the old refusal", err)
+	}
+}
+
+// danger: refusal: `fab test spec/requests/new_member_spec.rb` said a file the tree HELD was not in it (job
+// job_b4d3efacc667c1acb8e68859), so the job was never sent and the caller had no way on.
+func TestByNameRubySpecRunsItsGemfileFolder(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"Gemfile":                     "source 'https://rubygems.org'\ngem 'rspec'\n",
+		"spec/requests/new_member.rb": "RSpec.describe 'a member' do\nend\n",
+		"spec/requests/x_spec.rb":     "RSpec.describe do\nend\n",
+		"lib/rows_test.rb":            "require 'test_helper'\n",
+		"notes.txt":                   "a file of no known kind\n",
+		"api/Gemfile":                 "source 'https://rubygems.org'\n",
+		"api/spec/inner_spec.rb":      "RSpec.describe do\nend\n",
+	})
+	for _, tc := range []struct{ word, prefix, want string }{
+		{"spec/requests/x_spec.rb", "", "bundle exec rspec spec/requests/x_spec.rb"},
+		{"x_spec.rb", "spec/requests/", "bundle exec rspec spec/requests/x_spec.rb"},
+		{"api/spec/inner_spec.rb", "", "cd api && bundle exec rspec spec/inner_spec.rb"},
+		{"lib/rows_test.rb", "", "bundle exec rspec lib/rows_test.rb"},
+		{"notes.txt", "", "fab test: notes.txt: this file is there; fab test knows no program for it"},
+		{"spec/requests/new_member.rb", "", "fab test: spec/requests/new_member.rb: this file is there"},
+		// A name that is not in the tree says so as today.
+		{"gone_spec.rb", "", "no test or test file is called gone_spec.rb"},
+	} {
+		_, lines, err := Command(repo, "HEAD", tc.prefix, []string{tc.word})
+		if strings.HasPrefix(tc.want, "fab test: ") || strings.HasPrefix(tc.want, "no test or") {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: %v, want a refusal saying %s", tc.word, err, tc.want)
+			}
+			continue
+		}
+		if err != nil || strings.Join(lines, "; ") != tc.want {
+			t.Errorf("%s: got %q %v, want %q", tc.word, lines, err, tc.want)
 		}
 	}
 }
@@ -311,7 +428,7 @@ func TestByNameJobSumsThePlacesOfOneWord(t *testing.T) {
 			"", "FAILED: rules.rs ran 0 tests"},
 		"one place alone empty": {[]testRun{empty}, 3, "", "FAILED: rules.rs ran 0 tests"},
 	} {
-		out, err := exec.Command("bash", "-c", jobScript(tc.runs)).CombinedOutput()
+		out, err := exec.Command("bash", "-c", jobScript(tc.runs, false)).CombinedOutput()
 		got := 0
 		if exit, ok := err.(*exec.ExitError); ok {
 			got = exit.ExitCode()
@@ -380,5 +497,44 @@ func TestByNameStartsNoMoreGitForMoreNames(t *testing.T) {
 	}
 	if two, forty := starts([]string{whole[0], part[0]}), starts(append(whole, part...)); two != forty {
 		t.Errorf("git starts: %d for 2 names, %d for 40", two, forty)
+	}
+}
+
+func TestByNameLeavesOutOfAVendoredFolder(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"rust/crates/a/Cargo.toml":     "[package]\nname = \"a\"\nautotests = false\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n",
+		"rust/crates/a/src/lib.rs":     "",
+		"rust/crates/a/src/probe.rs":   "#[test]\nfn probe() {}\n",
+		"rust/crates/a/tests/suite.rs": "mod probe;\n",
+		"rust/vendor/x/Cargo.toml":     "[package]\nname = \"x\"\nautotests = false\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n",
+		"rust/vendor/x/src/lib.rs":     "",
+		"rust/vendor/x/src/probe.rs":   "#[test]\nfn probe() {}\n",
+		"rust/vendor/x/tests/suite.rs": "mod probe;\n",
+		"ledger/test_probe.py":         "def test_probe():\n    pass\n",
+		"ledger/vendor/test_probe.py":  "def test_probe():\n    pass\n",
+		"checks/go.mod":                "module checks\n\ngo 1.22\n",
+		"checks/vprobe_test.go":       "package checks\n\nimport \"testing\"\n\nfunc TestProbe(t *testing.T) {}\n",
+		"checks/vendor/go.mod":        "module vendored\n\ngo 1.22\n",
+		"checks/vendor/probe_test.go": "package vendored\n\nimport \"testing\"\n\nfunc TestProbeVendored(t *testing.T) {}\n",
+		"app/x.test.ts":               "import { test } from 'vitest';\ntest('probe', () => {});\n",
+		"app/package.json":            "{\"dependencies\": {\"vitest\": \"^2\"}}\n",
+		"app/vendor/x.test.ts":        "import { test } from 'vitest';\ntest('probe', () => {});\n",
+		"app/vendor/package.json":     "{\"dependencies\": {\"vitest\": \"^2\"}}\n",
+	})
+	const want = "cargo test --manifest-path rust/crates/a/Cargo.toml --lib -- "
+	for _, tc := range []struct{ word, prefix, want string }{
+		{"probe", "", want + "probe"},
+		{"probe::", "", want + "probe::"},
+		{"rust/crates/a/src/probe.rs", "", want + "probe::"},
+		{"test_probe", "", "cd ledger && python3 -B -m pytest test_probe.py"},
+		{"TestProbe", "", "cd checks && go test -count=1 -v -run ^(TestProbe)$ ./"},
+		{"x.test.ts", "app/", "cd app && npx vitest run x.test.ts"},
+		// A path given under vendor itself still runs.
+		{"rust/vendor/x/src/probe.rs", "", "cargo test --manifest-path rust/vendor/x/Cargo.toml --lib -- probe::"},
+	} {
+		_, lines, err := Command(repo, "HEAD", tc.prefix, []string{tc.word})
+		if err != nil || strings.Join(lines, "; ") != tc.want {
+			t.Errorf("%s: got %q %v, want %q", tc.word, lines, err, tc.want)
+		}
 	}
 }

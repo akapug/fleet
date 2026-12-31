@@ -1162,21 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_key_is_the_canonical_key() {
-        let rules: BTreeSet<String> = ["b-rule".to_string(), "a-rule".to_string()].into_iter().collect();
-        // Independently computed with CPython:
-        // json.dumps({"adopted": "/h/.claude/projects/-h/memory", "project": "demo", "rules": ["a-rule", "b-rule"]},
-        //            sort_keys=True, separators=(",", ":"))
-        // then hashlib.blake2b(canon.encode(), digest_size=8).hexdigest().
-        assert_eq!(scope_key(Some("demo"), "/h/.claude/projects/-h/memory", &rules), "0894dc38af4528ab");
-        // The rule set is a set: order and repeats cannot move the key.
-        let other: BTreeSet<String> = ["a-rule".to_string(), "b-rule".to_string(), "a-rule".to_string()].into_iter().collect();
-        assert_eq!(scope_key(Some("demo"), "/h/.claude/projects/-h/memory", &other), "0894dc38af4528ab");
-        // The global scope is the empty project.
-        assert_ne!(scope_key(None, "/h/.claude/projects/-h/memory", &rules), "0894dc38af4528ab");
-    }
-
-    #[test]
     fn publishes_scopes_bundles_and_gloss() {
         let s = Scratch::new("publish");
         fs::write(

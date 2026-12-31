@@ -13,7 +13,7 @@ use crate::verbs::{self, Say, CLAIM_REF};
 use crate::Caller;
 use crate::Tasks;
 use fleetd_infra::duty::Roster;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -312,9 +312,14 @@ pub(crate) fn unstarted_note(root: &Path, state_root: &Path, row: &Row, to: &str
         calls.push(format!("fab task update {id} --criterion TEXT --because TEXT"));
     }
     if let GateVerdict::Stop { missing: brief, .. } = verdict {
+        let takes_away = brief.contains(&crate::brief::TAKES_AWAY_HOLD);
         missing.extend(brief);
-        let lines = if check.read_only { "INPUT:, DONE WHEN:, STUCK:" } else { "wrong:, cause: file:line, change:, keep:, test:, ask:" };
-        calls.push(format!("fab task comment {id} --stdin (lines {lines})"));
+        if takes_away {
+            calls.push(format!("fab task comment {id} \"may-delete: yes\" (the owner, or the project's lead by name; a later may-delete: no takes it back)"));
+        } else {
+            let lines = if check.read_only { "INPUT:, DONE WHEN:, STUCK:" } else { "wrong:, cause: file:line, change:, keep:, test:, ask:" };
+            calls.push(format!("fab task comment {id} --stdin (lines {lines})"));
+        }
     }
     (!missing.is_empty()).then(|| format!("not started until it has {}{}: {}", missing.join(", "), check.self_brief_note(), calls.join("; ")))
 }
@@ -324,6 +329,271 @@ fn say_unstarted<'r>(t: &Tasks, say: &mut Say, to: &str, rows: impl IntoIterator
     for row in rows {
         if let Some(note) = unstarted_note(t.root(), &t.seat_domain().state_root, row, to) {
             say.out(&format!("{}: {note}", s(row, "id")));
+        }
+    }
+}
+
+fn headless_seat(values: &Map<String, Value>, seat: &str) -> bool {
+    words_seat_on(values.get("lanefill.headless_seats"), seat)
+}
+
+/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as
+/// the front's `words_seat_on` reads it. A setting that does not read names nobody.
+fn words_seat_on(value: Option<&Value>, seat: &str) -> bool {
+    let Some(words) = value.and_then(Value::as_array) else { return false };
+    let mut on = false;
+    for word in words.iter().filter_map(Value::as_str) {
+        if let Some((name, flag)) = word.split_once('=') {
+            if name.trim().eq_ignore_ascii_case(seat.trim()) {
+                on = flag.trim().eq_ignore_ascii_case("on");
+            }
+        }
+    }
+    on
+}
+
+/// Whether `row` carries the `lend` label, the one word that says another project's helper may take it
+/// (fleetd-planner/src/plan/lend.rs `LEND_LABEL`).
+fn row_allows_lend(row: &Row) -> bool {
+    row.get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|l| l.as_str() == Some("lend"))
+}
+
+/// The words of a settings key, read as `crate::settings::words` reads them: a list of non-empty words, or none.
+fn words(values: &Map<String, Value>, key: &str) -> Vec<String> {
+    values
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `seat` is named in `runnext.move_seats`, so that it lends where a `runnext.lend_projects` word names its
+/// family (fleetd-planner/src/plan/lend.rs `is_lender_seat`).
+fn is_lender_seat(values: &Map<String, Value>, seat: &str) -> bool {
+    let want = seat.trim();
+    !want.is_empty() && words(values, "runnext.move_seats").iter().any(|w| w.trim().eq_ignore_ascii_case(want))
+}
+
+/// Whether the row never leaves its project whatever its labels say: private by the row, by the `private` label, or
+/// by `capacity.private_projects` naming its project (fleetd-planner/src/plan/lend.rs `row_is_private`). The project
+/// is read from the row's `project` then `about` and canonicalised through the registry, and each private name is
+/// canonicalised too, so a private row whose project is named by an alias or an older spelling still reads private
+/// (fleet-demoxc-claude's (4)).
+fn row_is_private(root: &Path, values: &Map<String, Value>, row: &Row) -> bool {
+    if row.get("private").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let labelled = row
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|l| l.trim().eq_ignore_ascii_case("private"));
+    if labelled {
+        return true;
+    }
+    // The project is read `project` then `about`, as the planner's `row_is_private` reads it (not `tagged_project`,
+    // which reads `about` first).
+    let named = s(row, "project").trim();
+    let named = if named.is_empty() { s(row, "about").trim() } else { named };
+    let project = if named.is_empty() {
+        String::new()
+    } else {
+        crate::custodyserve::project_key(root, Some(named)).unwrap_or_else(|| named.to_owned())
+    };
+    !project.is_empty()
+        && words(values, "capacity.private_projects")
+            .iter()
+            .filter_map(|p| crate::custodyserve::project_key(root, Some(p)).or_else(|| Some(p.trim().to_owned())))
+            .any(|p| p.eq_ignore_ascii_case(&project))
+}
+
+/// The family word of `word` as `seats.name_families` reads it: exact match, then the longest prefix, else the word
+/// itself (fleetd-planner/src/plan/lend.rs `name_family`).
+fn family_word(values: &Map<String, Value>, word: &str) -> String {
+    let low = word.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return low;
+    }
+    let configured = words(values, fleetd_seats::record::NAME_FAMILIES_KEY);
+    let pairs: Vec<(String, String)> = if configured.is_empty() {
+        fleetd_seats::record::DEFAULT_NAME_FAMILIES
+            .iter()
+            .filter_map(|w| w.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+            .collect()
+    } else {
+        configured
+            .iter()
+            .filter_map(|w| w.split_once('='))
+            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty() && !k.starts_with("project:"))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_lowercase()))
+            .collect()
+    };
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == low)
+        .or_else(|| pairs.iter().filter(|(k, _)| low.starts_with(k.as_str())).max_by_key(|(k, _)| k.len()))
+        .map_or(low, |(_, v)| v.clone())
+}
+
+/// The family word of `word` as `capacity.provider_families` reads it: the last `word=FAMILY` whose key is `word`,
+/// else `word` itself (fleetd-planner/src/modes/table.rs `family_word`). The pairs come from `st`, whose `get` answers
+/// the shipped default when the key is absent from settings.json — the flat `resident::values` applies no default, so a
+/// missing key would name no provider and drop the loan the planner admits (fleet-demoxc-claude's (3)).
+fn provider_family_word(st: &Settings, word: &str) -> String {
+    st.capacity_provider_families
+        .iter()
+        .filter_map(|w| w.split_once('='))
+        .rfind(|(p, f)| p.trim() == word && !p.trim().is_empty() && !f.trim().is_empty())
+        .map(|(_, f)| f.trim().to_owned())
+        .unwrap_or_else(|| word.to_owned())
+}
+
+/// Whether the rule's family word matches the seat's family: exact, `capacity.provider_families` (both sides
+/// canonical, as the planner's `modes::family_word` arm reads them), or `seats.name_families`
+/// (fleetd-planner/src/plan/lend.rs `family_matches`, read through the flat settings so the row mover's rule stays one
+/// parser and the crate cycle stays closed).
+fn family_matches(st: &Settings, values: &Map<String, Value>, want: &str, seat_family: &str) -> bool {
+    let want = want.trim().to_ascii_lowercase();
+    let seat = seat_family.trim().to_ascii_lowercase();
+    if want.is_empty() || seat.is_empty() {
+        return false;
+    }
+    if want == seat {
+        return true;
+    }
+    provider_family_word(st, &want).eq_ignore_ascii_case(&provider_family_word(st, &seat))
+        || family_word(values, &want) == family_word(values, &seat)
+}
+
+/// Whether `runnext.lend_projects` names a word that lends `project` to `seat_family` with a limit above 0
+/// (fleetd-planner/src/plan/lend.rs `parse_rules`/`limit_for`: the last word per (project, family) wins, and a rule
+/// whose final limit is 0 is dropped — an earlier word's limit never survives a later `:0`).
+fn has_loan(root: &Path, st: &Settings, values: &Map<String, Value>, project: &str, seat_family: &str) -> bool {
+    let project = project.trim();
+    // The last word per (project, family) wins: fold the words into each pair's final limit, then read it. The pair's
+    // project is canonicalised as `parse_rules` does, so an alias of the same project folds with its spellings.
+    let mut last: std::collections::BTreeMap<(String, String), usize> = std::collections::BTreeMap::new();
+    for w in words(values, "runnext.lend_projects") {
+        let Some((proj_raw, rest)) = w.split_once('=') else { continue };
+        let Some((fam_raw, count_raw)) = rest.split_once(':') else { continue };
+        let Ok(limit) = count_raw.trim().parse::<usize>() else { continue };
+        let fam = fam_raw.trim().to_ascii_lowercase();
+        let proj = crate::custodyserve::project_key(root, Some(proj_raw)).unwrap_or_else(|| proj_raw.trim().to_owned());
+        if proj.is_empty() || fam.is_empty() {
+            continue;
+        }
+        last.insert((proj, fam), limit);
+    }
+    last.iter().any(|((proj, fam), limit)| {
+        *limit > 0 && proj == project && family_matches(st, values, fam, seat_family)
+    })
+}
+
+fn lends_itself(t: &Tasks, st: &Settings, row: &Row, by: &str, to: &str) -> Option<String> {
+    let (project, key, _) = abroad(t, row, to)?;
+    let lead = t.project_lead(project).ok()?;
+    let integrator = !st.integrator_seat.is_empty() && seat_matches(&st.integrator_seat, by, t.root());
+    let owner = owner_of(row).eq_ignore_ascii_case(by) && home_of(t, by).as_deref() == Some(key.as_str());
+    (by != to && (lead.eq_ignore_ascii_case(by) || integrator || owner)).then_some(key)
+}
+
+fn lend_label_by_hand(t: &Tasks, st: &Settings, rec: &Row, by: &str, to: &str) -> bool {
+    let values = crate::resident::values(t.root());
+    if !headless_seat(&values, to) {
+        return false;
+    }
+    if abroad(t, row_abroad_probe(t, rec), to).is_none() {
+        return false;
+    }
+    if row_is_private(t.root(), &values, rec) {
+        return false;
+    }
+    // The seat's `chats_to_training` mark is the one thing that keeps a lent row out (fleetd-planner/src/plan/lend.rs
+    // `not_lent_why`), so a hand-off to such a seat sets no label (fleet-demoxc-claude's (2)).
+    if seat_trains(t, to).is_some() {
+        return false;
+    }
+    lends_itself(t, st, rec, by, to).is_some()
+}
+
+/// Why the seat `to`'s record marks `chats_to_training` — the one mark that keeps a lent row out of its hands
+/// (fleetd-planner/src/plan/lend.rs `not_lent_why`). None where the record reads clean or does not read.
+fn seat_trains(t: &Tasks, to: &str) -> Option<String> {
+    fleetd_seats::keycheck::recorded_lending_facts(t.root(), &t.seat_domain().state_root, to)
+        .ok()
+        .flatten()
+        .and_then(|facts| facts.1)
+}
+
+/// The row `abroad` reads — `rec` itself, kept apart so `lend_label_by_hand` reads the same row the write closure
+/// will mutate without borrowing it twice.
+fn row_abroad_probe<'r>(t: &Tasks, rec: &'r Row) -> &'r Row {
+    let _ = t;
+    rec
+}
+
+fn lend_note(t: &Tasks, st: &Settings, row: &Row, to: &str, set_by_hand: bool) -> Option<String> {
+    let root = t.root();
+    let values = crate::resident::values(root);
+    if !headless_seat(&values, to) {
+        return None;
+    }
+    let (project, key, _) = abroad(t, row, to)?;
+    let id = s(row, "id");
+    if row_is_private(root, &values, row) {
+        return Some(format!("{id}: {project} is private, so it is never lent; {to} cannot begin it here"));
+    }
+    let family = fleetd_seats::keycheck::recorded_family(root, &t.seat_domain().state_root, to)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "UNKNOWN".to_owned());
+    // The seat's `chats_to_training` mark keeps a lent row out whatever the loan says (fleetd-planner/src/plan/lend.rs
+    // `not_lent_why`), so the row never starts here: the hand-off says so instead of naming a loan the seat cannot use
+    // (fleet-demoxc-claude's (2)).
+    if let Some(why) = seat_trains(t, to) {
+        return Some(format!("{id}: {to} cannot begin it: {why}"));
+    }
+    let lent = s(row, "lent") == format!("{to}@{key}");
+    if lent {
+        return set_by_hand.then(|| format!("{id}: {project} is lent to {to}; the lend label is set by this handoff"));
+    }
+    let loan = has_loan(root, st, &values, &key, &family);
+    let label = row_allows_lend(row) || set_by_hand;
+    let lender = is_lender_seat(&values, to);
+    if !loan {
+        let set = set_by_hand.then_some("; the lend label is set by this handoff").unwrap_or_default();
+        return Some(format!(
+            "{id}: {project} has no loan for {family}: runnext.lend_projects, ask its lead{set}"
+        ));
+    }
+    if !lender {
+        return Some(format!("{id}: {to} is not named in runnext.move_seats, so it does not lend; ask its lead"));
+    }
+    if !label {
+        return Some(format!("{id}: it starts only with: fab task update {id} --add-label lend"));
+    }
+    // The loan, the lender seat and the label all hold, and this handoff set the label: the row is lent.
+    if set_by_hand {
+        return Some(format!("{id}: {project} is lent to {to}; the lend label is set by this handoff"));
+    }
+    None
+}
+
+fn say_lend<'r>(t: &Tasks, st: &Settings, say: &mut Say, to: &str, rows: impl IntoIterator<Item = &'r Row>, set_by_hand: bool) {
+    for row in rows {
+        if let Some(note) = lend_note(t, st, row, to, set_by_hand) {
+            say.out(&note);
         }
     }
 }
@@ -522,7 +792,7 @@ pub fn handoff(
                 say.out(&line);
                 say
             }
-            Ok(LegacyMoved::Moved { status, title }) => {
+            Ok(LegacyMoved::Moved { status, title, set_by_hand }) => {
                 say.out(&format!("{rid} handoff [{status}]"));
                 let brief_note = rows.get(rid).and_then(|r| brief_note_for(t, r, &to));
                 let listed = match &brief_note {
@@ -543,6 +813,7 @@ pub fn handoff(
                 if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                     say.out(&note);
                 }
+                say_lend(t, &st, &mut say, &to, rows.get(rid), set_by_hand);
                 say_unstarted(t, &mut say, &to, rows.get(rid));
                 say
             }
@@ -581,6 +852,7 @@ pub fn handoff(
                     if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                         say.out(&note);
                     }
+                    say_lend(t, &st, &mut say, &to, [&row], lend_label_by_hand(t, &st, rec, by, &to));
                     say_unstarted(t, &mut say, &to, [&row]);
                 }
                 Ok(None) => say.out(&verbs::said(&format!("fab task handoff {rid}"), &format!("{to}'s"))),
@@ -588,7 +860,7 @@ pub fn handoff(
             }
             return Ok(say);
         }
-        let (mut say, moved) = many(t, &st, &rids, &to, by, Authority::Caller, &notice)?;
+        let (mut say, moved, set_by_hand) = many(t, &st, &rids, &to, by, Authority::Caller, &notice)?;
         for row in &moved {
             if let Some(note) = brief_note_for(t, row, &to) {
                 say.out(&note);
@@ -600,17 +872,22 @@ pub fn handoff(
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
             say.out(&note);
         }
+        for (row, set) in moved.iter().zip(&set_by_hand) {
+            if let Some(note) = lend_note(t, &st, row, &to, *set) {
+                say.out(&note);
+            }
+        }
         say_unstarted(t, &mut say, &to, &moved);
         return Ok(say);
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
-    let mut moved_legacy: Vec<(String, String)> = Vec::new();
+    let mut moved_legacy: Vec<(String, String, bool)> = Vec::new();
     let mut err_ids: Vec<String> = Vec::new();
     for rid in &legacy_ids {
         match legacy_handoff(t, &st, rows, rid, &to, by, because, Authority::Caller) {
-            Ok(LegacyMoved::Moved { status, title }) => {
+            Ok(LegacyMoved::Moved { status, title, set_by_hand }) => {
                 say.out(&format!("{rid} handoff [{status}]"));
-                moved_legacy.push((rid.clone(), title));
+                moved_legacy.push((rid.clone(), title, set_by_hand));
             }
             Ok(LegacyMoved::Unchanged(line)) => {
                 err_ids.push(rid.clone());
@@ -623,10 +900,12 @@ pub fn handoff(
         }
     }
     let mut moved_native: Vec<Row> = Vec::new();
+    let mut moved_native_set: Vec<bool> = Vec::new();
     if !native_ids.is_empty() {
         let notice = Notice { because, why: &BTreeMap::new(), act: false };
-        let (nat, moved) = many(t, &st, &native_ids, &to, by, Authority::Caller, &notice)?;
+        let (nat, moved, set_by_hand) = many(t, &st, &native_ids, &to, by, Authority::Caller, &notice)?;
         moved_native = moved;
+        moved_native_set = set_by_hand;
         for line in nat.lines() {
             say.out(line);
         }
@@ -638,12 +917,12 @@ pub fn handoff(
         }
     }
     if !moved_legacy.is_empty() || !moved_native.is_empty() {
-        let ids: Vec<&str> = moved_legacy.iter().map(|(id, _)| id.as_str()).chain(moved_native.iter().map(|r| s(r, "id"))).collect();
-        let entries: Vec<String> = moved_legacy.iter().map(|(id, title)| format!("{id} ({title})")).collect();
+        let ids: Vec<&str> = moved_legacy.iter().map(|(id, _, _)| id.as_str()).chain(moved_native.iter().map(|r| s(r, "id"))).collect();
+        let entries: Vec<String> = moved_legacy.iter().map(|(id, title, _)| format!("{id} ({title})")).collect();
         let listed = [entries.join("; "), listing(&moved_native)].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
         let carried: Vec<(String, String)> = moved_legacy
             .iter()
-            .filter_map(|(id, _)| rows.get(id).map(|r| (id.clone(), s(r, "owner").to_owned())))
+            .filter_map(|(id, _, _)| rows.get(id).map(|r| (id.clone(), s(r, "owner").to_owned())))
             .chain(moved_native.iter().filter_map(|row| {
                 let rid = s(row, "id");
                 native_snapshot
@@ -661,14 +940,21 @@ pub fn handoff(
         for note in &carried_notes {
             say.out(note);
         }
-        let moved = moved_legacy.iter().filter_map(|(id, _)| rows.get(id)).chain(&moved_native);
+        let moved = moved_legacy.iter().filter_map(|(id, _, _)| rows.get(id)).chain(&moved_native);
         if let Some(note) = whose_note(t.root(), &t.seat_domain().state_root, by, &to, moved) {
             say.out(&note);
         }
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
             say.out(&note);
         }
-        let moved = moved_legacy.iter().filter_map(|(id, _)| rows.get(id)).chain(&moved_native);
+        let lend_rows = moved_legacy.iter().filter_map(|(id, _, set)| rows.get(id).map(|r| (r, *set)));
+        let lend_rows = lend_rows.chain(moved_native.iter().zip(moved_native_set.iter()).map(|(r, set)| (r, *set)));
+        for (row, set) in lend_rows {
+            if let Some(note) = lend_note(t, &st, row, &to, set) {
+                say.out(&note);
+            }
+        }
+        let moved = moved_legacy.iter().filter_map(|(id, _, _)| rows.get(id)).chain(&moved_native);
         say_unstarted(t, &mut say, &to, moved);
     }
     if !err_ids.is_empty() {
@@ -685,7 +971,7 @@ pub fn handoff(
 }
 
 enum LegacyMoved {
-    Moved { status: String, title: String },
+    Moved { status: String, title: String, set_by_hand: bool },
     Unchanged(String),
 }
 
@@ -715,6 +1001,7 @@ fn legacy_handoff(
     let mut unchanged = false;
     let mut out_status = String::new();
     let mut out_title = String::new();
+    let mut out_set_by_hand = false;
     let mut committed_row: Option<Row> = None;
     let wrote = t.legacy_amend(st, &ledger, &held, |prev| {
         if !legacy::open(prev) {
@@ -762,6 +1049,15 @@ fn legacy_handoff(
         new.insert("custody_updated".into(), Value::from(now));
         new.insert("refs".into(), Value::Array(refs));
         new.insert("comments".into(), Value::Array(comments));
+        if authority == Authority::Caller && lend_label_by_hand(t, st, prev, by, to) {
+            out_set_by_hand = true;
+            let labels = new.entry("labels").or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(items) = labels.as_array_mut() {
+                if !items.iter().any(|l| l.as_str() == Some("lend")) {
+                    items.push(Value::from("lend"));
+                }
+            }
+        }
         crate::automeld::prepare(&mut new, "handoff", by, st);
         out_status = s(&new, "status").to_owned();
         out_title = s(&new, "title").to_owned();
@@ -778,7 +1074,7 @@ fn legacy_handoff(
         let target = crate::automeld::LegacyTarget { ledger: &ledger, held: &held, rid };
         let _ = crate::automeld::after_legacy(t, st, &target, committed, "handoff", by);
     }
-    Ok(LegacyMoved::Moved { status: out_status, title: out_title })
+    Ok(LegacyMoved::Moved { status: out_status, title: out_title, set_by_hand: out_set_by_hand })
 }
 
 /// The one `[ACT]` notice a handoff call sends its new owner, naming every row it took (`listed`), and the line the caller
@@ -865,6 +1161,9 @@ fn resolve_owner(roster: &dyn Roster, to: &str) -> Result<String, String> {
 fn lends(t: &Tasks, st: &Settings, row: &Row, by: &str, to: &str) -> Option<(String, String)> {
     let state_root = t.seat_domain().state_root;
     let (project, key_of_row, theirs) = abroad(t, row, to)?;
+    if row_is_private(t.root(), &crate::resident::values(t.root()), row) {
+        return None;
+    }
     let lead = t.project_lead(project).ok()?;
     let integrator = !st.integrator_seat.is_empty() && seat_matches(&st.integrator_seat, by, t.root());
     let seats_lead = || {
@@ -1030,6 +1329,7 @@ fn move_native_with_lander(
     }
     let lent = (authority == Authority::Caller).then(|| lends(t, st, rec, by, to)).flatten();
     let land_grant = (authority == Authority::Caller).then(|| grants_land_for(t, st, rec, by, to)).flatten();
+    let lend_label = (authority == Authority::Caller).then(|| lend_label_by_hand(t, st, rec, by, to)).unwrap_or(false);
     let moved = Store::open(t.root(), st).task_handoff(rid, by, to, || {
         let mut new = rec.clone();
         // A forced claim changes the exclusive mark, not `owner`. Returning it to the nominal owner is
@@ -1051,7 +1351,8 @@ fn move_native_with_lander(
         // A row already the agent's is written again only to mark a loan or landing grant it does not carry yet.
         let grant_doc = land_grant.as_ref().map(|(gt, gb, gp)| json!({"to": gt, "by": gb, "project": gp}));
         let unmarked = lent.as_ref().is_some_and(|(_, project)| s(rec, "lent") != format!("{to}@{project}"))
-            || grant_doc.as_ref().is_some_and(|g| rec.get(HANDED_LAND) != Some(g));
+            || grant_doc.as_ref().is_some_and(|g| rec.get(HANDED_LAND) != Some(g))
+            || (lend_label && !row_allows_lend(rec));
         if s(rec, "owner") == to && !released && !unmarked {
             // No publish CAS on this path: don't report "already yours" if a force won the lock first.
             return t.with_record(|record| {
@@ -1066,6 +1367,14 @@ fn move_native_with_lander(
         match &lent {
             Some((_, project)) => { new.insert("lent".into(), Value::from(format!("{to}@{project}"))); }
             None => { new.remove("lent"); }
+        }
+        if lend_label {
+            let labels = new.entry("labels").or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(items) = labels.as_array_mut() {
+                if !items.iter().any(|l| l.as_str() == Some("lend")) {
+                    items.push(Value::from("lend"));
+                }
+            }
         }
         match grant_doc {
             Some(doc) => { new.insert(HANDED_LAND.into(), doc); }
@@ -1131,7 +1440,7 @@ impl Notice<'_> {
     }
 }
 
-fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority: Authority, notice: &Notice<'_>) -> Result<(Say, Vec<Row>), String> {
+fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority: Authority, notice: &Notice<'_>) -> Result<(Say, Vec<Row>, Vec<bool>), String> {
     let mut say = Say::default();
     // Release the snapshot lock before taking custody for any row.
     let rows = t.with_record(|record| {
@@ -1141,6 +1450,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
     let now = crate::clock::now();
     let mut errs: Vec<(String, String)> = Vec::new();
     let mut moved: Vec<Row> = Vec::new();
+    let mut set_by_hand: Vec<bool> = Vec::new();
     let mut prev: Vec<(String, Vec<Row>)> = Vec::new();
     let mut carried: Vec<(String, String)> = Vec::new();
     let read_rows: Vec<Option<Row>> = rows.clone();
@@ -1149,6 +1459,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
             errs.push((rid.clone(), format!("no follow-through record {rid}")));
             continue;
         };
+        let this_set_by_hand = (authority == Authority::Caller).then(|| lend_label_by_hand(t, st, &rec, by, to)).unwrap_or(false);
         match move_native(t, st, &rec, to, by, authority, notice.of(rid, to), now) {
             Ok(None) => errs.push((rid.clone(), format!("{to}'s already"))),
             Ok(Some(row)) => {
@@ -1161,6 +1472,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
                         None => prev.push((old, vec![row.clone()])),
                     }
                 }
+                set_by_hand.push(this_set_by_hand);
                 moved.push(row);
             }
             Err(why) => errs.push((s(&rec, "id").to_owned(), why)),
@@ -1234,7 +1546,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
         ));
         say.code = 3;
     }
-    Ok((say, moved))
+    Ok((say, moved, set_by_hand))
 }
 
 fn act_text(ids: &[&str], by: &str, because: Option<&str>, listed: &str) -> String {
@@ -1713,7 +2025,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         let mut listed: Vec<String> = Vec::new();
         if !ids.is_empty() {
             let notice = Notice { because: None, why: &reasons, act: false };
-            let (say, moved) = many(t, &st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
+            let (say, moved, _) = many(t, &st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
             report.moved += moved.len();
             report.said.extend(say.lines().iter().cloned());
             report.why.extend(say.notes().iter().cloned());
@@ -1923,7 +2235,7 @@ fn return_rested_rows(t: &Tasks, st: &Settings, roster: &dyn Roster, report: &mu
         let reason = format!("its rest ended; it returns to {to}, from whom the sweep took it");
         let reasons: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), reason.clone())).collect();
         let notice = Notice { because: None, why: &reasons, act: false };
-        let (say, moved) = many(t, st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
+        let (say, moved, _) = many(t, st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
         report.returned += moved.len();
         report.said.extend(say.lines().iter().cloned());
         report.why.extend(say.notes().iter().cloned());
@@ -2723,6 +3035,234 @@ mod helper_note_tests {
         assert!(answer.contains("seat-a") && answer.contains("is on it"),
             "the step's answer names the old owner's living helper: {answer}");
         let _ = child.map(|mut c| c.kill());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lend_label_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct LendRoster;
+    impl Roster for LendRoster {
+        fn known(&self, name: &str) -> Option<bool> {
+            Some(["walled-seat", "claude-seat", "lead-seat", "other-seat", "helper-seat"].contains(&name))
+        }
+    }
+
+    /// One estate: a native open row of `sibling-proj` held by `owner`, and the headless `helper-seat` homed in
+    /// `elsewhere` (family `family`) so the row is abroad to it. `train` marks the helper `chats_to_training`.
+    fn estate(tag: &str, settings: Value, family: &str, train: bool, owner: &str) -> (std::path::PathBuf, Tasks) {
+        let dir = std::env::temp_dir().join(format!("g5-lend-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fab = dir.join("fab");
+        let global = fab.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(dir.join("sibling-proj")).unwrap();
+        std::fs::create_dir_all(dir.join("seats")).unwrap();
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let path = dir.join("sibling-proj").to_string_lossy().into_owned();
+        let mut settings = settings;
+        let obj = settings.as_object_mut().unwrap();
+        obj.insert("tasks.fab_home".into(), Value::from(fab.to_string_lossy().to_string()));
+        std::fs::write(dir.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        std::fs::write(dir.join("registry.json"),
+            json!({"version": 1, "projects": {"sibling-proj": {"name": "sibling-proj", "path": path}}}).to_string()).unwrap();
+        std::fs::write(dir.join("registry-authored.json"),
+            json!({"version": 1, "projects": {"sibling-proj": {"path": path, "team": {"v": 1, "members": [
+                {"seat": "lead-seat", "family": "claude", "role": "lead"}]}}}}).to_string()).unwrap();
+        // The headless seat: named on in `lanefill.headless_seats`, homed to another project, family `family`.
+        let mut helper_record = json!({"seat": "helper-seat", "family": family, "project": "elsewhere"});
+        if train {
+            helper_record.as_object_mut().unwrap().insert("chats_to_training".into(), Value::Bool(true));
+        }
+        std::fs::write(dir.join("seats/helper-seat.json"), helper_record.to_string()).unwrap();
+        // The row's own owner, homed in `sibling-proj` (the row's project) unless the test wants a holder from `elsewhere`.
+        let owner_home = if owner == "walled-seat" { "sibling-proj" } else { "elsewhere" };
+        std::fs::write(dir.join(format!("seats/{owner}.json")),
+            json!({"seat": owner, "family": "claude", "project": owner_home}).to_string()).unwrap();
+        let now = crate::clock::now();
+        let row = json!({"id": "task/1", "kind": "task", "state": "open", "title": "a sibling-proj row",
+            "owner": owner, "refs": [], "project": "sibling-proj", "next": "do it", "due": now + 3600.0,
+            "created": now - 60.0, "rev": 1, "ev": "add", "by": owner, "at": now - 30.0});
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let t = Tasks::open(&dir).with_custody_domain(&dir, &dir.join("chat"));
+        (dir, t)
+    }
+
+    fn hand(t: &Tasks, by: &str, to: &str) -> Say {
+        let caller = Caller { principal_id: "p", name: Some(by), project_id: None, session_id: None };
+        let args: Vec<String> = ["task/1", to].iter().map(|w| w.to_string()).collect();
+        handoff(t, &args, &caller, &LendRoster).expect("the handoff answers")
+    }
+
+    /// The row's labels after the hand-off, read back from the native record.
+    fn labels_of_row(t: &Tasks) -> Vec<String> {
+        t.with_record(|r| {
+            r.refresh()?;
+            let row = r.get("task/1").unwrap();
+            Ok(row.get("labels").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        })
+        .unwrap()
+    }
+
+    /// The row's project lead hands it to the headless seat: the handoff sets the `lend` label itself, and the answer
+    /// says so (no loan named, but the label the lead set is what makes the row lendable).
+    #[test]
+    fn a_row_of_another_project_by_its_lead_sets_the_lend_label_and_says_so() {
+        let (dir, t) = estate(
+            "lead",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": [], "runnext.move_seats": []}),
+            "qwen4",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "lead-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        // The lead's hand-off sets the label itself: the answer names it as set by this handoff.
+        assert!(answer.contains("the lend label is set by this handoff"), "the answer says the lead's hand-off set the label: {answer}");
+        assert!(labels_of_row(&t).iter().any(|l| l == "lend"), "the lend label is set on the row: {:?}", labels_of_row(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Somebody else (neither the lead, the integrator nor the owner) hands the same row to the headless seat: the
+    /// label is NOT set by the handoff, and the answer says what is missing (the loan or the label to add).
+    #[test]
+    fn a_row_of_another_project_by_somebody_else_says_what_is_missing_and_sets_no_label() {
+        let (dir, t) = estate(
+            "other",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": [], "runnext.move_seats": []}),
+            "qwen4",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "claude-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("has no loan for"), "the answer says what is missing: {answer}");
+        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "somebody else's hand-off sets no lend label: {:?}", labels_of_row(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A private project (named in `capacity.private_projects`) is never lent: the answer says it is private and the
+    /// label is NOT set, whatever the hander's standing.
+    #[test]
+    fn a_private_project_is_said_and_gets_no_label() {
+        let (dir, t) = estate(
+            "private",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": [], "runnext.move_seats": [], "capacity.private_projects": ["sibling-proj"]}),
+            "qwen4",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "lead-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("is private, so it is never lent"), "the answer says the project is private: {answer}");
+        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "a private project gets no lend label: {:?}", labels_of_row(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row's own owner (neither the lead nor the integrator) hands it to the headless seat: the handoff sets the
+    /// label itself — the owner arm of [`lends_itself`] — and the answer says so. The row read back is the one AFTER the
+    /// move, whose owner is the new seat, so `set_by_hand` must not be read from it alone.
+    #[test]
+    fn a_row_handed_by_its_own_owner_sets_the_label_and_says_so() {
+        let (dir, t) = estate(
+            "owner",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": [], "runnext.move_seats": []}),
+            "qwen4",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "walled-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(labels_of_row(&t).iter().any(|l| l == "lend"), "the owner's hand-off sets the lend label: {:?}", labels_of_row(&t));
+        assert!(answer.contains("the lend label is set by this handoff"), "the answer says the label is set by this handoff: {answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The loan's family matches the seat's only through `capacity.provider_families` (seat `anthropic` -> `claude`):
+    /// the hand-off finds the loan. Handed by the owner, not the lead — a lead's hand writes the `lent` mark, which
+    /// short-circuits the loan check (fleet-demoxc-claude's (1)).
+    #[test]
+    fn a_loan_family_matching_only_through_provider_families_is_found() {
+        let (dir, t) = estate(
+            "provider-family",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": ["sibling-proj=claude:1"], "runnext.move_seats": ["helper-seat"], "capacity.provider_families": ["anthropic=claude"]}),
+            "anthropic",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "walled-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(!answer.contains("has no loan for"), "the loan is found through the provider family, not missing: {answer}");
+        assert!(answer.contains("the lend label is set by this handoff"), "the loan is found and the label set by this handoff: {answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A later `PROJECT=FAMILY:0` word disables an earlier one (the last word per (project, family) wins), so the
+    /// hand-off says the loan is missing. Handed by the owner, not the lead: a lead's hand writes the `lent` mark, which
+    /// short-circuits the loan check (fleet-demoxc-claude's (1)).
+    #[test]
+    fn a_zero_word_disables_the_loan_and_the_answer_says_so() {
+        let (dir, t) = estate(
+            "zero-word",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": ["sibling-proj=claude:1", "sibling-proj=claude:0"], "runnext.move_seats": ["helper-seat"]}),
+            "claude",
+            false,
+            "walled-seat",
+        );
+        let say = hand(&t, "walled-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("has no loan for"), "the zero word disables the loan, so the answer says it is missing: {answer}");
+        assert!(!answer.contains("is lent to"), "a disabled loan is never said as lent: {answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The seat's record marks `chats_to_training`: the one mark that keeps a lent row out of its hands
+    /// (fleetd-planner/src/plan/lend.rs `not_lent_why`). The hand-off says the seat cannot begin it instead of naming a
+    /// loan the seat cannot use, and sets no label (fleet-demoxc-claude's (2)).
+    #[test]
+    fn a_seat_marked_chats_to_training_is_said_cannot_begin_it_and_gets_no_label() {
+        let (dir, t) = estate(
+            "training",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": ["sibling-proj=claude:1"], "runnext.move_seats": ["helper-seat"]}),
+            "claude",
+            true,
+            "walled-seat",
+        );
+        let say = hand(&t, "walled-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("cannot begin it"), "the answer says the seat cannot begin the row: {answer}");
+        assert!(!answer.contains("has no loan for"), "a training seat is never said to lack a loan: {answer}");
+        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "a training seat's hand-off sets no lend label: {:?}", labels_of_row(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A holder from ANOTHER project (home `elsewhere`, not the row's project) hands the row to a headless seat: the
+    /// owner arm counts the holder only when at home in the row's project, so no label is set and the answer says what
+    /// is missing (fleet-demoxc-claude's owner-arm no).
+    #[test]
+    fn a_holder_from_another_project_sets_no_label() {
+        let (dir, t) = estate(
+            "foreign-holder",
+            json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": ["sibling-proj=claude:1"], "runnext.move_seats": ["helper-seat"]}),
+            "claude",
+            false,
+            "other-seat",
+        );
+        let say = hand(&t, "other-seat", "helper-seat");
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "a holder from another project sets no lend label: {:?}", labels_of_row(&t));
+        assert!(!answer.contains("the lend label is set by this handoff"), "a holder from another project is not the row's project's owner: {answer}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

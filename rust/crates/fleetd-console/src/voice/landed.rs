@@ -53,6 +53,7 @@ pub(crate) fn his_asked(global: &Path) -> BTreeMap<String, String> {
         .collect();
     rows.values()
         .filter(|row| !crate::his_asks::withdrawn_row(row, &gone))
+        .filter(|row| row.get("same").and_then(Value::as_str).unwrap_or("").is_empty())
         .filter_map(|row| Some((row.get("task")?.as_str()?.to_owned(), row.get("gist").and_then(Value::as_str).unwrap_or("").to_owned())))
         .collect()
 }

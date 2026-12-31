@@ -148,7 +148,8 @@ pub(super) fn plan_actionable(row: &Py, now: Option<f64>) -> bool {
     }
 }
 
-pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg, settings: &Settings, args: &[String], now: f64) -> Read {
+pub(super) fn serve_runway(call: &Verb, state_dir: &Path, cfg: &BurnCfg, args: &[String], now: f64) -> Read {
+    let fleet_global = call.state_root;
     let mut as_json = false;
     let mut window_h = CODEX_WINDOW_H;
     let mut i = 0;
@@ -171,7 +172,7 @@ pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg,
         i += 1;
     }
     let reading = codex_reading(fleet_global, state_dir, cfg, now);
-    let pool = family_pool_line(settings, fleet_global, CODEX_FAMILY, now);
+    let pool = family_pool_line(call, fleet_global, CODEX_FAMILY, now);
     let pool_said = pool.unwrap_or_else(|why| format!("  codex pool UNKNOWN: {why}"));
     let Some(reading) = reading else {
         let line = if as_json {

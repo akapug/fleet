@@ -233,7 +233,7 @@ pub struct Found {
 /// Where programs also stand when the caller's PATH is a timer's short one.
 fn search_path() -> OsString {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    for dir in ["~/.local/bin", "~/.opencode/bin", "~/.grok/bin", "~/.config/orca/linux-orca-cli-shim"] {
+    for dir in ["~/.local/bin", "~/.opencode/bin", "~/.grok/bin", "~/.config/orca/linux-orca-cli-shim", "/home/linuxbrew/.linuxbrew/bin", "/opt/homebrew/bin"] {
         dirs.push(expand_path(dir, None));
     }
     std::env::join_paths(dirs).unwrap_or_default()

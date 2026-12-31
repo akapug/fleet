@@ -1,4 +1,5 @@
 use super::{now_ms, FabConfig, FabError, FabStore, JobEngine};
+use crate::node_runner::DriveIo;
 use crate::store::{BookingEndRecord, BookingState, JobRecord, JobState, StoreSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use fleetd_infra::time::Zone;
@@ -130,7 +131,7 @@ fn pacific(t: u64) -> String {
 }
 
 /// What a notice rides: a booking, or a running job.
-enum Rides { Booking { host: String, book_id: String }, Job(String) }
+enum Rides { Booking { host: String, book_id: String }, Job(String), Drive { host: String, id: String } }
 
 /// A notice not yet delivered (a hold_without_work warning, a ci_backlog_yield yield, a silent job): what
 /// it rides, the record (`key`) there that carries its delivery state, and the names it goes to.
@@ -147,6 +148,13 @@ const FAR_PAST_KEY: &str = "far_past_told";
 /// not work) after a third of it; 0 turns it off.
 pub(crate) const SILENT_BUSY_TELL_S: &str = "job.silent_busy_tell_s";
 const SILENT_BUSY_KEY: &str = "silent_busy_told";
+
+/// A running job is told once when it and its containers have written this much to one drive.
+const HEAVY_WRITE_BYTES: u64 = 50_000_000_000;
+const HEAVY_WRITE_KEY: &str = "heavy_write_told";
+
+/// What the watchdog's look saw one running attempt and its containers write to its busiest drive.
+pub(super) struct Heavy { pub job_id: String, pub att_id: String, pub drive: DriveIo, pub since_ms: u64 }
 
 /// What the silence watch saw of one running attempt: how long its log has stood still, the CPU it used meanwhile, and
 /// whether work of it runs that the CPU reading misses (`unread`: it is never taken to be quiet).
@@ -183,6 +191,26 @@ impl JobEngine {
             Some((job.job_id.clone(), mark))
         }).collect();
         record_marks(store.as_mut(), SILENT_BUSY_KEY, marks);
+    }
+
+    /// Mark each job past HEAVY_WRITE_BYTES on a drive, once a job: the notice worker sends it. It stops and moves nothing.
+    /// The mark keeps the drive's figures, which a cancelled job has in no other record.
+    pub(super) fn mark_heavy_writers(&self, seen: Vec<Heavy>, now: u64) {
+        let seen: Vec<Heavy> = seen.into_iter().filter(|h| h.drive.written_bytes.is_some_and(|b| b >= HEAVY_WRITE_BYTES)).collect();
+        if seen.is_empty() { return; }
+        let Ok(mut store) = self.lock_store() else { return };
+        let snap = store.snapshot();
+        let marks: Vec<(String, Value)> = seen.iter().filter_map(|h| {
+            let job = snap.jobs.get(&h.job_id).filter(|j| j.current_attempt_id.as_ref() == Some(&h.att_id) && !j.extra.contains_key(HEAVY_WRITE_KEY))?;
+            let (id, host) = (&job.job_id, job.assigned_host.as_deref()?);
+            let (gb, min) = (h.drive.written_bytes? / 1_000_000_000, now.saturating_sub(h.since_ms) / 60_000);
+            let drive = h.drive.name.as_deref().unwrap_or(&h.drive.dev);
+            let text = format!("fab job {id} on {host} has written {gb} GB to drive {drive} in {min} min. Ways to wear it less: a temporary folder in memory (up to 16 GB: ask --scratch-gb 16 or less), or a database without forced saves. Nothing is stopped.");
+            let mut mark = told(self.config.fleet_global_dir(), job, text, now);
+            (mark["att"], mark["drive"]) = (json!(h.att_id), json!(h.drive));
+            Some((id.clone(), mark))
+        }).collect();
+        record_marks(store.as_mut(), HEAVY_WRITE_KEY, marks);
     }
 
     /// Mark each running job far past its grant, once: the notice worker sends it. It stops and moves nothing.
@@ -230,10 +258,10 @@ fn record_marks(store: &mut dyn FabStore, key: &str, marks: Vec<(String, Value)>
     if let Err(e) = store.commit() { eprintln!("fabd: notice ({key}) not recorded: {}", e.message); }
 }
 
-/// The running jobs whose submitter has not yet been told what fab saw of them: silent, or far past their grant.
+/// The running jobs whose submitter has not yet been told what fab saw of them: silent, far past their grant, or writing much.
 fn slow_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
     if policy.dm.is_empty() { return Vec::new(); }
-    snap.jobs.values().filter(|j| j.state == JobState::Running).flat_map(|j| [FAR_PAST_KEY, SILENT_BUSY_KEY].map(|key| (j, key))).filter_map(|(j, key)| {
+    snap.jobs.values().filter(|j| j.state == JobState::Running).flat_map(|j| [FAR_PAST_KEY, SILENT_BUSY_KEY, HEAVY_WRITE_KEY].map(|key| (j, key))).filter_map(|(j, key)| {
         let told = j.extra.get(key)?;
         let tried = told.get("notice_at").and_then(Value::as_u64);
         if told.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
@@ -257,8 +285,8 @@ fn idle_warnings(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
             .filter(|n| *n != holder).map(|n| format!(", booked by {n}")).unwrap_or_default();
         let release = w.get("release_at").and_then(Value::as_u64).unwrap_or(now);
         let book_id = b.key();
-        let text = format!("fab booking {book_id} of {} (holder {holder}{by}) shows no work on {}: fab releases it at its first placement-health sweep from {}. Work outside fab keeps it while it loads {}, and a card booking keeps it when its purpose names its cards (cards=CARD)",
-            b.host, b.host, said(release), b.host);
+        let text = format!("fab booking {book_id} of {} (holder {holder}{by}) shows no work on {}: fab releases it at its first placement-health sweep from {}. A quiet run? Say what runs: {}. Work outside fab keeps it while it loads {}, and a card booking keeps it when its purpose names its cards (cards=CARD)",
+            b.host, b.host, said(release), crate::placement_health::touch_words(&b.host, &book_id), b.host);
         (!to.is_empty()).then(|| Warning { on: Rides::Booking { host: b.host.clone(), book_id }, key: IDLE_WARNED_KEY, to, text })
     }));
     out
@@ -293,19 +321,32 @@ fn yield_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
     }).collect()
 }
 
+/// Each drive newly found wearing out (engine::drive_wear), until its one notice reached a person's page.
+fn drive_notices(snap: &StoreSnapshot, policy: &Policy, seat: &str, now: u64) -> Vec<Warning> {
+    snap.drive_wear.iter().flat_map(|(host, kept)| kept["drives"].as_array().into_iter().flatten().filter_map(move |d| {
+        let warn = &d["warn"];
+        let tried = warn["notice_at"].as_u64();
+        if warn["notice"] != "pending" || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
+        Some(Warning { on: Rides::Drive { host: host.clone(), id: d["id"].as_str()?.to_owned() }, key: "warn", to: Vec::new(), text: format!("[ACT] {seat}fab: {}", warn["text"].as_str()?) })
+    })).collect()
+}
+
 fn deliver_warning(store: &Mutex<Box<dyn FabStore>>, policy: &Policy, w: &Warning) -> Result<(), FabError> {
     let now = now_ms() / 1000;
     let sent = match w.on {
         Rides::Booking { .. } => policy.deliver_each(&w.to, &w.text),
         Rides::Job(_) => w.to.iter().try_for_each(|who| policy.deliver_own(who, &w.text)),
+        Rides::Drive { .. } => provider(&policy.page, &w.text, policy.timeout),
     };
     let mut guard = store.lock().map_err(|_| FabError::internal("booking notice store lock poisoned"))?;
     let snap = guard.snapshot_mut();
-    let extra = match &w.on {
-        Rides::Booking { host, book_id } => snap.bookings.find_mut(host, book_id).map(|b| &mut b.extra),
-        Rides::Job(id) => snap.jobs.get_mut(id).map(|j| &mut j.extra),
+    let mark = match &w.on {
+        Rides::Booking { host, book_id } => snap.bookings.find_mut(host, book_id).and_then(|b| b.extra.get_mut(w.key)),
+        Rides::Job(id) => snap.jobs.get_mut(id).and_then(|j| j.extra.get_mut(w.key)),
+        Rides::Drive { host, id } => snap.drive_wear.get_mut(host)
+            .and_then(|k| k["drives"].as_array_mut()?.iter_mut().find(|d| d["id"] == id.as_str())?.get_mut(w.key)),
     };
-    let Some(mark) = extra.and_then(|x| x.get_mut(w.key)).and_then(Value::as_object_mut) else { return Ok(()) };
+    let Some(mark) = mark.and_then(Value::as_object_mut) else { return Ok(()) };
     let at = mark.get("at").and_then(Value::as_u64).unwrap_or(now);
     let (state, note) = match sent {
         Ok(()) => ("sent", None),
@@ -357,11 +398,12 @@ impl JobEngine {
         self.mark_far_past_grant();
         let policy = Policy::from_config(&self.config);
         let now = now_ms() / 1000;
+        let seat = self.config.extra.get("dispatch.unplaced_escalation_seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("@{s} ")).unwrap_or_default();
         let (due, mut windows, warnings) = {
             let Ok(store) = self.lock_store() else { return };
             let snap = store.snapshot();
             let ends: Vec<_> = (0..snap.booking_ends.len()).filter(|&i| policy.due(snap, i, now)).collect();
-            (ends, policy.expiries(snap, now), idle_warnings(snap, &policy, now).into_iter().chain(slow_notices(snap, &policy, now)).collect::<Vec<_>>())
+            (ends, policy.expiries(snap, now), idle_warnings(snap, &policy, now).into_iter().chain(slow_notices(snap, &policy, now)).chain(drive_notices(snap, &policy, &seat, now)).collect::<Vec<_>>())
         };
         let attempts = Arc::clone(&self.expiry_notices);
         {

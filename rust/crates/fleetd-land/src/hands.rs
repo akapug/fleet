@@ -27,6 +27,16 @@ impl Hands {
         Ok(())
     }
 
+    /// Takes the first offered change nobody has in hand and records the hold. Holds whose time is over must already
+    /// be released ([`over`]), so that a released change is one nobody holds.
+    fn first_unheld(&mut self, log: &dyn Log, offers: &[Offer], by: &str, family: &str, until_ms: u64, now_ms: u64) -> Result<Option<Oid>, Fault> {
+        let Hands { held, .. } = &*self;
+        let Some((change, _)) = offers.iter().find(|(c, _)| !held.contains_key(c)) else { return Ok(None) };
+        log.append(now_ms, Event::Reading { change: change.clone(), by: by.into(), family: family.into(), until_ms })?;
+        self.catch_up(log)?;
+        Ok(Some(change.clone()))
+    }
+
     /// The first offered change that nobody else has in hand. A reader that asks again gets the one it has.
     pub fn take(&mut self, log: &dyn Log, offers: &[Offer], by: &str, family: &str, until_ms: u64, now_ms: u64) -> Result<Option<Oid>, Fault> {
         self.over(log, now_ms)?;
@@ -35,10 +45,12 @@ impl Hands {
         if let Some((change, _)) = mine {
             return Ok(Some(change.clone()));
         }
-        let Some((change, _)) = offers.iter().find(|(c, _)| !held.contains_key(c)) else { return Ok(None) };
-        log.append(now_ms, Event::Reading { change: change.clone(), by: by.into(), family: family.into(), until_ms })?;
-        self.catch_up(log)?;
-        Ok(Some(change.clone()))
+        self.first_unheld(log, offers, by, family, until_ms, now_ms)
+    }
+
+    pub fn take_more(&mut self, log: &dyn Log, offers: &[Offer], by: &str, family: &str, until_ms: u64, now_ms: u64) -> Result<Option<Oid>, Fault> {
+        self.over(log, now_ms)?;
+        self.first_unheld(log, offers, by, family, until_ms, now_ms)
     }
 
     /// Ends every hold whose time is over, so that the next reader gets the change.

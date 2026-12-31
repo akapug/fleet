@@ -12,6 +12,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A part holds at most this many messages and about this many bytes of the file, so that neither it nor what it writes
@@ -72,6 +73,33 @@ pub struct Moving {
     /// Time and id of the last message taken.
     pub last: (u64, String),
     pub counts: BTreeMap<String, u64>,
+    /// The tie of the last message taken.
+    #[serde(default, skip_serializing_if = "no_tie")]
+    pub last_tie: u64,
+}
+
+fn no_tie(tie: &u64) -> bool {
+    *tie == 0
+}
+
+/// The project's own rules as a file carries them: `house_rules`, with the record of every change.
+#[derive(Serialize, Deserialize, Default)]
+struct HouseRules {
+    revision: u64,
+    values: BTreeMap<String, String>,
+    changes: Vec<RuleChange>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RuleChange {
+    at: u64,
+    by: String,
+    by_name: String,
+    rule: String,
+    from: String,
+    to: String,
+    reason: String,
+    revision: u64,
 }
 
 /// On a row that was carried: when and by whom. It was not typed here.
@@ -123,17 +151,95 @@ fn texts(v: &Value) -> Vec<String> {
         .and_then(|t| serde_json::from_str(t).ok())
         .unwrap_or_default()
 }
-fn order(m: &Value) -> (u64, &str) {
+/// Time, then `tie`, then id. A row made here says its number as its `tie`: ids do not keep the order of one millisecond.
+fn order(m: &Value) -> (u64, u64, &str) {
     (
         m["created_at"].as_u64().unwrap_or(0),
+        m["tie"].as_u64().unwrap_or(0),
         m["id"].as_str().unwrap_or(""),
     )
+}
+
+/// The part with the caller's `ids` (old to new) put for every person, agent and room it names. It is done here alone,
+/// before anything reads the part. A mark was signed over the old ones, so then none comes along.
+fn translated(file: &Value) -> Result<Cow<'_, Value>, String> {
+    if file["ids"].is_null() {
+        return Ok(Cow::Borrowed(file));
+    }
+    let ids = BTreeMap::<String, String>::deserialize(&file["ids"])
+        .map_err(|_| "ids maps an old id to a new one")?;
+    if ids
+        .values()
+        .any(|id| id.is_empty() || id.chars().any(breaks_a_line))
+    {
+        return Err("a new id is one line".into());
+    }
+    let id = |v: &mut Value| {
+        if let Some(new) = v.as_str().and_then(|old| ids.get(old)) {
+            *v = json!(new);
+        }
+    };
+    // A list that is kept as text; one that cannot be read stays as it is.
+    let listed = |v: &mut Value| {
+        let old = texts(v);
+        let new: Vec<&String> = old.iter().map(|o| ids.get(o).unwrap_or(o)).collect();
+        if !old.iter().eq(new.iter().copied()) {
+            *v = json!(json!(new).to_string());
+        }
+    };
+    let named = |v: &mut Value| {
+        if let Some(old) = v.as_str().and_then(named_people) {
+            let new: Vec<&String> = old.iter().map(|o| ids.get(o).unwrap_or(o)).collect();
+            *v = json!(format!("named:{}", json!(new)));
+        }
+    };
+    let mut out = file.clone();
+    for (table, value) in out.as_object_mut().into_iter().flatten() {
+        let rows = value.as_array_mut().into_iter().flatten();
+        for row in rows.filter_map(Value::as_object_mut) {
+            // The new id may not say what the old one did, so the row says it from here on.
+            if let Some(old) = row.get("author_id").and_then(Value::as_str) {
+                if table == "messages" && ids.contains_key(old) {
+                    let sort = json!(sort_of(old));
+                    row.entry("author_sort").or_insert(sort);
+                }
+            }
+            for (field, v) in row.iter_mut() {
+                match field.as_str() {
+                    "author_id" | "channel_id" | "user_id" | "agent_id" | "pinned_by" => id(v),
+                    "id" if table == "channels" => id(v),
+                    "mentions" | "roster" => listed(v),
+                    _ => {}
+                }
+            }
+            if table == "messages" {
+                row.remove("mark_json");
+            }
+        }
+        if table == "house_rules" {
+            let values = value["values"].as_object_mut().into_iter().flatten();
+            values.for_each(|(_, v)| named(v));
+            for change in value["changes"].as_array_mut().into_iter().flatten() {
+                if let Some(change) = change.as_object_mut() {
+                    for (field, v) in change.iter_mut() {
+                        match field.as_str() {
+                            "by" => id(v),
+                            "from" | "to" => named(v),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Cow::Owned(out))
 }
 
 /// The file as parts, in the order of its messages. Every part names every channel and every table of the file that
 /// says something of a message, empty where it has nothing: the home that takes the way back leaves alone what a part
 /// does not list. What belongs to no message goes with the first, and so does a row about a message the file does not
-/// hold; `deleted_messages` goes with the last, after every row it could touch.
+/// hold; `deleted_messages` goes with the last, after every row it could touch, and so do `house_rules`. `ids`, which
+/// the caller adds, goes with each.
 pub fn split(file: &Value, most: usize) -> Result<Vec<Value>, String> {
     let mut messages: Vec<&Value> = list(file, "messages")?.iter().collect();
     messages.sort_by(|a, b| order(a).cmp(&order(b)));
@@ -167,12 +273,12 @@ pub fn split(file: &Value, most: usize) -> Result<Vec<Value>, String> {
             continue;
         }
         // A mark may reach into any part, so each part has them all; and every part of the way back is a move's.
-        if field == "read_marks" || field == "authoritative" {
+        if matches!(field.as_str(), "read_marks" | "authoritative" | "ids") {
             out.iter_mut().for_each(|part| part[field] = value.clone());
             continue;
         }
         let Some((_, column)) = BY_MESSAGE.iter().find(|(table, _)| table == field) else {
-            let at = if field == "deleted_messages" {
+            let at = if field == "deleted_messages" || field == "house_rules" {
                 out.len() - 1
             } else {
                 0
@@ -252,6 +358,7 @@ impl Rules<'_> {
             !self.project.given_up.contains(move_id),
             "this move was given up: take a new move_id",
         )?;
+        let file = &*translated(file).map_err(|why| Stop::No(Refusal::Bad(why.into())))?;
         let said = Said {
             kind: Kind::Carried,
             body: Some(mark(file)),
@@ -359,6 +466,10 @@ impl Rules<'_> {
                 .counts
                 .insert("read_marks".into(), marks.len() as u64);
         }
+        let left = file["left_behind"].as_object().into_iter().flatten();
+        for (kind, many) in left.filter_map(|(kind, n)| Some((kind, n.as_u64()?))) {
+            moving.counts.insert(format!("left_behind/{kind}"), many);
+        }
 
         // An id stands once in the whole move, whatever its time, and so does what somebody sent under one request id.
         let words: Vec<Key> = messages
@@ -395,8 +506,10 @@ impl Rules<'_> {
         let mut tables = serde_json::Map::new();
         for (field, value) in file.as_object().into_iter().flatten() {
             let once = matches!(field.as_str(), "channels" | "read_marks");
-            if field != "messages"
-                && !BY_MESSAGE.iter().any(|(t, _)| t == field)
+            if !matches!(
+                field.as_str(),
+                "messages" | "ids" | "house_rules" | "left_behind"
+            ) && !BY_MESSAGE.iter().any(|(t, _)| t == field)
                 && (!once || moving.next == 1)
             {
                 tables.insert(field.clone(), value.clone());
@@ -438,11 +551,12 @@ impl Rules<'_> {
                 return bad("a message without created_at");
             };
             check(id.len() <= WORD_MAX, "a message id is at most 200 bytes")?;
+            let tie = order(m).1;
             check(
-                (at, &id) > (moving.last.0, &moving.last.1),
-                "messages stand in the order of created_at then id, each once",
+                (at, tie, &id) > (moving.last.0, moving.last_tie, &moving.last.1),
+                "messages stand in the order of created_at, tie, then id, each once",
             )?;
-            moving.last = (at, id.clone());
+            (moving.last, moving.last_tie) = ((at, id.clone()), tie);
             let author = word(m, "author_id", "a message").map_err(wrong)?;
             check(
                 !author.chars().any(breaks_a_line),
@@ -457,7 +571,8 @@ impl Rules<'_> {
             };
             n += 1;
             let agents = &self.project.setup.agents.list;
-            let name = m["author_label"].as_str().map_or_else(
+            let told = m["author_label"].as_str().or(m["author_name"].as_str());
+            let name = told.map_or_else(
                 || {
                     agents
                         .iter()
@@ -483,7 +598,7 @@ impl Rules<'_> {
             row.actor = Actor {
                 id: author.clone(),
                 name,
-                sort: sort_of(&author),
+                sort: speaker_sort(m, &author),
             };
             row.origin = Origin {
                 by: By::Key,
@@ -632,6 +747,16 @@ impl Rules<'_> {
         }
 
         moved.looks = looks.into_iter().collect();
+        let rules = match &file["house_rules"] {
+            Value::Null => None,
+            told => {
+                check(
+                    moving.next == moving.of,
+                    "house rules stand in the last part",
+                )?;
+                Some(self.take_rules(told, &by, &mut n, &mut moving, &mut moved)?)
+            }
+        };
         let mut entry = self.row(Some(HIDDEN), said);
         n += 1;
         (entry.n, entry.id) = (n, format!("e{n}-{}", self.ask.fresh));
@@ -654,6 +779,12 @@ impl Rules<'_> {
             .retain(|r| !moving.rooms.iter().any(|new| new.id == r.id));
         held.list.extend(moving.rooms.iter().cloned());
         entry.kept.change.rooms = Some(held);
+        if let Some(rules) = rules {
+            // As where a rule is set: a program that does not know these may not decide past them.
+            (entry.decided_by.core, entry.decided_by.rules) = (CORE, rules.revision);
+            entry.kept.change.core = Some(CORE);
+            entry.kept.change.rules = Some(rules);
+        }
         // Who was put out while the move came in is owed nothing.
         let stands = |w: &Work| {
             self.project
@@ -681,6 +812,69 @@ impl Rules<'_> {
             })
             .collect();
         self.write_moved(entry, moved)
+    }
+
+    /// The file's rules as the project holds them from now on, and a row for each change in their record.
+    fn take_rules(
+        &self,
+        told: &Value,
+        by: &CarriedBy,
+        n: &mut u64,
+        moving: &mut Moving,
+        moved: &mut Moved,
+    ) -> Got<RuleSet> {
+        let Ok(told) = HouseRules::deserialize(told) else {
+            return bad("house_rules has a revision, values and changes");
+        };
+        let mut rules = RuleSet {
+            revision: told.revision.max(self.project.rules.revision + 1),
+            values: BTreeMap::new(),
+        };
+        let team = &self.project.setup.audience;
+        for (name, value) in told.values {
+            let Some(rule) = RULES.iter().find(|r| r.name == name) else {
+                *moving.counts.entry("rule_unknown".into()).or_default() += 1;
+                continue;
+            };
+            check(rule.allowed.holds(&value), "no such rule value")?;
+            let named = (name == WHO_MAY_CALL.name).then(|| named_people(&value));
+            check(
+                named.flatten().is_none_or(|ids| {
+                    ids.iter()
+                        .all(|id| team.owners.contains(id) || team.members.contains(id))
+                }),
+                "the house rules name somebody who is not of this project",
+            )?;
+            rules.values.insert(name, value);
+        }
+        for change in told.changes {
+            let mut who = change.by.chars().chain(change.by_name.chars());
+            check(!who.any(breaks_a_line), "who changed a rule is one line")?;
+            let said = Said {
+                kind: Kind::Rule,
+                ..Said::default()
+            };
+            let mut row = self.row(None, said);
+            *n += 1;
+            (row.n, row.id, row.at) = (*n, format!("e{n}-{}", self.ask.fresh), change.at);
+            row.actor = Actor {
+                id: change.by,
+                name: change.by_name,
+                sort: ActorSort::Person,
+            };
+            row.decided_by.rules = change.revision;
+            row.adds.body = Some(Fact::Rule {
+                rule: change.rule,
+                from: change.from,
+                to: change.to,
+                reason: change.reason,
+                revision: change.revision,
+            });
+            row.adds.carried = Some(by.clone());
+            row.kept.change = Change::default();
+            moved.rows.push(row);
+        }
+        Ok(rules)
     }
 
     fn write_moved(&self, entry: Entry, moved: Moved) -> Got<Decision> {
@@ -713,7 +907,18 @@ fn sent_word(message: &Value) -> Option<String> {
         .as_str()
         .filter(|request| !request.is_empty())?;
     let author = message["author_id"].as_str()?;
-    Some(was_word(&sort_of(author), author, request))
+    Some(was_word(&speaker_sort(message, author), author, request))
+}
+/// What the file says the speaker is, where the id alone does not.
+fn speaker_sort(message: &Value, author: &str) -> ActorSort {
+    match message["author_sort"].as_str() {
+        Some("person") => ActorSort::Person,
+        Some("agent") => ActorSort::Agent,
+        Some("guest") => ActorSort::Guest,
+        Some("service") => ActorSort::Service,
+        Some("fleet") => ActorSort::Fleet,
+        _ => sort_of(author),
+    }
 }
 fn sort_of(author: &str) -> ActorSort {
     match author.split_once(':') {
@@ -765,16 +970,20 @@ pub(super) fn look(entry: &Entry) -> Option<Look> {
 /// The file as `handleAdminImport` takes it with `"authoritative": true`, from all rows of the project in their order,
 /// their looks, and how far each has read (room, person, number).
 ///
-/// Named differences to the file that came in: messages stand by created_at then id. What was made here and has no place
-/// there is counted under `left_behind` (cards, answers, work notes). A room made here is a channel as old as the row
-/// that first listed it.
+/// Named differences to the file that came in: messages stand by created_at, tie, then id. A message made here says its
+/// `tie`, `author_name` and `author_sort`. The project's rules stand in
+/// `house_rules`. An answered or ended card and a closed vote are a message of words under the id of the row that asked;
+/// closed is what had ended by the newest row. What was made here and has no place there is counted under
+/// `left_behind` (open cards and votes, work notes, guests, melds). No mark is made. A room made here is a channel as
+/// old as the row that first listed it.
 /// A chain count stays as it came. A message deleted here keeps its row, without words, while its thread has an answer;
 /// else it is left out and named in `deleted_messages`, as that home deletes for good what nothing hangs on. The
 /// deletions are read from the `Delete` rows, so a home keeps no other record of them. [`split`] cuts the file into
 /// the parts that home takes one by one.
 ///
 /// A home too small to hold all rows calls this once per `window` of row numbers, `(0, u64::MAX)` being all: the file
-/// then holds the messages of those rows alone, and every other table whole. It gives `rows` that are the window's
+/// then holds the messages of those rows alone, and every other table whole. Card and vote rows are messages here, so
+/// they count among a window's. It gives `rows` that are the window's
 /// messages, the thread answers under them, every row that is no message, and the rows `reads` names.
 pub fn back(
     project: &Project,
@@ -794,7 +1003,28 @@ pub fn back(
     let mut deleted_at = BTreeMap::new();
     // When a sign or a pin made here was made, and by whom the pin.
     let mut marked: BTreeMap<(&str, &str, &str), &Entry> = BTreeMap::new();
+    let told = Outcomes::read(rows);
+    let mut changes = vec![];
     for row in rows {
+        if let Some(Fact::Rule {
+            rule,
+            from,
+            to,
+            reason,
+            revision,
+        }) = &row.adds.body
+        {
+            changes.push(RuleChange {
+                at: row.at,
+                by: row.actor.id.clone(),
+                by_name: row.actor.name.clone(),
+                rule: rule.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                reason: reason.clone(),
+                revision: *revision,
+            });
+        }
         let target = row.said.target.as_deref().unwrap_or_default();
         match row.said.kind {
             Kind::Delete => _ = deleted_at.insert(target.to_owned(), row.at),
@@ -852,16 +1082,15 @@ pub fn back(
         let Some(room) = row.room_id.as_deref() else {
             continue;
         };
-        match row.said.kind {
-            Kind::Message => {}
-            Kind::Edit | Kind::Delete | Kind::React | Kind::Pin => continue,
-            _ => {
-                *left
-                    .entry(format!("{:?}", row.said.kind).to_lowercase())
-                    .or_default() += 1;
+        let words = match told.of(project, row) {
+            Row::Message => None,
+            Row::Words(words) => Some(words),
+            Row::SaidElsewhere => continue,
+            Row::Left(kind) => {
+                *left.entry(kind).or_default() += 1;
                 continue;
             }
-        }
+        };
         if !(window.0..=window.1).contains(&row.n) {
             continue;
         }
@@ -904,9 +1133,8 @@ pub fn back(
             m.insert("reply_count".into(), json!(count));
             m.insert("last_reply_at".into(), json!(last));
         }
-        let body = look
-            .body
-            .clone()
+        let body = words
+            .or_else(|| look.body.clone())
             .or_else(|| row.said.body.clone())
             .unwrap_or_default();
         for (field, value) in [
@@ -918,6 +1146,17 @@ pub fn back(
             ("created_at", json!(row.at)),
         ] {
             m.insert(field.into(), value);
+        }
+        if carried.is_none() {
+            m.insert("tie".into(), json!(row.n));
+        }
+        // A row made here says who spoke in full: the caller may give its author another id.
+        let name = &row.actor.name;
+        if (carried.is_none() || *name != row.actor.id) && !m.contains_key("author_label") {
+            m.entry("author_name").or_insert_with(|| json!(name));
+        }
+        if carried.is_none() {
+            m.insert("author_sort".into(), json!(row.actor.sort));
         }
         if !row.said.attachments.is_empty() && !m.contains_key(ATTACHED) {
             m.insert(
@@ -978,10 +1217,12 @@ pub fn back(
                 .push(held.unwrap_or_else(made));
         }
         // What is still owed for it.
+        // The answer to a card asks its agent: it is owed for the card's words, which hold the answer.
+        let answer = told.answers.get(row.id.as_str()).map(|a| &a.id);
         let open: Vec<&Work> = project
             .work
             .values()
-            .filter(|w| w.message == row.id)
+            .filter(|w| w.message == row.id || Some(&w.message) == answer)
             .collect();
         let mut listed = BTreeSet::new();
         for owed in old("inbox_pending") {
@@ -1053,7 +1294,170 @@ pub fn back(
     );
     file.insert("messages".into(), Value::Array(messages));
     file.insert("deleted_messages".into(), Value::Array(taken));
+    // Work that hangs on a row which has no words here, a note on other work, has nowhere to stand.
+    let owed = project.work.values().filter(|w| {
+        rows.iter()
+            .any(|r| r.id == w.message && !matches!(r.said.kind, Kind::Message | Kind::Answer))
+    });
+    let melds = project.setup.rooms.list.iter().filter(|r| r.meld.is_some());
+    for (kind, many) in [
+        ("owed", owed.count()),
+        ("guest", project.setup.guests.list.len()),
+        ("meld", melds.count()),
+    ] {
+        if many > 0 {
+            left.insert(kind.into(), many as u64);
+        }
+    }
+    if !(changes.is_empty() && project.rules.values.is_empty()) {
+        let rules = HouseRules {
+            revision: project.rules.revision,
+            values: project.rules.values.clone(),
+            changes,
+        };
+        file.insert("house_rules".into(), json!(rules));
+    }
     file.insert("left_behind".into(), json!(left));
     file.insert("authoritative".into(), json!(true));
     Value::Object(file)
+}
+
+/// What the way out says of one row of a room.
+enum Row {
+    Message,
+    /// It goes as a message with these words.
+    Words(String),
+    /// Its words stand with another row, or in the look of one.
+    SaidElsewhere,
+    Left(String),
+}
+
+/// What the rows of cards and votes came to, by the id of the row that asked.
+#[derive(Default)]
+struct Outcomes<'a> {
+    /// The newest wording with choices.
+    cards: BTreeMap<&'a str, &'a Entry>,
+    answers: BTreeMap<&'a str, &'a Entry>,
+    ended: BTreeMap<&'a str, &'a Entry>,
+    votes: BTreeSet<&'a str>,
+    ballots: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
+    /// The newest time of any row: the way out has no clock of its own.
+    now: u64,
+}
+
+impl<'a> Outcomes<'a> {
+    fn read(rows: &'a [Entry]) -> Outcomes<'a> {
+        let mut told = Outcomes::default();
+        for row in rows {
+            told.now = told.now.max(row.at);
+            let card = row.said.card_id.as_deref();
+            match row.said.kind {
+                Kind::Card => {
+                    let ends = row.said.choices.as_ref().is_none_or(Vec::is_empty);
+                    let of = if ends {
+                        &mut told.ended
+                    } else {
+                        &mut told.cards
+                    };
+                    of.insert(card.unwrap_or(&row.id), row);
+                }
+                Kind::Answer => {
+                    told.answers.extend(card.map(|card| (card, row)));
+                }
+                Kind::Vote => {
+                    told.votes.insert(&row.id);
+                }
+                Kind::Ballot => {
+                    if let Some((vote, choice)) = &row.kept.change.ballot {
+                        let cast = told.ballots.entry(vote).or_default();
+                        cast.insert(&row.actor.id, *choice);
+                    }
+                }
+                _ => {}
+            }
+        }
+        told
+    }
+
+    fn of(&self, project: &Project, row: &Entry) -> Row {
+        let card = row.said.card_id.as_deref();
+        let asked = card.is_some_and(|card| self.cards.contains_key(card));
+        match row.said.kind {
+            Kind::Message => Row::Message,
+            Kind::Edit | Kind::Delete | Kind::React | Kind::Pin => Row::SaidElsewhere,
+            Kind::Card if card.is_none() => self.card(project, &row.id),
+            Kind::Card | Kind::Answer if asked => Row::SaidElsewhere,
+            Kind::Vote => self.vote(row),
+            Kind::Ballot
+                if row
+                    .kept
+                    .change
+                    .ballot
+                    .as_ref()
+                    .is_some_and(|(vote, _)| self.votes.contains(vote.as_str())) =>
+            {
+                Row::SaidElsewhere
+            }
+            _ => Row::Left(format!("{:?}", row.said.kind).to_lowercase()),
+        }
+    }
+
+    fn card(&self, project: &Project, id: &str) -> Row {
+        if project.cards.contains_key(id) {
+            return Row::Left("open_card".into());
+        }
+        let Some(asked) = self.cards.get(id) else {
+            return Row::Left("card".into());
+        };
+        let text = |row: &Entry| row.said.body.clone().unwrap_or_default();
+        let choices = asked.said.choices.clone().unwrap_or_default().join(", ");
+        let end = match (self.answers.get(id), self.ended.get(id)) {
+            (Some(by), _) => {
+                let choice = by.said.choice.as_deref().unwrap_or_default();
+                let mut end = format!("Answer: {choice} ({})", by.actor.name);
+                if let Some(note) = &by.said.body {
+                    end = format!("{end}: {note}");
+                }
+                end
+            }
+            (None, Some(why)) => format!("Ended without an answer: {}", text(why)),
+            (None, None) => "Ended without an answer.".into(),
+        };
+        Row::Words(format!("Card: {}\nChoices: {choices}\n{end}", text(asked)))
+    }
+
+    fn vote(&self, row: &Entry) -> Row {
+        let Some(Some(vote)) = row.kept.change.votes.get(&row.id) else {
+            return Row::Left("vote".into());
+        };
+        let mut vote = vote.clone();
+        if let Some(cast) = self.ballots.get(row.id.as_str()) {
+            vote.ballots = cast.iter().map(|(by, &i)| ((*by).to_owned(), i)).collect();
+        }
+        let mut counts = vec![0; vote.choices.len()];
+        for &choice in vote.ballots.values() {
+            if let Some(count) = counts.get_mut(choice) {
+                *count += 1;
+            }
+        }
+        let (status, winner) = super::vote::result(&vote, &counts, self.now);
+        let outcome = match status {
+            VoteStatus::Open => return Row::Left("open_vote".into()),
+            VoteStatus::Winner => format!("Winner: {}", winner.unwrap_or_default()),
+            VoteStatus::Tie => "A tie.".into(),
+            VoteStatus::NoVotes => "Nobody voted.".into(),
+            VoteStatus::NoConsensus => "No agreement.".into(),
+        };
+        let counted: Vec<String> = vote
+            .choices
+            .iter()
+            .zip(counts)
+            .map(|(choice, n)| format!("{choice}: {n}"))
+            .collect();
+        Row::Words(format!(
+            "Vote: {}\n{}\n{outcome}",
+            vote.body,
+            counted.join(", ")
+        ))
+    }
 }

@@ -171,10 +171,9 @@ pub(super) fn project_of(duty: &SeatsDuty, record: &Map<String, Value>) -> Resul
         .map(|(key, project)| (key.clone(), project.get("path").and_then(Value::as_str).unwrap_or_default().to_owned())))
 }
 
-/// Whom a refusal sends `actor` to: the lead of the project `target`'s own record names, unless that is `actor` itself,
-/// else the person. Never a name from a setting: whoever that is may lead another project.
+/// Whom a refusal sends `actor` to: the lead of the project `target`'s own record names, unless that is `actor` itself, else the person.
 pub(super) fn whom_to_ask(duty: &SeatsDuty, actor: Option<&str>, target: Option<&str>) -> String {
-    target.and_then(|seat| duty.register().get_map(seat).ok().flatten())
+    target.and_then(|seat| duty.register().peek_map(seat).ok().flatten())
         .and_then(|record| project_of(duty, &record).ok().flatten())
         .and_then(|(project, _)| project_lead(&duty.global_dir, &project).ok().flatten())
         .filter(|lead| !actor.is_some_and(|actor| actor.eq_ignore_ascii_case(lead)))

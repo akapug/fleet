@@ -8,7 +8,7 @@ pub(super) fn read(rules: &Rules, room: &str, root: &str, page: &Page) -> Got<De
     let keys = keys_of(root);
     rules.want(&keys)?;
     let is_it = |row: &&Entry| {
-        row.id == root && row.room_id.as_deref() == Some(room) && row.adds.root.is_none()
+        row.id == root && row.room_id.as_deref() == Some(room) && row.adds.root.is_none() && row.n > rules.came()
     };
     let Some(root) = keys.iter().filter_map(|key| rules.found(key)).find(is_it) else {
         return unseen();
@@ -19,7 +19,6 @@ pub(super) fn read(rules: &Rules, room: &str, root: &str, page: &Page) -> Got<De
             root: root.n,
         },
         page,
-        None,
     )?;
     answers
         .looks

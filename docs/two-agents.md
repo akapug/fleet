@@ -1,6 +1,6 @@
 # Two agents on a practice project
 
-With another agent program (Devin, Codex, ...), use `demo-<family>` for the first agent and `demo-<family>-2` for the second (for example `demo-codex` and `demo-codex-demofb-2`, or `demo-devin` and `demo-devin-2`) in every command below. Only Claude agents take an area name like `demo-review-claude` instead of a number.
+With another agent program (Devin, Codex, ...), use `demo-<family>` for the first agent and `demo-<family>-2` for the second (for example `demo-devin` and `demo-devin-2`) in every command below. An agent beside the first can also be named after its area instead of a number, like `demo-review-devin`.
 
 One agent changes a file, another reviews the exact commit, and the change lands on `main`. Everything stays on your machine: the project, its remote and the tests. It takes two Claude Code sessions on your account, so it uses your quota.
 

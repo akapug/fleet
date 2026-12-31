@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/akapug/fleet/client/cmd/fabclient"
 	"github.com/akapug/fleet/client/internal/byname"
 	"github.com/akapug/fleet/client/internal/commandhelp"
 	"github.com/akapug/fleet/client/internal/fabd"
@@ -46,6 +47,9 @@ func run(argv []string) int {
 	if len(argv) == 1 && argv[0] == "--help-catalog" {
 		json.NewEncoder(os.Stdout).Encode(parserHelpPages())
 		return 0
+	}
+	if len(argv) == 2 && argv[0] == fabd.WaitCarrierVerb {
+		return fabclient.Run(argv)
 	}
 	if argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
 		fmt.Print(helpText)
@@ -122,6 +126,7 @@ const (
 		"       fab config set SECTION.KEY VALUE [--until 30m|2h|1d|INSTANT] [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
 		"       fab config set --file FILE [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
 		"fab config: this project's fabd config, read, or written one setting at a time or whole. VALUE null clears a setting; --until ends it by itself.\n" +
+		"       fab config set writes this project's document alone; a setting of the whole service is fab settings set KEY VALUE --because TEXT\n" +
 		"       the fleet's own settings are not here: fleet settings get KEY\n" +
 		"example: fab config get\n"
 	statusUsage = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--history | --limit [N]] [--json] [--project P] [--client-root DIR]\n" +
@@ -152,17 +157,17 @@ func init() {
 		"modules":        {help: asked(modulesUsage), run: func(a []string) int { return cmdInspect("modules", a) }},
 		"testset":        {help: asked(testsetUsage), run: func(a []string) int { return cmdInspect("testset", a) }},
 		"compose":        {help: asked(composeUsage), run: func(a []string) int { return cmdInspect("compose", a) }},
-		"test":           {help: asked(verbHelp("test")), run: func(a []string) int { return cmdTest(a, "TEST") }},
-		"build":          {help: asked(verbHelp("build")), run: func(a []string) int { return cmdTest(a, "CARGO_BUILD") }},
-		"run":            {help: asked(verbHelp("run")), run: func(a []string) int { return cmdTest(a, "BUILD") }},
+		"test":           {help: asked(verbHelp("test")), run: func(a []string) int { return keptOr(cmdTest, "test", a, "TEST") }},
+		"build":          {help: asked(verbHelp("build")), run: func(a []string) int { return keptOr(cmdTest, "build", a, "CARGO_BUILD") }},
+		"run":            {help: asked(verbHelp("run")), run: func(a []string) int { return keptOr(cmdTest, "run", a, "BUILD") }},
 		"jest":           {help: asked(helpText), run: func(a []string) int { return cmdJS("jest", a) }},
 		"vitest":         {help: asked(helpText), run: func(a []string) int { return cmdJS("vitest", a) }},
 		"js":             {help: asked(helpText), run: func(a []string) int { return cmdJS("js", a) }},
-		"maint":          {help: asked(helpText), run: byFabclient("maint")},
+		"maint":          {help: asked(helpText), run: func(a []string) int { return fabclient.Run(append([]string{"maint"}, a...)) }},
 		"node":           {help: nodeHelp, run: cmdNode},
-		"book":           {help: asked(helpText), run: byFabclient("book")},
-		"gc":             {help: asked(helpText), run: byFabclient("gc")},
-		"input":          {help: asked(inputUsage), run: byFabclient("input")},
+		"book":           {help: asked(helpText), run: func(a []string) int { return fabclient.Run(append([]string{"book"}, a...)) }},
+		"gc":             {help: asked(helpText), run: func(a []string) int { return fabclient.Run(append([]string{"gc"}, a...)) }},
+		"input":          {help: asked(inputUsage), run: func(a []string) int { return fabclient.Run(append([]string{"input"}, a...)) }},
 		"wake":           {help: asked(helpText), run: cmdWake},
 		"sleep":          {help: asked(helpText), run: func(a []string) int { return cmdPower("sleep", a) }},
 		"down":           {help: asked(helpText), run: func(a []string) int { return cmdPower("down", a) }},
@@ -537,6 +542,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	// never flag-parsed.
 	var command []string
 	separator := slices.Index(argv, "--")
+	readyCall := ""
+	if separator >= 0 {
+		before, after := argv[:separator], argv[separator+1:]
+		if readyWhole(after) {
+			readyCall = readyCommand(defaultKind, slices.Concat(before, after))
+		}
+	}
 	if separator >= 0 {
 		command = foldModules(argv[separator+1:], fabd.ShippedArgvItems())
 		argv = argv[:separator]
@@ -617,9 +629,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	if strict != "" && host == "" && len(excluded) == 0 {
-		return die("fab: --strict WHY needs --host NODE or FAB_EXCLUDE_HOSTS: it is the reason that pin or exclusion is hard (capability belongs in --require or --role, never --host)")
-	}
 	fallback, argv := flag(argv, "--fallback")
 	if fallback && (host == "" || strictFound) {
 		return die("fab: --fallback needs --host NODE and no --strict: it lets that pin move to another node after node.pin_patience_s")
@@ -648,11 +657,14 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	// --cores-max and --cores-exact name a ceiling on the job's threads as
-	// well as its share; plain --cores lets it grow into idle cores.
+	// --cores-max and --cores-exact lower the share and FAB_THREADS, not a
+	// ceiling on threads; plain --cores lets it grow into idle cores.
 	cores, _, argv, err := take(argv, "--cores")
 	if err != nil {
 		return die(err.Error())
+	}
+	if strict != "" && host == "" && len(excluded) == 0 && !strings.Contains(cores, ":") {
+		return die("fab: --strict WHY needs --host NODE, FAB_EXCLUDE_HOSTS or --cores MIN:MAX: it is the reason that pin, exclusion or least is hard (capability belongs in --require or --role, never --host)")
 	}
 	ceiling, _, argv, err := take(argv, "--cores-max")
 	if err != nil {
@@ -824,11 +836,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	for _, moved := range []string{"--min-core-speed", "--isolated-limits", "--fab-source-repo", "--fab-source-commit", "--fab-source-tree"} {
-		if slices.Contains(argv, moved) {
-			return die("fab: " + moved + " is handled by this release's bin/fabc native launcher, not the compiled client directly")
-		}
-	}
 	var quietNode bool
 	quietNode, argv = flag(argv, "--quiet-node")
 	compilerUse, _, argv, err := take(argv, "--compiler-use")
@@ -983,6 +990,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if treePin != "" && treePin != tree {
 		return die(fmt.Sprintf("fab: this snapshot's tree is %s, and --tree names %s", tree, treePin))
 	}
+	if why := slippedFlag(command); why != "" {
+		return die(why)
+	}
 	if repoDir != "" {
 		if why := missingTestTarget(repoDir, tree, command); why != "" {
 			return die(why)
@@ -1014,7 +1024,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	} else if why := byname.CommitAsProgram(command); why != "" {
 		fmt.Fprintln(os.Stderr, why)
 		return fabd.ExitRefused
-	} else if why := notExecutable(repoDir, tip, command); why != "" {
+	} else if why := notExecutable(repoDir, tip, command, readyCall); why != "" {
 		return die(why)
 	} else if why := unrunnable(repoDir, tip, command); why != "" {
 		return die(why)
@@ -1302,7 +1312,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		errf("job %s %s (receipt %s, commit %d)%s",
 			fabd.PyStr(jobAny), fabd.PyStr(outcome), fabd.PyStr(receiptID), commit, suffix)
 		rec, _ := reply["job_record"].(map[string]any)
-		errf("%s", fabd.CutSentence(fabd.PyStr(jobAny), rec))
+		errf("%s", fabd.CutSentence(fabd.PyStr(jobAny), rec, detach))
 	}
 	var lines *fabd.RunnerLines
 	var see func(map[string]any)
@@ -1566,6 +1576,10 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
                                    ones (queued through CANCEL_REQUESTED); any other word is refused. One answer
                                    holds at most fabd's read.page_rows: a cut one names, on stderr, the --before
                                    that goes on, or since when fabd's own record is whole
+  fab job list --since 24h (or 7d, 14d)  also the finished jobs older than fabd's own record; takes no --running,
+                                   --waiting, --before or --submitted-by
+                                   A long command is cut in a list (command_truncated: true in --json): read it
+                                   whole with fab job get JOB, and do not filter a list by command text alone
   fab job list --waiting           this project's waiting jobs, one line each with why it waits
   fab job list --failed [--json]   failed jobs, a line each: when, node, seat, lane, why and the ready log command;
                                    --json prints the records whole
@@ -1628,6 +1642,17 @@ func jobEnding(job string, rec map[string]any) string {
 		line += fmt.Sprintf("; this was attempt %d, the one before it ended on %s: %s", nth, fabd.PyStr(before["node"]), fabd.PyStr(before["reason"]))
 	}
 	return line
+}
+
+// sayWhyEnded ends a printed log with the line that says why the job ended, where its record gives a reason and it did
+// not succeed: fabd's own stops (SILENT, a limit) print nothing into the log, so its end read as a run cut off without a
+// word (job_86ae5a80306f6e8fda150f3e).
+func sayWhyEnded(job string, doc map[string]any) bool {
+	if !fabd.Truthy(doc["terminal"]) || fabd.Str(doc["reason"]) == "" || fabd.Str(doc["state"]) == "SUCCEEDED" {
+		return false
+	}
+	fmt.Printf("\nfab: %s\n", jobEnding(job, doc))
+	return true
 }
 
 func printFailingLines(binding *fabd.Binding, project, job string) {
@@ -1764,7 +1789,10 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		return jobWordRefusal(argv[1:], want)
 	}
 	if verb == "list" {
-		return byFabclient("job")(argv)
+		return fabclient.Run(append([]string{"job"}, argv...))
+	}
+	if verb == "log" && keptHandsOff("job", argv) {
+		return fabclient.Run(append([]string{"job"}, argv...))
 	}
 	argv = argv[1:]
 	if verb == "kill" {
@@ -2009,6 +2037,8 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 			if doc, _ := reply["job"].(map[string]any); doc != nil {
 				if words := unfinishedLog(job, doc); words != "" {
 					errf("%s", words)
+				} else if sayWhyEnded(job, doc) {
+					return 0
 				} else if printed.n == 0 && fabd.Truthy(doc["terminal"]) {
 					errf("this log is empty: %s", jobEnding(job, doc))
 				}

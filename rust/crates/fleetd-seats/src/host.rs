@@ -7,6 +7,8 @@ use crate::Error;
 
 pub mod herdr;
 pub mod leaders;
+pub mod leftwords;
+mod pieces;
 pub mod ratelimits;
 pub mod t3_waiter;
 
@@ -220,6 +222,8 @@ pub struct Pane {
     pub shell: bool,
     /// The CLI the host names in the pane (`claude`, `devin`).
     pub agent: Option<String>,
+    /// The command in front in the pane, where the host names one (tmux's `pane_current_command`).
+    pub command: Option<String>,
     /// Seconds since the pane last printed, when the host names a stamp: an age read on the host's clock as its list
     /// returned, for a reader's quiet thresholds. Never a cursor: a reader that re-bases it on its own clock read reads
     /// the stall between the two reads as output.
@@ -489,6 +493,12 @@ pub trait PaneHost {
         self.send(handle, keys, false)
     }
 
+    /// Put a person's own words back into the box fleet lifted them out of ([`leftwords`]), without an Enter. They stay theirs: no
+    /// record says fleet typed them, so the Enter a person gives them later sends that person's words.
+    fn put_back(&self, handle: &str, words: &str) -> Result<(), HostError> {
+        self.send(handle, words, false)
+    }
+
     /// Whether fleet's own record says it typed `key` into the pane and never took it back. A host with no record: false.
     fn key_stands(&self, _handle: &str, _key: &str) -> bool {
         false
@@ -549,6 +559,13 @@ pub trait PaneHost {
 
     fn reads_composer(&self) -> bool {
         true
+    }
+
+    /// Whether a long line, or one with a `!` in it, goes into the pane as one paste. OpenCode 2.5.1 takes keys that
+    /// come in one burst for a command of the shell as soon as one of them is a `!`, wherever it stands, and runs the
+    /// whole line.
+    fn pastes(&self, _handle: &str) -> Result<bool, HostError> {
+        Ok(false)
     }
 
     fn conditional_send(&self) -> bool {
@@ -898,11 +915,17 @@ impl Typing {
     }
 
     /// Refuse a send while the pane's screen, read now, waits on its CLI's own question (or a no-key limit page).
-    fn unasked(&self, handle: &str) -> Result<(), HostError> {
+    fn unasked(&self, handle: &str) -> Result<(), HostError> { self.unasked_by(handle, false) }
+
+    /// [`Typing::unasked`], and with `enter` while Claude Code's box takes a command for the shell. Every other program's box says
+    /// that to whoever reads it first ([`SHELL_SIGN`]); Claude Code's is not read by all who type.
+    fn unasked_by(&self, handle: &str, enter: bool) -> Result<(), HostError> {
         if self.questions.is_empty() {
             return Ok(());
         }
-        match self.tail(handle, SUBMIT_TAIL_LINES).ok().as_deref().and_then(|screen| crate::cliprompt::asking(screen, &self.questions)) {
+        let screen = self.tail(handle, SUBMIT_TAIL_LINES).ok();
+        if enter && screen.as_deref().is_some_and(claude_in_shell) { return Err(HostError::refused(IN_SHELL_MODE)); }
+        match screen.as_deref().and_then(|screen| crate::cliprompt::asking(screen, &self.questions)) {
             Some(prompt) => Err(HostError::coded(crate::cliprompt::unsent(prompt), crate::cliprompt::ASKING)),
             None => Ok(()),
         }
@@ -975,8 +998,14 @@ impl PaneHost for Typing {
         self.inner.send(handle, keys, false)
     }
     fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
-        self.unasked(handle)?;
+        self.unasked_by(handle, enter)?;
         self.typed("send", handle, text);
+        // A long slash command would reach Claude Code as a paste, which is no command ([`pieces`]).
+        if enter && pieces::wanted(self, handle, text)? {
+            pieces::send(self.inner.as_ref(), handle, text, &|| self.unasked_by(handle, true))?;
+            self.confirm_submitted(handle, text);
+            return Ok(());
+        }
         if !enter || self.submit.settle_s <= 0.0 || text.trim().is_empty() {
             return self.inner.send(handle, text, enter);
         }
@@ -991,6 +1020,10 @@ impl PaneHost for Typing {
         self.inner.take_back(handle, keys)?;
         self.typed("take_back", handle, keys);
         Ok(())
+    }
+    fn put_back(&self, handle: &str, words: &str) -> Result<(), HostError> {
+        self.unasked(handle)?;
+        self.inner.put_back(handle, words)
     }
     fn key_stands(&self, handle: &str, key: &str) -> bool {
         fleetd_infra::panetyped::key_stands(&self.global, handle, key)
@@ -1013,6 +1046,7 @@ impl PaneHost for Typing {
     fn draft(&self, handle: &str) -> Option<Draft> { self.inner.draft(handle) }
     fn parked(&self, handle: &str) -> Option<bool> { self.inner.parked(handle) }
     fn reads_composer(&self) -> bool { self.inner.reads_composer() }
+    fn pastes(&self, handle: &str) -> Result<bool, HostError> { self.inner.pastes(handle) }
     fn conditional_send(&self) -> bool { self.inner.conditional_send() }
     fn send_fold_input(&self, pane: &str, leader: i64, expected: &str, text: &str, enter: bool) -> Result<bool, HostError> {
         self.unasked(pane)?;
@@ -1085,20 +1119,31 @@ impl Submit {
 /// Claude Code's input box on `screen`: the rows from a `❯` row under a rule down to the next rule, the glyph dropped. A named
 /// session, every fleet seat, has its name written into the rule over the box.
 fn claude_box(screen: &str) -> Option<String> {
-    claude_box_over(screen).map(|(held, _)| held)
+    claude_box_over(screen, CLAUDE_PROMPT).map(|(held, _)| held)
 }
 
 const CLAUDE_PROMPT: char = '\u{276f}';
 
+/// What a program's box begins with while it takes a command for the shell: the key that puts it there.
+pub(crate) const SHELL_SIGN: &str = "!";
+
+/// Why no line goes into such a box.
+pub const IN_SHELL_MODE: &str = "its input line takes a command for the shell now, so a line sent there would run as one";
+
+/// Whether Claude Code's box on `screen` takes a command for the shell (2.1.358): `!` stands where its prompt sign stood.
+fn claude_in_shell(screen: &str) -> bool {
+    claude_box_over(screen, '!').is_some_and(|(_, under)| only_a_footer(&under))
+}
+
 use fleetd_bones::seat_passes::rules_off;
 
-/// [`claude_box`]'s text and the rows drawn under it.
-fn claude_box_over(screen: &str) -> Option<(String, Vec<&str>)> {
+/// The text of Claude Code's box behind its `sign` and the rows drawn under it.
+fn claude_box_over(screen: &str, sign: char) -> Option<(String, Vec<&str>)> {
     let rule = |row: &str| !row.trim().is_empty() && row.trim().chars().all(|c| c == '\u{2500}');
     let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    let top = (1..rows.len()).rev().find(|&i| rows[i].starts_with(CLAUDE_PROMPT) && rules_off(rows[i - 1]))?;
+    let top = (1..rows.len()).rev().find(|&i| rows[i].starts_with(sign) && rules_off(rows[i - 1]))?;
     let bottom = (top + 1..rows.len()).find(|&i| rule(rows[i]))?;
-    Some((rows[top..bottom].join(" ")[CLAUDE_PROMPT.len_utf8()..].to_owned(), rows[bottom + 1..].to_vec()))
+    Some((rows[top..bottom].join(" ")[sign.len_utf8()..].to_owned(), rows[bottom + 1..].to_vec()))
 }
 
 /// The most rows Claude Code draws under its input box. More than that and the box is not the screen's live one.
@@ -1122,7 +1167,7 @@ fn a_choice(held: &str, under: &[&str]) -> bool {
 /// Whether Claude Code's input box is the live thing on `screen`, empty or not, a turn running over it or not. A
 /// pane too short for the whole box ends at its bare prompt under the rule; a menu's cursor row always has words.
 pub fn claude_box_live(screen: &str) -> bool {
-    if let Some((held, under)) = claude_box_over(screen) {
+    if let Some((held, under)) = claude_box_over(screen, CLAUDE_PROMPT) {
         return only_a_footer(&under) && !a_choice(&held, &under);
     }
     let rows: Vec<&str> = screen.lines().map(str::trim_end).filter(|row| !row.is_empty()).collect();
@@ -1231,7 +1276,7 @@ pub fn holds_line(screen: &str, line: &str) -> Option<bool> {
 /// placeholder), so an Enter there sends no words of a person's.
 pub(crate) fn box_is_only(screen: &str, line: &str) -> bool {
     let Some(held) = claude_box(screen).or_else(|| orca::screen_box(screen)) else { return false };
-    text_is_line(&held, line) && (squeeze(&held).starts_with("[Pastedtext#") || squeeze(line).contains(&squeeze(&held)))
+    text_is_line(&held, line) && (paste_mark(&squeeze(&held), line) || squeeze(line).contains(&squeeze(&held)))
 }
 
 fn squeeze(s: &str) -> String { s.chars().filter(|c| !c.is_whitespace()).collect() }
@@ -1249,6 +1294,33 @@ pub(crate) fn under_line(screen: &str, line: &str) -> Option<String> {
     Some(rows[last + 1..].join("\n"))
 }
 
+/// From here on keys take longer than a paste, and OpenCode draws the paste as one mark (1.1 s for 1,100 keys, 0.1 s pasted).
+const PASTE_FROM_CHARS: usize = 150;
+
+/// Whether `text` goes into the pane as a paste. A `!` alone is the key that opens the shell's line, a long line behind a `/` a
+/// command, and a long one without its Enter words of a person's, who shall see them. A program that did not read is typed
+/// nothing: a line that would run is never tried.
+fn as_paste(host: &dyn PaneHost, handle: &str, text: &str, enter: bool) -> Result<bool, HostError> {
+    let long = enter && text.chars().count() >= PASTE_FROM_CHARS && !text.starts_with('/');
+    Ok(text != SHELL_SIGN && (long || text.contains('!')) && host.pastes(handle)?)
+}
+
+/// `text` as it may stand in a paste: no control character, which could end the paste and leave the rest as keys.
+fn paste_words(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// `text` as one paste, for a host that hands on what it is given.
+fn bracketed(text: &str) -> String {
+    format!("\u{1b}[200~{}\u{1b}[201~", paste_words(text))
+}
+
+/// Whether `held`, a box's text without white space, is what a program draws for a paste of `line`: Claude Code's
+/// `[Pasted text #N]`, or OpenCode's `[Pasted ~N lines]` with the line's own count.
+fn paste_mark(held: &str, line: &str) -> bool {
+    held.starts_with("[Pastedtext#") && held.ends_with(']') || held == format!("[Pasted~{}lines]", line.matches('\n').count() + 1)
+}
+
 /// Whether `held`, a box's text, is `line` or the program's paste placeholder for it.
 fn text_is_line(held: &str, line: &str) -> bool {
     let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
@@ -1256,7 +1328,7 @@ fn text_is_line(held: &str, line: &str) -> bool {
     if held.is_empty() {
         return false;
     }
-    if held.starts_with("[Pastedtext#") && held.ends_with(']') {
+    if paste_mark(&held, line) {
         return true;
     }
     // Text shorter than the head is the line only when it is the whole line: a person's first letters are found in any line.
@@ -1266,7 +1338,12 @@ fn text_is_line(held: &str, line: &str) -> bool {
 
 /// Whether `screen` draws an input box [`holds_line`] reads, empty or not.
 pub(crate) fn shows_input_box(screen: &str) -> bool {
-    claude_box(screen).is_some() || orca::screen_box(screen).is_some()
+    box_words(screen).is_some()
+}
+
+/// The words standing in the input box `screen` draws, or None where it draws none.
+pub(crate) fn box_words(screen: &str) -> Option<String> {
+    claude_box(screen).or_else(|| orca::screen_box(screen))
 }
 
 /// The host `seats.pane_host` names, when its `present()` says this box can reach it.
@@ -1505,6 +1582,8 @@ pub struct BoxClock<'a> {
 /// line a send left there), which nothing types over. The waker counts how long it stands (600 s limit) by these
 /// words.
 pub const PERSONS_LINE: &str = "a person's line is in the box";
+/// Why no line goes where the screen shows text in a box the host does not name, and the one-key probe told nothing either.
+pub const UNTOLD_BOX: &str = "I could not tell whether somebody has half a line there, nothing was typed";
 
 /// Type `text` and Enter into a Claude Code box the one-key probe ([`box_probe`]) proves empty.
 ///
@@ -1775,6 +1854,8 @@ pub struct Gated<'a> {
     harness: Option<String>,
     /// The line is fleet's own ([`Gated::automatic`]).
     automatic: bool,
+    /// [`Gated::lifting`].
+    lift: Option<leftwords::Lift<'a>>,
 }
 
 /// The answer a gated send gives: typed, held, or refused with a reason.
@@ -1799,7 +1880,14 @@ impl<'a> Gated<'a> {
             settle_s,
             harness: None,
             automatic: false,
+            lift: None,
         }
+    }
+
+    /// Words a person left in the box and forgot are lifted out for the line and put back behind it ([`leftwords`]).
+    pub fn lifting(mut self, lift: leftwords::Lift<'a>) -> Self {
+        self.lift = Some(lift);
+        self
     }
 
     pub fn automatic(mut self, automatic: bool) -> Self {
@@ -1896,8 +1984,9 @@ impl<'a> Gated<'a> {
     }
 
     /// [`Gated::type_into_bounded`] in a turn at the pane the caller already holds, for one that reads the seat's state first.
-    pub(crate) fn type_in_turn(&self, turn: &PaneTurn, seat: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
+    pub(crate) fn type_in_turn(&self, turn: &PaneTurn, seat: &str, text: &str, clock: &mut BoxClock<'_>, mut ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
         let handle = turn.0.as_str();
+        if let Some(lift) = &self.lift { leftwords::told(self.host, handle, lift); }
         if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
         let agent = self.agent_in(handle);
         let counts = draft_counts(agent.as_deref());
@@ -1906,6 +1995,14 @@ impl<'a> Gated<'a> {
         // holds every other line. Its own commands (`/exit`) need no model.
         if counts && !text.starts_with('/') && self.host.tail(handle, SUBMIT_TAIL_LINES).is_ok_and(|screen| orca::waits_for_model(&screen)) {
             return Typed::Refused(format!("{BOX_UNKNOWN} ({NO_MODEL_YET})"));
+        }
+        // Claude Code's line is not touched, so it waits, and whoever asked hears of it as of words left there.
+        if !counts && self.host.tail(handle, SUBMIT_TAIL_LINES).is_ok_and(|screen| claude_in_shell(&screen)) {
+            if let Some(lift) = &self.lift {
+                leftwords::seen(handle, SHELL_SIGN, lift.after_s);
+                leftwords::refused(handle, lift.after_s);
+            }
+            return Typed::Present(IN_SHELL_MODE.to_owned());
         }
         // Before the probe's own key, and once more as the last look before the line.
         if let Some(refused) = (self.automatic && !counts).then(|| self.no_box(handle, clock)).flatten() { return refused; }
@@ -1917,8 +2014,11 @@ impl<'a> Gated<'a> {
         // is gone and the line goes as before; a half line is a person's, and nothing is typed. A box the host answered
         // without a rendered screen is asked the same way. A host that reads the screen and not the box (tmux, herdr) is
         // asked so for fleet's own lines, whose box was just seen. A person's line is refused in words that say so
-        // ([`PERSONS_LINE`]).
-        let asked = match &draft {
+        // ([`PERSONS_LINE`]). A host that names no draft says so for an empty box and for one it cannot read: text its
+        // screen shows there is asked too.
+        let unnamed = !counts && self.host.reads_composer() && matches!(&draft, Ok((_, DraftState::Missing | DraftState::Null | DraftState::NonString)))
+            && self.host.tail(handle, SUBMIT_TAIL_LINES).is_ok_and(|screen| claude_box_live(&screen) && claude_box(&screen).is_some_and(|held| holds_text(&held)));
+        let asked = unnamed || match &draft {
             Ok((held, DraftState::String)) => holds_text(held),
             Ok((_, state)) => *state == DraftState::Unknown,
             Err(_) => false,
@@ -1930,10 +2030,11 @@ impl<'a> Gated<'a> {
                     if let Err(why) = screen_unless_moved(self.host, handle, draft.as_ref().ok().map(|(was, _)| was.as_str())) { return Typed::Present(why); }
                 }
                 Ok(Some(_)) => return Typed::Present(PERSONS_LINE.to_owned()),
-                Ok(None) => return Typed::Refused("its input box could not be read".to_owned()),
+                Ok(None) => return Typed::Refused(if unnamed { UNTOLD_BOX } else { "its input box could not be read" }.to_owned()),
                 Err(e) => return Self::unsent(e.to_string()),
             }
         }
+        if let Some(sent) = self.past_left_words(handle, text, &draft, counts, clock, &mut ready) { return sent; }
         match gate_send(&draft, agent.as_deref(), person) {
             Gate::Pass => {}
             Gate::Refuse { why } => return Typed::Refused(why),
@@ -1944,6 +2045,32 @@ impl<'a> Gated<'a> {
         }
         if let Some(refused) = (self.automatic && !counts).then(|| self.no_box(handle, clock)).flatten() { return refused; }
         self.host.send(handle, text, true).map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent)
+    }
+
+    /// The line past words a person left in the box and forgot ([`leftwords`]), or None: the box holds none, or they stay, and the
+    /// gate refuses as ever. A command of the program's own (`/exit`) lifts none: there may be no box to put them back into.
+    fn past_left_words(&self, handle: &str, text: &str, draft: &Draft, counts: bool, clock: &mut BoxClock<'_>, ready: &mut Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Option<Typed> {
+        let lift = self.lift.as_ref().filter(|_| counts)?;
+        let Ok((words, DraftState::String)) = draft else { return None };
+        if words.is_empty() {
+            leftwords::gone(handle);
+            return None;
+        }
+        let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
+        let lifted = if leftwords::seen(handle, words, lift.after_s) && !text.starts_with('/') && leftwords::liftable(self.host, handle, words, text) && attended(&mut read, self.settle_s, clock.sleep).is_none() {
+            if let Some(Err(why)) = ready.as_mut().map(|check| check((clock.now)())) { return Some(Typed::Refused(why)); }
+            leftwords::out(self.host, handle, words, lift, clock)
+        } else { None };
+        let Some(lifted) = lifted else {
+            leftwords::refused(handle, lift.after_s);
+            leftwords::told(self.host, handle, lift);
+            return None;
+        };
+        // Its Enter is given once: whatever becomes of the words, a line that went in is never typed again.
+        let sent = self.host.send(handle, text, true);
+        leftwords::back(self.host, handle, &lifted, lift, clock);
+        leftwords::gone(handle);
+        Some(sent.map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent))
     }
 }
 
@@ -3245,6 +3372,13 @@ pub mod orca {
             self.send_reply(handle, text, enter, None).map(|_| ())
         }
 
+        /// Orca pastes a line itself, but only one with its Enter; without it the words arrive as keys. Fleet lifts words, and so puts
+        /// them back, only from a box that takes a paste ([`one_row_box`]).
+        fn put_back(&self, handle: &str, words: &str) -> Result<(), HostError> {
+            let paste = words != super::SHELL_SIGN && words.contains('!');
+            self.send(handle, &if paste { super::bracketed(words) } else { words.to_owned() }, false)
+        }
+
         fn send_submit(&self, handle: &str, text: &str) -> Result<Option<bool>, HostError> {
             if self.wait_submit_s == 0 || text.trim().is_empty() {
                 return self.send(handle, text, true).map(|()| None);
@@ -3567,6 +3701,7 @@ pub mod orca {
                     leader,
                     shell,
                     agent,
+                    command: None,
                     pane_key: samepane::pane_key(row),
                     last_output_s: last_output_at.map(|at| (now - at).max(0.0)),
                     last_output_at,
@@ -4111,9 +4246,6 @@ pub mod orca {
                     "Add a follow-up",
                     "Add a follow-up \u{2014} /plan to review and build",
                     "Plan, search, build anything",
-                    "Run a command \u{2014} e.g., git status",
-                    "Run a command \u{2014} e.g., ls",
-                    "Run a command",
                 ],
             },
             ScreenBox::Barred {
@@ -4200,18 +4332,47 @@ pub mod orca {
     /// model is unavailable.
     pub fn waits_for_model(screen: &str) -> bool {
         let rows: Vec<String> = screen.lines().map(|line| crate::health::strip_ansi(line).trim_end().to_owned()).collect();
-        screen_composers().iter().any(|spec| {
-            let ScreenBox::Barred { glyph, within, .. } = spec else { return false };
-            let Some((bottom, col)) = bar_edge(&rows, *within) else { return false };
+        model_cell(&rows).is_some_and(|model| model.is_empty() || ["No provider selected", "(unavailable)"].iter().any(|word| model.contains(word)))
+    }
+
+    /// The last row in OpenCode's box: its agent and model, or `Shell` while the box takes a command for the shell.
+    fn model_cell(rows: &[String]) -> Option<String> {
+        screen_composers().iter().find_map(|spec| {
+            let ScreenBox::Barred { glyph, within, .. } = spec else { return None };
+            let (bottom, col) = bar_edge(rows, *within)?;
             // The box's own columns: a sidebar may stand on its right.
             let wide = rows[bottom].chars().skip(col + 1).take_while(|c| *c == '\u{2580}').count();
-            let Some(row) = bottom.checked_sub(1).map(|i| &rows[i]) else { return false };
-            let model: String = row.chars().skip(col + 1).take(wide).collect();
-            row.chars().nth(col) == Some(*glyph) && (model.trim().is_empty() || ["No provider selected", "(unavailable)"].iter().any(|word| model.contains(word)))
+            let row = &rows[bottom.checked_sub(1)?];
+            (row.chars().nth(col) == Some(*glyph)).then(|| row.chars().skip(col + 1).take(wide).collect::<String>().trim().to_owned())
         })
     }
 
+    /// Whether OpenCode's box stands on `screen`, whatever its process is called.
+    pub(crate) fn opencode_box(screen: &str) -> bool {
+        model_cell(&screen.lines().map(|line| crate::health::strip_ansi(line).trim_end().to_owned()).collect::<Vec<_>>()).is_some()
+    }
+
+    /// What stands in the box of a program whose keys were looked at (OpenCode, pi), when it is one row: `""` for an empty box. None
+    /// for every other box and for one of more rows.
+    pub(crate) fn one_row_box(screen: &str) -> Option<String> {
+        let rows: Vec<String> = screen.lines().map(|line| crate::health::strip_ansi(line).trim_end().to_owned()).collect();
+        let held = screen_draft(&rows, &[]).filter(|held| !held.contains('\n'))?;
+        screen_composers().into_iter().any(|spec| match spec {
+            ScreenBox::Barred { glyph, within, placeholders } => barred_draft(&rows, glyph, within, &placeholders).as_ref() == Some(&held) && model_cell(&rows).is_some(),
+            ScreenBox::Ruled { within, footer } => ruled_draft(&rows, within, footer).as_ref() == Some(&held),
+            _ => false,
+        }).then_some(held)
+    }
+
+    /// [`barred_text`], behind the sign of a command for the shell while the box takes one. Such a box is never empty:
+    /// whoever pressed the key left it there, and a line sent then runs as a command.
     fn barred_draft(rows: &[String], glyph: char, within: usize, placeholders: &[&str]) -> Option<String> {
+        let held = barred_text(rows, glyph, within, placeholders)?;
+        if model_cell(rows).as_deref() != Some("Shell") { return Some(held); }
+        Some(format!("{}{}", super::SHELL_SIGN, if held.starts_with("Run a command\u{2026} \"") { "" } else { held.as_str() }))
+    }
+
+    fn barred_text(rows: &[String], glyph: char, within: usize, placeholders: &[&str]) -> Option<String> {
         let (bottom, col) = bar_edge(rows, within)?;
         let barred = |row: &str| {
             let mut chars = row.chars();
@@ -4694,19 +4855,26 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
         fn own_scope(&self) -> Vec<String> {
             let Some(runner) = &self.scope_runner else { return Vec::new() };
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let words = || -> Vec<String> {
+            // systemd's default ends the whole scope, every window with it, when the kernel ends one program in it for want of
+            // memory; before 253 it knows no other way for a scope and refuses the word.
+            let words = |outlives: bool| -> Vec<String> {
                 let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let unit = format!("--unit=fleet-tmux-{}-{seq}", std::process::id());
                 std::iter::once(runner.to_string_lossy().into_owned())
-                    .chain(["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", &unit, "--"].map(str::to_owned))
+                    .chain(["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", &unit].map(str::to_owned))
+                    .chain(outlives.then(|| "--property=OOMPolicy=continue".to_owned())).chain(["--".to_owned()])
                     .collect()
             };
             // Asked first with a command that does nothing: a failed start under it could not be told from tmux's own.
-            let probe = words();
-            let mut cmd = std::process::Command::new(&probe[0]);
-            cmd.args(&probe[1..]).arg("true");
-            match run_capped(&mut cmd, self.cap(None)) {
-                Ok(done) if done.status.success() => words(),
+            let probe = |outlives: bool| {
+                let probe = words(outlives);
+                let mut cmd = std::process::Command::new(&probe[0]);
+                cmd.args(&probe[1..]).arg("true");
+                run_capped(&mut cmd, self.cap(None))
+            };
+            if probe(true).is_ok_and(|done| done.status.success()) { return words(true); }
+            match probe(false) {
+                Ok(done) if done.status.success() => words(false),
                 got => {
                     let why = got.map_or_else(|e| e, |done| String::from_utf8_lossy(&done.stderr).trim().to_owned());
                     eprintln!("fleetd: tmux new-session: no scope of its own ({why}); a server it starts lives in this process's unit");
@@ -4910,6 +5078,7 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
             last_output_s: quiet,
             last_output_at: at,
             agent: if alive { agent_of(command) } else { None },
+            command: alive.then(|| command.trim().to_owned()),
             ..Pane::default()
         }))
     }
@@ -4986,7 +5155,12 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
 
         fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
             let target = format!("={handle}:");
-            if !text.is_empty() {
+            if as_paste(self, handle, text, enter)? {
+                let (buffer, text) = (format!("fleet-{handle}"), paste_words(text));
+                // tmux would read a `;` at the end of a word as its own.
+                let text = text.strip_suffix(';').map_or_else(|| text.clone(), |head| format!("{head}\\;"));
+                self.call(&["set-buffer", "-b", &buffer, "--", &text, ";", "paste-buffer", "-p", "-d", "-b", &buffer, "-t", &target], None, false)?;
+            } else if !text.is_empty() {
                 self.call(&["send-keys", "-t", &target, "-l", "--", text], None, false)?;
             }
             if enter {
@@ -5037,6 +5211,12 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
             false
         }
 
+        /// By the program's name, else by the box that stands on its screen: one that a wrapper started has the wrapper's name.
+        fn pastes(&self, handle: &str) -> Result<bool, HostError> {
+            let program = self.call(&["display-message", "-p", "-t", &format!("={handle}:"), "#{pane_current_command}"], None, false)?;
+            Ok(program.trim() == "opencode" || super::orca::opencode_box(&self.tail(handle, super::SUBMIT_TAIL_LINES)?))
+        }
+
         fn conditional_send(&self) -> bool {
             true
         }
@@ -5064,7 +5244,12 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
                 (held, DraftState::String) if held == expected => {}
                 _ => return Ok(false),
             }
-            if !text.is_empty() {
+            if as_paste(self, pane, text, enter)? {
+                let buffer = format!("fleet-{pane}");
+                let set = command_line(&["set-buffer", "-b", &buffer, "--", &paste_words(text)]);
+                let paste = command_line(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &only.pane_id]);
+                self.guarded(only, "paste-buffer", &format!("{set} ; {paste} ; display-message -p {ACCEPTED}"))?;
+            } else if !text.is_empty() {
                 self.pane_command(only, &["send-keys", "-t", &only.pane_id, "-l", "--", text])?;
             }
             self.pane_command(only, &["send-keys", "-t", &only.pane_id, "Enter"])?;
@@ -6222,6 +6407,12 @@ pub mod keys {
         KEYS.iter().find(|(k, _)| *k == name).map(|(_, bytes)| *bytes)
     }
 
+    /// `name` as a person reads it on a button: "Up", "Esc Esc", "Ctrl+B".
+    pub fn word(name: &str) -> String {
+        let cap = |part: &str| part.split_at_checked(1).map_or_else(String::new, |(head, rest)| head.to_uppercase() + rest);
+        name_of(name).split('-').map(|key| key.split('+').map(cap).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join(" ")
+    }
+
     pub fn is_turn_ending(name: &str) -> bool {
         TURN_ENDING.contains(&name_of(name).as_str())
     }
@@ -6362,7 +6553,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demomc"), "agents-fleet_demomc.slice");
+        assert_eq!(headless::headless_slice("fleet-demonc"), "agents-fleet_demonc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6370,7 +6561,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demomc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demonc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6443,10 +6634,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demomc helper task/24093".into(),
+                title: "fleet-demonc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demomc".into(),
+                seat: "fleet-demonc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6454,7 +6645,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demomc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demonc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6733,6 +6924,11 @@ mod typing_tests {
         assert_eq!(holds_line(&pi("[from beacons] [reach] row 3ab85e5ea64f in\n#seats from seat-events"), REACH), Some(true), "a pi box holding the line");
         assert_eq!(holds_line(&format!("pi output\n{rule}\n{rule}\n~/dev\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3"), REACH), Some(false), "an empty pi box");
         assert_eq!(holds_line(&pi("his own words"), REACH), Some(false), "a pi box holding a person's words");
+        // OpenCode 2.5.1 draws a long paste as one mark: an Enter that was lost there is seen, a person's own paste is not
+        // ours.
+        let opencode = |body: &str| format!("  \u{2503}\n  \u{2503}  {body}\n  \u{2503}\n  \u{2503}  Build auto \u{b7} qwenlocal Local\n  \u{2579}{}\n  ~/box:main    17.7K (3%)  ctrl+p commands\n", "\u{2580}".repeat(80));
+        assert_eq!(holds_line(&opencode("[Pasted ~1 lines]"), REACH), Some(true), "OpenCode's mark for the pasted line");
+        assert_eq!(holds_line(&opencode("[Pasted ~7 lines]"), REACH), Some(false), "a person's paste of seven lines");
     }
 
     /// A pane at `screen` that records every key, its input box read as `drafts` in turn (the last one stands).
@@ -7214,10 +7410,10 @@ mod typing_tests {
         let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-cache");
         let pad = "x".repeat(320);
         for i in 0..200usize {
-            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demotc-qwen-2 helper task/{} {pad}", 10000 + i));
+            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demovc-qwen-2 helper task/{} {pad}", 10000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20000");
-        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20001");
+        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20000");
+        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20001");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7247,7 +7443,7 @@ mod typing_tests {
         assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
 
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20099");
+        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20099");
         assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
         let _ = std::fs::remove_dir_all(&root);
@@ -7263,9 +7459,9 @@ mod typing_tests {
         assert_ne!(stale_start, self_start);
         // 60 settled panes whose PID is live (recycled) with a mismatched start time -> proven dead forever.
         for i in 0..60usize {
-            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demotc-qwen-2 helper task/{}", 30000 + i));
+            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demovc-qwen-2 helper task/{}", 30000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demotc-qwen-2 helper task/39999");
+        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demovc-qwen-2 helper task/39999");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7287,7 +7483,7 @@ mod typing_tests {
 
         // Rewriting a dead pane record with live (pid, start) must invalidate proven_dead immediately.
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demotc-qwen-2 helper task/30000");
+        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demovc-qwen-2 helper task/30000");
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }

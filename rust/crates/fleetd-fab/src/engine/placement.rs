@@ -506,6 +506,17 @@ impl JobEngine {
         } else {
             eligible.iter().collect()
         };
+        // A primary that would miss the wall cannot keep back a free overflow node that meets it.
+        // If none meets it, keep the spill ranking for the wait decision below.
+        let mut missed_wall = None;
+        if let Some(wall) = learn.and_then(|f| f.wall_s).filter(|&w| w > 0).map(|w| w as f64) {
+            let meets = |c: &&Candidate| c.finish_s.is_none_or(|s| s <= wall);
+            if ranked.iter().any(meets) {
+                ranked.retain(|c| keep(c, "wall", meets(c)));
+            } else {
+                missed_wall = Some(wall);
+            }
+        }
         let open: Vec<&Candidate> = ranked.iter().copied().filter(|c| {
             c.spill_lpc <= 0.0 || !ranked.iter().any(|p| p.spill_lpc < c.spill_lpc && p.lpc_hundredths < c.spill_lpc
                 && !c.finish_s.zip(p.finish_s).is_some_and(|(there, here)| there < here * (1.0 - SPILL_FINISH_GAIN)))
@@ -545,49 +556,44 @@ impl JobEngine {
             .and_then(Value::as_f64)
             .filter(|f| f.is_finite() && (0.0..1.0).contains(f))
             .unwrap_or(self.config.rank_tie_margin);
-        if let Some(wall) = learn.and_then(|f| f.wall_s).filter(|&w| w > 0).map(|w| w as f64) {
-            let meets = |c: &&Candidate| c.finish_s.is_none_or(|s| s <= wall);
-            if pool.iter().any(meets) {
-                pool.retain(|c| keep(c, "wall", meets(c)));
-            } else if let Some(f) = learn {
-                let soonest = pool.iter().filter_map(|c| c.finish_s.map(|s| (s, c.host.as_str()))).min_by(|a, b| a.0.total_cmp(&b.0));
-                let wall_hosts: Vec<(f64, &str)> = full.iter()
-                    .filter(|(h, ..)| f.retry || nodes.get(h).is_some_and(takes_soon))
-                    .filter_map(|(h, _, cap, speed)| self.finish_wall_s(snapshot, &f, lean, h, *cap, *speed).map(|(s, _)| (s, h.as_str())))
-                    .filter(|(s, _)| *s <= wall)
-                    .collect();
-                let could = wall_hosts.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-                if let (Some((here, pick)), Some((there, host))) = (soonest, could) {
+        if let (Some(wall), Some(f)) = (missed_wall, learn) {
+            let soonest = pool.iter().filter_map(|c| c.finish_s.map(|s| (s, c.host.as_str()))).min_by(|a, b| a.0.total_cmp(&b.0));
+            let wall_hosts: Vec<(f64, &str)> = full.iter()
+                .filter(|(h, ..)| f.retry || nodes.get(h).is_some_and(takes_soon))
+                .filter_map(|(h, _, cap, speed)| self.finish_wall_s(snapshot, &f, lean, h, *cap, *speed).map(|(s, _)| (s, h.as_str())))
+                .filter(|(s, _)| *s <= wall)
+                .collect();
+            let could = wall_hosts.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
+            if let (Some((here, pick)), Some((there, host))) = (soonest, could) {
+                let mut blocker = QueueBlocker::bare(format!(
+                    "finish_over_wall: expected finish on {pick} in {} s passes the job's {wall} s wall; {host}, full now, finishes it in {} s: waiting for it rather than a cut",
+                    here.ceil(), there.ceil()), Some(host.to_owned()), min_cores);
+                blocker.grant_debt = grant_debt();
+                blocker.claims_short = short_of.into_iter().filter(|s| wall_hosts.iter().any(|(_, wh)| *wh == s.host.as_str())).collect();
+                return Placement::blocked(blocker);
+            }
+            // Wave 2 D: land work never starts where it would be cut while any node it may use could finish it within the wall
+            // at that node's whole capacity; it waits for one. Only a wall no node could ever meet lets it start on the
+            // soonest. Wave 2 E: so does a job whose caller declared its wall, so a caller states the time it has rather than
+            // a speed floor; and a retry of one that no node could finish in the wall it has left gets no attempt at all (case
+            // 12: a gate retried from a cold compile with 10 min left of its driver's 2400 s, then cancelled): NO_VERDICT at
+            // once.
+            if land || f.bound {
+                let ever_hosts: Vec<(f64, &str)> = ever_wall_hosts(&f).into_iter().filter(|(s, _)| *s <= wall).collect();
+                let ever = ever_hosts.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
+                if let (Some((here, pick)), Some((there, host))) = (soonest, ever) {
+                    let kind_words = if land { "this land job's" } else { "the job's declared" };
                     let mut blocker = QueueBlocker::bare(format!(
-                        "finish_over_wall: expected finish on {pick} in {} s passes the job's {wall} s wall; {host}, full now, finishes it in {} s: waiting for it rather than a cut",
+                        "finish_over_wall: expected finish on {pick} in {} s passes {kind_words} {wall} s wall; {host} finishes it in {} s once it has room: waiting for it rather than a cut",
                         here.ceil(), there.ceil()), Some(host.to_owned()), min_cores);
                     blocker.grant_debt = grant_debt();
-                    blocker.claims_short = short_of.into_iter().filter(|s| wall_hosts.iter().any(|(_, wh)| *wh == s.host.as_str())).collect();
+                    blocker.claims_short = short_of.into_iter().filter(|s| ever_hosts.iter().any(|(_, eh)| *eh == s.host.as_str())).collect();
                     return Placement::blocked(blocker);
                 }
-                // Wave 2 D: land work never starts where it would be cut while any node it may use could finish it within the wall
-                // at that node's whole capacity; it waits for one. Only a wall no node could ever meet lets it start on the
-                // soonest. Wave 2 E: so does a job whose caller declared its wall, so a caller states the time it has rather than
-                // a speed floor; and a retry of one that no node could finish in the wall it has left gets no attempt at all (case
-                // 12: a gate retried from a cold compile with 10 min left of its driver's 2400 s, then cancelled): NO_VERDICT at
-                // once.
-                if land || f.bound {
-                    let ever_hosts: Vec<(f64, &str)> = ever_wall_hosts(&f).into_iter().filter(|(s, _)| *s <= wall).collect();
-                    let ever = ever_hosts.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let (Some((here, pick)), Some((there, host))) = (soonest, ever) {
-                        let kind_words = if land { "this land job's" } else { "the job's declared" };
-                        let mut blocker = QueueBlocker::bare(format!(
-                            "finish_over_wall: expected finish on {pick} in {} s passes {kind_words} {wall} s wall; {host} finishes it in {} s once it has room: waiting for it rather than a cut",
-                            here.ceil(), there.ceil()), Some(host.to_owned()), min_cores);
-                        blocker.grant_debt = grant_debt();
-                        blocker.claims_short = short_of.into_iter().filter(|s| ever_hosts.iter().any(|(_, eh)| *eh == s.host.as_str())).collect();
-                        return Placement::blocked(blocker);
-                    }
-                    if let (true, true, None, Some((here, pick))) = (f.bound, f.retry, ever, soonest) {
-                        return Placement::blocked(QueueBlocker::bare(format!(
-                            "{NO_VERDICT}: a retry with {wall} s left of its declared wall; its expected finish on {pick} is {} s, and no node it may use could finish it in time", here.ceil()),
-                            None, min_cores));
-                    }
+                if let (true, true, None, Some((here, pick))) = (f.bound, f.retry, ever, soonest) {
+                    return Placement::blocked(QueueBlocker::bare(format!(
+                        "{NO_VERDICT}: a retry with {wall} s left of its declared wall; its expected finish on {pick} is {} s, and no node it may use could finish it in time", here.ceil()),
+                        None, min_cores));
                 }
             }
         }

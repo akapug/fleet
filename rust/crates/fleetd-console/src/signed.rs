@@ -19,7 +19,7 @@ const SAFE: &[&str] = &[
 
 /// Safe names that hold somebody's words in the rows of one list: a helper's task and title are its brief, a chosen option's label is
 /// the owner's answer, a map region is named by the first line of what it holds, and one entry of a signed record is a command whole.
-const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("also", "holder"), ("card_booking", "holder"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("task_health", "why"), ("verdict", "label")];
+const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("also", "holder"), ("answered_by", "who"), ("card_booking", "holder"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("task_health", "why"), ("verdict", "label")];
 
 /// State lines the console makes itself, under a name that holds somebody's words elsewhere.
 const STATES: &[(&str, &str)] = &[("", "constitution_md"), ("bar", "text"), ("can_work", "text"), ("hours", "when"), ("lands", "text"), ("record", "command"), ("signals", "signal"), ("task_health", "line"), ("task_health", "lines"), ("task_health", "old"), ("task_health", "old_lines"), ("task_health", "scope")];
@@ -187,6 +187,9 @@ fn known_family(word: &str) -> bool {
 
 /// What a visitor reads for a family somebody made up.
 const OTHER: &str = "other";
+
+/// A family word as a visitor reads it.
+pub(crate) fn family_shown(word: &str) -> &str { if known_family(word) { word } else { OTHER } }
 
 /// The fields that hold a family word.
 const FAMILY_KEYS: &[&str] = &["family", "provider", "vendor"];
@@ -381,9 +384,8 @@ fn rename(v: &mut Value, parent: &str, key: &str, aliases: &Aliases, made_up: &B
 
 /// The number of one name of the list: its place among those a visitor reads by the same words.
 fn number(named: &[(bool, String, String)], at: usize) -> usize {
-    let word = |family: &str| if known_family(family) { family.to_owned() } else { OTHER.to_owned() };
-    let (pool, family) = (named[at].0, word(&named[at].1));
-    named[..=at].iter().filter(|(p, f, _)| *p == pool && word(f) == family).count()
+    let (pool, family) = (named[at].0, family_shown(&named[at].1));
+    named[..=at].iter().filter(|(p, f, _)| *p == pool && family_shown(f) == family).count()
 }
 
 fn place(named: &mut Vec<(bool, String, String)>, pool: bool, family: &str, name: &str) -> usize {
@@ -415,7 +417,7 @@ fn unname(data: &mut PageData) -> bool {
         let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
         for (pool, family, name) in names {
             let at = place(&mut named, pool, &family, &name);
-            let family = if known_family(&named[at].1) { named[at].1.clone() } else { OTHER.to_owned() };
+            let family = family_shown(&named[at].1);
             let shown = format!("{family}{}{} {}", if family.is_empty() { "" } else { " " }, if pool { "pool" } else { "account" }, number(&named, at));
             aliases.push(Alias { pool, made_up: false, name, shown });
         }
@@ -496,10 +498,11 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
         *list = list.as_array().map_or_else(|| Value::from("project count unavailable"), |rows| Value::from(rows.len()));
         hid = true;
     }
-    // The Guards page's pending owner-gated store edits, and his machines: a visitor reads how many, never ids, names or text.
-    for key in ["store_edits", "machines"] {
+    // The Guards page's pending owner-gated store edits, his machines and the homes it joined: a visitor reads how many, never ids, names or text.
+    for key in ["store_edits", "machines", "members", "looks", "own_talk", "sign_in"] {
         if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut(key)) {
-            let count = list.as_array().map_or(0, Vec::len);
+            // Of the homes only those he has something to answer for.
+            let count = list.as_array().map_or(0, |rows| rows.iter().filter(|row| row["own"] != true).count());
             *list = Value::from(count);
             hid |= count > 0;
         }
@@ -526,6 +529,15 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
                 hid = true;
             }
         }
+    }
+    // Shared-room votes carry the room's question, choices and counts; a visitor reads none of them.
+    if let Some(room) = data.facts.get_mut("room").and_then(Value::as_object_mut) {
+        if let Some(removed) = room.remove("votes") {
+            if removed.as_array().is_none_or(|a| !a.is_empty()) {
+                hid = true;
+            }
+        }
+        room.remove("vote_write");
     }
     hid |= pass(&mut data.facts, "");
     hid |= home_mounts(&mut data.facts);

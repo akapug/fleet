@@ -798,9 +798,21 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	on := wayOn(commandWords, asksHelp(words))
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
-	} else if unknown && product == "fleet" && len(commandWords) > 2 && commandWords[0] == "config" && commandWords[1] == "get" && !strings.HasPrefix(commandWords[2], "-") {
-		// `fab config get` reads only fabd's own config and refuses a key, so it is not the way on to a setting.
-		fmt.Fprintf(os.Stderr, "fleet: a setting is read with `fleet settings get %s`. Nothing changed.\n", commandWords[2])
+	} else if unknown && product == "fleet" && len(commandWords) > 2 && commandWords[0] == "config" && !strings.HasPrefix(commandWords[1], "-") {
+		key := ""
+		for _, w := range commandWords[2:] {
+			if !strings.HasPrefix(w, "-") {
+				key = w
+				break
+			}
+		}
+		if commandWords[1] == "set" {
+			fmt.Fprintf(os.Stderr, "fleet: a setting of the whole service is written with `fleet settings set KEY VALUE --because TEXT`; this project's fabd config with `fab config set`. Nothing changed.\n")
+		} else if key != "" {
+			fmt.Fprintf(os.Stderr, "fleet: a setting is read with `fleet settings get %s`; one of fab's with `fab config get`. Nothing changed.\n", key)
+		} else {
+			fmt.Fprintf(os.Stderr, "fleet: a setting is read with `fleet settings get KEY`; one of fab's with `fab config get`. Nothing changed.\n")
+		}
 	} else if unknown && len(commandWords) > 0 && (commandWords[0] == "room" || commandWords[0] == "post") {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q: a room is read with `fleet chat read --room NAME` and posted in with `fleet chat post --room NAME --stdin`. Nothing changed.\n", product, strings.Join(words, " "))
 	} else if unknown && verb == "" && (next == "" || !strings.HasPrefix(next, descriptionListPrefix)) && on != nil {

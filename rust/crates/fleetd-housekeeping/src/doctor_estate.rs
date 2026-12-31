@@ -22,7 +22,6 @@ pub struct EstateContext {
     pub fleet_global: PathBuf,
     pub estate_dir: PathBuf,
     pub release_root: Option<PathBuf>,
-    pub bin_dir: Option<PathBuf>,
     pub chat_dir: Option<PathBuf>,
     pub durable_dir: PathBuf,
     pub artifacts_dir: Option<PathBuf>,
@@ -42,9 +41,6 @@ const UNANSWERED_TAIL_BYTES: u64 = 1_048_576;
 
 impl EstateContext {
     pub fn new(fleet_global: &Path, state_root: &Path, chat_dir: &Path, settings: &crate::settings::Settings) -> Self {
-        let bin_dir = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join(".local/bin"));
         let artifact_root = settings.text("seats.artifact_root");
         Self {
             durable_dir: state_root.join("chat-durable"),
@@ -54,7 +50,6 @@ impl EstateContext {
             fleet_global: fleet_global.to_path_buf(),
             estate_dir: state_root.to_path_buf(),
             release_root: release_tree(),
-            bin_dir,
             chat_dir: Some(chat_dir.to_path_buf()),
             mounts_path: PathBuf::from("/proc/self/mounts"),
             sources_lines: None,
@@ -201,7 +196,6 @@ fn json_rows(raw: &[u8]) -> Vec<Map<String, Value>> {
 
 pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
     let mut out = vec![
-        check_launcher(ctx.release_root.as_deref(), ctx.bin_dir.as_deref()),
         check_sources(ctx.sources_lines.as_deref()),
         check_timers(ctx, now_s),
         check_dropped(ctx),
@@ -399,42 +393,6 @@ fn units_unread(name: &str, why: &str) -> Check {
     #[cfg(target_os = "macos")]
     let why = "no systemd user manager runs here; the macOS login services are LaunchAgents this census does not read";
     Check::say(name, NA, why)
-}
-
-fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
-    const NAME: &str = "claude launcher";
-    const REMEDY: &str = "`fab release door status` checks the installed release and launcher";
-    let Some(bin) = bin else {
-        return Check::unknown(NAME, "this resident's home directory is not bound");
-    };
-    let installed = bin.join("claude");
-    let shown = installed.display();
-    let got = match open_regular(&installed).and_then(|f| read_bounded(f, MIB)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let has_shim = release.is_some_and(|r| open_regular(&r.join("fleetd/seats/claude_shim.sh")).is_ok());
-            return if has_shim {
-                Check::unknown(NAME, format!("{shown} is not installed: the release door's host-file install puts it there (`fab release door status`)"))
-            } else {
-                Check::say(NAME, NA, format!("{shown} is not installed (no managed claude shim is bundled in this release)"))
-            };
-        }
-        Err(e) => return Check::unknown(NAME, format!("{shown} does not read ({})", io_class(&e))),
-    };
-    let Some(release) = release else {
-        return Check::unknown(NAME, "the release's shim does not read (FileNotFoundError)");
-    };
-    match open_regular(&release.join("fleetd/seats/claude_shim.sh")).and_then(|f| read_bounded(f, MIB)) {
-        Ok(want) if want == got => Check::say(NAME, OK, format!("{shown} is the release's shim")),
-        Ok(_) => Check::new(
-            NAME,
-            FAULT,
-            format!("{shown} differs from the release's fleetd/seats/claude_shim.sh"),
-            REMEDY,
-            None,
-        ),
-        Err(e) => Check::unknown(NAME, format!("the release's shim does not read ({})", io_class(&e))),
-    }
 }
 
 fn check_timers(ctx: &EstateContext, now_s: f64) -> Check {

@@ -1,6 +1,8 @@
 
 pub(crate) mod account;
 pub(crate) mod room;
+pub(crate) mod votes;
+pub(crate) mod rules;
 
 use crate::verbs::asks_help;
 use fleetd_console::said::Led;
@@ -1242,13 +1244,12 @@ fn credhomes(layers: &Layers) -> Value {
     if rows.is_empty() {
         return json!({"lines": ["fleet projects credhome: no projects in the registry"], "notes": [], "rc": 0});
     }
-    let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
     let w0 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0) + 1;
     let w1 = rows.iter().map(|r| r.2.chars().count()).max().unwrap_or(0);
     let mut lines: Vec<String> = rows
         .iter()
         .map(|(key, star, value, reason)| {
-            let head = format!("{}  {}", pad(&format!("{key}{star}"), w0), pad(value, w1));
+            let head = format!("{:<w0$}  {:<w1$}", format!("{key}{star}"), value);
             if reason.is_empty() { head } else { format!("{head}  {reason}") }
         })
         .collect();

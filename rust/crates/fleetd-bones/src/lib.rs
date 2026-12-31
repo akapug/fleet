@@ -483,12 +483,11 @@ impl Bones {
 
     /// Answer one `cli.run` verb of this duty: `q`, `jobs` or `heal`.
     pub fn cli(&self, words: &[String]) -> CliAnswer {
-        self.cli_as(words, None)
+        self.cli_as(words, None, None)
     }
 
-    /// Answer one `cli.run` verb of this duty as `by` (the proved acting seat name, for `fleet heal judge`).
-    pub fn cli_as(&self, words: &[String], by: Option<&str>) -> CliAnswer {
-        q::cli(&self.shared, &self.kernel, &self.regs, &self.keeper, (&self.loops, self.heal.as_ref()), words, by)
+    pub fn cli_as(&self, words: &[String], by: Option<&str>, cwd: Option<&str>) -> CliAnswer {
+        q::cli(&self.shared, &self.kernel, &self.regs, &self.keeper, (&self.loops, self.heal.as_ref()), words, by, cwd)
     }
 
     pub fn job_beats(&self, now_s: f64) -> q::JobBeats {
@@ -793,7 +792,8 @@ impl Duty for Bones {
         match call.op {
             WORDS_OP => {
                 let by = call.caller_text("name").filter(|n| !n.is_empty());
-                Ok(self.cli_as(&call.words(), by).to_value())
+                let cwd = call.request.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty());
+                Ok(self.cli_as(&call.words(), by, cwd).to_value())
             }
             _ => Err(Refusal::new("unsupported_operation")),
         }

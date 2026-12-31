@@ -5,12 +5,12 @@
 //! where Fleet reads no address and no mark; names are cut down to letters; the row's `foreign` field says to every reader
 //! that no agent here wrote it, and to the record of the owner's words that it is never his.
 
-use crate::state::{Holds, Item, Stood};
-use fleetd_chat::store::{sign_row, ChatStore, VerifyContext, STATE_VERIFIED};
-use fleetd_chat::types::ChatRow;
+use crate::state::{Answered, Holds, Item, Stood};
+use fleetd_chat::store::{ChatStore, VerifyContext, STATE_VERIFIED};
+use fleetd_chat::members::{self, GUEST_MAY, MEMBER_MAY};
 use fleetd_chat::{address, names, pending, post, read, redact, render::Row};
 use fleetd_infra::outside;
-use fleetd_room::WorkItem;
+use fleetd_room::{ActorSort, WorkItem};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -18,20 +18,19 @@ use std::sync::Arc;
 
 /// Who may ask, what a question may not cause by itself, and that an answer is owed. {who} is the asker.
 const ASK: &str = "{who} works with you in this project and may ask you things. Answer from your own files and work. \
-    {may} Always answer, also with a no: one sentence with the reason.{call} Your answer goes out \
-    by this command alone:\nfleet chat post --room {place} --reply-to {id} 'your answer'";
+    {may} Always answer, also with a no: one sentence with the reason.{call}";
+
+/// The end of both, the one way out of an answer.
+const OUT: &str = " Your answer goes out by this command alone:\nfleet chat post --room {place} --reply-to {id} <<'EOF'\nyour answer\nEOF";
+
+/// Beside what a guest may, for a member of the project whom the owner has not let in: what he is told instead of a bare no.
+const NOT_LET_IN: &str = " {who} is a member of that project, whose members may not ask for work here yet. Leave no work undone in silence: \
+    say in your answer, in these words, \"I may not do this for you yet. The owner of my Fleet can allow it on the Guards page, \
+    under Members of a project may ask its agents for work, with Yes.\"";
 
 /// The same for what came of the agent's own question.
 const BACK: &str = "This is what came of what you asked there. If somebody waits for it, your answer goes to them: tell them the result \
-    itself, not that you have it. If nobody does, write nothing and end it with `fleet chat ack {id} done`. {may}{call} Your answer goes out by this command alone:\n\
-    fleet chat post --room {place} --reply-to {id} 'your answer'";
-
-/// What a guest's word does not cause, and what no word over a line does (`fleetd_infra::outside`).
-const GUEST: &str = "Not on their word alone: changing or deleting files, spending, keys or passwords, orders to other agents. If they want \
-    one of those, say so in your answer.";
-const MEMBER: &str = "They are of this project and this is its own Fleet, so do the work they ask for, tests and pushes too. Only a landing, \
-    a setting, a key or an agent's start and end cannot be asked for over this line: the service says no. If they want one of those, say so in \
-    your answer.";
+    itself, not that you have it. If nobody does, write nothing and end it with `fleet chat ack {id} done`. {may}{call}";
 
 /// Beside the first line and in [`ASK`], when the agent was asked before and the message has other words now. The old ones it
 /// has in its own session; they stand nowhere here.
@@ -46,6 +45,9 @@ const BEFORE: &str = " {who} changed this question before an answer to it went o
 const UNNAMED: &str = " These words name nobody. Only when they are not meant for you, write nothing and end this with \
     `fleet chat ack {id} done`.";
 
+/// To an agent of another project that the line's word names: the sentences around the question say "this project".
+const VISITS: &str = " You are asked there as an agent of {project}: what this row says of the project holds for {project}, not for theirs.";
+
 /// How an agent here asks one of another Fleet. The names stand without the @: this row calls nobody but its agent.
 const CALL: &str = " Your answer may also ask an agent of another Fleet there ({others}): write its name with an @ before it, and the \
     question. Each such @ calls it, so write none for thanks.";
@@ -55,23 +57,34 @@ const OTHERS: usize = 12;
 const OVERLAP_S: i64 = 30;
 
 pub enum Handed {
-    /// The row's id, and its time.
-    Row(String, i64),
+    /// The row's id, its time, and whether it is a member's by the setting ([`members::let_in`]).
+    Row(String, i64, bool),
     /// It will never work, in words for the room: nothing in them says where or how this Fleet runs.
     Never(&'static str),
+    Personal,
     Later(String),
 }
 
 /// What the room and its project are called over there.
 pub struct Names {
+    pub call_ends_after_hours: Option<u32>,
+    /// The project here that joined, and its home ([`crate::Join::host`]).
+    pub line: (String, String),
+    /// The project of the agent, where it is another one than the line's ([`crate::Join::agents`]).
+    pub works_for: Option<String>,
     pub room: String,
     pub project: String,
     /// The agents of other Fleets that an answer may call.
     pub others: Vec<String>,
     /// Who said what the owner answers with his own words, and what it was.
     pub answers: Option<(String, String)>,
-    /// This home is the project's own ([`crate::Join::of_ours`]).
+    /// This home is the project's own ([`crate::OwnHome`]).
     pub of_ours: bool,
+    /// The owner lets this home's members of the project ask, by this word of `chat.members_may_ask`, and it said this message a
+    /// second time.
+    pub may_ask: Option<String>,
+    /// He could be let in so, and the owner has not ([`NOT_LET_IN`]).
+    pub not_let_in: bool,
 }
 
 /// A name from outside, where it stands without a fence: letters, digits and little else, so it addresses nobody, opens no
@@ -103,7 +116,7 @@ fn fenced(words: &str) -> String {
 
 fn stands(row: fleetd_chat::types::ChatRow) -> Handed {
     let at = fleetd_infra::time::parse_ts_epoch(&row.ts).unwrap_or_else(fleetd_infra::time::now_epoch) as i64;
-    Handed::Row(row.id.unwrap_or_default(), at)
+    Handed::Row(row.id.unwrap_or_default(), at, row.foreign.is_some_and(|said| said.get(outside::LET_IN).is_some()))
 }
 
 /// What the owner typed himself in a room that this Fleet keeps, when the record on this disk proves it and he names the agent
@@ -115,14 +128,17 @@ pub fn his(store: &ChatStore, own: bool, seat: &str, item: &Item) -> Option<(Str
 
 fn row_key(line: &str, item: &Item) -> String {
     let wording = if item.wording == 0 { String::new() } else { format!("/{}", item.wording) };
-    format!("room-line/{line}/{}/{}{wording}", item.project, item.work)
+    match item.keyed.as_str() {
+        "" => format!("room-line/{line}/{}/{}{wording}", item.project, item.work),
+        keyed => format!("room-line/{line}/{keyed}{wording}"),
+    }
 }
 
 /// The row of ours for `item` and its time, when it stands: a kill may have kept it from being noted.
-pub fn standing(store: &ChatStore, line: &str, place: &str, item: &Item) -> Option<(String, i64)> {
+pub fn standing(store: &ChatStore, line: &str, place: &str, item: &Item) -> Option<(String, i64, bool)> {
     let row = post::keyed_row(store, place, post::RELAY, &row_key(line, item)).ok()??;
-    let Handed::Row(id, at) = stands(row) else { return None };
-    Some((id, at))
+    let Handed::Row(id, at, let_in) = stands(row) else { return None };
+    Some((id, at, let_in))
 }
 
 /// The ids that a row of ours for `item` can have, whether it stands or not; the owner's own only over the line to ourselves,
@@ -144,7 +160,8 @@ fn refenced(text: &str, words: &str) -> Option<String> {
     Some(format!("{head}\n{}\n{tail}", fenced(words)))
 }
 
-/// `row` as it is when the message whose words it holds says `words` now. What this machine signed it signs again.
+/// `row` as it is when the message whose words it holds says `words` now. What this machine signed it signs again. A member's
+/// row is a guest's from then on: its new words may have come another way, and a member's own come in a row of their own.
 fn says_now(row: &Row, holds: Holds, words: &str, seed: Option<&[u8; 32]>) -> Row {
     if row.get("redacted").is_some_and(Value::is_object) {
         return row.clone();
@@ -159,12 +176,7 @@ fn says_now(row: &Row, holds: Holds, words: &str, seed: Option<&[u8; 32]>) -> Ro
         }
         Holds::Asks if row.contains_key("foreign") => {
             let new = redact::with(row, "text", refenced(word(row, "text"), words).unwrap_or_else(|| fenced(words)).into());
-            let signed = seed.filter(|_| new != *row).and_then(|seed| {
-                let mut row: ChatRow = serde_json::from_value(Value::Object(new.clone())).ok()?;
-                sign_row(&mut row, seed).ok()?;
-                serde_json::to_value(&row).ok()?.as_object().cloned()
-            });
-            signed.unwrap_or(new)
+            if new == *row { new } else { members::signed(members::as_guest(&new), seed) }
         }
         _ => redact::with(row, "text", words.into()),
     }
@@ -181,7 +193,7 @@ pub fn change(store: &ChatStore, row: &Stood) -> Result<(), String> {
         words => redactor.rewrite(&row.place, &row.row, row.at, post::RELAY, &reason("changed"), &|held| says_now(held, row.holds, words.as_deref().unwrap_or("(deleted)"), seed.as_ref()))?,
     }
     for seat in &row.waits {
-        let told = format!("@{seat} [FYI] The message in row {} was deleted in the room it came from. Nobody waits for your answer to it, and one would go nowhere.", row.row);
+        let told = format!("@{seat} [FYI] The question in row {} is gone: it was deleted in the room it came from, or its writer may not ask here any more. Nobody waits for your answer to it, and one would go nowhere.", row.row);
         post::machine_row(store, &row.place, post::RELAY, &told, seed.as_ref(), Some(&format!("room-line-gone/{}/{seat}", row.row))).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -217,7 +229,14 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
         return Handed::Never("it waited too long and could not be delivered");
     }
     let who = plain(&item.asker);
-    let member = names.of_ours && item.member;
+    let mut let_in = names.may_ask.as_ref();
+    let mut member = names.of_ours && item.voice.may_ask(true) || let_in.is_some();
+    // Only `his` above proves the plan holder. A reply to our own question still comes back,
+    // but on a personal plan it cannot carry permission to direct new work.
+    if member && !fleetd_chat::roster::shared_plans(store)(seat) {
+        if !item.back { return Handed::Personal; }
+        (member, let_in) = (false, None);
+    }
     let from = if item.machine.is_empty() { String::new() } else { format!(" (unaltered and from {})", plain(&item.machine)) };
     let others: Vec<&str> = names.others.iter().map(String::as_str).filter(|n| one_word(n)).take(OTHERS).collect();
     let call = if others.is_empty() { String::new() } else { CALL.replace("{others}", &others.join(", ")) };
@@ -225,11 +244,28 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
     let holds = if item.changed { HOLDS } else { "" };
     // A message in a thread that names nobody is handed as a question, but says that its words mean nobody in particular.
     let unnamed = if item.unnamed { UNNAMED.replace("{id}", &id) } else { String::new() };
-    let text = format!("@{seat} From {who}{from}, in {}, {} (message {}). Your answer goes there.{now}\n{}\n{}",
-        plain(&names.room), plain(&names.project), plain(&item.event), fenced(&item.asked), if item.back { BACK } else { ASK }.replace("{may}", if member { MEMBER } else { GUEST }).replace("{call}", &format!("{unnamed}{holds}{call}")).replace("{who}", &who).replace("{place}", place).replace("{id}", &id));
+    let visits = names.works_for.as_ref().map_or_else(String::new, |of| VISITS.replace("{project}", &plain(of)));
+    let may = if member { MEMBER_MAY.to_owned() } else { format!("{GUEST_MAY}{}", if names.not_let_in { NOT_LET_IN } else { "" }) };
+    let time = match names.call_ends_after_hours {
+        None => " The line waits a week for an answer.".to_owned(),
+        Some(0) => String::new(),
+        Some(1) => " The room waits 1 hour for an answer.".to_owned(),
+        Some(hours) => format!(" The room waits {hours} hours for an answer."),
+    };
+    let text = format!("@{seat} From {who}{from}, in {}, {} (message {}). Your answer goes there.{time}{now}\n{}\n{}{}",
+        plain(&names.room), plain(&names.project), plain(&item.event), fenced(&item.asked), if item.back { BACK } else { ASK }.replace("{may}", &may).replace("{call}", &format!("{unnamed}{holds}{visits}{call}")).replace("{who}", &who).replace("{id}", &id), OUT.replace("{place}", place).replace("{id}", &id));
     let mut foreign = json!({"service": "room", "channel": plain(&names.room), "author": who, "remote_id": item.event});
+    // By his id and never by the shown name, which two may have. New words may be another's, and then the role that came with them is.
+    if matches!(item.sort, Some(ActorSort::Person | ActorSort::Guest)) && !item.by.is_empty() {
+        let role = item.voice.role.as_ref().filter(|_| item.voice.first || item.wording == 0);
+        foreign["person"] = json!({"id": item.by, "name": who, "role": role, "by": "linked"});
+        (foreign["project"], foreign["home"]) = (names.line.0.as_str().into(), names.line.1.as_str().into());
+    }
     if member {
         foreign[outside::MEMBER] = true.into();
+    }
+    if let Some(word) = let_in {
+        foreign[outside::LET_IN] = word.as_str().into();
     }
     let seed = match fleetd_chat::agreement::load_machine_seed(store) {
         Ok(Some(seed)) => seed,
@@ -242,16 +278,20 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
     }
 }
 
-/// One row that asks nothing, under the work's own key: whom the agent's answer to `work` did not call, and why.
-pub fn uncalled(store: &ChatStore, place: &str, seat: &str, work: &str, items: &[WorkItem]) -> Result<(), String> {
+/// One row that asks nothing, under the key `of` what the agent wrote there: whom that did not call, and why.
+pub fn uncalled(store: &ChatStore, place: &str, seat: &str, of: &str, items: &[WorkItem]) -> Result<(), String> {
     let clock = fleetd_chat::ownerclock::OwnerClock::of(&store.settings());
     let told: Vec<String> = items.iter().filter_map(|i| i.not_called(|ms| clock.when_epoch((ms / 1000) as i64))).collect();
     if told.is_empty() {
         return Ok(());
     }
-    let text = format!("@{seat} [FYI] Your answer stands in the room. {} Do not wait for them.", told.join(" "));
+    let what = if of.starts_with(crate::say::WORK) { "What you wrote" } else { "Your answer" };
+    // What a person there can change, he is asked for: these two no waiting cures.
+    let barred = items.iter().any(|i| matches!(i, WorkItem::Refused { rule, .. } if rule == "visit" || rule == "who_may_call"));
+    let way = if barred { " The owner of that project decides it: say in the room, with no @, what you need of them, or tell who asked you." } else { "" };
+    let text = format!("@{seat} [FYI] {what} stands in the room. {} Do not wait for them.{way}", told.join(" "));
     let seed = fleetd_chat::agreement::load_machine_seed(store).map_err(|e| e.to_string())?;
-    post::machine_row(store, place, post::RELAY, &text, seed.as_ref(), Some(&format!("room-line-uncalled/{work}"))).map(|_| ()).map_err(|e| e.to_string())
+    post::machine_row(store, place, post::RELAY, &text, seed.as_ref(), Some(&format!("room-line-uncalled/{of}"))).map(|_| ()).map_err(|e| e.to_string())
 }
 
 type Stamp = Option<(u64, u64, i64, i64)>;
@@ -340,14 +380,16 @@ impl Found {
     }
 }
 
-/// The answers that came to `items` in `place` since the last look. An answer is the first row that the
+/// The answers that came to `items` in `place` since the last look. An answer is a row that the
 /// asked agent itself, by its own key, wrote as a reply to our row, or else the row it names by its ack ([`beside`]). No
 /// words: the agent has read what came of its own question, and says nothing to it.
 /// Nobody else's word counts.
+/// `over`: questions whose work is over, and what the asked agent wrote to them since is found in the same way. All that it wrote
+/// to one question is found, the oldest first.
 /// `given_rows`: the rows our agents were given here. An agent that hears what came of its question may answer under the row
 /// that first asked it, which is over: while it has one such return open, that is its answer. With new words for a question
 /// it is not: what stands under the row of the old ones was written to those.
-pub fn answers(store: &ChatStore, place: &str, items: &[&Item], given_rows: &BTreeSet<&str>, seen: &mut Seen) -> Result<Vec<Found>, String> {
+pub fn answers(store: &ChatStore, place: &str, items: &[&Item], over: &[&Answered], given_rows: &BTreeSet<&str>, seen: &mut Seen) -> Result<Vec<Found>, String> {
     let resolved = store.resolve_dm_target(place).map_err(|e| e.to_string())?;
     let (file, acks) = (stamp(&store.room_path(&resolved)), stamp(&store.ack_path(&resolved)));
     if seen.until.is_some() && !seen.ack_retry && (&file, &acks) == (&seen.file, &seen.acks) {
@@ -355,7 +397,7 @@ pub fn answers(store: &ChatStore, place: &str, items: &[&Item], given_rows: &BTr
     }
     let now = fleetd_infra::time::now_epoch() as i64;
     let given = items.iter().map(|i| i.at).min().unwrap_or(now);
-    let from = seen.until.unwrap_or(given);
+    let from = seen.until.unwrap_or_else(|| over.iter().map(|a| a.item.at).fold(given, i64::min));
     // Some seconds over: a row's time is a whole second, and its writer took it before it had the room's lock.
     let since = |from: i64| read::rows_since(store, &resolved, from.saturating_sub(OVERLAP_S)).map_err(|e| e.to_string());
     let mut keys = None;
@@ -377,16 +419,17 @@ pub fn answers(store: &ChatStore, place: &str, items: &[&Item], given_rows: &BTr
         let asked = |i: &&&Item| i.row.as_deref() == Some(word(row, "reply_to")) && names::recipient_matches(word(row, "from"), &i.seat);
         let late = || {
             let first = word(row, "reply_to");
-            let over = given_rows.contains(first) && !items.iter().any(|i| i.row.as_deref() == Some(first)) && !seen.claimed.contains_key(word(row, "id"));
+            let ended = given_rows.contains(first) && !items.iter().any(|i| i.row.as_deref() == Some(first)) && !seen.claimed.contains_key(word(row, "id"));
             let mut open = items.iter().filter(|i| i.follows() && names::recipient_matches(word(row, "from"), &i.seat));
             // Written after the return was given: that one's row is not among the newer ones.
-            open.next().filter(|i| over && open.next().is_none() && (i.back || i.unnamed) && !rows[..at].iter().any(|newer| i.row.as_deref() == Some(word(newer, "id"))))
+            open.next().filter(|i| ended && open.next().is_none() && (i.back || i.unnamed) && !rows[..at].iter().any(|newer| i.row.as_deref() == Some(word(newer, "id"))))
         };
-        let Some(item) = items.iter().find(asked).or_else(late) else { continue };
-        if !word(row, "text").trim().is_empty()
-            && !found.iter().any(|f| f.work == item.work)
-            && own(row)?
-        {
+        if over.iter().any(|a| a.rows.iter().any(|sent| sent == word(row, "id"))) {
+            continue;
+        }
+        let further = || over.iter().map(|a| &a.item).find(|i| asked(&i));
+        let Some(item) = items.iter().find(asked).or_else(late).copied().or_else(further) else { continue };
+        if !word(row, "text").trim().is_empty() && own(row)? {
             let id = word(row, "id");
             if !id.is_empty() {
                 seen.claimed.insert(id.to_owned(), second(row));

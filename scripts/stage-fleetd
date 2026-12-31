@@ -116,8 +116,8 @@ fi
     [ ! -e "$dest/bin/fab-gate-mint" ] && [ ! -L "$dest/bin/fab-gate-mint" ] &&
     [ ! -e "$dest/bin/fleet-land" ] && [ ! -L "$dest/bin/fleet-land" ] &&
     [ ! -e "$dest/bin/fleetc" ] && [ ! -L "$dest/bin/fleetc" ] &&
+    [ ! -e "$dest/bin/fleetc-hook" ] && [ ! -L "$dest/bin/fleetc-hook" ] &&
     [ ! -e "$dest/bin/fabc-client" ] && [ ! -L "$dest/bin/fabc-client" ] &&
-    [ ! -e "$dest/bin/fabclient" ] && [ ! -L "$dest/bin/fabclient" ] &&
     [ ! -e "$dest/bin/checks" ] && [ ! -L "$dest/bin/checks" ] &&
     { [ -z "$client" ] || { [ ! -e "$dest/checks" ] && [ ! -L "$dest/checks" ]; }; } &&
     [ ! -e "$dest/routes.json" ] && [ ! -L "$dest/routes.json" ] &&
@@ -163,7 +163,7 @@ build_go_client() (
 
 no_checks=
 # Build all clients before writing anything, so a failed build leaves no half-staged release.
-# Run the independent Go builds in parallel (fleetc+fabc-client, fabclient, checks) and wait for all.
+# Run the independent Go builds in parallel (fleetc+fabc-client, checks) and wait for all.
 if [ -n "$client" ]; then
     built=$(mktemp -d)
     rc=0
@@ -209,8 +209,6 @@ if [ -n "$client" ]; then
         fi
     ) >"$built/client.out" 2>&1 &
     p_client=$!
-    build_go_client go/client fabclient ./cmd/fabclient >"$built/fabclient.out" 2>&1 &
-    p_fabclient=$!
     p_checks=
     : >"$built/checks.out"
     if [ -n "$build_checks" ]; then
@@ -225,9 +223,8 @@ if [ -n "$client" ]; then
     fi
     rc=0
     wait "$p_client" || rc=$?
-    wait "$p_fabclient" || rc=$?
     [ -z "$p_checks" ] || wait "$p_checks" || rc=$?
-    cat "$built/client.out" "$built/fabclient.out" "$built/checks.out" >&2
+    cat "$built/client.out" "$built/checks.out" >&2
     [ "$rc" = 0 ] || exit "$rc"
     python3 -I "$repo/scripts/routes-client" "$repo/go/kept-client/routes.json" "$built/routes-client.json"
 fi
@@ -308,8 +305,15 @@ else
 fi
 if [ -n "$client" ]; then
     stage_bin "$built/fleetc" "$dest/bin/fleetc"
+    # bin/fleetc-hook (rust/crates/fleetc-hook), built beside FLEETD, Linux only: the per-tool-call hook's one-thread
+    # client. None beside FLEETD: every hook row keeps fleetc's own line (seathooks.rs runs it only where it is).
+    shim=$(dirname -- "$binary")/fleetc-hook
+    if [ -f "$shim" ] && [ -x "$shim" ]; then
+        stage_bin "$shim" "$dest/bin/fleetc-hook"
+    else
+        printf 'stage-fleetd: no fleetc-hook beside %s: this release ships no bin/fleetc-hook\n' "$binary" >&2
+    fi
     stage_bin "$built/fabc-client" "$dest/bin/fabc-client"
-    stage_bin "$built/fabclient" "$dest/bin/fabclient"
     install -m 0644 -- "$repo/go/kept-client/routes.json" "$dest/routes.json"
     install -m 0644 -- "$built/routes-client.json" "$dest/routes-client.json"
     if [ -f "$built/checks" ]; then

@@ -93,6 +93,11 @@ pub trait PaneSide {
     /// One line through the `fleet seat type` door, marked `[from beacons]` (the hold gate, the empty-box proof, the
     /// presence box): the one typer every fleetd pass shares.
     fn type_line(&self, seat: &str, line: &str) -> TypeAs;
+    /// Whether a line with a stranger's words in it reaches the agent as a message, whatever stands in it: typed key by key, a `!`
+    /// in it makes OpenCode run the line as a command (fleetd-seats `PaneHost::pastes`).
+    fn pastes(&self, _seat: &str) -> bool {
+        false
+    }
     /// A setting as the front's catalog resolves it, read at each use.
     fn setting(&self, key: &str) -> Value;
     /// Whether a turn of `seat`, which has no window, runs now; None when that did not read.
@@ -128,8 +133,8 @@ pub struct PaneHeld {
     last_attention: BTreeMap<String, f64>,
     box_since: BTreeMap<String, f64>,
     box_told: BTreeSet<String>,
-    /// The newest row of each seat whose wake was held: its sender was told it goes in by itself.
-    owed: BTreeMap<String, String>,
+    /// The rows of each seat whose wake was held: their senders were told that they go in by themselves.
+    owed: BTreeMap<String, BTreeSet<String>>,
     /// The windowless seats whose waiting rows could not start a turn yet, and those a turn is being started for now, with
     /// whether another row asked meanwhile.
     turns_owed: BTreeSet<String>,
@@ -497,7 +502,7 @@ impl Beacons {
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
         let typed = match p.row_id {
-            Some(id) => crate::delivery::typing_row(&self.store, p.seat, id, || side.type_line(p.seat, line), |t| matches!(t, TypeAs::Sent(_))),
+            Some(id) => crate::delivery::typing_row(&self.store, p.seat, id, || side.type_line(p.seat, line)),
             None => side.type_line(p.seat, line),
         };
         let receipt = match typed {
@@ -507,7 +512,7 @@ impl Beacons {
                 receipt
             }
             TypeAs::Held(why) => return Some(("held-seat", why)),
-            TypeAs::Refused(why) if why.contains(fleetd_seats::host::PERSONS_LINE) => {
+            TypeAs::Refused(why) if [fleetd_seats::host::PERSONS_LINE, fleetd_seats::host::UNTOLD_BOX].iter().any(|word| why.contains(word)) => {
                 let since = *held.box_since.entry(p.seat.to_owned()).or_insert(at);
                 let span = side.box_stuck_s();
                 let tell = span > 0.0 && at - since >= span && held.box_told.insert(p.seat.to_owned());
@@ -545,16 +550,34 @@ impl Beacons {
         }
         let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
-        let line = offer_wake_line(seat, row, room, arm.as_deref(), true)?;
+        let whole = room.filter(|_| !rearm && !self.seats.guest(seat) && row.owner_line.is_none() && !row.dm).and_then(|room| self.question_whole(seat, &row.id, room)).filter(|_| side.pastes(seat));
+        let line = match &whole {
+            Some(line) => line.clone(),
+            None => offer_wake_line(seat, row, room, arm.as_deref(), true)?,
+        };
+        // The owner's page reads what an agent with hooks says in its window; of this one it may see the answer that is sent alone.
+        let line = if row.owner_line.is_some() && !rearm && !self.seats.guest(seat) { format!("{line} [{}]", crate::render::answer_him(&row.id, true)) } else { line };
         if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
             return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
         if let Some(why) = side.no_agent(seat) {
             return Some(("skipped", why));
         }
+        // Before the first key: the agent's first tool call can come before this door knows that the line went in, and would say the
+        // question a second time, which an agent takes for a new one. A note left by a kill in between costs one read.
+        if whole.is_some() {
+            if let Err(why) = crate::delivery::record_handed(&self.store, seat, &[(room.unwrap_or_default().to_owned(), row.id.clone())]) {
+                return Some(("skipped", format!("that it is handed over could not be noted: {why}")));
+            }
+        }
         let status = self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false });
-        // The owner's row stands whole in that line: its agent has been shown it, as by a read.
-        if let (Some(("sent", _)), Some(_)) = (&status, &row.owner_line) {
+        if whole.is_some() && !matches!(status, Some(("sent", _))) {
+            if let Err(why) = crate::delivery::take_back_handed(&self.store, seat, &row.id) {
+                eprintln!("fleetd: the row {} was not typed into {seat}'s pane, and stays noted as handed over: {why}", row.id);
+            }
+        }
+        // The owner's row, or a question from elsewhere, stands whole in that line: its agent has been shown it, as by a read.
+        if let (Some(("sent", _)), true) = (&status, whole.is_some() || row.owner_line.is_some()) {
             let room = room.map_or_else(|| crate::store::dm_room(seat), str::to_owned);
             if let Err(why) = crate::delivery::record_whole(&self.store, &room, seat, std::slice::from_ref(&row.id)) {
                 eprintln!("fleetd: the row {} typed whole into {seat}'s pane was not kept as shown: {why}", row.id);
@@ -562,11 +585,23 @@ impl Beacons {
         }
         let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match status.as_ref().map(|s| s.0) {
-            Some("held" | "held-seat") => { held.owed.insert(seat.to_owned(), row.id.clone()); }
-            Some("sent" | "already") => { held.owed.remove(seat); }
+            Some("held" | "held-seat") => { held.owed.entry(seat.to_owned()).or_default().insert(row.id.clone()); }
+            Some("sent" | "already") => if held.owed.get_mut(seat).is_some_and(|ids| { ids.remove(&row.id); ids.is_empty() }) { held.owed.remove(seat); },
             _ => {}
         }
         status
+    }
+
+    fn question_whole(&self, seat: &str, id: &str, room: &str) -> Option<String> {
+        let (at, row) = crate::locate::row_by_id_for_seat(&self.store, id, seat)?;
+        let text = row.get("text").and_then(Value::as_str)?;
+        if at != crate::store::slug(room) || !crate::post::brings_a_person(&row) || text.len() > crate::wake::act_row_bytes(&self.settings)
+            || crate::delivery::whole_ids(&self.store, seat)?.contains(id) || crate::delivery::handed_ids(&self.store, seat).contains(id)
+            || (crate::pending::Pending { store: &self.store, settings: &self.settings }).others_wait(seat, room, id) {
+            return None;
+        }
+        let (line, whole) = crate::wake::render_delivery(&row, &format!(" #{room}"), seat, &[seat.to_owned()], &self.settings);
+        whole.then(|| line + &crate::render::foreign_note(&row))
     }
 
     /// THE WAKE OF A SEAT WITH NO WINDOW: one turn for every message that waits, started where a pane seat's line would be
@@ -633,12 +668,23 @@ impl Beacons {
                 self.record_all(seat, lost.iter().map(|r| format!("{GUEST_TOLD}{}", r.id)));
             }
         }
+        // What somebody outside asks opens a turn of its own, after the one of ours, and is marked before it starts.
+        let own_turns = crate::delivery::outside_turn(&self.store, &self.settings, seat).is_some();
+        if own_turns {
+            let theirs = |id: &String| crate::delivery::from_outside(&self.store, &self.settings, seat, id);
+            if !due.iter().all(theirs) { due.retain(|id| !theirs(id)); }
+        }
+        // One asker from outside in a turn; the next one's is the turn after it.
+        if fleetd_infra::outside::reached(self.store.fleet_global(), &|key| self.settings.lookup(key)) {
+            due = crate::delivery::first_asker(&self.settings, due, |id| crate::locate::row_by_id_for_seat(&self.store, id, seat).map(|(_, row)| row)).0;
+        }
         // What one line can name; the rest starts the turn after it.
         due.truncate(TURN_ROWS_MAX);
         if due.is_empty() {
             return (Some(("already", "a turn was already started for every message that waits".to_owned())), false);
         }
-        match side.type_line(seat, &turn_line(&due)) {
+        let start = || side.type_line(seat, &turn_line(&due));
+        match if own_turns { crate::delivery::typing_rows(&self.store, seat, &due, start) } else { start() } {
             TypeAs::Sent(receipt) => {
                 self.record_all(seat, due.iter().flat_map(|id| {
                     let lead = if stamp(TURN, id).is_some() { GUEST_AGAIN } else { TURN };
@@ -712,7 +758,7 @@ impl Beacons {
     fn tell_box_stuck(&self, seat: &str, stood_s: f64) -> bool {
         let mention = self.lead_for(seat).map(|lead| format!("@{lead} ")).unwrap_or_default();
         let text = format!(
-            "{mention}beacons: A LINE STANDS IN THE BOX — seat {seat}: a person's line has stood in its input box for {} (limit {} s). Fleet types nothing over it, so the lines it owes the seat wait until the box is empty or the line is sent. Look at the pane (`fleet seat where {seat}`).",
+            "{mention}beacons: A LINE STANDS IN THE BOX — seat {seat}: text, perhaps a person's line, has stood in its input box for {} (limit {} s). Fleet types nothing over it, so the lines it owes the seat wait until the box is empty or the line is sent. Look at the pane (`fleet seat where {seat}`).",
             age(stood_s),
             BOX_STUCK_DEFAULT_S as i64,
         );
@@ -738,8 +784,8 @@ impl Beacons {
         self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true })
     }
 
-    fn held_row(&self, seat: &str) -> Option<String> {
-        self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owed.get(seat).cloned()
+    fn held_rows(&self, seat: &str) -> BTreeSet<String> {
+        self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owed.get(seat).cloned().unwrap_or_default()
     }
     fn seen(&self, seat: &str) -> Option<f64> {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.get(seat).copied()
@@ -1043,7 +1089,9 @@ impl Beacons {
     }
 
     fn mark_seen(&self, seat: &str, newest: f64) {
-        self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.insert(seat.to_owned(), newest);
+        let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = held.seen.entry(seat.to_owned()).or_insert(newest);
+        *seen = seen.max(newest);
     }
 
     fn guest_row(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>, verifier: Option<&crate::render::Verifier<'_>>) -> bool {
@@ -1092,14 +1140,28 @@ impl Beacons {
         true
     }
 
-    /// A seat only its pane wakes is offered the newest row its own inbox lists UNREAD (`Pending::newest_unread`, the
-    /// `fleet chat read --dm` reader) and not offered yet. The backlog census's owed rows (`owed_offer`) need the
+    /// A seat only its pane wakes is offered the newest row its own inbox lists UNREAD (`Pending::unread_newest_first`,
+    /// the `fleet chat read --dm` reader) and not offered yet. The backlog census's owed rows (`owed_offer`) need the
     /// seat's session bound, and a pane seat whose main files none (a Devin main) reads "session binding UNKNOWN" there
     /// once its one-shot wait has exited.
     fn inbox_offer(&self, seat: &str) -> Option<((Offer, Option<String>), f64)> {
         let may = |row: &Map<String, Value>, room: Option<&str>, verifier: &crate::render::Verifier| !self.guest_keeps(seat, row, room, Some(verifier));
-        let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat, self.held_row(seat).as_deref(), &may)?;
-        if at <= self.seen(seat).unwrap_or(0.0) {
+        let rows = crate::pending::Pending { store: &self.store, settings: &self.settings }.unread_newest_first(seat, &self.held_rows(seat), &may);
+        let id = |row: &Map<String, Value>| row.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        if !rows.is_empty() {
+            if let Some(owed) = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owed.get_mut(seat) { owed.retain(|held| rows.iter().any(|(row, ..)| id(row) == *held)); }
+        }
+        let seen = self.seen(seat).unwrap_or(0.0);
+        let outside = |row: &Map<String, Value>| fleetd_infra::outside::wished(row).is_some();
+        // No read shows a question that waited for another's ([`crate::delivery::AskedFirst`]), so a newer row does not stand for it:
+        // each is typed, the oldest first, and after what is new of ours.
+        let waited = (!rows.first().is_some_and(|(row, _, at)| *at > seen && !outside(row)) && rows.iter().any(|(row, ..)| outside(row))).then(|| {
+            let (ledger, first) = (self.ledger_of(seat), crate::delivery::AskedFirst::of(&self.store, &self.settings, seat));
+            rows.iter().rposition(|(row, ..)| outside(row) && !ledger.typed(&id(row)) && !first.as_ref().is_some_and(|first| first.before(&self.settings, row))
+                && crate::delivery::from_outside(&self.store, &self.settings, seat, &id(row)))
+        }).flatten();
+        let (row, room, at) = rows.into_iter().nth(waited.unwrap_or(0))?;
+        if waited.is_none() && at <= seen {
             return None;
         }
         let offer = Offer::from_row(&self.settings, seat, &row, room.as_deref())?;

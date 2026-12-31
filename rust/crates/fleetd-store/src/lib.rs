@@ -9,7 +9,7 @@ pub const DUTY: &str = "store + settings";
 
 pub mod dispatchaudience;
 mod configs_cli;
-pub use configs_cli::config_kind;
+pub use configs_cli::{estate_config, estate_roots, EstateConfig};
 mod cultureverb;
 pub mod events;
 pub mod grants;
@@ -72,6 +72,11 @@ impl ProjectLens {
 
     pub fn project_for_cwd(&self, cwd: &str) -> Option<String> {
         self.0.project_for_cwd(cwd).ok().flatten()
+    }
+
+    /// Every project that holds `cwd` equally closely; None when the registry did not read.
+    pub fn projects_for_cwd(&self, cwd: &str) -> Option<Vec<String>> {
+        self.0.projects_for_cwd(cwd).ok()
     }
 
     /// Absolute values of registered `path` fields only, not cwd scopes or derived worktree paths.

@@ -267,6 +267,19 @@
           "package",
           "crate"
         ]
+      },
+      {
+        "what": "an unscoped sub-package beside more of its own scope",
+        "files": {
+          "apps/tool/package.json": "{\"name\": \"my-tool\"}"
+        },
+        "frees": [
+          "registry",
+          "origin",
+          "package",
+          "scope",
+          "crate"
+        ]
       }
     ],
     "lines": [

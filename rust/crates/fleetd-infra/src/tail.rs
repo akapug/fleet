@@ -125,6 +125,17 @@ impl Tail {
     }
 }
 
+/// The `len` bytes ending at `offset`, the trailing proof of an append-only reader: equal to what it read before means the file grew past what it proved, `None` means the file cannot be read at that offset (rotation, trim, unreadable).
+pub fn read_proof(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 || offset < len as u64 {
+        return Some(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset - len as u64)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 const SEEK_SKIP_BUF_BYTES: usize = 8192;
 
 fn skip_partial_line(file: &mut File) -> io::Result<u64> {

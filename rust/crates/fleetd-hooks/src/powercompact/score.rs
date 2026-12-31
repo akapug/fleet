@@ -72,11 +72,31 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         .iter()
         .filter(|w| carry.contains(w.as_str()) || carry.contains(&fleetd_infra::mask::mask_prompt(w)))
         .count();
-    let obligations = field(&items("open_obligations"), "id");
+    let owed = items("open_obligations");
+    let obligations = field(&owed, "id");
+    let obligations_known = m.get("open_obligations_known").and_then(Value::as_bool) == Some(true)
+        && m.get("open_obligations").is_some_and(Value::is_array) && obligations.len() == owed.len()
+        && status == "ok";
     let relayed = field(&items("relayed_directives"), "reminder_id");
     let tail = items("recent_tail");
     let tail_texts = field(&tail, "text");
     let numbers = measured_numbers(&tail_texts);
+    // Staged only until the boundary lands. No raw working text or measurements in the journal.
+    // A tool result's id identifies the call, not the user turn holding its output.
+    let missing: BTreeMap<&str, usize> = numbers.iter().enumerate().filter(|(_, n)| !carry.contains(n.as_str()))
+        .map(|(i, n)| (n.as_str(), i)).collect();
+    let mut pending = Vec::new();
+    for item in tail.iter().filter(|_| status == "ok") {
+        let key = match item["kind"].as_str() {
+            Some("assistant") => "id",
+            Some("tool_result") => "source_uuid",
+            _ => continue,
+        };
+        let Some(id) = item[key].as_str().filter(|s| !s.is_empty()) else { continue };
+        let Some(body) = item["text"].as_str().filter(|s| !s.is_empty() && !carry.contains(*s)) else { continue };
+        let indexes: Vec<usize> = measured_numbers(&[body.to_owned()]).iter().filter_map(|n| missing.get(n.as_str()).copied()).collect();
+        pending.push(json!([id, indexes, super::check::replay_key(item)]));
+    }
     let mut tasks: Vec<String> = fleetd_infra::regex::python(r"\btask/\d+\b")
         .map(|re| re.find_iter(&carry).map(|f| f.as_str().to_string()).collect())
         .unwrap_or_default();
@@ -88,6 +108,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
     let row = json!({
         "v": 1,
         "findings": findings,
+        "pending_tail": pending,
         "seat": text("seat", fold.seat),
         "family": text("family", fold.family),
         "session_id": text("session_id", fold.session),
@@ -97,7 +118,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         "reason": if reason.is_empty() && status == "ok" { "verified" } else { reason },
         "fidelity": {
             "owner_words_kept": words_kept, "owner_words_total": words.len(), "owner_words_machine": machine,
-            "obligations_kept": kept(&obligations), "obligations_total": obligations.len(),
+            "obligations_known": obligations_known, "obligations_kept": kept(&obligations), "obligations_total": obligations.len(),
             "relayed_kept": kept(&relayed), "relayed_total": relayed.len(),
             "recent_tail_kept": kept(&tail_texts), "recent_tail_total": tail_texts.len(),
             "recent_tail_numbers_kept": kept(&numbers), "recent_tail_numbers_total": numbers.len(),
@@ -168,6 +189,32 @@ pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Dura
     const FOLD_WAIT_S: u64 = 10;
     let fold_wait = if fold_wait.is_zero() { fold_wait } else { fold_wait.max(Duration::from_secs(FOLD_WAIT_S)) };
     let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait, bound);
+    // Union with carry and named overflow: only absent items and absent, distinct number indexes
+    // were staged. Older effects and folds without a witnessed boundary get no extra credit.
+    let pending = row.remove("pending_tail");
+    if let (Some(Value::Array(pending)), Some(id)) = (pending, marks.fold.as_deref()) {
+        if !pending.is_empty() && !id.is_empty() {
+            let (held, replayed) = super::check::held_turns(Path::new(transcript), id);
+            let mut numbers = std::collections::BTreeSet::new();
+            let mut added = 0;
+            for item in pending {
+                if item[0].as_str().is_some_and(|uuid| held.contains(uuid))
+                    || item[2].as_str().is_some_and(|key| replayed.contains(key))
+                {
+                    added += 1;
+                    numbers.extend(item[1].as_array().into_iter().flatten().filter_map(Value::as_u64));
+                }
+            }
+            if let Some(fid) = row.get_mut("fidelity").and_then(Value::as_object_mut) {
+                for (key, delta) in [("recent_tail_kept", added), ("recent_tail_numbers_kept", numbers.len())] {
+                    let total = key.replace("_kept", "_total");
+                    if let (Some(n), Some(max)) = (fid.get(key).and_then(Value::as_u64), fid.get(&total).and_then(Value::as_u64)) {
+                        fid.insert(key.into(), json!(n.saturating_add(delta as u64).min(max)));
+                    }
+                }
+            }
+        }
+    }
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));
     row.insert("after_fold".into(), Value::String(marks.after.unwrap_or_default()));
     row.insert("scored_at".into(), json!(fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)));
@@ -245,6 +292,51 @@ mod tests {
     use serde_json::json;
     use std::io::Write as _;
     use std::time::Duration;
+
+    // danger: lost-data: a prior fold, sidechain, later reply or repeated carry can mask missing work.
+    #[test]
+    fn retention_18232_counts_only_this_folds_held_turns_once() {
+        let dir = std::env::temp_dir().join(format!("g5-retention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let records = [
+            json!({"type":"system","subtype":"compact_boundary","uuid":"before","timestamp":"2026-12-30T23:00:00Z",
+                "compactMetadata":{"preservedMessages":{"uuids":["lost"]}}}),
+            json!({"type":"system","subtype":"compact_boundary","uuid":"ours","timestamp":"2026-12-31T00:00:00Z",
+                "compactMetadata":{"preservedMessages":{"uuids":["held","also-carried","result"]}}}),
+            // Real replays have fresh UUIDs. Only a matching entry at its original time counts.
+            json!({"type":"assistant","timestamp":"2026-12-30T23:59:00Z","uuid":"new","message":{"content":[{"type":"text","text":"again 42/42"}]}}),
+            json!({"type":"assistant","timestamp":"2026-12-30T23:58:00Z","uuid":"other","message":{"content":[{"type":"text","text":"missing 12MB"}]}}),
+            json!({"type":"assistant","timestamp":"2026-12-30T23:59:00Z","uuid":"side","isSidechain":true}),
+            json!({"type":"assistant","timestamp":"2026-12-31T00:00:02Z","uuid":"later"}),
+        ];
+        std::fs::write(&path, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let settings = Default::default();
+        let fold = super::Fold { session: "s", seat: "synthetic", family: "claude", epoch: "e", witness: "w", transcript: path.to_str().unwrap(),
+            asked_at: 1798675200.0, global_dir: &dir, settings: &settings };
+        let manifest = json!({"open_obligations":[], "open_obligations_known":true, "recent_tail":[
+            {"kind":"assistant","id":"held","text":"ran 42/42"}, {"kind":"assistant","id":"also-carried","text":"in carry"},
+            {"kind":"tool_result","id":"call","source_uuid":"result","text":"took 31ms"},
+            {"kind":"assistant","id":"replayed","ts":"2026-12-30T23:59:00Z","text":"again 42/42"},
+            {"kind":"assistant","id":"lost","ts":"2026-12-30T23:59:00Z","text":"missing 12MB"},
+            {"kind":"assistant","id":"later","text":"not yet"}, {"kind":"assistant","id":"side","text":"not ours"}
+        ]});
+        let effect = super::effect(&fold, manifest.as_object(), "in carry", None, "ok", "").unwrap();
+        let stale = super::effect(&fold, manifest.as_object(), "in carry", None, "stale", "wrong-generation").unwrap();
+        assert_eq!(stale.args["row"]["fidelity"]["obligations_known"], false);
+        assert_eq!(stale.args["row"]["pending_tail"], json!([]));
+        super::settle_score(&dir, &effect, Duration::ZERO, &settings);
+        let bytes = std::fs::read(super::store_dir(&dir).join("scores.jsonl")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["fold_id"], "ours");
+        let fid = &row["fidelity"];
+        assert_eq!(fid["recent_tail_total"], 7);
+        assert_eq!(fid["recent_tail_kept"], 4);
+        assert_eq!(fid["recent_tail_numbers_kept"], 2);
+        assert_eq!(fid["obligations_known"], true);
+        assert!(!row.to_string().contains("replayed"));
+    }
 
     #[test]
     fn measured_numbers_match_expected_pattern() {

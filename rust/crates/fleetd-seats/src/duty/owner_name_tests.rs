@@ -308,3 +308,41 @@ fn unread_names_do_not_reserve_every_standing_seat() {
         }
     }
 }
+
+// danger: login: a newcomer is given a seat that never signs in, and nothing says why it does nothing.
+#[test]
+fn an_add_of_a_cli_that_signs_in_in_its_own_window_says_so_with_its_way() {
+    let estate = Estate::new("signin-way", NAMED);
+    let tree = estate.root.join("tree");
+    for (cli, way) in [("codex", "In its window choose 2, Device Code."), ("agy", "Choose 1, open the link on your other computer, paste the code back."), ("devin", "In its window choose 2, Paste a token manually.")] {
+        for plan in [true, false] {
+            let words = ["add", "seat-a", "--harness", "vendor-cli", "--cli", cli, "--family", cli, "--agent-cmd", "/bin/true", "--pane-host", "tmux", "--cwd", tree.to_str().unwrap()];
+            let words: Vec<&str> = if plan { [&words[..], &["--dry-run"][..]].concat() } else { words.to_vec() };
+            let (rc, said) = estate.seat(&words);
+            assert_eq!(rc, 0, "{cli} plan={plan}: {said}");
+            assert!(said.contains(&format!("sign in: {cli} signs in in its own window")) && said.contains(way), "{cli} plan={plan}: {said}");
+            assert!(said.contains("tmux attach -t seat-seat-a"), "{cli} plan={plan}: {said}");
+            if !plan {
+                let rec = estate.duty.register().get_map("seat-a").unwrap().unwrap();
+                assert_eq!(rec["cli"].as_str(), Some(cli), "{cli}: the record names its own cli");
+                fs::remove_dir_all(estate.root.join("_global/seats/seat-a")).ok();
+                fs::remove_file(estate.duty.global().join("front/seats/seat-a.json")).ok();
+            }
+        }
+    }
+    // A program with no way of its own is not told of one, and the add still goes in.
+    let (rc, said) = estate.add("seat-a", true);
+    assert_eq!(rc, 0, "{said}");
+    assert!(!said.contains("sign in:"), "{said}");
+}
+
+#[test]
+fn an_add_that_records_a_seat_names_the_command_that_runs_it() {
+    let estate = Estate::new("next-command", "{}");
+    let (rc, said) = estate.add("seat-a", false);
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("next: fleet seat start seat-a") && said.contains("fleet seat launch seat-a"), "the add must name what to run next: {said}");
+    let (rc, plan) = estate.add("seat-b", true);
+    assert_eq!(rc, 0, "{plan}");
+    assert!(!plan.contains("next: fleet seat start"), "a plan writes nothing and names no next command: {plan}");
+}

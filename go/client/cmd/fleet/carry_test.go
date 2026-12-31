@@ -311,3 +311,50 @@ func TestScoreMissedFoldResolvesRenamedSeat(t *testing.T) {
 		t.Fatalf("expected seat new-carry, got %v", rows)
 	}
 }
+
+// danger: lost-data: a subagent SessionStart(compact) timeout shares its parent's session_id; printing the parent's
+// owner/rules carry leaks parent state into the helper and calling scoreMissedFold pollutes parent scores.jsonl.
+func TestHelperMissSkipsParentCarry(t *testing.T) {
+	state, err := os.MkdirTemp("", "ch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	sockPath, stop := fakeFleetd(t, state, "hang")
+	defer stop()
+	publishOwner(t, state, "s-parent", carryOwner)
+	publishCarry(t, state, "s-parent", carryRules)
+	publishOwner(t, state, "s-owed", "")
+	publishCarry(t, state, "s-owed", carryRules)
+	t.Setenv("FLEET_CHAT_NAME", "lead-seat")
+
+	for _, stdin := range []string{
+		`{"hook_event_name":"SessionStart","source":"compact","session_id":"s-parent","agent_id":"a212843cf19d39e08"}`,
+		`{"hook_event_name":"SessionStart","source":"resume","session_id":"s-parent","agent_id":"a212843cf19d39e08"}`,
+		`{"hook_event_name":"PreCompact","trigger":"auto","session_id":"s-parent","agent_id":"a212843cf19d39e08"}`,
+		`{"hook_event_name":"SessionStart","source":"compact","session_id":"s-owed","agent_id":"a212843cf19d39e08"}`,
+	} {
+		out, errOut, rc := runCLI(t, stdin, "hook", "--sock", sockPath, "--timeout", "300")
+		if rc != 0 {
+			t.Fatalf("%s: rc=%d stderr=%q", stdin, rc, errOut)
+		}
+		if out != "" {
+			t.Fatalf("%s: helper timeout must not print parent carry, got stdout=%q", stdin, out)
+		}
+	}
+	if rows := scoreRows(t, state); len(rows) != 0 {
+		t.Fatalf("helper compaction timeout must not score parent session in scores.jsonl, got %v", rows)
+	}
+	var helperRows int
+	for _, row := range counterRows(t, state) {
+		if row["why"] == carryOwedWhy {
+			t.Fatalf("helper compaction timeout must not count parent carryOwedWhy row: %v", row)
+		}
+		if d, _ := row["detail"].(string); strings.Contains(d, "carry=helper-skip") {
+			helperRows++
+		}
+	}
+	if helperRows != 4 {
+		t.Fatalf("expected 4 counter rows noting carry=helper-skip, got %d (%v)", helperRows, counterRows(t, state))
+	}
+}

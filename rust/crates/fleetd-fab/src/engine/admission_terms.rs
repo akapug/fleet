@@ -65,15 +65,22 @@ impl JobEngine {
 
     /// The jobs on `node` that count for the next RAM tmp by the memory they have shown (`crate::job_tmp::Shown`).
     pub(super) fn shown_memory(&self, snap: &StoreSnapshot, node: &NodeRecord, now: u64) -> crate::job_tmp::Shown {
-        use crate::job_tmp::{Shown, SHOWN_PCT, SHOWN_S};
+        use crate::job_tmp::{Shown, KIND_PCT, MEASURED_RUNS, SHOWN_PCT, SHOWN_S};
         // fail-open-allow: a poisoned book knows no kind's peak; each job then counts its whole claim, as a young one does.
         let Ok(book) = self.scratch_book.lock() else { return Shown::default() };
         let hosts: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
-        let peaks = self.live_job_ids(snap).iter(snap)
-            .filter(|j| j.state == JobState::Running && j.assigned_host.as_deref() == Some(node.host.as_str()))
-            .filter(|j| j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_some_and(|a| a.started_ms > 0 && now.saturating_sub(a.started_ms) >= SHOWN_S * 1000))
-            .map(|j| (j.job_id.clone(), book.memory_peak_on(&Self::kind_key(j), &hosts).map_or(0, |(_, peak)| peak))).collect();
-        Shown { pct: SHOWN_PCT, peaks }
+        let mut shown = Shown { pct: SHOWN_PCT, ..Shown::default() };
+        for j in self.live_job_ids(snap).iter(snap).filter(|j| j.assigned_host.as_deref() == Some(node.host.as_str())) {
+            let kind = book.memory_peak_on(&Self::kind_key(j), &hosts);
+            let ran_long = j.state == JobState::Running
+                && j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_some_and(|a| a.started_ms > 0 && now.saturating_sub(a.started_ms) >= SHOWN_S * 1000);
+            if ran_long {
+                shown.peaks.insert(j.job_id.clone(), kind.map_or(0, |(_, peak)| peak));
+            } else if let Some((_, peak)) = kind.filter(|&(runs, _)| runs >= MEASURED_RUNS) {
+                shown.kinds.insert(j.job_id.clone(), (peak / 100).saturating_mul(KIND_PCT));
+            }
+        }
+        shown
     }
 
     /// The hot-disk operands of `needs` (as `node` sees them, PlacementNeeds::on_host) on a node that reported its hot disk.

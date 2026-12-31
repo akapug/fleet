@@ -10,14 +10,13 @@
 
 use super::briefing::{waiting_line, LiveDigest};
 use super::call_record::{
-    age_words, list_call_files, now_epoch_ms, prune_old_call_files, read_call_file, CallItem, CallRecord, CallTurn, HeardState, ItemState,
+    age_words, list_call_files, now_epoch_ms, prune_old_call_files, read_call_file, CallItem, CallRecord, CallTurn, CutReceipt, HeardState, ItemState,
     Line, OpenQuestion, SentOrder, TurnSource,
 };
 use super::lookups::READY;
-use super::text::{clip_text, clip_words, is_repeatable_phrase, normalize_sentence};
-use super::told_by_code::READ_TO_THE_END;
+use super::text::{clip_text, clip_words, is_repeatable_phrase, normalize_sentence, single_line};
 use fleetd_infra::fs::{create_private_dirs, replace_atomic, ReplaceOptions};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,6 +43,8 @@ const MAX_RESULT_CHARS: usize = 240;
 
 /// In-memory manager backed by `<state_root>/voice-calls/<start>.json`.
 pub(crate) struct CallSheetStore {
+    /// Invalidate pending notices even if he reconnects to the same agent.
+    pub(super) line_epoch: u64,
     dir: PathBuf,
     current: Option<CallRecord>,
     cut_turns: HashSet<String>,
@@ -58,6 +59,9 @@ pub(crate) struct CallSheetStore {
     coming: std::collections::HashMap<String, String>,
     /// How many calls this process has closed before the open one.
     calls_before: usize,
+    /// The commands she ran for each of his newest turns, by its row, with the start of what each printed. Not on the sheet:
+    /// after a restart she looks again.
+    ran: VecDeque<(String, Vec<(String, String)>)>,
     /// The turns of his that this process has ended: no more is said to them.
     turns_over: HashSet<String>,
     /// When he last said something to her that she answers with silence ("hold on"): the page hears nothing of it.
@@ -114,11 +118,13 @@ impl CallSheetStore {
             current: None,
             cut_turns: HashSet::new(),
             closed_sources: HashSet::new(),
+            line_epoch: 0,
             asked_here: HashSet::new(),
             lookups_here: HashSet::new(),
             earlier_cache: String::new(),
             coming: Default::default(),
             calls_before: 0,
+            ran: VecDeque::new(),
             turns_over: HashSet::new(),
             said_ms: None,
             told: Told::default(),
@@ -296,6 +302,7 @@ impl CallSheetStore {
                 return;
             }
             rec.ended = true;
+            self.line_epoch += 1;
             rec.line = None;
             rec.updated_ms = now_epoch_ms();
             self.save();
@@ -315,6 +322,7 @@ impl CallSheetStore {
     /// None: he is back with the voice. A call that is over holds no line.
     pub(crate) fn set_line(&mut self, line: Option<Line>) {
         if let Some(rec) = self.current.as_mut().filter(|rec| !rec.ended && rec.line != line) {
+            self.line_epoch += 1;
             rec.line = line;
             self.touch();
         }
@@ -408,6 +416,7 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Heard,
+            cut: None,
             hung_up: false,
             via,
             answers: String::new(),
@@ -436,6 +445,7 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Pending,
+            cut: None,
             hung_up: false,
             via: TurnSource::Page,
             answers: String::new(),
@@ -451,35 +461,6 @@ impl CallSheetStore {
             turn.answers = answers.to_owned();
         }
         self.save();
-    }
-
-    pub(crate) fn keep_rest(&mut self, rest: &str) {
-        if rest.is_empty() {
-            return;
-        }
-        let kept = &mut self.own_sheet().rest;
-        if kept == READ_TO_THE_END {
-            kept.clear();
-        }
-        if !kept.is_empty() {
-            kept.push(' ');
-        }
-        kept.push_str(rest);
-        self.touch();
-    }
-
-    pub(crate) fn has_rest(&self) -> bool {
-        self.is_open() && self.current.as_ref().is_some_and(|rec| !rec.rest.is_empty())
-    }
-
-    /// He speaks: the rest is his now if he asks for it, and out of date if he does not.
-    pub(crate) fn take_rest(&mut self) -> String {
-        if !self.has_rest() {
-            return String::new();
-        }
-        let rest = self.current.as_mut().map(|rec| std::mem::take(&mut rec.rest)).unwrap_or_default();
-        self.touch();
-        rest
     }
 
     pub(crate) fn mark_row_heard(&mut self, row_id: &str) {
@@ -502,42 +483,47 @@ impl CallSheetStore {
         }
     }
 
-    pub(crate) fn mark_cut_in(&mut self, turn_id: &str, cut_row_id: Option<&str>) {
-        if !turn_id.is_empty() {
-            self.cut_turns.insert(turn_id.to_owned());
-        }
+    pub(crate) fn mark_cut_in(&mut self, turn_id: &str, cut_row_id: Option<&str>, mut receipt: Option<CutReceipt>) {
+        let cut_rid = cut_row_id.filter(|s| !s.is_empty());
         let Some(rec) = self.current.as_mut() else {
+            if !turn_id.is_empty() {
+                self.cut_turns.insert(turn_id.to_owned());
+            }
             return;
         };
-        let cut_rid = cut_row_id.filter(|s| !s.is_empty());
         // If turn_id was omitted (e.g. row without data-reply), derive it from the cut row itself.
-        let effective_turn: String = if !turn_id.is_empty() {
-            turn_id.to_owned()
-        } else if let Some(cid) = cut_rid {
-            rec.turns
-                .iter()
-                .rev()
-                .find(|t| t.row_id == cid)
-                .map(|t| t.turn_id.clone())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let row = cut_rid.and_then(|id| rec.turns.iter().rposition(|t| t.role == "assistant" && t.row_id == id));
+        let mut effective_turn = turn_id;
+        if let Some(i) = row {
+            let target = &rec.turns[i];
+            if !turn_id.is_empty() && turn_id != target.turn_id {
+                return;
+            }
+            effective_turn = &target.turn_id;
+        }
+        let effective_turn = effective_turn.to_owned();
         if !effective_turn.is_empty() {
             self.cut_turns.insert(effective_turn.clone());
         }
         let mut changed = false;
         let mut past_cut = cut_rid.is_none();
-        for turn in &mut rec.turns {
+        for (index, turn) in rec.turns.iter_mut().enumerate() {
             if turn.role != "assistant" {
                 continue;
             }
-            let exact_row = cut_rid.is_some_and(|cid| turn.row_id == cid);
+            let exact_row = row == Some(index);
             if exact_row {
                 past_cut = true;
             }
             let same_turn = !effective_turn.is_empty() && turn.turn_id == effective_turn;
             if (exact_row || (same_turn && past_cut)) && turn.heard != HeardState::Heard {
+                // Never infer words from the clock or lend this prefix to a later row.
+                if exact_row {
+                    if let Some(cut) = receipt.take().filter(|cut| single_line(&turn.text).starts_with(&cut.heard)
+                        && turn.cut.as_ref().is_none_or(|old| cut.heard.len() > old.heard.len())) {
+                        turn.cut = Some(cut);
+                    }
+                }
                 turn.heard = HeardState::Unheard;
                 changed = true;
             }
@@ -659,7 +645,8 @@ impl CallSheetStore {
                     let window = rec.by_call.get(&item.turn_id).cloned().or_else(|| by_phone.then(String::new));
                     // An item that is out has no source yet but the private lane it was asked in.
                     let room = Some(item.source).filter(|room| !room.is_empty());
-                    open.push(OpenQuestion { item: base + item.num, row_id, about: item.about, window, room });
+                    let line_seat = item.what.strip_prefix("on the line with ").map(str::to_owned);
+                    open.push(OpenQuestion { item: base + item.num, line_seat, row_id, about: item.about, window, room });
                 }
             }
         }
@@ -873,12 +860,11 @@ impl CallSheetStore {
         }
     }
 
-    /// Told by code, word for word: with no rest kept, he has had all of it.
+    /// Told by code, word for word: he has had all of it.
     pub(crate) fn mark_item_read(&mut self, item: usize) {
-        let whole = !self.has_rest() || self.current.as_ref().is_some_and(|rec| rec.rest == READ_TO_THE_END);
         self.mark_item_told(item);
         if let Some(item) = self.item_mut(item).filter(|i| i.state == ItemState::Told) {
-            item.read_whole = whole;
+            item.read_whole = true;
             self.touch();
         }
     }
@@ -912,9 +898,30 @@ impl CallSheetStore {
         })
     }
 
+    /// What she ran for his turn `row_id`.
+    pub(crate) fn note_runs(&mut self, row_id: &str, runs: Vec<(String, String)>) {
+        self.ran.push_back((row_id.to_owned(), runs));
+        if self.ran.len() > PROMPT_VERBATIM_TURNS {
+            self.ran.pop_front();
+        }
+    }
+
+    pub(crate) fn runs(&self) -> impl Iterator<Item = &Vec<(String, String)>> {
+        self.ran.iter().map(|(_, runs)| runs)
+    }
+
+    pub(crate) fn runs_of(&self, row_id: &str) -> &[(String, String)] {
+        self.ran.iter().rfind(|(row, _)| row == row_id).map_or(&[], |(_, runs)| runs)
+    }
+
     /// Last `PROMPT_VERBATIM_TURNS` (20) turns of the active call, word for word (Contract §0a & §0e),
     /// excluding `exclude_row_id` (the current turn that goes in the final user message).
     pub(crate) fn recent_verbatim_messages(&self, exclude_row_id: Option<&str>) -> Vec<(String, String)> {
+        self.recent_turns(exclude_row_id).into_iter().map(|(turn, text)| (turn.role.clone(), text)).collect()
+    }
+
+    /// The same turns, each with its text as the model is told it.
+    pub(crate) fn recent_turns(&self, exclude_row_id: Option<&str>) -> Vec<(&CallTurn, String)> {
         let Some(rec) = &self.current else {
             return Vec::new();
         };
@@ -928,14 +935,16 @@ impl CallSheetStore {
         filtered[start..]
             .iter()
             .map(|t| {
-                let text = if t.hung_up && t.heard == HeardState::Unheard {
+                let text = if let (HeardState::Unheard, Some(cut)) = (&t.heard, &t.cut) {
+                    format!("{} [cut off; he heard only: {:?}]", t.text, cut.heard)
+                } else if t.hung_up && t.heard == HeardState::Unheard {
                     format!("{} [he hung up before he heard this]", t.text)
                 } else if t.role == "assistant" && t.heard == HeardState::Unheard {
                     format!("{} [cut off before you heard the rest]", t.text)
                 } else {
                     t.text.clone()
                 };
-                (t.role.clone(), text)
+                (*t, text)
             })
             .collect()
     }
@@ -993,8 +1002,8 @@ impl CallSheetStore {
     fn has_named(&self, title: &str) -> bool {
         let words = |text: &str| normalize_sentence(text).split(' ').filter(|w| w.chars().count() > 3).map(str::to_owned).collect::<HashSet<_>>();
         let title = words(title);
-        let mut said = self.current.iter().flat_map(|c| &c.turns).filter(|t| t.role == "assistant" && t.heard != HeardState::Unheard);
-        title.len() > 1 && said.any(|t| 3 * words(&t.text).intersection(&title).count() >= 2 * title.len())
+        let mut said = self.current.iter().flat_map(|c| &c.turns).filter_map(CallTurn::spoken);
+        title.len() > 1 && said.any(|text| 3 * words(text).intersection(&title).count() >= 2 * title.len())
     }
 
     /// All of the talk as it stands now, with the notes in it.
@@ -1066,24 +1075,21 @@ impl CallSheetStore {
         self.current.iter().flat_map(|c| c.turns.iter().rev()).find(|t| t.role == "assistant").is_some_and(|t| t.text == line)
     }
 
-    /// The projects of the last list that he did not hear, where he talked over it and nothing was looked up since.
-    pub(crate) fn cut_off_projects(&self) -> Vec<String> {
-        let Some(rec) = &self.current else { return Vec::new() };
-        let Some(list) = rec.items.last().filter(|item| item.what == "looked projects all") else { return Vec::new() };
-        let unheard = rec.turns.iter().filter(|t| t.role == "assistant" && t.turn_id == list.turn_id && t.heard == HeardState::Unheard);
-        unheard.map(|t| t.text.clone()).collect()
-    }
-
     /// All that was spoken to him in this call, but for what he cut off.
     pub(crate) fn told_him(&self) -> String {
-        let turns = self.current.iter().flat_map(|c| &c.turns).filter(|t| t.role == "assistant" && t.heard != HeardState::Unheard);
-        turns.map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+        self.current.iter().flat_map(|c| &c.turns).filter_map(CallTurn::spoken).collect::<Vec<_>>().join(" ")
     }
 
     /// Her last words when he spoke over them, all rows of them: neither he nor "that" means what she had said before.
     pub(crate) fn cut_words(&self, exclude_row_id: Option<&str>) -> Option<String> {
         let turns = self.current.iter().flat_map(|c| c.turns.iter().rev()).filter(|t| !t.not_to_her() && exclude_row_id != Some(t.row_id.as_str()));
-        let mut rows: Vec<&str> = turns.take_while(|t| t.role == "assistant" && t.heard == HeardState::Unheard).map(|t| t.text.as_str()).collect();
+        let mut rows = Vec::new();
+        for t in turns.take_while(|t| t.role == "assistant" && t.heard == HeardState::Unheard) {
+            if t.cut.is_some() {
+                return t.spoken().map(str::to_owned);
+            }
+            rows.push(t.text.as_str());
+        }
         rows.reverse();
         (!rows.is_empty()).then(|| rows.join(" "))
     }
@@ -1096,18 +1102,16 @@ impl CallSheetStore {
             .turns
             .iter()
             .rev()
-            .filter(|t| {
-                if t.role != "assistant" || t.heard == HeardState::Unheard {
-                    return false;
-                }
-                let norm = normalize_sentence(&t.text);
-                !norm.is_empty() && !is_repeatable_phrase(&norm)
+            .filter_map(|t| {
+                let text = t.spoken()?;
+                let norm = normalize_sentence(text);
+                (!norm.is_empty() && !is_repeatable_phrase(&norm)).then_some((&t.turn_id, text))
             });
-        let last = said.next()?;
-        let mut rows = vec![last.text.as_str()];
+        let (turn, last) = said.next()?;
+        let mut rows = vec![last];
         // An answer that came back (look-up, lead) is one row and names no turn.
-        if !last.turn_id.is_empty() {
-            rows.extend(said.take_while(|t| t.turn_id == last.turn_id).map(|t| t.text.as_str()));
+        if !turn.is_empty() {
+            rows.extend(said.take_while(|(id, _)| *id == turn).map(|(_, text)| text));
         }
         rows.reverse();
         Some(rows.join(" "))
@@ -1379,14 +1383,14 @@ mod tests {
         store.record_front_row("heard", "u1", "The first one.");
         store.mark_row_heard("heard");
         store.record_front_row("cut", "u2", "The one he talked over.");
-        store.mark_cut_in("u2", Some("cut"));
+        store.mark_cut_in("u2", Some("cut"), None);
         store.record_front_row("dropped", "u3", "The one the line took.");
         store.end_call();
         store.record_front_row("late", "u3", "The one that came after.");
         assert_eq!(store.untold_rows(), ["dropped", "late"]);
         store.go_on();
         assert_eq!(store.untold_rows(), ["dropped", "late"]);
-        store.mark_cut_in("u3", Some("dropped"));
+        store.mark_cut_in("u3", Some("dropped"), None);
         assert!(store.untold_rows().is_empty(), "a hung-up answer cut off on the next call must not replay again");
         assert_eq!(store.unheard_answer(), "The one the line took. The one that came after.", "but it is told when he asks for it");
         store.record_front_row("later", "u4", "The one he had not heard yet.");
@@ -1447,7 +1451,7 @@ mod tests {
         store.record_front_row("r1", "u1", "First sentence.");
         store.mark_row_heard("r1");
         store.record_front_row("r2", "u1", "Second sentence cut short.");
-        store.mark_cut_in("u1", Some("r2"));
+        store.mark_cut_in("u1", Some("r2"), None);
         assert!(store.is_cut_in("u1"));
         let msgs = store.recent_verbatim_messages(None);
         assert!(
@@ -1461,7 +1465,7 @@ mod tests {
         store.tell(&status("old", 0));
         let warm = store.talk_since_warm(None).0;
         assert_eq!(warm.last().unwrap().1.lines().next(), Some("LIVE BRIEFING:"), "all of the status, once, behind the talk: {warm:?}");
-        store.mark_cut_in("u1", Some("r3"));
+        store.mark_cut_in("u1", Some("r3"), None);
         store.record_front_row("r4", "u1", "The lead answered.");
         let since = "NOT ALL HEARD: \"Third sentence.\" [cut off before you heard the rest]\nYOU SAID SINCE THEN: \"The lead answered.\"\n";
         assert_eq!(store.talk_since_warm(None), (warm, since.to_owned()));

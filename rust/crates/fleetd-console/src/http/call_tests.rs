@@ -71,7 +71,8 @@ impl Line {
     /// The console as a start makes it on what stands under `root`.
     fn open(root: &Path, lists: Value, routes: BTreeSet<String>, (program, port): (Vec<String>, u16), swapped: &Arc<AtomicBool>, caller: &Arc<AtomicUsize>) -> Arc<Console> {
         let (root, global, chat) = (root.to_path_buf(), root.join("_global"), root.join("chat"));
-        let decisions = Arc::new(DecisionStore::new(global.clone(), chat.clone(), root.clone()));
+        let pages = root.join("pages");
+        let decisions = Arc::new(DecisionStore::new(global.clone(), chat.clone(), root.clone()).with_agent_pages(Arc::new(move |_: &str| Ok(vec![pages.clone()]))));
         let backend = Arc::new(ConsoleDoorBackend::new(Arc::clone(&decisions)));
         let door = OwnerDoorSettings { state_root: root.clone(), port: 7434, console_port: 7433, ..Default::default() };
         let door = Arc::new(OwnerDoor::new_unpublished(door, backend.clone()).unwrap());
@@ -633,3 +634,6 @@ fn the_key_stands_in_file_4_alone_and_a_restart_makes_a_new_one() {
     assert_eq!(line.console.windows.call(window::now().unwrap()).unwrap().unwrap().until, ends, "a new key gives no more time");
     let _ = std::fs::remove_dir_all(papers);
 }
+
+#[path = "agent_page_tests.rs"]
+mod agent_page;

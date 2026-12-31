@@ -15,9 +15,9 @@ mod testwait;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; mod cache_carry; pub(crate) mod cache_ram; pub(crate) mod layers; pub(crate) mod pkg_base; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
+pub mod accepts; pub(crate) mod cache_ram; pub(crate) mod layers; pub(crate) mod pkg_base; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
-pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; mod job_top; pub mod jobmeter; pub mod kind_identity; pub mod programs;
+pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod hot_quota; pub mod incremental; pub mod job_tmp; pub mod job_view; mod job_top; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
 mod node_defaults;
 mod own_cores;
@@ -30,10 +30,10 @@ pub mod queue_waits;
 pub mod resource_meter;
 pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements; pub(crate) mod no_sync;
-pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
+pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod node_stop; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
 pub mod policy_file;
 mod refusal_notice; pub mod project_config; pub mod seat_lineage; pub mod site_settings; pub mod route_read; pub mod server; pub mod sources; pub mod sqlite_store;
-mod reds_first; pub mod start_use; pub(crate) mod fit; pub(crate) mod lent; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod witness;
+mod reds_first; mod finished_read; pub mod start_use; pub(crate) mod fit; pub(crate) mod this_computer; pub(crate) mod lent; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod witness;
 
 pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
@@ -917,9 +917,6 @@ impl FabService {
         };
         if slot.is_some() {
             return;
-        }
-        if nodes {
-            let _ = cache_carry::spawn(&book, Arc::clone(&self.store), Arc::clone(&self.node_runner), self.node_power.as_ref().map(Arc::downgrade));
         }
         if let Ok(handle) = node_gc::NodeGcBook::spawn_loop(
             &book,

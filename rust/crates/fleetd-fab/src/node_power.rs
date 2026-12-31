@@ -12,8 +12,8 @@ use crate::{now_ms, FabConfig, FabError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use crate::node_stop::Stop;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// How often the power round runs.
@@ -356,8 +356,7 @@ pub struct NodePower {
     store: Store, holds: StoreHolds, engine: Weak<JobEngine>,
     transport: Arc<dyn PowerTransport + Send + Sync>,
     awake: Mutex<BTreeMap<String, NodeAwakeState>>, ledger: Mutex<WakeLedger>,
-    waking: Mutex<BTreeSet<String>>, stopped: AtomicBool,
-    wake: Arc<(Mutex<bool>, Condvar)>,
+    waking: Mutex<BTreeSet<String>>, stop: Stop,
 }
 
 impl Drop for NodePower {
@@ -382,18 +381,11 @@ impl NodePower {
             policy: config.node_lifecycle.clone(), bindings, demand_dir: config.data_dir.join("demand"),
             holds: StoreHolds::new(Arc::clone(&store)).with_global(fleet_global.clone()), fleet_global, store, engine: Arc::downgrade(engine), transport,
             awake: Mutex::new(BTreeMap::new()), ledger: Mutex::new(WakeLedger::default()),
-            waking: Mutex::new(BTreeSet::new()), stopped: AtomicBool::new(false),
-            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            waking: Mutex::new(BTreeSet::new()), stop: Stop::default(),
         })
     }
 
-    pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut stopped) = self.wake.0.lock() {
-            *stopped = true;
-            self.wake.1.notify_all();
-        }
-    }
+    pub fn stop(&self) { self.stop.stop(); }
     fn controller<'a>(&self, executor: &str, holds: &'a StoreHolds) -> NodeLifecycleController<'a> {
         NodeLifecycleController::new(executor, holds, self.demand_dir.clone(), self.policy.clone())
     }
@@ -631,27 +623,21 @@ impl NodePower {
     }
 
     /// Wait `d`, waking at once if the daemon stops: false once it is stopping.
-    fn pause(&self, d: Duration) -> bool {
-        let Ok(guard) = self.wake.0.lock() else { return false };
-        let Ok((stopped, _)) = self.wake.1.wait_timeout_while(guard, d, |s| !*s) else { return false };
-        !*stopped && !self.stopped.load(Ordering::SeqCst)
-    }
+    fn pause(&self, d: Duration) -> bool { self.stop.pause(d) }
 
     /// The `fabd-power` loop: a wake round, then a power round, every `POWER_ROUND_S` until the daemon drains or drops.
     pub fn spawn(this: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let weak = Arc::downgrade(this);
-        let wake = Arc::clone(&this.wake);
+        let stop = this.stop.clone();
         std::thread::Builder::new().name("fabd-power".to_owned()).spawn(move || loop {
             {
                 let Some(owner) = weak.upgrade() else { return };
-                if owner.stopped.load(Ordering::SeqCst) { return; }
+                if stop.stopped() { return; }
                 let epoch = now_epoch_s();
                 for node in owner.wake_round(epoch) { Self::spawn_wake(&owner, node); }
                 for line in owner.power_round(epoch) { eprintln!("{line}"); }
             }
-            let Ok(guard) = wake.0.lock() else { return };
-            let Ok((stopped, _)) = wake.1.wait_timeout_while(guard, Duration::from_secs(POWER_ROUND_S), |s| !*s) else { return };
-            if *stopped { return; }
+            if !stop.wait(Duration::from_secs(POWER_ROUND_S)) { return; }
         })
     }
 

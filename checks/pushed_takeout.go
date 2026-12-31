@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -33,6 +34,32 @@ func takeOuts(root string, words []pushedWord) map[string]string {
 		}
 	}
 	return out
+}
+
+// takeOutNamedBytes is how much a take-out may bring back and still have its lines looked at, about five seconds of it.
+const takeOutNamedBytes = 16 << 20
+
+// withoutLargeTakeOuts leaves out the files of a take-out that brings back more than takeOutNamedBytes, with one
+// note for each. Its lines are only named and never refused, and naming those of 25,000 files took 132 s of the 30
+// that a landing gives this scan: main stayed red because the way out could not go in.
+func withoutLargeTakeOuts(files []addedFile, undone map[string]string) (kept []addedFile, notes []string) {
+	size, count := map[string]int{}, map[string]int{}
+	for _, f := range files {
+		if undone[f.commit] == "" {
+			continue
+		}
+		count[f.commit]++
+		for _, line := range f.added {
+			size[f.commit] += len(line)
+		}
+	}
+	for commit, n := range size {
+		if n > takeOutNamedBytes {
+			notes = append(notes, fmt.Sprintf("%.12s: brings back %d MB in %d file(s) that were on main before %.12s: too much to name what stands in them", commit, n>>20, count[commit], undone[commit]))
+		}
+	}
+	slices.Sort(notes)
+	return slices.DeleteFunc(files, func(f addedFile) bool { return size[f.commit] > takeOutNamedBytes }), notes
 }
 
 // unquote leaves out of a take-out's message the title it quotes from the commit it takes out: those words are on main

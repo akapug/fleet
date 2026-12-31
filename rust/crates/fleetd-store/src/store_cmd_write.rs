@@ -1357,12 +1357,18 @@ fn guarded_sentence_window(sentences: &[&str], pred: impl Fn(&str) -> bool) -> S
         .join("\n|\n")
 }
 
+// A gloss may fail two comparisons. Give advice only after both findings.
+struct LooseningReason {
+    text: String,
+    revise_advice: &'static str,
+}
+
 fn guarded_text_loosening_core(
     cats: Vec<&'static str>,
     old_text: &str,
     new_text: &str,
     check_word_drop: bool,
-) -> Option<(Vec<&'static str>, String)> {
+) -> Option<(Vec<&'static str>, LooseningReason)> {
     let old_low = old_text.to_ascii_lowercase();
     let new_low = new_text.to_ascii_lowercase();
     if old_low.trim() == new_low.trim() {
@@ -1409,30 +1415,27 @@ fn guarded_text_loosening_core(
     if check_word_drop {
         let old_words = content_words(old_text);
         let new_words = content_words(new_text);
-        let mut dropped: Vec<&String> = old_words.difference(&new_words).collect();
+        let dropped: Vec<_> = old_words.difference(&new_words).map(String::as_str).collect();
         if dropped.len() * 5 > old_words.len() {
             let need = dropped.len() - old_words.len() / 5;
-            // The longest say the most about what went.
-            dropped.sort_by_key(|w| std::cmp::Reverse(w.len()));
-            let named = dropped.iter().take(12).map(|w| w.as_str()).collect::<Vec<_>>().join(", ");
             lost.push(format!(
-                "enough of the old words ({} of {} are gone; bring back at least {need}, for example: {named})",
+                "enough of the old words ({} of {} are gone; bring back at least {need} of these: {})",
                 dropped.len(),
-                old_words.len()
+                old_words.len(),
+                dropped.join(", ")
             ));
         }
     }
-    let why = match (lost.is_empty(), added.is_empty()) {
+    let (text, revise_advice) = match (lost.is_empty(), added.is_empty()) {
         (true, true) => return None,
-        (false, true) => format!("the new text no longer holds: {}; keep it and it goes through", lost.join("; ")),
-        (true, false) => format!("the new text adds: {}; leave it out and it goes through", added.join("; ")),
-        (false, false) => format!(
-            "the new text no longer holds: {}; and it adds: {}; keep the first, leave out the second, and it goes through",
-            lost.join("; "),
-            added.join("; ")
+        (false, true) => (format!("the new text no longer holds: {}", lost.join("; ")), "keep it and it goes through"),
+        (true, false) => (format!("the new text adds: {}", added.join("; ")), "leave it out and it goes through"),
+        (false, false) => (
+            format!("the new text no longer holds: {}; and it adds: {}", lost.join("; "), added.join("; ")),
+            "keep the first, leave out the second, and it goes through",
         ),
     };
-    Some((cats, why))
+    Some((cats, LooseningReason { text, revise_advice }))
 }
 
 /// The old sentence a refusal points at: the first that `has` it and that the new text no longer carries whole.
@@ -1458,7 +1461,7 @@ fn guarded_text_loosening(
     old_text: &str,
     new_text: &str,
     check_word_drop: bool,
-) -> Option<(Vec<&'static str>, String)> {
+) -> Option<(Vec<&'static str>, LooseningReason)> {
     let old_low = old_text.to_ascii_lowercase();
     let new_low = new_text.to_ascii_lowercase();
     if old_low.trim() == new_low.trim() {
@@ -1541,6 +1544,27 @@ fn guarded_loosening(entry: &StoreEntry, new_statement: &str) -> Option<(Vec<&'s
         return None;
     }
     guarded_text_loosening(cats, &entry.statement, new_statement, true)
+        .map(|(cats, why)| (cats, format!("{}; {}", why.text, why.revise_advice)))
+}
+
+/// Adding a reference need not restore unrelated numbers the approved gloss already omitted.
+/// Keep the entire old text and its sentence boundaries. Each addition must be a separate,
+/// non-permissive, unguarded sentence copied verbatim from the statement, in source order.
+fn appends_references(gloss: &str, statement: &str, proposed: &str) -> bool {
+    if gloss.is_empty() || !proposed.starts_with(gloss) || guarded_categories_of_text(gloss).is_empty() {
+        return false;
+    }
+    let old = split_sentences(gloss);
+    let new = split_sentences(proposed);
+    let Some(extra) = new.strip_prefix(old.as_slice()) else { return false };
+    if extra.is_empty() { return false; }
+    let mut source = split_sentences(statement).into_iter();
+    extra.iter().all(|&sentence| {
+        let low = sentence.to_ascii_lowercase();
+        !old.contains(&sentence) && guarded_categories_of_text(sentence).is_empty()
+            && !PERMISSIVE_TERMS.iter().any(|term| count_permissive(&low, term) > 0)
+            && source.any(|original| original == sentence)
+    })
 }
 
 /// Fail-closed detector for `fleet store gloss --set/--clear` on guarded entries (which directly
@@ -1565,18 +1589,30 @@ fn guarded_gloss_loosening(
         }
         let fallback = crate::store_act::fallback_prompt_line(entry);
         return guarded_text_loosening(cats, cur_gloss, &fallback, true).map(|(cats, why)| {
-            (cats, format!("clearing leaves '{fallback}' as the line agents see, so set a gloss instead: {why}"))
+            (cats, format!("clearing leaves '{fallback}' as the line agents see; against the gloss, {}. Set a gloss instead", why.text))
         });
+    }
+    if appends_references(cur_gloss, &entry.statement, new_gloss) {
+        return None;
     }
     let by_gloss = (!cur_gloss.is_empty())
         .then(|| guarded_text_loosening(cats.clone(), cur_gloss, new_gloss, true))
         .flatten();
-    match (by_gloss, guarded_text_loosening(cats, &entry.statement, new_gloss, false)) {
-        (Some((cats, gloss_why)), Some((_, why))) => {
-            Some((cats, format!("against the gloss, {gloss_why}. Against the statement, {why}")))
+    let (cats, why) = match (by_gloss, guarded_text_loosening(cats, &entry.statement, new_gloss, false)) {
+        (Some((cats, gloss)), Some((_, statement))) => {
+            (cats, format!("against the gloss, {}. Against the statement, {}", gloss.text, statement.text))
         }
-        (by_gloss, by_statement) => by_gloss.or(by_statement),
-    }
+        (Some((cats, gloss)), None) => (cats, format!("against the gloss, {}", gloss.text)),
+        (None, Some((cats, statement))) => (cats, format!("against the statement, {}", statement.text)),
+        (None, None) => return None,
+    };
+    // Adding the statement's missing numbers can itself be held against the current gloss.
+    let advice = if !cur_gloss.is_empty() && new_gloss.starts_with(cur_gloss) && !guarded_categories_of_text(cur_gloss).is_empty() {
+        "for a reference, keep the current gloss intact and append a separate sentence word for word from the statement. Choose one with no guarded topic or permission wording"
+    } else {
+        "keep any missing items and leave out any additions listed above"
+    };
+    Some((cats, format!("{why}; {advice}")))
 }
 
 fn seat_reading_family(state_root: &Path, seat: &str) -> Option<String> {

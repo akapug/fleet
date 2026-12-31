@@ -13,7 +13,7 @@
 
 use crate::clocks::Clocks;
 use crate::joined::Builds;
-use crate::kinds::{Answer, Because, ChangeId, Check, Digest, Fault, Landed, Oid, Place, Proof, TestId, Touched};
+use crate::kinds::{Answer, Because, ChangeId, Check, Digest, Fault, Landed, Names, Oid, Place, Proof, TestId, Touched};
 use crate::log::{Ended, Entry, Event, LandedRef, Log};
 pub use crate::log::Tally;
 use crate::words;
@@ -370,6 +370,9 @@ struct State {
     was_listed: Option<Oid>,
     /// By test: in how many rounds in a row that asked it its job said nothing of it.
     missed: HashMap<TestId, u32>,
+    /// Trees whose door type check passed, with the parts it covered: a marked test of a covered part stands there.
+    /// An empty set covers every part.
+    doors: HashMap<Oid, Names>,
 }
 
 /// The name in its beats.
@@ -769,6 +772,17 @@ impl State {
                         self.push_early(&p.place.commit, [p.clone()]);
                     }
                 }
+                // The door's type check on a tree stands for the marked tests of the parts it covered.
+                // A later type check on the same tree that is red ends the note: the marked tests are due again.
+                Event::Answered(p) if matches!(p.check, Check::Types(_)) => {
+                    if p.answer == Answer::Passed {
+                        if let Check::Types(parts) = &p.check {
+                            self.doors.insert(p.place.tree.clone(), parts.clone());
+                        }
+                    } else if p.answer == Answer::Failed {
+                        self.doors.remove(&p.place.tree);
+                    }
+                }
                 Event::PassedBatch(b) => {
                     if let Some(&at) = self.landed_at.get(&b.place.commit) {
                         for item in &b.tests {
@@ -857,6 +871,8 @@ impl State {
             let untold = young || l.reads.as_deref() == Some(UNTOUCHED);
             // A red still open here needs a retry, even on a return to the inputs of an earlier pass.
             let retry = past.is_some_and(|p| p.red.is_some() || p.half_red(conf.reruns));
+            // The door's type check passed on this very tree and covered this test's part: the marked test stands there.
+            let door = l.door && !retry && self.doors.get(&head.place.tree).is_some_and(|parts| parts.is_none() || parts.contains(l.test.part()));
             let since_ms = match pass {
                 Some(p) if !retry && (untold || p.tree == head.place.tree || same(&p.inputs)) => {
                     let keep = conf.keep(l.danger);
@@ -873,6 +889,12 @@ impl State {
                 Some(p) if before.is_none() => p.ended_ms,
                 _ => landed_ms,
             };
+            if door {
+                let keep = conf.keep(l.danger);
+                let until = now_ms.saturating_add(keep);
+                self.kept.insert(l.test, (until, l.danger, keep));
+                continue;
+            }
             let was = was.get(&l.test);
             let since_ms = was.map_or(since_ms, |d| d.since_ms.min(since_ms));
             let chosen = chosen.get(&l.test).copied().into_iter().chain(was.and_then(|d| d.chosen)).min();
@@ -979,6 +1001,11 @@ impl<S: Shop> Standing<S> {
 
     fn held(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The tests the rounds' clocks still call red: a hunt or a kept finding hurries a round only while its own is among them.
+    pub(crate) fn red_tests(&self) -> HashSet<TestId> {
+        self.held().clocks.red_tests().clone()
     }
 
     /// One round on the newest head: list it if it is new, ask the best due tests, ask the reds again, write it all
@@ -1121,7 +1148,7 @@ impl<S: Shop> Standing<S> {
         let mut held_in_parts: Vec<Proof> = Vec::new();
         let asked_here = || s.past.values().any(|p| p.pass.as_ref().is_some_and(|q| q.commit == head.place.commit));
         if s.listed.is_none() && s.was_listed.as_ref() == Some(&head.place.commit) && asked_here() {
-            let listing = s.clocks.listed().map(|t| Listed { test: t.clone(), reads: s.clocks.reads(t).cloned().flatten(), danger: s.clocks.guards(t) }).collect();
+            let listing = s.clocks.listed().map(|t| Listed { test: t.clone(), reads: s.clocks.reads(t).cloned().flatten(), danger: s.clocks.guards(t), door: false }).collect();
             s.list(&head, listing, conf, began);
         }
         if s.listed.as_ref() != Some(&head.place.commit) {
@@ -1668,7 +1695,7 @@ mod tests {
         let reads: Option<Digest> = Some("same".into());
         let failed = |seq| Entry::new(seq, seq, Event::Answered(Proof { check: Check::Test(t.clone()), place: place(1), answer: Answer::Failed, inputs: reads.clone(), runner: "b".into(), job: format!("j{seq}"), started_ms: seq, ended_ms: seq, core_ms: 1, tests_ms: 0 }));
         let listed = |seq, n, tests: Vec<TestId>, gone| Entry::new(seq, seq, Event::Listed { place: place(n), reads: tests.into_iter().map(|t| (t, reads.clone())).collect(), guards: vec![], gone });
-        let named = || vec![Listed { test: t.clone(), reads: reads.clone(), danger: false }];
+        let named = || vec![Listed { test: t.clone(), reads: reads.clone(), danger: false, door: false }];
         let head = |n| landed_entry(1, n, None);
         let asked = |s: &mut State, n, tests| {
             let Event::Landed(l) = head(n).event.clone() else { unreachable!() };
@@ -1681,6 +1708,48 @@ mod tests {
         assert!(!asked(&mut s, 2, vec![]) && s.reds().is_empty());
         s.read(&[landed_entry(7, 3, None), listed(8, 3, vec![t.clone()], vec![])], 1);
         assert!(asked(&mut s, 3, named()) || !s.reds().is_empty(), "red before it left, back unchanged: neither red nor asked");
+    }
+
+    /// A door-marked test stands on a tree whose door type check passed; an unmarked test is due as today.
+    #[test]
+    fn a_door_marked_test_stands_on_a_tree_the_door_passed() {
+        let conf: Conf = serde_json::from_value(serde_json::json!({
+            "cores": 2, "round_ms": 100, "longest_age_ms": 500, "keep_ms": 1000, "guard_ms": 1000, "reruns": 1, "wall_ms": 100,
+            "guess_core_ms": 1, "danger_weight": 1, "beat_ms": 10
+        }))
+        .unwrap();
+        let (t, mut s) = (test_id(1), State::default());
+        let reads: Option<Digest> = Some("same".into());
+        let listed = |seq, n, tests: Vec<TestId>, gone| Entry::new(seq, seq, Event::Listed { place: place(n), reads: tests.into_iter().map(|t| (t, reads.clone())).collect(), guards: vec![], gone });
+        let types = |seq, n, answer: Answer| Entry::new(seq, seq, Event::Answered(Proof { check: Check::Types(Default::default()), place: place(n), answer, inputs: None, runner: "fab".into(), job: "door-job".into(), started_ms: seq, ended_ms: seq, core_ms: 1, tests_ms: 0 }));
+        let named = |door: bool| vec![Listed { test: t.clone(), reads: reads.clone(), danger: false, door }];
+        let head = |n| landed_entry(1, n, None);
+        let due = |s: &mut State, n, tests| {
+            let Event::Landed(l) = head(n).event.clone() else { unreachable!() };
+            s.list(&l, tests, &conf, 100);
+            s.due.contains_key(&t)
+        };
+        // Tree 1 has a door pass. A marked test there is not due.
+        s.read(&[landed_entry(1, 1, None), listed(2, 1, vec![t.clone()], vec![]), types(3, 1, Answer::Passed)], 1);
+        assert!(!due(&mut s, 1, named(true)), "marked test on a door-passed tree is not due");
+        // An unmarked test on the same tree is due as today.
+        assert!(due(&mut s, 1, named(false)), "unmarked test is due as today");
+        // A later type check on the same tree that is red ends the door pass: the marked test is due again.
+        s.read(&[types(4, 1, Answer::Failed)], 1);
+        assert!(due(&mut s, 1, named(true)), "marked test is due again when the type check on its tree is red");
+        // A type check that covered only part "app" does not vouch for a marked test of part "web" on the same tree.
+        let web = TestId::try_from(["web".to_string(), "suite".to_string(), "t9".to_string()]).unwrap();
+        let types_part = |seq, n, parts: BTreeSet<String>, answer: Answer| Entry::new(seq, seq, Event::Answered(Proof { check: Check::Types(parts.into()), place: place(n), answer, inputs: None, runner: "fab".into(), job: "door-job".into(), started_ms: seq, ended_ms: seq, core_ms: 1, tests_ms: 0 }));
+        let mut s2 = State::default();
+        s2.read(&[landed_entry(1, 1, None), listed(2, 1, vec![web.clone()], vec![]), types_part(3, 1, ["app".to_string()].into_iter().collect(), Answer::Passed)], 1);
+        let Event::Landed(l) = landed_entry(1, 1, None).event.clone() else { unreachable!() };
+        s2.list(&l, vec![Listed { test: web.clone(), reads: reads.clone(), danger: false, door: true }], &conf, 100);
+        assert!(s2.due.contains_key(&web), "a marked test of a part the type check did not cover is due");
+        // A marked test on a tree without a door pass is due.
+        let mut s4 = State::default();
+        s4.read(&[landed_entry(1, 1, None), listed(2, 1, vec![t.clone()], vec![]), types(3, 1, Answer::Passed)], 1);
+        s4.read(&[landed_entry(4, 2, None), listed(5, 2, vec![t.clone()], vec![])], 1);
+        assert!(due(&mut s4, 2, named(true)), "marked test on a tree without a door pass is due");
     }
 
     /// danger: stuck: on a new head the cure of a red waits behind every test that merely came due
@@ -1728,6 +1797,7 @@ mod tests {
                 none_owed: None,
                 reader_ms: 0,
                 lines: None,
+                looked_at: None,
             }),
         )
     }
@@ -1850,6 +1920,7 @@ mod tests {
             none_owed: None,
             reader_ms: 0,
             lines: None,
+            looked_at: None,
         };
         // A round that left tests out is no whole word.
         let round = Round { head: Some(head.clone()), due: 2, skipped: 1, ..Round::default() };
@@ -1891,6 +1962,7 @@ mod tests {
             none_owed: None,
             reader_ms: 0,
             lines: None,
+            looked_at: None,
         };
         let proof = |answer: Answer| Proof {
             check: Check::Test(test_id(0)),
@@ -1999,7 +2071,7 @@ mod tests {
         let retries = |log: &[Entry]| {
             let mut state = State::default();
             state.read(log, conf.reruns);
-            state.list(&next, vec![Listed { test: test.clone(), reads: None, danger: false }], &conf, now);
+            state.list(&next, vec![Listed { test: test.clone(), reads: None, danger: false, door: false }], &conf, now);
             state.order(&conf, now).into_iter().any(|(t, _)| t == test)
         };
         assert!(retries(&rows));
@@ -2019,7 +2091,7 @@ mod tests {
         let due = |row: Landed| {
             let mut state = State::default();
             state.read(&[Entry::new(1, 10, Event::Landed(row.clone()))], 1);
-            state.list(&row, (0..all).map(|n| Listed { test: test_id(n), reads: None, danger: false }).collect(), &conf, 20);
+            state.list(&row, (0..all).map(|n| Listed { test: test_id(n), reads: None, danger: false, door: false }).collect(), &conf, 20);
             state.order(&conf, 20)
         };
         let (before, after) = (due(long.clone()), due(long.kept()));
@@ -2166,8 +2238,8 @@ mod tests {
         let log = MemLog::default();
         seed_head(&log, 1);
         let listed = vec![
-            Listed { test: test_id(1), reads: Some("r1".into()), danger: false },
-            Listed { test: test_id(2), reads: Some("r1".into()), danger: false },
+            Listed { test: test_id(1), reads: Some("r1".into()), danger: false, door: false },
+            Listed { test: test_id(2), reads: Some("r1".into()), danger: false, door: false },
         ];
         let shop = PartsShop {
             parts_result: Mutex::new(Some(Err(Fault("part 1 ended before its whole listing".into())))),
@@ -2196,8 +2268,8 @@ mod tests {
         let p1 = seed_head(&log, 1);
         let (t1, t2) = (test_id(1), test_id(2));
         let listed = vec![
-            Listed { test: t1.clone(), reads: Some("r1".into()), danger: false },
-            Listed { test: t2.clone(), reads: Some("r1".into()), danger: false },
+            Listed { test: t1.clone(), reads: Some("r1".into()), danger: false, door: false },
+            Listed { test: t2.clone(), reads: Some("r1".into()), danger: false, door: false },
         ];
         let shop = PartsShop {
             parts_result: Mutex::new(Some(Ok((listed, vec![test_proof(&t1, &p1, Answer::Passed, "r1", "box-a")])))),
@@ -2223,7 +2295,7 @@ mod tests {
         let p1 = seed_head(&log, 1);
         let (green, silent, red) = (test_id(1), test_id(2), test_id(3));
         // One says what it reads: a runner may name that and take no kept passes all the same.
-        let listed: Vec<Listed> = [(&green, Some("r1")), (&silent, None), (&red, None)].map(|(t, reads)| Listed { test: t.clone(), reads: reads.map(Into::into), danger: false }).into();
+        let listed: Vec<Listed> = [(&green, Some("r1")), (&silent, None), (&red, None)].map(|(t, reads)| Listed { test: t.clone(), reads: reads.map(Into::into), danger: false, door: false }).into();
         let said = |t: &TestId, answer: Answer| Proof { inputs: None, ..test_proof(t, &p1, answer, "", "box-a") };
         let shop = |confirm_answer: Answer| PartsShop {
             parts_result: Mutex::new(Some(Ok((listed.clone(), vec![said(&green, Answer::Passed), said(&red, Answer::Failed)])))),
@@ -2268,7 +2340,7 @@ mod tests {
         }
         fn round_parts(&self, _place: &Place, _wall_ms: u64, _round_ms: u64, _carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
             said(self.head.lock().unwrap().clone());
-            Some(Ok([1, 2].map(|n| Listed { test: test_id(n), reads: Some("r1".into()), danger: false }).to_vec()))
+            Some(Ok([1, 2].map(|n| Listed { test: test_id(n), reads: Some("r1".into()), danger: false, door: false }).to_vec()))
         }
     }
 
@@ -2329,9 +2401,9 @@ mod tests {
         let shop = PartsShop {
             parts_result: Mutex::new(Some(Ok((
                 vec![
-                    Listed { test: t1.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: t2.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: t_gone.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t1.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: t2.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: t_gone.clone(), reads: Some("r1".into()), danger: false, door: false },
                 ],
                 vec![
                     test_proof(&t1, &p1, Answer::Passed, "r1", "box-a"),
@@ -2350,8 +2422,8 @@ mod tests {
         let p2 = seed_head(&log, 2);
         *shop.parts_result.lock().unwrap() = Some(Ok((
             vec![
-                Listed { test: t1.clone(), reads: Some("r2".into()), danger: false },
-                Listed { test: t2.clone(), reads: Some("r2".into()), danger: false },
+                Listed { test: t1.clone(), reads: Some("r2".into()), danger: false, door: false },
+                Listed { test: t2.clone(), reads: Some("r2".into()), danger: false, door: false },
             ],
             vec![
                 test_proof(&t1, &p2, Answer::Passed, "r2", "box-a"),
@@ -2377,10 +2449,10 @@ mod tests {
         let shop = PartsShop {
             parts_result: Mutex::new(Some(Ok((
                 vec![
-                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: t_a.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: t_b.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: t_a.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: t_b.clone(), reads: Some("r1".into()), danger: false, door: false },
                 ],
                 vec![
                     test_proof(&t_dup, &p1, Answer::Failed, "r1", "box-a"),
@@ -2445,7 +2517,7 @@ mod tests {
         let log = MemLog::default();
         let p1 = seed_head(&log, 1);
         let (t1, t2) = (test_id(1), test_id(2));
-        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false };
+        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false, door: false };
         let shop = CutParts { told: vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a")], list: vec![listed(&t1), listed(&t2)] };
         let standing = Standing::new(parts_conf(), &shop);
         let mut known_red = None;
@@ -2471,7 +2543,7 @@ mod tests {
         }
         impl Shop for Slow {
             fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
-                Ok(vec![Listed { test: test_id(1), reads: Some("r1".into()), danger: false }])
+                Ok(vec![Listed { test: test_id(1), reads: Some("r1".into()), danger: false, door: false }])
             }
             fn round_parts(&self, _place: &Place, _wall_ms: u64, _round_ms: u64, _carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
                 said(vec![self.red.clone()]);
@@ -2496,7 +2568,7 @@ mod tests {
         let log = MemLog::default();
         let p1 = seed_head(&log, 1);
         let (t1, t2) = (test_id(1), test_id(2));
-        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false };
+        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false, door: false };
         let shop = PartsShop {
             parts_result: Mutex::new(Some(Ok((
                 vec![listed(&t1), listed(&t2)],
@@ -2558,7 +2630,7 @@ mod tests {
         let (answers, back) = std::sync::mpsc::channel();
         let shop = Waits {
             shop: PartsShop {
-                parts_result: Mutex::new(Some(Ok((vec![Listed { test: t1.clone(), reads: Some("r1".into()), danger: false }], vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a")])))),
+                parts_result: Mutex::new(Some(Ok((vec![Listed { test: t1.clone(), reads: Some("r1".into()), danger: false, door: false }], vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a")])))),
                 fallback_list: Mutex::default(),
                 list_calls: AtomicU64::new(0),
                 each_asked: Mutex::default(),
@@ -2609,7 +2681,7 @@ mod tests {
         impl Shop for Quiet {
             fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
                 let reads = *self.reads.lock().unwrap();
-                Ok(reads.iter().zip(1..).map(|(r, n)| Listed { test: test_id(n), reads: Some((*r).into()), danger: false }).collect())
+                Ok(reads.iter().zip(1..).map(|(r, n)| Listed { test: test_id(n), reads: Some((*r).into()), danger: false, door: false }).collect())
             }
         }
         let shop = Quiet { reads: Mutex::new(["a1", "b1"]), answer: Mutex::new(Answer::Passed), asked: Mutex::default() };
@@ -2696,8 +2768,8 @@ mod tests {
         let shop_flake = ConfirmRecorder {
             parts: Mutex::new(Some(Ok((
                 vec![
-                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false, door: false },
                 ],
                 vec![
                     test_proof(&source_test, &p1, Answer::Failed, "r1", "box-a"),
@@ -2720,8 +2792,8 @@ mod tests {
         let shop_real = ConfirmRecorder {
             parts: Mutex::new(Some(Ok((
                 vec![
-                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false },
-                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false, door: false },
+                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false, door: false },
                 ],
                 vec![
                     test_proof(&source_test, &p1_real, Answer::Failed, "r1", "box-a"),
@@ -2787,7 +2859,7 @@ mod tests {
         let log = MemLog::default();
         let p1 = seed_head(&log, 1);
         let (t1, t2, t3, t4) = (test_id(1), test_id(2), test_id(3), test_id(4));
-        let listed = [&t1, &t2, &t3, &t4].map(|t| Listed { test: t.clone(), reads: Some("r1".into()), danger: false }).to_vec();
+        let listed = [&t1, &t2, &t3, &t4].map(|t| Listed { test: t.clone(), reads: Some("r1".into()), danger: false, door: false }).to_vec();
         let clock = StepClock(AtomicU64::new(1_000));
         let mut conf = parts_conf();
         conf.round_ms = 500;
@@ -2855,7 +2927,7 @@ mod tests {
                 vec![test_proof(&t1, &pb, Answer::Passed, "r1", "box-a")],
                 vec![test_proof(&t2, &pb, Answer::Passed, "r1", "box-a")],
             )),
-            listed: vec![Listed { test: t1, reads: Some("r1".into()), danger: false }],
+            listed: vec![Listed { test: t1, reads: Some("r1".into()), danger: false, door: false }],
             keep1: Mutex::new(None),
             keep2: Mutex::new(None),
             seen_round_ms: Mutex::new(None),
@@ -2945,14 +3017,14 @@ mod tests {
         seed_head(&log, 1);
         let (t1, t2) = (test_id(1), test_id(2));
         let shop = CarryShop {
-            listing: Mutex::new(vec![Listed { test: t1.clone(), reads: Some("d1".into()), danger: false }, Listed { test: t2.clone(), reads: Some("d2".into()), danger: false }]),
+            listing: Mutex::new(vec![Listed { test: t1.clone(), reads: Some("d1".into()), danger: false, door: false }, Listed { test: t2.clone(), reads: Some("d2".into()), danger: false, door: false }]),
             seen: Mutex::default(), ran: Mutex::default(),
         };
         let standing = Standing::new(parts_conf(), &shop);
         assert_eq!(standing.round(&log, &FixedClock(1_000)).unwrap().carried, 0);
 
         seed_head(&log, 2);
-        *shop.listing.lock().unwrap() = vec![Listed { test: t1.clone(), reads: Some("d1".into()), danger: false }, Listed { test: t2.clone(), reads: Some("d2_new".into()), danger: false }];
+        *shop.listing.lock().unwrap() = vec![Listed { test: t1.clone(), reads: Some("d1".into()), danger: false, door: false }, Listed { test: t2.clone(), reads: Some("d2_new".into()), danger: false, door: false }];
         shop.ran.lock().unwrap().clear();
         let r2 = standing.round(&log, &FixedClock(2_000)).unwrap();
         assert_eq!(*shop.ran.lock().unwrap(), vec![t2]);
@@ -2987,7 +3059,7 @@ mod tests {
         }
         impl Shop for Mixed {
             fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> {
-                Ok([1, 2].map(|n| Listed { test: test_id(n), reads: Some("r1".into()), danger: true }).to_vec())
+                Ok([1, 2].map(|n| Listed { test: test_id(n), reads: Some("r1".into()), danger: true, door: false }).to_vec())
             }
         }
         let log = MemLog::default();
@@ -3027,7 +3099,7 @@ mod tests {
                     said(vec![test_proof(&test_id(1), place, Answer::Passed, "d1", "a")]);
                 }
                 self.now.fetch_add(20_000, Ordering::SeqCst);
-                Some(Ok(vec![Listed { test: test_id(1), reads: Some("d1".into()), danger: false }]))
+                Some(Ok(vec![Listed { test: test_id(1), reads: Some("d1".into()), danger: false, door: false }]))
             }
         }
         let (log, now) = (MemLog::default(), AtomicU64::new(1_000));
@@ -3067,7 +3139,7 @@ mod tests {
                         said(vec![test_proof(&test_id(1), place, self.answer.lock().unwrap().clone(), &reads, "a")]);
                     }
                 }
-                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: self.danger.load(Ordering::SeqCst) }]))
+                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: self.danger.load(Ordering::SeqCst), door: false }]))
             }
         }
         let log = MemLog::default();
@@ -3182,7 +3254,7 @@ mod tests {
                         said(vec![test_proof(&test_id(1), place, Answer::Passed, &reads, "a")]);
                     }
                 }
-                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: false }]))
+                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: false, door: false }]))
             }
         }
         let log = MemLog::default();
@@ -3243,7 +3315,7 @@ mod tests {
                             reads.clone()
                         }
                     };
-                    out.push(Listed { test: t.clone(), reads: Some(listed_reads.into()), danger: false });
+                    out.push(Listed { test: t.clone(), reads: Some(listed_reads.into()), danger: false, door: false });
                 }
                 Some(Ok(out))
             }
@@ -3398,7 +3470,7 @@ mod tests {
         let p2 = land(&log, 2, &[".", "rule:x"]);
         types_said(&log, &p2, Answer::NotAnswered(crate::far::NO_COMMAND.into()));
         let p3 = land(&log, 3, &["."]);
-        let shop = CutParts { told: vec![], list: vec![Listed { test: test_id(1), reads: Some("r1".into()), danger: false }] };
+        let shop = CutParts { told: vec![], list: vec![Listed { test: test_id(1), reads: Some("r1".into()), danger: false, door: false }] };
         let round = Standing::new(parts_conf(), &shop).round(&log, &FixedClock(1000)).unwrap();
         assert_eq!(round.head.map(|h| h.place.commit), Some(p3.commit), "the newest landing is the one to test");
         let mut builds = crate::joined::Builds::default();
@@ -3413,7 +3485,7 @@ mod tests {
         let p1 = seed_head(&log, 1);
         let p2 = land(&log, 2, &["app"]);
         log.append(200, Event::Answered(test_proof(&test_id(1), &p2, Answer::Passed, "r1", "box-a"))).unwrap();
-        let listed = |n| Listed { test: test_id(n), reads: Some("r1".into()), danger: false };
+        let listed = |n| Listed { test: test_id(n), reads: Some("r1".into()), danger: false, door: false };
         let shop = CutParts { told: vec![], list: vec![listed(1), listed(2)] };
         let round = Standing::new(parts_conf(), &shop).round(&log, &FixedClock(1000)).unwrap();
         assert_eq!(round.head.as_ref().map(|h| &h.place.commit), Some(&p1.commit));

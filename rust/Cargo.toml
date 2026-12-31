@@ -9,7 +9,7 @@ rquickjs-sys = { path = "patched/rquickjs-sys" }
 serde_json = { path = "patched/serde_json" }
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -37,7 +37,7 @@ toml = "=0.8.23"
 # GB target: past fab's warm-slot cap, so every land gate built cold, and its writes held nodes out of placement
 # (one node I/O-stalled, another under its hot-disk floor). The lints clippy judges the workspace with (cargo
 # clippy --all-targets -- -D warnings). A per-file check that reads this table, as the edit-time check does,
-# judges an edited.rs file with those same lints. Without it 61 of 70 landings refused for their types had lints
+# judges an edited .rs file with those same lints. Without it 61 of 70 landings refused for their types had lints
 # alone, and a check cost as much core time (26 with, 33 without).
 [workspace.metadata.check]
 clippy = "-D warnings"

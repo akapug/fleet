@@ -117,7 +117,7 @@ impl JobEngine {
         let Some(stop) = Self::box_stopped(term.as_ref()) else { return false };
         let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| {
             job.attempt_count < config.max_job_attempts && Self::fixed_to_its_node(job).is_none()
-                && !snap.attempts.values().any(|a| a.job_id == req.job_id && a.extra.contains_key("box_stopped"))
+                && !snap.attempts.values().any(|a| a.job_id == req.job_id && (a.extra.contains_key("box_stopped") || a.extra.contains_key("no_packages")))
                 && Self::movable_off(snap, job, req, executor, config)
         });
         if !eligible { return false; }
@@ -185,16 +185,24 @@ impl JobEngine {
         true
     }
 
-    /// An attempt that failed with exit 126/127 and a missing-tool diagnostic in its log runs once more on another node.
-    /// Never requeued twice: a mistyped command fails on the second box too and ends red (`FailureClass::Test`).
-    pub(super) fn try_lacks_tool_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, executor: &dyn Executor, config: &FabConfig, ts: u64) -> bool {
-        if !matches!(output.exit_code, 126 | 127) { return false; }
-        let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| {
+    /// The same missing command can be reported as a package on one node and a tool on the next.
+    /// Together they get one move, and only if placement can still grant another attempt.
+    pub(super) fn prior_missing_move<'a>(snap: &'a StoreSnapshot, req: &ExecutionRequest) -> Option<&'a serde_json::Value> {
+        snap.attempts.values().filter(|a| a.job_id == req.job_id)
+            .find_map(|a| a.extra.get("lacks_tool").or_else(|| a.extra.get("no_packages")))
+    }
+
+    fn can_move_missing(snap: &StoreSnapshot, req: &ExecutionRequest, executor: &dyn Executor, config: &FabConfig) -> bool {
+        snap.jobs.get(&req.job_id).is_some_and(|job| {
             job.attempt_count < config.max_job_attempts && Self::fixed_to_its_node(job).is_none()
-                && !snap.attempts.values().any(|a| a.job_id == req.job_id && a.extra.contains_key("lacks_tool"))
+                && Self::prior_missing_move(snap, req).is_none()
                 && Self::movable_off(snap, job, req, executor, config)
-        });
-        if !eligible { return false; }
+        })
+    }
+
+    /// An attempt that failed with exit 126/127 and a missing-tool diagnostic in its log runs once more on another node.
+    pub(super) fn try_lacks_tool_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, executor: &dyn Executor, config: &FabConfig, ts: u64) -> bool {
+        if !matches!(output.exit_code, 126 | 127) || !Self::can_move_missing(snap, req, executor, config) { return false; }
         let reason = format!("infra:lacks_tool on {} (exit {}): the box lacked a required tool: moved to another node", req.host, output.exit_code);
         Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, ("lacks_tool", json!({ "from": req.host, "exit": output.exit_code })), "LACKS_TOOL_REPLACED",
             json!({ "outcome": "LACKS_TOOL_REPLACED", "job_id": req.job_id, "from": req.host, "exit": output.exit_code }), true, config, ts);
@@ -225,20 +233,34 @@ impl JobEngine {
     }
 
     /// Whether the prepared packages it was lent ended the attempt: it took them away, and their mount stays (crate::pkg_base).
-    fn lent_packages_end(terminal: Option<&TerminalResources>) -> bool { terminal.is_some_and(|r| r.target_ram_full == Some(3)) }
+    pub(super) fn lent_packages_end(terminal: Option<&TerminalResources>) -> bool { terminal.is_some_and(|r| r.target_ram_full == Some(3)) }
+
+    /// Whether the job lives from prepared packages and its node had none: it names no install, and none stood at its end (crate::pkg_base).
+    pub(super) fn no_packages_end(snap: &StoreSnapshot, req: &ExecutionRequest, terminal: Option<&TerminalResources>) -> bool {
+        terminal.is_some_and(|r| r.target_ram_full == Some(4)) && snap.jobs.get(&req.job_id).is_some_and(|job| !super::shared_fill::installs(&job.command))
+    }
+
+    /// What is true of such a job where its end stands: pinned, no other node, or none there either.
+    pub(super) const NO_PACKAGES_LINE: &str = "this job ran without prepared packages on this node: put pnpm install --frozen-lockfile --prefer-offline before it";
+
+    /// -> false when it may not move, or did already.
+    pub(super) fn try_no_packages_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, executor: &dyn Executor, config: &FabConfig, ts: u64) -> bool {
+        // A box stop and a package miss must not take turns moving the same job.
+        if !Self::can_move_missing(snap, req, executor, config)
+            || snap.attempts.values().any(|a| a.job_id == req.job_id && a.extra.contains_key("box_stopped")) { return false; }
+        let reason = format!("infra:no_packages on {} (exit {}): it installs nothing and this node has no packages prepared for it: moved to another node", req.host, output.exit_code);
+        Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, ("no_packages", json!({ "from": req.host, "exit": output.exit_code })), "NO_PACKAGES_REPLACED",
+            json!({ "outcome": "NO_PACKAGES_REPLACED", "job_id": req.job_id, "from": req.host, "exit": output.exit_code }), true, config, ts);
+        true
+    }
 
     /// An attempt that lost what fab lent it runs again on the same node without it (`target_ram_fallback = true`), never a red job: its
     /// RAM-backed warm target (`<hot>/target-ram`) or its layer in RAM filled mid-build, or it took its prepared packages away. A
     /// test that did that and ended 0 runs again too: `(rm -rf node_modules && install && test) | tail` tested nothing.
-    pub(super) fn try_target_ram_full_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, config: &FabConfig, ts: u64) -> bool {
-        let term = snap.attempts.get(&req.attempt_id)
-            .and_then(|a| a.extra.get("terminal_resources"))
-            .and_then(|r| serde_json::from_value::<TerminalResources>(r.clone()).ok());
-        let packages = Self::lent_packages_end(term.as_ref());
+    pub(super) fn try_target_ram_full_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, packages: bool, config: &FabConfig, ts: u64) -> bool {
         let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| job.current_attempt_id.as_deref() == Some(&req.attempt_id)
             && !job.state.is_terminal() && job.state != JobState::CancelRequested
-            && (output.exit_code != 0 || packages && job.extra.get("kind").and_then(serde_json::Value::as_str).is_none_or(|k| k == "TEST"))
-            && job.attempt_count < config.max_job_attempts.max(2)
+            && job.attempt_count < config.max_job_attempts
             && job.extra.get("target_ram_fallback").and_then(serde_json::Value::as_bool) != Some(true));
         if !eligible { return false; }
         let (key, outcome, reason) = if packages {

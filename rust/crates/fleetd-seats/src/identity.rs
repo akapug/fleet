@@ -37,6 +37,18 @@ pub const AUTOSWITCH_UNIT: &str = "fleet-autoswitch.service";
 
 pub const DRAIN_NODE: &str = "seats.drain_node";
 
+pub const READS_ONLY: &str = "reads.only";
+
+/// Whether a key that holds `capabilities` only reads. The front asks it of every call that writes, whatever duty answers.
+pub fn only_reads<S: AsRef<str>>(capabilities: &[S]) -> bool {
+    capabilities.iter().any(|cap| cap.as_ref() == READS_ONLY)
+}
+
+/// The refusal of `left`, which a key that only reads was asked for: the mark, and who can change it.
+pub fn reads_only_refusal(left: &str) -> String {
+    format!("{left} is refused: this key carries the mark \"reads only\" since it was made, and only whoever makes keys here (the right identity.add) can change that, by making another key")
+}
+
 pub const CAPABILITIES: &[&str] = &[
     "seats.manage",
     DRAIN_NODE,
@@ -662,7 +674,19 @@ pub fn flat_enforcement_mode(global_dir: &Path) -> &'static str {
 /// `Deny::All` empties the set. Otherwise the denied words are removed, and a caller that holds
 /// `identity.add` keeps the recovery capabilities it also held, so a bad deny list cannot strip the one
 /// grant that can repair the policy.
+///
+/// [`READS_ONLY`] outlives every policy: it is no right, and a policy that does not read must not let its key write.
+/// With it no right to read other agents' messages counts.
 pub fn effective(capabilities: &BTreeSet<String>, deny: &Deny) -> BTreeSet<String> {
+    let mut held = after_deny(capabilities, deny);
+    if capabilities.contains(READS_ONLY) {
+        held.remove("chat.read_any_lane");
+        held.insert(READS_ONLY.to_owned());
+    }
+    held
+}
+
+fn after_deny(capabilities: &BTreeSet<String>, deny: &Deny) -> BTreeSet<String> {
     match deny {
         Deny::All => BTreeSet::new(),
         Deny::Words(denied) => {
@@ -1061,7 +1085,7 @@ pub fn pane_name(global: Option<&Path>, record: &serde_json::Value, settings: Op
     if let Some(name) = whole {
         return name;
     }
-    // A Claude agent named after its area is titled by that name, which says what it does.
+    // An agent named after its area (any family) is titled by that name, which says what it does.
     if let (Some(global), Some(map)) = (global, record.as_object()) {
         let facts = crate::record::NameFacts::of_map(map);
         let pair = crate::record::canon_pair(&facts, &crate::record::name_families_table(global));

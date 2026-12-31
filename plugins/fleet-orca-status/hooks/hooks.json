@@ -15,10 +15,57 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10,
-            "async": true
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -28,10 +75,116 @@
         "matcher": "*",
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then export ORCA_HOOK_ASYNC=1; ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10,
-            "async": true
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -40,9 +193,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -51,9 +222,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -62,9 +251,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -73,9 +280,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -84,9 +309,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }
@@ -95,9 +338,27 @@
       {
         "hooks": [
           {
-            "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -x \"$HOME/.orca/agent-hooks/claude-hook.sh\" ]; then ORCA_HOOK_AGENT_PID=$PPID; export ORCA_HOOK_AGENT_PID; exec /bin/sh \"$HOME/.orca/agent-hooks/claude-hook.sh\"; fi; exec cat >/dev/null 2>&1",
-            "timeout": 10
+            "type": "http",
+            "url": "http://127.0.0.1:7433/hook/orca",
+            "timeout": 2,
+            "headers": {
+              "X-Orca-Pane-Key": "$ORCA_PANE_KEY",
+              "X-Orca-Agent-Pane": "$ORCA_AGENT_PANE",
+              "X-Orca-Tab-Id": "$ORCA_TAB_ID",
+              "X-Orca-Worktree-Id": "$ORCA_WORKTREE_ID",
+              "X-Orca-Launch-Token": "$ORCA_AGENT_LAUNCH_TOKEN",
+              "X-Orca-Agent-Launch": "$ORCA_AGENT_LAUNCH",
+              "X-Claude-Job-Dir": "$CLAUDE_JOB_DIR"
+            },
+            "allowedEnvVars": [
+              "ORCA_PANE_KEY",
+              "ORCA_AGENT_PANE",
+              "ORCA_TAB_ID",
+              "ORCA_WORKTREE_ID",
+              "ORCA_AGENT_LAUNCH_TOKEN",
+              "ORCA_AGENT_LAUNCH",
+              "CLAUDE_JOB_DIR"
+            ]
           }
         ]
       }

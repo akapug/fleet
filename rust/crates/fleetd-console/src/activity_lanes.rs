@@ -8,6 +8,8 @@
 //! ALLOWED is an agent's own limit as it stood then. An agent with no real limit has none, and a limit the record does
 //! not say is unknown: neither is ever filled with what the agent ran.
 
+pub(crate) mod member_use;
+
 use crate::backing::{read_cached_bounded_bytes, PageData};
 use fleetd_bones::lanecap_sample::{fold, half_hour_of, half_hours, limit_of, rows_since, HalfHour, HALF_HOURS_KEPT, HALF_HOUR_S, LEDGER, NO_LIMIT_LANES};
 use serde_json::{json, Map, Value};

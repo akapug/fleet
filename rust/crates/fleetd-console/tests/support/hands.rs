@@ -42,7 +42,7 @@ impl Page {
     pub fn launch(test: &str) -> Option<Self> { Self::launch_with(test, &[]) }
 
     /// As `launch`, with more browser switches.
-    pub(super) fn launch_with(test: &str, extra: &[&str]) -> Option<Self> {
+    pub fn launch_with(test: &str, extra: &[&str]) -> Option<Self> {
         let Some((bin, _)) = find_browser_binary(None) else {
             no_browser_here();
             assert!(std::env::var_os("FAB_JOB_ID").is_none(), "NOT RUN: {test}: this box has no headless browser; ask for one by its build: fab test --require browser=NAME (fab nodes --json lists them)");
@@ -145,11 +145,10 @@ impl Page {
     }
 }
 
-/// What the console's own tests alone do with it.
-#[cfg(test)]
+/// What the console's own browser tests do with `Page` and internal test helpers.
 impl Page {
     /// Open another tab in the same browser and close this one: what the browser keeps is still there, what the tab kept is gone.
-    pub(super) fn another_tab(&mut self) {
+    pub fn another_tab(&mut self) {
         let old = self.call("Target.getTargetInfo", json!({}))["targetInfo"]["targetId"].clone();
         let new = self.call("Target.createTarget", json!({"url": "about:blank"}))["targetId"].as_str().unwrap().to_owned();
         self.cdp = CdpClient::connect(self.port, &format!("/devtools/page/{new}")).unwrap();
@@ -157,7 +156,7 @@ impl Page {
         self.call("Target.closeTarget", json!({"targetId": old}));
     }
 
-    pub(super) fn press(&mut self, key: &str, code: u32) {
+    pub fn press(&mut self, key: &str, code: u32) {
         let mut down = json!({"type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": code});
         if key == "Enter" { down["text"] = json!("\r"); }
         self.call("Input.dispatchKeyEvent", down);
@@ -166,15 +165,56 @@ impl Page {
 
     /// Words as wide as a phone sets them. A machine without Arial or its twin draws in a wider face, whose lines break earlier:
     /// the same page was 2,068 px high on one node and 2,751 on another. 41.03 em is this sentence in Arial.
-    pub(super) fn as_wide_as_arial(&mut self) {
+    pub fn as_wide_as_arial(&mut self) {
         self.js("(() => { const t = 'The gate ran on two machines and both agree with the reading of this morning, 0123456789.', c = document.createElement('canvas').getContext('2d'); \
             c.font = '100px ' + getComputedStyle(document.body).fontFamily; const s = document.createElement('style'); \
             s.textContent = '*{letter-spacing:' + ((41.03 - c.measureText(t).width / 100) / t.length).toFixed(4) + 'em}'; document.head.append(s); })()");
     }
 
-    pub(super) fn picture(&mut self, path: &Path) {
+    pub fn picture(&mut self, path: &Path) {
         let got = self.call("Page.captureScreenshot", json!({"format": "png"}));
         let bytes = fleetd_infra::crypto::base64_decode(got["data"].as_str().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
+
+    /// Run `console_follow::presses::press_pages` using this launched browser (test-support only).
+    pub fn press_pages(
+        self,
+        port: u16,
+        width: u32,
+        paths: &[&str],
+        a_page: Option<usize>,
+        whole: Option<Duration>,
+        findings: &mut Vec<Value>,
+    ) -> Value {
+        let mut bound = presses::Bound::default();
+        if let Some(n) = a_page { bound.a_page = n; }
+        if let Some(d) = whole { bound.whole = d; }
+        presses::press_pages(Ok((self._browser, self.port)), port, width, paths, bound, findings)
+    }
+}
+
+/// Forward to `Console::serve_in_turn` for `tests/browser_tests.rs` (test-support only).
+pub fn serve_in_turn(
+    console: &crate::Console,
+    stream: &mut crate::TlsStream,
+    addr: SocketAddr,
+    listener: crate::ListenerKind,
+    stop: &std::sync::atomic::AtomicBool,
+    port: u16,
+) -> std::io::Result<()> {
+    console.serve_in_turn(stream, addr, listener, stop, port)
+}
+
+/// Forward to `render::draw_page` for `tests/browser_tests.rs` (test-support only).
+pub fn draw_page(
+    page: &crate::Page,
+    data: &crate::backing::PageData,
+    query: &Map<String, Value>,
+    write: bool,
+    door: Option<&str>,
+    settings: &crate::ConsoleSettings,
+    signed_in: bool,
+) -> Option<String> {
+    crate::render::draw_page(page, data, query, write, door, settings, signed_in)
 }

@@ -105,7 +105,7 @@ impl Whose<'_> {
     pub fn of_text(&self, by: &str, dm: Option<&str>, text: &str) -> Option<String> {
         if !self.on() { return None; }
         let mut asked = asks(text, dm);
-        asked.retain(|(to, ..)| self.expert(to));
+        asked.retain(|(to, ..)| !crate::names::recipient_matches(to, by) && self.expert(to));
         if asked.is_empty() { return None; }
         let setting = |key: &str| self.settings.lookup(key);
         let realms = self.realms(&setting);
@@ -121,7 +121,7 @@ impl Whose<'_> {
             let refs: Vec<&str> = rows.iter().flat_map(|r| ref_paths(&r["refs"])).collect();
             let titles: Vec<String> = rows.iter().filter_map(|r| r["title"].as_str()).map(sentence).collect();
             let words: Vec<&str> = titles.iter().map(String::as_str).chain([said.as_str()]).collect();
-            self.judge(&realms, &claims, by, to, &[paths, refs], &words, after)
+            self.judge(&realms, &claims, by, to, &[paths, refs], &words, Some(after))
         })
     }
 
@@ -130,19 +130,24 @@ impl Whose<'_> {
         if !self.on() || !self.expert(to) { return None; }
         let setting = |key: &str| self.settings.lookup(key);
         let realms = self.realms(&setting);
-        let claims = realms.claims();
+        let mut claims = realms.claims();
+        // As in `expert who`, common words must not create a tie or win one.
+        for claim in &mut claims {
+            claim.words.retain(|word| !WEAK_WORDS.contains(&word.as_str()));
+        }
         rows.into_iter().find_map(|row| {
             let title = sentence(row.get("title").and_then(Value::as_str).unwrap_or_default());
+            // The owner may keep the subject even when another seat keeps a cited file.
+            let asked = fleetd_seats::realms::words(&title).into_iter().collect();
+            if claims.iter().any(|c| crate::names::recipient_matches(to, &c.seat) && c.holds_word(&asked) > 0) { return None; }
             let refs: Vec<&str> = row.get("refs").into_iter().flat_map(ref_paths).collect();
-            self.judge(&realms, &claims, by, to, &[refs], &[&title], &title)
+            self.judge(&realms, &claims, by, to, &[refs], &[&title], None)
         })
     }
 
-    /// The first tier of paths, else of words, that anybody keeps decides; it says a line only for one keeper that is
-    /// neither `to` nor `by`.
+    /// The first tier of paths, else of words, that anybody keeps decides; only a task title may suggest a pair.
     #[allow(clippy::too_many_arguments)]
-    fn judge(&self, realms: &Realms<'_>, claims: &[Claim], by: &str, to: &str, paths: &[Vec<&str>], words: &[&str], all: &str) -> Option<String> {
-        if crate::names::recipient_matches(to, by) { return None; }
+    fn judge(&self, realms: &Realms<'_>, claims: &[Claim], by: &str, to: &str, paths: &[Vec<&str>], words: &[&str], chat: Option<&str>) -> Option<String> {
         // A program that posts has no record, and nobody reads the line there.
         self.project(by)?;
         let project = self.project(to)?;
@@ -156,12 +161,23 @@ impl Whose<'_> {
             },
             None => {
                 let (found, said) = by_word.flatten().next()?;
-                let Keeper::One { seat, why } = found else { return None };
-                // The addressee's own words stand on the ask's line too: it may well be its work.
-                let asked: BTreeSet<String> = format!("{said} {all}").to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_'))).map(str::to_owned).collect();
-                if ours.iter().any(|c| c.seat == to && c.holds_word(&asked) > 0) { return None; }
-                // A match of common words alone names nobody.
-                if why.strip_prefix("its words: ").is_some_and(|hit| hit.split(", ").all(|h| WEAK_WORDS.contains(&h))) { return None; }
+                let (seat, why) = match found {
+                    Keeper::One { seat, why } => (seat, why),
+                    Keeper::Two { mut seats } if chat.is_none() => {
+                        seats.sort();
+                        let [a, b] = seats.as_slice() else { return None };
+                        if seats.iter().any(|seat| crate::names::recipient_matches(to, seat)) { return None; }
+                        return Some(format!("this looks like {a}'s or {b}'s area"));
+                    }
+                    _ => return None,
+                };
+                if let Some(all) = chat {
+                    // The addressee's own words stand on the ask's line too: it may well be its work.
+                    let asked: BTreeSet<String> = format!("{said} {all}").to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_'))).map(str::to_owned).collect();
+                    if ours.iter().any(|c| c.seat == to && c.holds_word(&asked) > 0) { return None; }
+                    // A match of common words alone names nobody.
+                    if why.strip_prefix("its words: ").is_some_and(|hit| hit.split(", ").all(|h| WEAK_WORDS.contains(&h))) { return None; }
+                }
                 (seat, why)
             }
         };
@@ -196,6 +212,31 @@ mod tests {
             std::fs::write(home.0.join(format!("state/seats/{seat}.json")), json!({"v": 2, "seat": seat, "role": role, "project": project, "area": area}).to_string()).unwrap();
         }
         home
+    }
+
+    #[test]
+    fn a_self_filed_row_names_one_or_two_other_keepers() {
+        let home = home();
+        for (seat, area) in [("ember", "crates/ember | dregg"), ("box", "| wall, chat")] {
+            std::fs::write(home.0.join(format!("state/seats/{seat}.json")), json!({"v": 2, "seat": seat, "role": "expert", "project": "p", "area": area}).to_string()).unwrap();
+        }
+        let whose = Whose { global: &home.0, state_root: &home.0.join("state"), chat_dir: &home.0.join("state/chat"), settings: &Settings::new(&home.0), rows: None };
+        let note = |by: &str, title: &str, refs: &[&str]| {
+            let row = json!({"title": title, "refs": refs});
+            whose.of_rows(by, "ember", [row.as_object().unwrap()])
+        };
+        let pair = "this looks like box's or console's area";
+        assert_eq!(note("ember", "the voice stops", &[]).as_deref(), Some("this is console's area; an expert's memory suffers from it (its words: voice)"));
+        for by in ["meta", "ember"] {
+            assert_eq!(note(by, "the wall and voice stop", &[]).as_deref(), Some(pair));
+            assert_eq!(note(by, "dregg", &[]), None);
+            assert_eq!(note(by, "voice and dregg stop", &[]), None);
+            assert_eq!(note(by, "chat stops", &[]), None);
+            assert_eq!(note(by, "voice stops", &["crates/ember/src/lib.rs"]), None);
+            assert_eq!(note(by, "dregg", &["crates/app-page/src/lib.rs"]), None);
+        }
+        assert_eq!(whose.of_text("ember", Some("ember"), "[ACT] voice stops"), None);
+        assert_eq!(whose.of_text("meta", Some("ember"), "[ACT] the wall and voice stop"), None);
     }
 
     #[test]

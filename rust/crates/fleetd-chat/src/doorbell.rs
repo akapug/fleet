@@ -302,7 +302,7 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
 
 fn addressed(row: &Row, seat: &str, names: &[String]) -> bool {
     if let Some(dm) = row.get("dm").filter(|v| truthy(Some(v))) {
-        return names_match(&py_str(dm), names.iter()) || (!seat.is_empty() && mstr(row, "room") == Some(crate::store::dm_room(seat).as_str()));
+        return names_match(&py_str(dm), names.iter()) || mstr(row, "room").is_some_and(|room| crate::store::is_lane_of(room, seat));
     }
     address::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), names) || mstr(row, "rfrom").is_some_and(|rf| names_match(rf, names.iter()))
 }
@@ -328,10 +328,24 @@ fn sent_ahead(row: &Row) -> bool {
 
 /// Hold one wake event in `st`. Returns `false` if already held (`doorbell.record`).
 pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat: &str, names: &[String], now: f64) -> bool {
+    record_row(settings, st, ev, seat, names, now, None)
+}
+
+/// [`record`]. `own_turn`: the row came from outside and is shown in no turn that runs, so it rings whatever it says of the
+/// seat: the tool boundary, which hands over what does not ring, leaves it here. Some(true): a member asks in it, and an agent
+/// that ends its turn for him is not kept waiting ([`crate::delivery::member_asks`]).
+pub(crate) fn record_row(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat: &str, names: &[String], now: f64, own_turn: Option<bool>) -> bool {
     let key = format!("{}|{}|{}|{}", ev.room, ev.at[0], ev.at[1], ev.at[2]);
-    if st.unrung.iter().chain(st.owed.iter()).any(|e| mstr(e, "key") == Some(key.as_str())) { return false; }
     let Some(row) = ev.rows.first() else { return false };
-    if ev.room != crate::store::dm_room(seat) && !pair_row(settings, row, &ev.room, names) && needs_act::named_only_below(settings, row, names) {
+    let same_place = |e: &Row| mstr(e, "key") == Some(key.as_str());
+    let mut displaced = false;
+    for old in st.unrung.iter().chain(&st.owed).filter(|e| same_place(e)) {
+        match (mstr(old, "id"), mstr(row, "id")) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b => displaced = true,
+            _ => return false,
+        }
+    }
+    if own_turn.is_none() && !crate::store::is_lane_of(&ev.room, seat) && !pair_row(settings, row, &ev.room, names) && needs_act::named_only_below(settings, row, names) {
         return false;
     }
     let (kind, owner, (lead, whole)) = (row_kind(settings, row, &ev.room, seat, names), needs_act::owner_message(row, settings), headline(settings, &ev.line, &ev.rows));
@@ -349,10 +363,29 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
             || needs_act::named_report(settings, row, &ev.room, names)));
     if quiet { entry.insert("quiet".into(), json!(true)); }
     if is_fyi { entry.insert("fyi".into(), json!(true)); }
-    else if kind == "addressed" && (pointed(settings, row, names) || crate::post::from_a_room_elsewhere(row) && crate::pending::names_seat(row, fleetd_infra::chat_lead::heard(row).unwrap_or_default(), names)) { entry.insert("pointed".into(), json!(true)); }
+    else if kind == "addressed" && (pointed(settings, row, names) || crate::post::brings_a_person(row) && crate::pending::names_seat(row, fleetd_infra::chat_lead::heard(row).unwrap_or_default(), names)) { entry.insert("pointed".into(), json!(true)); }
     if sent_ahead(row) { entry.insert("ahead".into(), json!(true)); }
-    if hold_row(settings, row, &ev.room, names) { entry.insert("hold".into(), json!(true)); }
+    if own_turn.is_some() { entry.insert("outside".into(), json!(true)); }
+    else if hold_row(settings, row, &ev.room, names) { entry.insert("hold".into(), json!(true)); }
     if needs_act::never_waits(row, &ev.room) { entry.insert("nowait".into(), json!(true)); }
+    if own_turn == Some(true) {
+        for flag in ["asks", "pointed", "nowait"] { entry.insert(flag.into(), json!(true)); }
+        for flag in ["fyi", "quiet", "ahead"] { entry.remove(flag); }
+    }
+    if displaced {
+        // As for a vanished room, keep evidence of the displaced occurrence. A late confirmation
+        // of an old offer must not move the replacement to owed, even if the seat resumed.
+        for bucket in [&mut st.unrung, &mut st.owed] {
+            bucket.retain(|old| {
+                if !same_place(old) { return true; }
+                st.orphaned.push(obj(json!({"t": now, "room": ev.room, "key": key, "id": old.get("id"), "orphaned": "position reused"})));
+                false
+            });
+        }
+        trim_front(&mut st.orphaned, DOORBELL_KEEP);
+        st.offers.retain(|(_, offer)| !offer.get("keys").and_then(Value::as_array).is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(&key))));
+        if st.unrung.is_empty() { st.since = None; }
+    }
     st.unrung.push(entry);
     trim_front(&mut st.unrung, DOORBELL_KEEP);
     true
@@ -398,6 +431,15 @@ pub fn restart_aside(st: &mut DoorbellState, allow_rest_pass: bool, moving: bool
     let passes = |e: &Map<String, Value>| if moving { truthy(e.get("stop_pass")) } else { order_passes(e, allow_rest_pass) };
     let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(passes);
     let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(passes);
+    (st.owed, st.unrung) = (owed, unrung);
+    Aside { owed: held_owed, unrung: held_unrung }
+}
+
+/// Take the entries recorded for a turn of their own ([`record_row`]) out of `st`, or those of a member who asks (`asks`).
+pub(crate) fn outside_aside(st: &mut DoorbellState, asks: bool) -> Aside {
+    let theirs = |e: &Map<String, Value>| truthy(e.get(if asks { "asks" } else { "outside" }));
+    let (held_owed, owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(theirs);
+    let (held_unrung, unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(theirs);
     (st.owed, st.unrung) = (owed, unrung);
     Aside { owed: held_owed, unrung: held_unrung }
 }
@@ -662,7 +704,7 @@ pub fn bundle_due(settings: &Settings, st: &DoorbellState, now: f64, busy: bool,
                   -> (Option<&'static str>, Option<f64>) {
     let w = waking(&st.unrung);
     if w.is_empty() { return (due(settings, st, now, false, busy), next_check(settings, st, now, busy)); }
-    let first = |urgent: bool| w.iter().filter(|e| mstr(e, "key").is_some_and(|k| at_once.contains(k)) == urgent)
+    let first = |urgent: bool| w.iter().filter(|e| (truthy(e.get("asks")) || mstr(e, "key").is_some_and(|k| at_once.contains(k))) == urgent)
         .map(|e| held_at(st, e, now)).reduce(f64::min);
     let hook = if busy { BUSY_HOOK_S } else { 0.0 };
     let urgent = first(true).map(|t| t + hook);
@@ -796,7 +838,9 @@ pub fn ring_id(keys: &[String], why: &str, last: Option<f64>, session: Option<&s
 
 /// Build and record a ring offer on `st` (`doorbell.offer`).
 pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, seat: &str, why: &str, session: Option<&str>) -> (String, String) {
-    let all_keys: Vec<String> = st.owed.iter().chain(st.unrung.iter()).filter_map(|e| mstr(e, "key").map(str::to_string)).collect();
+    // Bind the offer id, not just its positions, to the rows the client can confirm.
+    let all_keys: Vec<String> = st.owed.iter().chain(&st.unrung)
+        .filter_map(|e| Some(format!("{}|{}", mstr(e, "key")?, mstr_or(e, "id", "")))).collect();
     let (rid, line) = (ring_id(&all_keys, why, st.last, session), ring_line(store, settings, st, seat));
     let unrung_keys: Vec<Value> = st.unrung.iter().filter_map(|e| e.get("key").cloned()).collect();
     let mut rec = obj(json!({"keys": unrung_keys, "why": why}));
@@ -834,11 +878,15 @@ pub fn rung(_settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) -
         st.rings = r;
     }
     st.last = Some(now);
+    let keys: BTreeSet<String> = got.get("keys").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    // One that waits for a turn of its own was in no ring of ours: it is not the one shown.
+    let (waiting, rest): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| truthy(e.get("outside")) && !mstr(e, "key").is_some_and(|k| keys.contains(k)));
+    st.unrung = rest;
     if let Some((is_u, idx)) = pick_lead_index(st) {
         (if is_u { &mut st.unrung[idx] } else { &mut st.owed[idx] }).insert("shown".into(), json!(true));
     }
-    let keys: BTreeSet<String> = got.get("keys").and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    st.unrung.extend(waiting);
     let window = PAIR_FYI_WAKE_WINDOW_S;
     st.fyi_rung.retain(|_, &mut t| now - t < window);
     for e in &st.unrung {

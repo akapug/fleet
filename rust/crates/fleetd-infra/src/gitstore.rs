@@ -67,7 +67,7 @@ pub fn roll_up(bare: &Path, git_exe: &str, timeout: Duration) -> io::Result<Opti
     roll(bare, git_exe, timeout, true, None)
 }
 
-const REPACK: &[&str] = &["-c", "pack.threads=1", "repack", "-d", "-q", "--geometric=2"];
+const REPACK: &[&str] = &["-c", "pack.threads=1", "repack", "-d", "-q", "-n", "--geometric=2"];
 // Its own fsync, since a torn graph is a store whose every read fails.
 const GRAPH: &[&str] = &["-c", "core.fsync=commit-graph", "commit-graph", "write", "--reachable", "--split", "--no-progress"];
 
@@ -118,6 +118,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("objects").join("pack")).unwrap();
         assert_eq!(compact_store(&dir, "git", 0, Duration::from_secs(5), Duration::from_secs(5)).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_roll_up_writes_no_info_refs_nor_objects_info_packs() {
+        let dir = std::env::temp_dir().join(format!("gitstore-no-server-info-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git").current_dir(cwd).env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        // A source repo, then one bundle per tip: unbundling each writes a pack of its own.
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        let mut bundles = Vec::new();
+        for i in 1..=3 {
+            fs::write(src.join(format!("f{i}.txt")), format!("c{i}\n")).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", &format!("c{i}")]);
+            let bundle = dir.join(format!("b{i}.bundle"));
+            git(&src, &["bundle", "create", &bundle.to_string_lossy(), "main"]);
+            bundles.push(bundle);
+        }
+        let bare = dir.join("bare.git");
+        git(&dir, &["init", "-q", "--bare", bare.to_string_lossy().as_ref()]);
+        let bare_arg = bare.to_string_lossy().to_string();
+        for bundle in &bundles {
+            git(&dir, &["--git-dir", &bare_arg, "bundle", "unbundle", &bundle.to_string_lossy()]);
+        }
+        // A ref, so update-server-info has every ref to list.
+        let tip = git(&src, &["rev-parse", "main"]);
+        git(&dir, &["--git-dir", &bare_arg, "update-ref", "refs/heads/main", &tip]);
+        assert!(pack_count(&bare) > 0, "the toy store holds no pack, so the roll-up would not repack");
+        assert!(!bare.join("info/refs").exists(), "info/refs stands before the roll-up");
+        // The roll-up: more packs than the bound (0), so the object repack runs.
+        let packs = compact_store(&bare, "git", 0, Duration::from_secs(30), Duration::from_secs(30)).unwrap();
+        assert!(packs.is_some(), "the roll-up did not run");
+        assert!(!bare.join("info/refs").exists(), "the roll-up wrote info/refs");
+        assert!(!bare.join("objects/info/packs").exists(), "the roll-up wrote objects/info/packs");
+        // Nothing dropped: the ref and its commit survive the roll-up.
+        git(&dir, &["--git-dir", &bare_arg, "cat-file", "-e", &format!("{tip}^{{commit}}")]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

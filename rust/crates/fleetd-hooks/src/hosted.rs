@@ -152,15 +152,6 @@ impl<'a> BoundHostedHost<'a> {
             .map(|(batch, _)| batch)
     }
 
-    pub fn run_for_settlement<'call>(
-        &self,
-        context: &AuthenticatedHook<'call>,
-        config: &ServerSelection<'_>,
-    ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
-        let mut facts = self.host.call_facts(context.call);
-        self.run_inner(context, config, true, None, &mut facts)
-    }
-
     pub fn run_for_settlement_answering<'call>(
         &self,
         context: &AuthenticatedHook<'call>,

@@ -294,7 +294,7 @@ mod tests {
         let fab = fake_fab(home, &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"));
         let fleet = Product::fleet(&home.join("_global"), None, Catalog::shipped_fleet_arc());
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
-        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demomc", &place, because).map(drop)
+        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demonc", &place, because).map(drop)
     }
 
     // danger: refusal: a lane's own red on the tree handed in refuses without --because; a green job there, main's own red, another tree, a planted red, another project and a silent or slow fab do not.
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "asked once per lane and tree, then the reason: {rows:?}");
         assert_eq!(
             ["event", "lane", "seat", "tree", "job", "job_tree", "test"].map(|k| rows[0][k].as_str().unwrap().to_owned()),
-            ["asked", LANE, "fleet-demomc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
+            ["asked", LANE, "fleet-demonc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
         );
         assert_eq!((&rows[1]["event"], &rows[1]["because"]), (&json!("checked"), &json!("flaky on node-a")));
         // Another red of the same lane and tree has no reason yet, and its own rows.
@@ -366,7 +366,7 @@ mod tests {
         }
         let rows: Vec<Value> = std::fs::read_to_string(home.join("_global/.state/friction.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let counted: Vec<_> = rows.iter().map(|r| ["guard", "seat", "reason"].map(|k| r[k].as_str().unwrap_or_default().to_owned())).collect();
-        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demomc".into(), format!("bypass:{mode}.{GUARD}")]));
+        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demonc".into(), format!("bypass:{mode}.{GUARD}")]));
         let _ = std::fs::remove_dir_all(&home);
 
         // A mode that was still refuses; a fab that is slow or not there lets the change in.
@@ -380,9 +380,9 @@ mod tests {
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
         let after = home.join("after-sleep");
         let slow = fake_fab(&home, &format!("#!/bin/sh\nsleep 5\ntouch '{}'\n", after.display()));
-        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demomc", &place, None).unwrap();
+        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demonc", &place, None).unwrap();
         assert!(!after.exists(), "timeout must terminate slow fab before completion");
-        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demomc", &place, None).unwrap();
+        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demonc", &place, None).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

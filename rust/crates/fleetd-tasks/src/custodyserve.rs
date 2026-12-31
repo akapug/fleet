@@ -117,13 +117,12 @@ fn map_bit_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     })
 }
 
-/// `row` as a custody reading carries it: every field, and of its comments only those that say something to the admission (`row_block::comment_events`, the one reader of them there).
 fn admission_body(row: &crate::ledger::Row) -> Map<String, Value> {
     let mut out = Map::new();
     for (key, value) in row {
         let kept = match value.as_array().filter(|_| key == "comments") {
             Some(all) => {
-                let said: Vec<Value> = all.iter().filter(|c| !fleetd_bones::row_block::comment_events(c).is_empty()).cloned().collect();
+                let said: Vec<Value> = all.iter().filter(|c| admission_comment(c)).cloned().collect();
                 if said.is_empty() {
                     continue;
                 }
@@ -134,6 +133,15 @@ fn admission_body(row: &crate::ledger::Row) -> Map<String, Value> {
         out.insert(key.clone(), kept);
     }
     out
+}
+
+/// Whether the custody reading keeps `comment`: it says something to the admission — a block, handoff or unblock
+/// event, a row end-verdict or its lift, or a HOLD/DROP mark or its lift.
+fn admission_comment(comment: &Value) -> bool {
+    !fleetd_bones::row_block::comment_events(comment).is_empty()
+        || comment.get("text").and_then(Value::as_str).is_some_and(|t| {
+            crate::brief::verdict_comment(t) || crate::actuator::mark_comment(t)
+        })
 }
 
 impl Estate {
@@ -423,11 +431,19 @@ impl Custody {
             .collect();
         let rows = ordered_refs(candidates, &st);
         let mut reasons: Vec<Value> = Vec::new();
+        let tier_words = crate::brief::tier_brief_words(&crate::resident::values_arc(&self.estate.root));
+        let mut brief_cache = crate::brief::PassCache::default();
         for row in rows {
             if truthy(&row["owner"])
                 || row.as_object().and_then(crate::record::work_status) != Some("open")
                 || !crate::actuator::serves_of(target, row, &live.any_project)
             {
+                continue;
+            }
+            if let Some(hold) = row.as_object().and_then(|map| {
+                crate::brief::takes_away_hold_cached(&self.estate.root, map, target["family"].as_str(), &tier_words, &mut brief_cache)
+            }) {
+                reasons.push(json!({"state": "ok", "why": format!("{}: {hold}", row["id"].as_str().unwrap_or(""))}));
                 continue;
             }
             let advice = self.actuator.advise_doc(row, target, state, false);
@@ -2249,7 +2265,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demotc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demovc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2261,7 +2277,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demotc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demovc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2286,5 +2302,97 @@ mod hardening_w3_tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn advisor_refuses_the_rows_the_start_doors_hold() {
+        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("advisor-hold", 0);
+        // The project's authored team names lead-seat its lead, so `no_cure_hold` can name it through the
+        // estate's global exactly as the offer judge does.
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        std::fs::write(
+            global.join("registry-authored.json"),
+            json!({"version": 1, "projects": {"proj": {
+                "path": dir.join("repo").to_string_lossy(),
+                "team": {"v": 1, "members": [{"seat": "lead-seat", "family": "claude", "role": "lead"}]},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let comment = |by: &str, text: &str| json!({"by": by, "at": t, "text": text});
+        let row = |id: &str, extra: Value| {
+            let mut r = json!({"id": id, "project": "proj", "status": "open", "owner": "alice",
+                "title": format!("advisor hold {id}"), "priority": "P1", "refs": [], "ts": "2026-12-30T00:00:00Z"});
+            for (k, v) in extra.as_object().unwrap() {
+                r.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            r
+        };
+        let rows = [
+            // The row's owner ended it: held for every seat the doors offer it to.
+            row("task/1", json!({"comments": [comment("alice", "NO CURE. end the row.")]})),
+            // The project lead ended it: the hold needs the global to name the lead.
+            row("task/2", json!({"comments": [comment("lead-seat", "NO CURE. end the row with this as the reason.")]})),
+            // Stood down until tomorrow: the `standdown` field rides the reading already; the advice must ask it.
+            row("task/3", json!({"standdown": {"by": "alice", "ts": t, "reason": "waiting on the owner", "until": t + 86400.0}})),
+            // The lead's later GO takes its own end back: still OK.
+            row("task/4", json!({"comments": [
+                comment("lead-seat", "NO CURE. end the row."),
+                comment("lead-seat", "GO — the owner asked for it after all."),
+            ]})),
+            // A bystander's NO CURE has no say over the row: still OK.
+            row("task/5", json!({"comments": [comment("seat-bystander", "NO CURE. end the row now")]})),
+            // A HOLD: comment mark holds the row for the doors (`row_hold_or_drop`); plain chatter beside it
+            // still does not ride the reading.
+            row("task/6", json!({"comments": [
+                comment("alice", "just chatter about the row"),
+                comment("alice", "HOLD: waiting on the owner"),
+            ]})),
+        ];
+        let mut lines = String::new();
+        for r in &rows {
+            lines.push_str(&r.to_string());
+            lines.push('\n');
+        }
+        let fab_global = dir.join("fab").join("_global");
+        std::fs::write(fab_global.join("tasks.jsonl"), lines).unwrap();
+
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(&global, &domain, &st);
+
+        for (id, by) in [("task/1", "alice"), ("task/2", "lead-seat")] {
+            let got = custody.advise("alice", id);
+            assert_ne!(got["state"].as_str(), Some("OK"), "{by}'s verdict must hold {id}: {got}");
+            let why = got["why"].as_str().unwrap_or("");
+            assert!(why.contains("ends the row") && why.contains(by), "the hold names who ended it: {got}");
+        }
+        let down = custody.advise("alice", "task/3");
+        assert_ne!(down["state"].as_str(), Some("OK"), "a stood-down row is not OK: {down}");
+        assert!(down["why"].as_str().is_some_and(|w| w.contains("stood down")), "the why names the stand-down: {down}");
+        let marked = custody.advise("alice", "task/6");
+        assert_ne!(marked["state"].as_str(), Some("OK"), "a HOLD:-marked row is not OK: {marked}");
+        assert!(marked["why"].as_str().is_some_and(|w| w.contains("hold")), "the why names the mark: {marked}");
+
+        for id in ["task/4", "task/5"] {
+            let got = custody.advise("alice", id);
+            assert_eq!(got["state"].as_str(), Some("OK"), "{id} must still advise OK: {got}");
+        }
+
+        // The kept body carries the verdict comment (the hold's evidence) and no plain one; task/6 keeps its
+        // HOLD mark and drops the chatter beside it.
+        let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
+        let kept = &store_doc["bodies"]["row"]["task/1"]["comments"];
+        assert!(
+            kept.as_array().is_some_and(|c| c.iter().any(|m| m["text"] == "NO CURE. end the row.")),
+            "the verdict comment rides the reading: {kept}"
+        );
+        let marked_kept = &store_doc["bodies"]["row"]["task/6"]["comments"];
+        assert_eq!(
+            marked_kept.as_array().map(Vec::len),
+            Some(1),
+            "only the HOLD mark rides the reading, the chatter is stripped: {marked_kept}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

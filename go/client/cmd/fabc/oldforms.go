@@ -99,6 +99,10 @@ func listNodes(argv []string, render func([]any) string) int {
 		return 0
 	}
 	fmt.Print(render(nodes))
+	// fabd's own computer where it is no node: its drives are on the reply itself.
+	for _, line := range driveLines(reply) {
+		fmt.Println("this computer, drive " + line)
+	}
 	return 0
 }
 

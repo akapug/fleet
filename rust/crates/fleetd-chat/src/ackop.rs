@@ -566,7 +566,7 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proo
     }
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
     let (words, text) = (proof.words.as_str(), close_sentence(seat, ask, proof));
-    let target_room = if room.starts_with(DM_PREFIX) { dm_room(asker) } else { room.to_string() };
+    let target_room = if room.starts_with(DM_PREFIX) && !crate::store::is_person_lane(room) { dm_room(asker) } else { room.to_string() };
     let res = (|| -> crate::error::Result<String> {
         let (seed, resolved, ts) = (crate::machinekey::ensure(&store.global_dir)?, store.resolve_dm_target(&target_room)?, now_ts());
         let mut row = ChatRow::new(&ts, ASK_CLOSE, &text);
@@ -777,7 +777,7 @@ impl Acker<'_> {
         let scf = canonical(seat).unwrap_or_default();
         let gate = AckGate::for_seat(self.store, seat);
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
-        let for_move = crate::look::ForAfterMove::of(self.store, self.settings, seat);
+        let for_later = crate::look::ForLater::of(self.store, self.settings, seat);
         for got in crate::locate::locate_rows_for_ack(self.store, tids, "ack", seat, &gate) {
             let (rid, room) = match got {
                 Err(why) => {
@@ -799,7 +799,7 @@ impl Acker<'_> {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
             };
             match gate.check(&room, &m) {
-                AckAccess::Allowed => if let Some(kept) = for_move.as_ref().filter(|kept| kept.keeps(&m)) {
+                AckAccess::Allowed => if let Some(kept) = for_later.as_ref().filter(|kept| kept.keeps(&m)) {
                     return Err(format!("{} {}", short_id(&rid), kept.said_of_ack()));
                 },
                 AckAccess::PrivateDm => {
@@ -1068,7 +1068,7 @@ impl Acker<'_> {
                 return Ok(ReactAck { acked: false, note: None, warn: None });
             }
         }
-        if let Some(kept) = crate::look::ForAfterMove::of(self.store, self.settings, seat).filter(|kept| kept.keeps(target)) {
+        if let Some(kept) = crate::look::ForLater::of(self.store, self.settings, seat).filter(|kept| kept.keeps(target)) {
             return Ok(ReactAck { acked: false, note: Some(format!("{} {}", short_id(&row_id(target)), kept.said_of_ack())), warn: None });
         }
         let sc = delivery::seat_scope(self.store, seat);

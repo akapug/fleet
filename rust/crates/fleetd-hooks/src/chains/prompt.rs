@@ -960,7 +960,6 @@ impl ProductionRuleHost {
             let chat = self.call_chat_dir(environ);
             let root = self.config.front_state_root();
             let store = fleetd_chat::store::resolve_chat_store(&self.config.global_dir, Some((&chat, root)));
-            let own_lane = seat.map(fleetd_chat::store::dm_room).unwrap_or_default();
             let asked: Vec<String> = crate::settle::prompt::woken_rows(prompt)
                 .into_iter()
                 .filter_map(|(author, shown)| {
@@ -971,7 +970,7 @@ impl ProductionRuleHost {
                         .and_then(|(_, rest)| rest.strip_suffix(" --full]"))
                         .and_then(|id| fleetd_chat::locate::row_by_id_for_seat(&store, id, seat.unwrap_or_default()))
                         .filter(|(room, row)| {
-                            (*room == own_lane || !room.starts_with(fleetd_chat::store::DM_PREFIX))
+                            (seat.is_some_and(|seat| fleetd_chat::store::is_lane_of(room, seat)) || !room.starts_with(fleetd_chat::store::DM_PREFIX))
                                 && row.get("from").and_then(Value::as_str) == Some(author.as_str())
                         })
                         .and_then(|(_, row)| row.get("text").and_then(Value::as_str).map(str::to_owned));

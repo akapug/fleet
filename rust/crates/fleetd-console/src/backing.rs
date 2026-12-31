@@ -1,5 +1,6 @@
 //! Bounded typed readers over the files neighbouring duties own.
 
+use crate::byte_cache::ByteCache;
 use crate::registry::{Page, SourceKind};
 use crate::roster::epoch_secs;
 use crate::settings::ConsoleSettings;
@@ -845,6 +846,9 @@ impl BackingStore {
         }
     }
 
+    /// A screen read off `seat`'s window, cleaned as its last words are (crate::sensors::screened).
+    pub(crate) fn screened(&self, seat: &str, text: &str) -> Result<String, String> { crate::sensors::screened(seat, text, &self.root, &self.global_dir(), &self.limits) }
+
     /// The exchanges of the agent whose lane is open (crate::sensors::lane_said).
     pub(crate) fn lane_said(&self, seat: &str) -> Value { crate::sensors::lane_said(seat, &self.root, &self.global_dir(), &self.limits) }
 
@@ -1075,8 +1079,7 @@ pub(crate) fn settled_file_stamp(path: &Path) -> Option<FileStamp> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-    settled.then_some(stamp)
+    fleetd_infra::filecache::settled_stamp(&meta)
 }
 
 /// Settled stamp for a directory target (following a symlink to the target directory), or `None`
@@ -1086,45 +1089,56 @@ pub(crate) fn settled_dir_stamp(path: &Path) -> Option<FileStamp> {
     if !meta.is_dir() {
         return None;
     }
-    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-    settled.then_some(stamp)
+    fleetd_infra::filecache::settled_stamp(&meta)
 }
 
 /// Settled `lstat` stamp for any existing path (detects symlink retargeting), or `None` if absent
 /// or inside the racy-clean window.
 pub(crate) fn settled_link_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-    settled.then_some(stamp)
+    fleetd_infra::filecache::settled_stamp(&meta)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 enum CacheSlice {
     Whole,
     Tail(u64),
 }
 
+/// One held read: the file state it proved, where its bytes start, the bytes, and the tail probe an
+/// append reads past. The order and the bounds are `crate::byte_cache::ByteCache`'s now.
 struct CachedFileEntry {
-    tick: u64,
     stamp: FileStamp,
     start: u64,
     bytes: Arc<[u8]>,
     tail_probe: Vec<u8>,
-    approx_bytes: usize,
 }
 
-#[derive(Default)]
+/// The entry's share of the memory's byte count, as the hand-rolled cache reckoned it.
+fn file_entry_bytes(key: &(PathBuf, CacheSlice), bytes: usize, tail_probe: usize) -> usize {
+    key.0
+        .as_os_str()
+        .len()
+        .saturating_add(bytes)
+        .saturating_add(tail_probe)
+        .saturating_add(96)
+}
+
+/// The raw-byte face of the one file memory: the per-item and whole bounds stay here, the order is
+/// [`ByteCache`]'s — the longest unused goes first and the entry just put in is the last to go.
 struct StatFileCache {
-    tick: u64,
-    bytes: usize,
-    entries: BTreeMap<(PathBuf, CacheSlice), CachedFileEntry>,
+    entries: ByteCache<(PathBuf, CacheSlice), CachedFileEntry>,
+}
+
+impl Default for StatFileCache {
+    fn default() -> Self {
+        Self { entries: ByteCache::new(FILE_CACHE_MAX_ENTRIES, FILE_CACHE_MAX_BYTES) }
+    }
 }
 
 impl StatFileCache {
     fn remove_key(&mut self, key: &(PathBuf, CacheSlice)) {
-        if let Some(old) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
+        self.entries.remove(key);
     }
 
     fn insert(
@@ -1135,37 +1149,15 @@ impl StatFileCache {
         bytes: Arc<[u8]>,
         tail_probe: Vec<u8>,
     ) {
+        // An entry too large to keep leaves the old one standing, as the hand-rolled insert did.
         if bytes.len() > FILE_CACHE_MAX_ITEM_BYTES {
             return;
         }
-        let approx_bytes = key
-            .0
-            .as_os_str()
-            .len()
-            .saturating_add(bytes.len())
-            .saturating_add(tail_probe.len())
-            .saturating_add(96);
+        let approx_bytes = file_entry_bytes(&key, bytes.len(), tail_probe.len());
         if approx_bytes > FILE_CACHE_MAX_BYTES {
             return;
         }
-        self.remove_key(&key);
-        while self.entries.len() >= FILE_CACHE_MAX_ENTRIES
-            || self.bytes.saturating_add(approx_bytes) > FILE_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove_key(&oldest);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.bytes = self.bytes.saturating_add(approx_bytes);
-        self.entries.insert(key, CachedFileEntry { tick, stamp, start, bytes, tail_probe, approx_bytes });
+        self.entries.insert(key, CachedFileEntry { stamp, start, bytes, tail_probe }, approx_bytes);
     }
 }
 
@@ -1192,11 +1184,8 @@ pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result
             let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             if settled {
                 if let Ok(mut c) = file_cache().lock() {
-                    if c.entries.get(&key).is_some_and(|e| e.stamp == stamp) {
-                        c.tick = c.tick.wrapping_add(1);
-                        let tick = c.tick;
-                        if let Some(entry) = c.entries.get_mut(&key) {
-                            entry.tick = tick;
+                    if c.entries.peek(&key).is_some_and(|e| e.stamp == stamp) {
+                        if let Some(entry) = c.entries.get(&key) {
                             return Ok(Arc::clone(&entry.bytes));
                         }
                     }
@@ -1265,7 +1254,7 @@ pub(crate) fn file_cache_contains(path: &Path) -> bool {
     FILE_CACHE
         .get()
         .and_then(|c| c.lock().ok())
-        .is_some_and(|st| st.entries.keys().any(|(p, _)| p == path))
+        .is_some_and(|st| st.entries.iter().any(|(k, _)| k.0.as_path() == path))
 }
 
 struct TailAppendCandidate {
@@ -1273,6 +1262,20 @@ struct TailAppendCandidate {
     start: u64,
     bytes: Arc<[u8]>,
     probe: Vec<u8>,
+}
+
+/// The whole lines of a tail read's bytes: a read that began mid-file (`cut`) has a torn first
+/// line — the slice starts after the first newline, or is empty when the slice holds none. This is
+/// the one place the torn-first-line rule lives; every `(bytes, start)`/`cut` tail reader slices
+/// through it. A trailing partial line is the caller's to keep or drop.
+pub(crate) fn whole_tail_lines<'a>(bytes: &'a [u8], cut: bool) -> &'a [u8] {
+    if !cut {
+        return bytes;
+    }
+    match bytes.iter().position(|&b| b == b'\n') {
+        Some(nl) => &bytes[nl + 1..],
+        None => &[],
+    }
 }
 
 /// Stat-keyed, symlink-safe bounded tail read returning `(raw_tail_bytes, start_offset)`, for proven append-only or
@@ -1290,16 +1293,12 @@ pub(crate) fn read_cached_append_tail_bytes(path: &Path, max_bytes: usize) -> Re
         Ok(meta) if meta.file_type().is_file() => {
             let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             if let Ok(mut c) = file_cache().lock() {
-                if let Some(entry) = c.entries.get(&key) {
-                    if settled && entry.stamp == stamp {
-                        let out = (Arc::clone(&entry.bytes), entry.start);
-                        c.tick = c.tick.wrapping_add(1);
-                        let tick = c.tick;
-                        if let Some(entry_mut) = c.entries.get_mut(&key) {
-                            entry_mut.tick = tick;
-                        }
-                        return Ok(out);
+                if settled && c.entries.peek(&key).is_some_and(|e| e.stamp == stamp) {
+                    if let Some(entry) = c.entries.get(&key) {
+                        return Ok((Arc::clone(&entry.bytes), entry.start));
                     }
+                }
+                if let Some(entry) = c.entries.peek(&key) {
                     let same_inode = entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino;
                     let grew = stamp.len > entry.stamp.len;
                     let delta = stamp.len.saturating_sub(entry.stamp.len);
@@ -1363,30 +1362,28 @@ pub(crate) fn read_cached_append_tail_bytes(path: &Path, max_bytes: usize) -> Re
                 && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp)
             {
                 if let Ok(mut c) = file_cache().lock() {
-                    if c.entries.get(&key).is_some_and(|e| e.stamp == prev_stamp) {
-                        c.tick = c.tick.wrapping_add(1);
-                        let tick = c.tick;
-                        if let Some(entry_mut) = c.entries.get_mut(&key) {
-                            entry_mut.tick = tick;
-                        }
+                    // The entry the probe just proved is a use: marked, not served twice.
+                    if c.entries.peek(&key).is_some_and(|e| e.stamp == prev_stamp) {
+                        let _ = c.entries.get(&key);
                     }
                 }
                 return Ok((prev_bytes, prev_start));
             }
         } else if same_inode && len > prev_stamp.len && probe_len > 0 && prev_stamp.len >= probe_len as u64 {
             let delta = len - prev_stamp.len;
-            let new_start = len.saturating_sub(max_bytes as u64);
-            if delta < max_bytes as u64 && prev_start <= new_start {
-                let read_start = prev_stamp.len - probe_len as u64;
-                if let Ok(need) = usize::try_from(len - read_start) {
-                    let mut patch = vec![0u8; need];
-                    if file.seek(SeekFrom::Start(read_start)).is_ok()
-                        && file.read_exact(&mut patch).is_ok()
-                        && patch[..probe_len] == prev_probe[..]
-                    {
-                        let appended = &patch[probe_len..];
+            // The shared overlap-verified delta read: it re-proves the probe at the old end, reads
+            // only the appended bytes and confirms the file held at its stamp through the read.
+            // Anything it cannot prove falls through to the bounded tail re-read below.
+            if delta < max_bytes as u64 {
+                if let Ok(fleetd_infra::filecache::AppendDelta::Delta { buf, stamp: delta_stamp, .. }) =
+                    fleetd_infra::filecache::read_append_delta_retry(path, prev_stamp, prev_stamp.len, &prev_probe)
+                {
+                    let dlen = delta_stamp.len;
+                    let new_start = dlen.saturating_sub(max_bytes as u64);
+                    if prev_start <= new_start && dlen - prev_stamp.len < max_bytes as u64 {
+                        let appended = &buf[probe_len..];
                         let keep_from = usize::try_from(new_start - prev_start).unwrap_or(prev_bytes.len());
-                        let expected_len = usize::try_from(len - new_start).unwrap_or(0);
+                        let expected_len = usize::try_from(dlen - new_start).unwrap_or(0);
                         let kept = prev_bytes.len().saturating_sub(keep_from);
                         if kept.saturating_add(appended.len()) == expected_len {
                             let mut out = Vec::with_capacity(expected_len);
@@ -1397,10 +1394,8 @@ pub(crate) fn read_cached_append_tail_bytes(path: &Path, max_bytes: usize) -> Re
                             let keep_probe = FILE_CACHE_TAIL_PROBE_BYTES.min(out.len());
                             let new_probe = out[out.len() - keep_probe..].to_vec();
                             let arc: Arc<[u8]> = Arc::from(out);
-                            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp) {
-                                if let Ok(mut c) = file_cache().lock() {
-                                    c.insert(key, post_stamp, new_start, Arc::clone(&arc), new_probe);
-                                }
+                            if let Ok(mut c) = file_cache().lock() {
+                                c.insert(key, delta_stamp, new_start, Arc::clone(&arc), new_probe);
                             }
                             return Ok((arc, new_start));
                         }
@@ -1530,15 +1525,7 @@ pub(crate) fn read_jsonl_tail<T: for<'de> Deserialize<'de>>(
 ) -> Result<(Vec<T>, u64), ReadError> {
     let (raw, start) = read_cached_append_tail_bytes(path, max_bytes)?;
     let bytes_read = raw.len() as u64;
-    let slice: &[u8] = if start > 0 {
-        if let Some(nl) = raw.iter().position(|byte| *byte == b'\n') {
-            &raw[nl + 1..]
-        } else {
-            &[]
-        }
-    } else {
-        &raw
-    };
+    let slice: &[u8] = whole_tail_lines(&raw, start > 0);
     let mut rows = Vec::new();
     for line in slice
         .split(|byte| *byte == b'\n')
@@ -1838,15 +1825,7 @@ fn read_events_tail_rows(
 ) -> Result<(Vec<Value>, u64), ReadError> {
     let (raw, start) = read_cached_append_tail_bytes(path, tail_bytes)?;
     let bytes_read = raw.len() as u64;
-    let slice: &[u8] = if start > 0 {
-        if let Some(nl) = raw.iter().position(|byte| *byte == b'\n') {
-            &raw[nl + 1..]
-        } else {
-            &[]
-        }
-    } else {
-        &raw
-    };
+    let slice: &[u8] = whole_tail_lines(&raw, start > 0);
     let mut rows = Vec::new();
     for line in slice.split(|byte| *byte == b'\n').rev() {
         if rows.len() >= shown {
@@ -2146,6 +2125,54 @@ mod p3_read_rate_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn append_during_warm_delta_read_retries_delta_not_full_tail() {
+        use std::io::Write;
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-console-tail-midread-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rows.jsonl");
+        let cap = 32usize << 20;
+        let mib = vec![b'r'; 1 << 20];
+        {
+            let mut f = fs::File::create(&path).unwrap();
+            for _ in 0..40 {
+                f.write_all(&mib).unwrap();
+            }
+        }
+        let (cold, cold_start) = read_cached_append_tail_bytes(&path, cap).unwrap();
+        assert_eq!((cold.len(), cold_start as usize + cap), (cap, 40 << 20));
+
+        let delta = vec![b'd'; 12 << 20];
+        for _ in 0..4 {
+            {
+                let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                f.write_all(&delta).unwrap();
+            }
+            let w = testkit::append_mid_read(&path, "{\"marker\":true}\n");
+            let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+            let (got, start) = read_cached_append_tail_bytes(&path, cap).unwrap();
+            let spent = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+            let _ = w.stop();
+            let len = fs::metadata(&path).unwrap().len() as usize;
+            assert!(
+                got.len() == cap
+                    && start as usize + got.len() <= len
+                    && len - (start as usize + got.len()) <= 8192,
+                "the tail still ends at the file's end: start={start} len={len} got={}",
+                got.len()
+            );
+            assert!(
+                spent < 34 << 20,
+                "a mid-read append cost {spent} B this round; the delta retry reads ~24 MiB, the dropped entry ~44 MiB"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_face_book_caches_warm_reads_invalidates_on_edit_and_rejects_symlinks() {
@@ -2251,5 +2278,68 @@ mod p3_read_rate_tests {
         assert_eq!(d1["call"], 1);
         assert_eq!(d2["call"], 1);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub(crate) struct MidRead {
+        done: Arc<AtomicBool>,
+        fired: std::thread::JoinHandle<bool>,
+    }
+    impl MidRead {
+        pub(crate) fn stop(self) -> bool {
+            self.done.store(true, Ordering::Relaxed);
+            self.fired.join().unwrap_or(false)
+        }
+    }
+
+    /// `fd` names `path` and its cursor moved — the delta read's own descriptor.
+    fn fd_moved(path: &Path, fd: &fs::DirEntry) -> bool {
+        fs::read_link(fd.path()).ok().as_deref() == Some(path)
+            && fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.file_name().to_string_lossy()))
+                .ok()
+                .is_some_and(|info| {
+                    info.lines().any(|l| {
+                        l.strip_prefix("pos:")
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .is_some_and(|pos| pos > 0)
+                    })
+                })
+    }
+
+    /// Spawn the watcher for `path`; fires the marker append at most once, mid-read.
+    pub(crate) fn append_mid_read(path: &Path, marker: &str) -> MidRead {
+        let (path, marker) = (path.to_path_buf(), marker.to_owned());
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let fired = std::thread::spawn(move || {
+            for _ in 0..20000 {
+                if flag.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let hit = fs::read_dir("/proc/self/fd")
+                    .map(|fds| fds.flatten().any(|fd| fd_moved(&path, &fd)))
+                    .unwrap_or(false);
+                if hit {
+                    if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&path) {
+                        let _ = f.write_all(marker.as_bytes());
+                        return true;
+                    }
+                }
+                // Park between scans: the thread sleeps, it does not spin, and the ~0.1 ms park
+                // keeps the watcher ahead of the millisecond-scale delta read it watches for.
+                std::thread::park_timeout(Duration::from_micros(100));
+            }
+            false
+        });
+        MidRead { done, fired }
     }
 }

@@ -5,7 +5,10 @@ use crate::owner_reads::read_settings_map;
 use crate::owner_writes::{e400, e409, e503, set_setting, settings_product, WriteRes};
 use crate::press::{form, END};
 use crate::render::esc;
+use fleetd_chat::owner_cards::PEOPLE_ANSWER;
 use fleetd_infra::guardmodes::{Mode, KEY};
+use fleetd_line::{Callers, Join, OwnHome, SELF};
+use fleetd_room::ActorSort;
 use fleetd_seats::cliprompt::{self, Prompt, TRUST_PAGES, TRUST_REPOSITORY};
 use fleetd_seats::host::Settings;
 use fleetd_store::settings::products::Product;
@@ -23,6 +26,8 @@ pub(crate) const GUEST_KEY: &str = "hooks.foreign_turn_allows";
 pub(crate) const HOSTS_KEY: &str = "judge.administered_hosts";
 pub(crate) const GRANT_SCOPE_KEY: &str = "judge.task_grant_scope";
 pub(crate) const PATHS_KEY: &str = "judge.protected_write_paths";
+pub(crate) const JOIN_KEY: &str = "chat.join_rooms";
+pub(crate) const MEMBERS_KEY: &str = "chat.members_may_ask";
 /// The one word of [`PATHS_KEY`] a press here takes out or puts back; every other path of the list has no button.
 const WORKFLOWS: &str = ".github/workflows/**";
 /// The three states of a guard, and the word on each button. On is the guard's name not standing in the setting.
@@ -90,14 +95,7 @@ fn lines(doc: &Value) -> Vec<Line<'_>> {
     out
 }
 
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    digits.chars().enumerate().fold(String::new(), |mut out, (i, c)| {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) { out.push(','); }
-        out.push(c);
-        out
-    })
-}
+fn grouped(n: u64) -> String { crate::rainbow_compact::grouped(n) }
 
 fn times(n: u64) -> String { format!("<b>{}</b> {}", grouped(n), if n == 1 { "refusal" } else { "refusals" }) }
 
@@ -107,6 +105,11 @@ pub(crate) fn seen(state: &str, end: Option<f64>) -> String { json!([state, end]
 /// When the whole value of `key` ends by itself, if it does.
 pub(crate) fn key_end(product: &Product, key: &str) -> Option<f64> {
     product.lookup(key, None).and_then(|(_, source)| crate::pages_tail::end_of(&source))
+}
+
+/// What `key` holds now, the shipped value where he set none.
+pub(crate) fn key_value(product: &Product, key: &str) -> Option<Value> {
+    product.lookup(key, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
 }
 
 /// The buttons of one line, the present one marked. `ask`: the word that asks once before it is pressed, and its question.
@@ -208,6 +211,8 @@ impl KindList {
             presses(&mut out, ROUTE, &format!("{id}:all"), &json!({"id": format!("{id}:all"), "expected": seen(&all, end)}), &self.words(), &all, Some((self.goes.0, self.ask_all.to_owned())));
         }
         out.push_str("</article>");
+        let set = kinds.iter().filter(|k| self.holds(held, k) != "on").count();
+        let _ = write!(out, r#"<details class="gd-run"><summary>Each kind by itself{}</summary>"#, if set == 0 { String::new() } else { format!(", {set} set") });
         for kind in kinds {
             let (mode, opens) = (self.holds(held, kind), self.opens.iter().find(|o| o.0 == kind).map_or("no words for it yet", |o| o.1));
             let _ = write!(out, r#"<article class="gd" data-{id}="{kind}"><h3>{kind}</h3><p class="gd-eg">{opens}</p>"#);
@@ -217,7 +222,7 @@ impl KindList {
             }
             out.push_str("</article>");
         }
-        out.push_str("</div>");
+        out.push_str("</details></div>");
         out
     }
 
@@ -229,7 +234,7 @@ impl KindList {
         };
         press_key(store, self.key, expected, |product, _| {
             // As the page shows it: the shipped list where he set none.
-            let value = product.lookup(self.key, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v));
+            let value = key_value(product, self.key);
             let value = value.as_ref();
             let held = if all { self.all(value) } else { self.holds(value, kind).to_owned() };
             let words = self.kinds.iter().filter(|k| (all || **k == kind) && self.holds(value, k) != mode).map(|k| (*k).to_owned()).collect();
@@ -239,13 +244,13 @@ impl KindList {
     }
 }
 
-/// What one press changes of a setting: words in or out of its list, or its whole value where the place of a row counts
+/// What one press changes of a setting: words in or out of its list, both at once where one word takes another's place, or its whole value where the place of a row counts
 /// (`follow`: written back to the shipped value, the key follows the release again).
-enum Put { Add(Vec<String>), Drop(Vec<String>), Whole { value: Value, follow: bool } }
+pub(crate) enum Put { Add(Vec<String>), Drop(Vec<String>), Swap { out: Vec<String>, put: Vec<String> }, Whole { value: Value, follow: bool } }
 
 /// One press on a setting this page writes. `read` says of the held value what the page showed of it, and what the press
 /// puts there. A held value keeps its end, or one press would make every temporary word in it permanent.
-fn press_key(store: &DecisionStore, key: &str, expected: &str, read: impl Fn(&Product, Option<&Value>) -> Result<(String, Put), (u16, Value)>) -> Result<(), (u16, Value)> {
+pub(crate) fn press_key(store: &DecisionStore, key: &str, expected: &str, read: impl Fn(&Product, Option<&Value>) -> Result<(String, Put), (u16, Value)>) -> Result<(), (u16, Value)> {
     let product = settings_product(store)?;
     // The version refuses a write another settings write came before.
     let version = product.version().map_err(e503)?;
@@ -259,6 +264,7 @@ fn press_key(store: &DecisionStore, key: &str, expected: &str, read: impl Fn(&Pr
         Put::Add(words) | Put::Drop(words) if words.is_empty() => return Ok(()),
         Put::Add(words) => WordEdit { add: words, drop: &[] },
         Put::Drop(words) => WordEdit { add: &[], drop: words },
+        Put::Swap { out, put } => WordEdit { add: put, drop: out },
         Put::Whole { value, follow } => {
             let until = fleetd_store::settings::products::until_of(&source);
             return set_setting(store, &product, key, value, &SetOpts { until: until.as_deref(), follow_default: *follow, ..opts }).map(|_| ());
@@ -484,13 +490,275 @@ fn post_workflows(store: &DecisionStore, what: &str, mode: &str, expected: &str)
     };
     press_key(store, PATHS_KEY, expected, |product, _| {
         // As the judge reads it: the shipped list where he set none.
-        let value = product.lookup(PATHS_KEY, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v));
+        let value = key_value(product, PATHS_KEY);
         if !value.as_ref().is_some_and(Value::is_array) { return Err(e503("Not set: the list of protected files does not read.")); }
         let held = workflows_held(value.as_ref());
         let words = if held == mode { Vec::new() } else { vec![WORKFLOWS.to_owned()] };
         Ok((held.to_owned(), if mode == "off" { Put::Drop(words) } else { Put::Add(words) }))
     })?;
     Ok(json!({"ok": true, "said": format!("Agents may edit the files that tell GitHub what to run: {}.", word.1)}))
+}
+
+fn member_words() -> [(&'static str, &'static str); 2] { [("no", "No"), ("yes", "Yes")] }
+
+/// One row for each project at another home that a line of this Fleet joined, but not for this Fleet itself; and one for each
+/// word the setting holds that no such row has, so that he can take it out: he said Yes to another project than the one the
+/// line opens now. `own`: this Fleet was started for that home ([`OwnHome`]), its members count already and nothing is pressed. An id is the word itself, as [`Join::pair`] writes it
+/// with the id that home gave ([`fleetd_line::opened`]). `name`: what it is called there, null while its line has not
+/// reached it. `who`: the people the line lets ask, null for whomever that home lets. `offers`: which agents of other projects can be
+/// called over it too ([`fleetd_line::said`]), null where its word names none. `notes`: the room there that the lead's headline and the
+/// morning note go to (`notes=ROOM`), null where none does.
+pub(crate) fn read_members(state_root: &std::path::Path, global: &std::path::Path, own_home: &OwnHome, joined: Option<&Value>, held: Option<&Value>) -> Vec<Value> {
+    let words = |list: Option<&Value>| -> Vec<String> { list.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let held = words(held);
+    let mut homes: BTreeMap<String, (Option<String>, Callers, Option<String>)> = BTreeMap::new();
+    let (mut own, mut notes): (Vec<Value>, BTreeMap<String, String>) = Default::default();
+    for join in words(joined).iter().filter_map(|word| Join::read(word).ok()).filter(|join| join.url != SELF) {
+        let (id, name) = fleetd_line::opened(global, &join).map_or_else(Default::default, |(id, name)| (id, Some(name)));
+        let offers = fleetd_line::said(state_root, global, &join);
+        if own_home.is(&join) {
+            own.push(json!({"id": join.pair(&id), "own": true, "joined": true, "name": name, "offers": offers, "notes": join.notes}));
+            continue;
+        }
+        if let Some(room) = &join.notes { notes.insert(join.pair(&id), room.clone()); }
+        let (_, who, offered) = homes.entry(join.pair(&id)).or_insert_with(|| (name, Callers::Named(Vec::new()), None));
+        *offered = offered.take().into_iter().chain(offers).reduce(|one, more| format!("{one}; {more}"));
+        match (&mut *who, join.callers) {
+            (Callers::Named(who), Callers::Named(more)) => who.extend(more),
+            (Callers::Everyone, _) | (Callers::Home, Callers::Named(_)) => {}
+            (_, wider) => *who = wider,
+        }
+    }
+    // An agent is no member, whatever its home says.
+    let who = |callers: Callers| match callers {
+        Callers::Home => Value::from("the home's"),
+        Callers::Everyone => Value::Null,
+        Callers::Named(named) => named.into_iter().filter(|(sort, _)| *sort == ActorSort::Person).map(|(_, id)| id).collect(),
+    };
+    let is = |word: &String| homes.get(word).is_some_and(|(name, ..)| name.is_some());
+    // Its line has not reached that address yet, so nobody can tell whether the word is still true.
+    let waits = |word: &str| homes.iter().any(|(id, (name, ..))| name.is_none() && Join::apart(id).zip(Join::apart(word)).is_some_and(|(line, held)| (line.0, line.1) == (held.0, held.1)));
+    let left: Vec<Value> = held.iter().filter(|word| !is(word)).map(|word| json!({"id": word, "state": "yes", "joined": false, "waits": waits(word)})).collect();
+    homes.into_iter().map(|(id, (name, callers, offers))| json!({"id": id, "state": if name.is_some() && held.contains(&id) { "yes" } else { "no" }, "joined": true, "name": name, "who": who(callers), "offers": offers, "notes": notes.get(&id)})).chain(own).chain(left).collect()
+}
+
+pub(crate) fn read_looks(global: &std::path::Path, joined: Option<&Value>, held: Option<&Value>) -> Vec<Value> {
+    fn words(list: Option<&Value>) -> impl Iterator<Item = &str> { list.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) }
+    let lines = words(joined).filter_map(|word| Join::read(word).ok()).filter(|join| join.url != SELF);
+    let homes: BTreeMap<String, String> = lines.filter_map(|join| fleetd_line::opened(global, &join).map(|(id, name)| (join.pair(&id), name))).collect();
+    homes.iter().map(|(id, name)| json!({"id": id, "name": name, "joined": true, "state": if words(held).any(|word| word == id) { "yes" } else { "no" }}))
+        .chain(words(held).filter(|word| !homes.contains_key(*word)).map(|word| json!({"id": word, "joined": false, "state": "yes"}))).collect()
+}
+
+pub(crate) fn read_own_talk(global: &std::path::Path, joined: Option<&Value>, held: Option<&Value>) -> Vec<Value> {
+    read_looks(global, joined, held)
+}
+
+fn look_seen(row: &Value) -> String { format!("{} {}", row["state"].as_str().unwrap_or(""), row["name"].as_str().unwrap_or("not joined")) }
+
+/// The switch in the owner's words. What goes there is one picture of all his projects, on his own pages at that site.
+fn look_words(home: &str) -> String { format!("Show this Fleet on your own pages at {home}, to you alone") }
+
+/// The second line under a home: [`look_words`].
+fn look_line(row: &Value, end: Option<f64>, press: bool, out: &mut String) {
+    let (id, state, joined) = (row["id"].as_str().unwrap_or(""), row["state"].as_str().unwrap_or(""), row["joined"] == true);
+    let (project, url, _) = Join::apart(id).unwrap_or((id, "", ""));
+    let home = url.split_once("://").map_or(url, |(_, host)| host);
+    let _ = write!(out, r#"<p data-look="{}" data-mode="{state}"><b>{}</b></p>{}"#, esc(id), esc(&look_words(home)),
+        if joined { "" } else { r#"<p class="gd-eg">Nothing goes there: no line here opens it any more. No takes the word out.</p>"# });
+    if !press {
+        let _ = write!(out, "<p>Now: {}.</p>", member_words().into_iter().find(|w| w.0 == state).map_or("No", |w| w.1));
+        return;
+    }
+    if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
+    let (key, words) = (format!("look:{id}"), member_words());
+    let ask = ("yes", format!("The names of your agents, projects and machines, the titles of tasks, questions and landings, of all projects, and how much of each AI plan is left go to {home}, where only you see them, on Home, Agents, Activity, Machines and Signals. Open cards from agents of {project} go there whole, and your press there answers them; one about money, a key, a public post or deleting goes only as a title and a link. Where Fleet cannot reach your phone, {home} rings it for a card. No, pressed here, takes the picture away and ends the cards; what a card said stays in that room, for you and your agents alone. Yes?"));
+    presses(out, ROUTE, &key, &json!({"id": key, "expected": seen(&look_seen(row), end)}), if joined { &words } else { &words[..1] }, state, Some(ask));
+}
+
+/// One press: one word of [`Join::pair`] in or out of chat.home_look. In only while a line here opens that very project; out always.
+fn post_look(store: &DecisionStore, id: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some(word) = member_words().into_iter().find(|w| w.0 == mode) else { return Err(e400("mode is no or yes; nothing was set.")) };
+    press_key(store, fleetd_line::LOOK_KEY, expected, |product, _| {
+        let rows = read_looks(store.global_dir(), key_value(product, JOIN_KEY).as_ref(), key_value(product, fleetd_line::LOOK_KEY).as_ref());
+        let Some(row) = rows.iter().find(|r| r["id"] == id && (mode == "no" || r["joined"] == true)) else {
+            return Err(e400("No line of this Fleet opens that project at that address; nothing was set."));
+        };
+        let words = if row["state"] == mode { Vec::new() } else { vec![id.to_owned()] };
+        Ok((look_seen(row), if mode == "yes" { Put::Add(words) } else { Put::Drop(words) }))
+    })?;
+    let home = Join::apart(id).map_or(id, |(_, url, _)| url.split_once("://").map_or(url, |(_, host)| host));
+    let then = if mode == "yes" { "It stands there within a minute." } else { "It goes from there within a minute, or, if that site does not answer, within a day." };
+    Ok(json!({"ok": true, "said": format!("{}: {}. {then}", look_words(home), word.1)}))
+}
+
+/// The third line under a home: "Copy your own talk with agents to NAME, for you alone".
+fn own_talk_line(row: &Value, end: Option<f64>, press: bool, out: &mut String) {
+    let (id, state, joined) = (row["id"].as_str().unwrap_or(""), row["state"].as_str().unwrap_or(""), row["joined"] == true);
+    let (project, url, _) = Join::apart(id).unwrap_or((id, "", ""));
+    let (name, home) = (row["name"].as_str().unwrap_or(project), url.split_once("://").map_or(url, |(_, host)| host));
+    let _ = write!(out, r#"<p data-own-talk="{}" data-mode="{state}"><b>Copy your own talk with agents to {}, for you alone</b></p>{}"#, esc(id), esc(name),
+        if joined { "" } else { r#"<p class="gd-eg">Nothing goes there: no line here opens it any more. No takes the word out.</p>"# });
+    if !press {
+        let _ = write!(out, "<p>Now: {}.</p>", member_words().into_iter().find(|w| w.0 == state).map_or("No", |w| w.1));
+        return;
+    }
+    if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
+    let (key, words) = (format!("own-talk:{id}"), member_words());
+    let ask = ("yes", format!("New DM talk between you and your agents, from when your own switch on {home} is turned on, then goes to {home} for {name}, for you alone. Messages with keys or secrets stay on this computer. You can take it back here or there. Yes?"));
+    presses(out, ROUTE, &key, &json!({"id": key, "expected": seen(&look_seen(row), end)}), if joined { &words } else { &words[..1] }, state, Some(ask));
+}
+
+/// One press: one word of [`Join::pair`] in or out of `chat.own_talk_copy`. In only while a line here opens that very project;
+/// out always.
+fn post_own_talk(store: &DecisionStore, id: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some(word) = member_words().into_iter().find(|w| w.0 == mode) else { return Err(e400("mode is no or yes; nothing was set.")) };
+    press_key(store, fleetd_line::OWN_TALK_KEY, expected, |product, _| {
+        let rows = read_own_talk(store.global_dir(), key_value(product, JOIN_KEY).as_ref(), key_value(product, fleetd_line::OWN_TALK_KEY).as_ref());
+        let Some(row) = rows.iter().find(|r| r["id"] == id && (mode == "no" || r["joined"] == true)) else {
+            return Err(e400("No line of this Fleet opens that project at that address; nothing was set."));
+        };
+        let words = if row["state"] == mode { Vec::new() } else { vec![id.to_owned()] };
+        Ok((look_seen(row), if mode == "yes" { Put::Add(words) } else { Put::Drop(words) }))
+    })?;
+    Ok(json!({"ok": true, "said": format!("Copy your own talk with agents to {}, for you alone: {}.", Join::apart(id).map_or(id, |word| word.0), word.1)}))
+}
+
+/// What the page showed of one home: others who may ask there, other agents to ask, or a line that has gone since then, make the press stale.
+fn member_seen(row: &Value) -> String {
+    let who = if row["joined"] != true { "not joined".to_owned() } else if row["name"].is_null() { "not reached".to_owned() } else { row["who"].as_array().map_or_else(|| row["who"].as_str().unwrap_or("everyone").to_owned(), |who| who.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")) };
+    let offers = row["offers"].as_str().map_or_else(String::new, |offers| format!("; {offers}"));
+    format!("{} {who}{offers}", row["state"].as_str().unwrap_or(""))
+}
+
+/// The agents of other projects that can be called over this line, as a sentence of their own; nothing where it names none.
+fn offered(row: &Value) -> String { row["offers"].as_str().map_or_else(String::new, |said| format!(" {}{}.", said[..1].to_uppercase(), &said[1..])) }
+
+/// Why no headline and no morning note goes to the room the line names, and where the missing lists are made; nothing while both
+/// are checked. `unchecked`: the private lists that do not read ([`DecisionStore::with_private_lists`]); one that is missing never
+/// counts as an empty one.
+fn unchecked(row: &Value) -> String {
+    let files: Vec<&str> = row["unchecked"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if files.is_empty() { return String::new(); }
+    let folder = files[0].rsplit_once('/').map_or("", |(folder, _)| folder);
+    let made: Vec<&str> = files.iter().map(|file| if file.ends_with(".json") { r#"<code>local-names.json</code>, as <code>{"private-names": ["a name"]}</code>"# } else { "<code>private-needles.txt</code>, one on each line, or empty" }).collect();
+    format!(r#"<p class="gd-eg" data-unchecked>No headline and no morning note goes to its room {} yet: this Fleet has no list of private words to check them against. Make it in <code>{}</code>: {}.</p>"#, esc(row["notes"].as_str().unwrap_or("")), esc(folder), made.join("; and "))
+}
+
+fn members_section(rows: Option<&Value>, end: Option<f64>, looks: &[Value], looks_end: Option<f64>, own_talk: &[Value], own_talk_end: Option<f64>, press: bool) -> String {
+    let mut out = "<h2>Members of a project may ask its agents for work</h2>".to_owned();
+    if let Some(n) = rows.and_then(Value::as_u64).filter(|n| *n > 0) {
+        let _ = write!(out, r#"<p class="sub">The owner answers this with No or Yes for {}. Names are for the owner.</p>"#, if n == 1 { "the 1 project here that lives on another site".to_owned() } else { format!("each of the {n} projects here that live on another site") });
+        return out;
+    }
+    let rows = rows.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let mut left_ids: Vec<&str> = Vec::new();
+    for item in looks.iter().chain(own_talk.iter()) {
+        if let Some(id) = item["id"].as_str() {
+            if !rows.iter().any(|row| row["id"] == id) && !left_ids.contains(&id) {
+                left_ids.push(id);
+            }
+        }
+    }
+    if rows.is_empty() && left_ids.is_empty() { return String::new(); }
+    let look = |id: &str, out: &mut String| if let Some(row) = looks.iter().find(|look| look["id"] == id) { look_line(row, looks_end, press, out); };
+    let talk = |id: &str, out: &mut String| if let Some(row) = own_talk.iter().find(|talk| talk["id"] == id) { own_talk_line(row, own_talk_end, press, out); };
+    if rows.iter().any(|row| row["own"] != true) { out.push_str(r#"<p class="sub">With Yes, an agent does the work when a member of the project writes to it there, signed in. It works on this computer and can read what lies on it. Fleet still refuses such a message anything that lands, a setting, a key, and starting or ending an agent. The agent is told to leave money, public posts and deleting to you. A guest’s message then waits for its own turn and stops no work under way. With No, only those can ask whom the line names, as guests. The project can switch it off on its own site too.</p>"#); }
+    if looks.iter().any(|look| look["joined"] == true) { out.push_str(r#"<p class="sub">With Yes to “Show this Fleet”, a site shows the owner of the line’s key a small picture: what waits, agents, what was done lately, machines, how much of each AI plan is left. Names and titles go, no message, file or key. Your open cards of that project then stand there too, in a room that only you and your agents read, and your press there answers them; one about money, keys, public posts or deleting is only a link to On You here. With No, or when the room is left, Fleet puts an empty picture in its place there, ends the cards and sends no more; what a card said stays in that room. If the site does not answer, Fleet tries again for a day; by then the site has forgotten it by itself.</p>"#); }
+    if own_talk.iter().any(|talk| talk["joined"] == true) { out.push_str(r#"<p class="sub">With Yes to “Copy your own talk”, and when your own switch on that site is on too, new DM talk between you and your agents from that time on goes there for you alone. Messages with keys, tokens or secrets stay on this computer, and shared rooms never leave. Taken back here or there, it stops at once.</p>"#); }
+    out.push_str(r#"<div class="gds">"#);
+    for row in rows {
+        let (id, state, joined) = (row["id"].as_str().unwrap_or(""), row["state"].as_str().unwrap_or(""), row["joined"] == true);
+        let (project, url, there) = Join::apart(id).unwrap_or((id, "no address", ""));
+        let home = url.strip_prefix("https://").unwrap_or(url);
+        // A home gives its project the name it likes, so its id stands beside that.
+        let name = row["name"].as_str();
+        let _ = write!(out, r#"<article class="gd" data-members="{}" data-mode="{state}"><h3>{}{} on {}</h3><p class="gd-eg">"#, esc(id), esc(project), name.map_or_else(String::new, |name| format!(", there called {},", esc(name))), esc(home));
+        if !there.is_empty() { let _ = write!(out, "Its id there is {}. ", esc(there)); }
+        let who: Option<Vec<&str>> = row["who"].as_array().map(|who| who.iter().filter_map(Value::as_str).collect());
+        if row["own"] == true {
+            let _ = write!(out, "Its members count as yours: this Fleet was started for that site.{}</p>{}", esc(&offered(row)), unchecked(row));
+            look(id, &mut out);
+            talk(id, &mut out);
+            out.push_str("</article>");
+            continue;
+        }
+        let today = if state == "yes" { "may ask today" } else { "would be the ones to ask" };
+        let _ = match who {
+            _ if row["waits"] == true => write!(out, "You said Yes to this one. It counts again if its line, once it has reached that site, opens it. No takes it out."),
+            _ if !joined => write!(out, "This lets nobody ask: no line here goes by it any more. No takes it out."),
+            _ if name.is_none() => write!(out, "Not reached yet: this computer has not heard from that site which project it is. You can say Yes once it has."),
+            None if row["who"].is_string() => write!(out, "The people that project lets work with its agents {today}, by its own rules."),
+            None => write!(out, "Those whom that site lets {today}."),
+            Some(who) if who.is_empty() => write!(out, "This line lets nobody there ask."),
+            Some(who) => write!(out, "Only {} {today}.", esc(&who.join(", "))),
+        };
+        let _ = write!(out, "{}</p>{}", esc(&offered(row)), unchecked(row));
+        // Nothing to press while it is not known which project it is.
+        if press && (!joined || name.is_some()) {
+            if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
+            let (key, words) = (format!("members:{id}"), member_words());
+            let ask = ("yes", format!("Agents then do the work that members of {project}, there called {}, ask for on {home}, signed in. They work on this computer and can read what lies on it.{} You can take it back here. Yes?", name.unwrap_or_default(), offered(row)));
+            presses(&mut out, ROUTE, &key, &json!({"id": key, "expected": seen(&member_seen(row), end)}), if joined { &words } else { &words[..1] }, state, Some(ask));
+        } else if !press {
+            let _ = write!(out, "<p>Now: {}.</p>", member_words().into_iter().find(|w| w.0 == state).map_or("No", |w| w.1));
+        }
+        look(id, &mut out);
+        talk(id, &mut out);
+        out.push_str("</article>");
+    }
+    for id in left_ids {
+        let (project, url, _) = Join::apart(id).unwrap_or_default();
+        let _ = write!(out, r#"<article class="gd"><h3>{} on {}</h3>"#, esc(project), esc(url.strip_prefix("https://").unwrap_or(url)));
+        look(id, &mut out);
+        talk(id, &mut out);
+        out.push_str("</article>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// One press: one word of [`Join::pair`] in or out of `chat.members_may_ask`. In only while a line here opens that very project;
+/// out always.
+fn post_members(store: &DecisionStore, id: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some(word) = member_words().into_iter().find(|w| w.0 == mode) else { return Err(e400("mode is no or yes; nothing was set.")) };
+    press_key(store, MEMBERS_KEY, expected, |product, _| {
+        let rows = read_members(store.state_root(), store.global_dir(), &store.own_home, key_value(product, JOIN_KEY).as_ref(), key_value(product, MEMBERS_KEY).as_ref());
+        let Some(row) = rows.iter().find(|r| r["id"] == id && r["own"] != true && (mode == "no" || r["joined"] == true && r["name"].is_string())) else {
+            return Err(e400("No line of this Fleet opens that project at that address; nothing was set."));
+        };
+        let words = if row["state"] == mode { Vec::new() } else { vec![id.to_owned()] };
+        Ok((member_seen(row), if mode == "yes" { Put::Add(words) } else { Put::Drop(words) }))
+    })?;
+    Ok(json!({"ok": true, "said": format!("Members of {} may ask its agents for work: {}.", Join::apart(id).map_or(id, |word| word.0), word.1)}))
+}
+
+fn answers_section(held: Option<&Value>, end: Option<f64>, others: bool, press: bool) -> String {
+    let state = held.and_then(Value::as_bool);
+    if !press || !others && state == Some(false) { return String::new(); }
+    let mut out = r#"<div class="gds"><article class="gd" data-answers="people"><h3>People of a project may answer its everyday cards</h3><p class="gd-eg">With Yes, an everyday card that an agent files for a project also goes to those who have a role in it, here and on the site the project lives on. An owner, admin or member of it can answer, a viewer only reads, and the agent goes on by that answer as by yours. The card stands on On You too, and the first press counts. Cards about money, a sign-in, a key, something public or a deletion, and those that write a setting, stay yours.</p>"#.to_owned();
+    let Some(on) = state else {
+        out.push_str(r#"<p class="notice warn">This setting does not read, so every card is yours alone and it cannot be set now.</p></article></div>"#);
+        return out;
+    };
+    let _ = write!(out, r#"<p class="gd-n">Now: {}</p>"#, if on { "they may answer. No takes the cards back, and no press of theirs counts after it." } else { "every card is yours alone." });
+    if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
+    let state = if on { "yes" } else { "no" };
+    let ask = ("yes", "Everybody in a project then reads the words of its everyday cards, and its owner, admins and members may answer one before you do. You can take it back here. Yes?".to_owned());
+    presses(&mut out, ROUTE, "answers:people", &json!({"id": "answers:people", "expected": seen(state, end)}), &member_words(), state, Some(ask));
+    out.push_str("</article></div>");
+    out
+}
+
+/// One press: whether a project's people answer its everyday cards. No is the shipped value again.
+fn post_answers(store: &DecisionStore, what: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some(word) = member_words().into_iter().find(|w| what == "people" && w.0 == mode) else { return Err(e400("mode is no or yes; nothing was set.")) };
+    press_key(store, PEOPLE_ANSWER, expected, |product, _| {
+        let Some(on) = key_value(product, PEOPLE_ANSWER).as_ref().and_then(Value::as_bool) else { return Err(e503("Not set: whether people answer cards does not read.")) };
+        let state = if on { "yes" } else { "no" };
+        Ok((state.to_owned(), if state == mode { Put::Add(Vec::new()) } else { Put::Whole { value: json!(mode == "yes"), follow: true } }))
+    })?;
+    Ok(json!({"ok": true, "said": format!("People of a project may answer its everyday cards: {}.", word.1)}))
 }
 
 /// Active store rules carrying a staged revision awaiting owner approval (e.g. guarded-loosening holds).
@@ -682,13 +950,14 @@ fn drawn(data: &PageData, press: bool, rest_only: bool) -> String {
     };
     let how = if press { " On: it refuses. Only a note: it lets the act through and writes it down. Off: it does nothing." } else { "" };
     format!(
-        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}{}{}{}{}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
+        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}{}{}{}{}{}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
         store_edits_section(doc.get("store_edits"), press),
         machines_section(doc.get("machines"), doc["ends"]["machines"].as_f64(), press),
         workflows_section(doc.get("paths"), doc["ends"]["paths"].as_f64(), press),
         grant_scope_section(doc.get("grant_scope"), doc["ends"]["grant_scope"].as_f64(), press),
         trust_section(&doc["trust"], doc["ends"]["trust"].as_f64(), press),
-        TURN.section(doc.get("turn"), doc["ends"]["turn"].as_f64(), press) + &GUEST.section(doc.get("guest"), doc["ends"]["guest"].as_f64(), press), esc(&SHIPPED.sampled_on), crate::outward::draw(&doc["outward"], press),
+        crate::people::section(doc.get("visitors"), doc["ends"]["visitors"].as_f64(), press, &crate::linked::open_sites(doc.get("sign_in"))) + &answers_section(doc.get("answers"), doc["ends"]["answers"].as_f64(), ["visitors", "members"].iter().any(|key| doc[*key].as_array().is_some_and(|rows| !rows.is_empty())), press) + &members_section(doc.get("members"), doc["ends"]["members"].as_f64(), doc.get("looks").and_then(Value::as_array).map_or(&[], Vec::as_slice), doc["ends"]["looks"].as_f64(), doc.get("own_talk").and_then(Value::as_array).map_or(&[], Vec::as_slice), doc["ends"]["own_talk"].as_f64(), press),
+        crate::linked::section(doc.get("sign_in"), doc["ends"]["sign_in"].as_f64(), press) + &TURN.section(doc.get("turn"), doc["ends"]["turn"].as_f64(), press) + &GUEST.section(doc.get("guest"), doc["ends"]["guest"].as_f64(), press), esc(&SHIPPED.sampled_on), crate::outward::draw(&doc["outward"], press),
     )
 }
 
@@ -702,6 +971,11 @@ pub(crate) fn post(store: &DecisionStore, payload: &Map<String, Value>) -> Write
     if let Some(name) = id.strip_prefix("machine:") { return post_machine(store, name, mode, expected); }
     if let Some(what) = id.strip_prefix("grant-scope:") { return post_grant_scope(store, what, mode, expected); }
     if let Some(what) = id.strip_prefix("files:") { return post_workflows(store, what, mode, expected); }
+    if let Some(home) = id.strip_prefix("members:") { return post_members(store, home, mode, expected); }
+    if let Some(what) = id.strip_prefix("answers:") { return post_answers(store, what, mode, expected); }
+    if let Some(home) = id.strip_prefix("look:") { return post_look(store, home, mode, expected); }
+    if let Some(home) = id.strip_prefix("own-talk:") { return post_own_talk(store, home, mode, expected); }
+    if let Some(what) = id.strip_prefix(crate::people::ID) { return crate::people::post(store, what, payload); }
     if let Some(what) = id.strip_prefix("trust:") { return post_trust(store, what, mode, expected); }
     if let Some(spec) = id.strip_prefix("store:") { return post_store_edit(store, spec, mode, expected); }
     let Some(guard) = SHIPPED.guards.iter().find(|g| g.id == id && !g.fixed) else { return Err(e400("That is not a guard in the list; nothing was set.")) };
@@ -734,5 +1008,19 @@ mod tests {
             assert!(line.contains("Always on") && !line.contains("<button"), "{line}");
         }
         assert!(page.contains("48 of 56 looked at stopped good work") && page.contains("Not counted live yet"), "{page}");
+    }
+
+    /// At phone width the page was 5,600 pixels long, most of it the two lists of kinds. Each stands folded under its first line.
+    #[test]
+    fn the_kinds_of_a_turn_stand_folded_under_everything_below() {
+        let data = PageData::ready(Vec::new(), Map::from_iter([("document".to_owned(), json!({"checks": {}, "turn": [], "guest": []}))]));
+        let page = draw(&data, true);
+        for list in [&TURN, &GUEST] {
+            let whole = page.split(&format!("<h2>{}</h2>", list.title)).nth(1).unwrap().split("<h2>").next().unwrap();
+            let (open, folded) = whole.split_once("<details").unwrap_or_else(|| panic!("nothing is folded under {}: {whole}", list.title));
+            assert!(open.contains(&format!("data-{}=\"all\"", list.id)) && !open.contains(&format!("data-{}=\"{}\"", list.id, list.kinds[0])), "{open}");
+            let folded = folded.split("</details>").next().unwrap();
+            assert!(list.kinds.iter().all(|kind| folded.contains(&format!("data-{}=\"{kind}\"", list.id))), "{folded}");
+        }
     }
 }

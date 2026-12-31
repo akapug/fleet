@@ -18,6 +18,7 @@ use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::peer::effective_uid;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_seats::census::{is_pid_gone, read_stat};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -33,7 +34,8 @@ pub const RECORD_NAME: &str = "fleet-shared-ff.UNKNOWN.json";
 
 /// Git state markers or sibling locks that indicate an operation is in flight in `.git/`. Not AUTO_MERGE: git leaves it behind
 /// when the merge is over, and a merge still open has its MERGE_HEAD.
-const IN_FLIGHT_MARKERS: &[&str] = &[
+/// Git state markers that say an operation is in flight in `.git/`, whatever lock is being judged.
+const OPERATION_MARKERS: &[&str] = &[
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -42,6 +44,11 @@ const IN_FLIGHT_MARKERS: &[&str] = &[
     "BISECT_LOG",
     "sequencer",
     "gc.pid",
+];
+
+/// The locks beside an `index.lock` that say the same. `packed-refs.lock` is among them for an index lock, and is itself a
+/// ref lock judged by [`RefLockWatch::look`], which therefore reads the operation markers only.
+const IN_FLIGHT_MARKERS: &[&str] = &[
     "HEAD.lock",
     "packed-refs.lock",
     "shallow.lock",
@@ -210,6 +217,32 @@ fn has_elevated_caps(pid_dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// What `pid`'s own `/proc` says of the holder test: whether it is a git of the lock's owner, its words, and the tick it
+/// started at (`/proc/<pid>/stat` field 22), which tells one life of a pid from the next that took its number.
+/// `Ok(None)`: not a git of this owner, or gone. `Err(why)`: what does not read, so nothing is ruled out.
+fn git_worker(dir: &Path, owner_uid: u32, pid: &str) -> Result<Option<(String, u64)>, String> {
+    let unread = |what: &str, e: &dyn std::fmt::Display| format!("pid {pid} runs as the lock's owner and its {what} does not read: {e}");
+    match fs::metadata(dir) {
+        Ok(md) if md.uid() == owner_uid => {}
+        Err(e) if !is_pid_gone(&e) => return Err(unread("owner", &e)),
+        _ => return Ok(None),
+    }
+    // fail-open-allow: a process that ended owns no lock; any other unread stat is carried out as a holder
+    let stat = match fs::read(dir.join("stat")) {
+        Ok(raw) => match read_stat(&raw) {
+            Some(Some(stat)) => stat,
+            Some(None) => return Ok(None),
+            None => return Err(unread("stat", &"not a stat line")),
+        },
+        Err(e) if is_pid_gone(&e) => return Ok(None),
+        Err(e) => return Err(unread("stat", &e)),
+    };
+    if !stat.comm.starts_with("git") {
+        return Ok(None);
+    }
+    Ok(Some((stat.comm, stat.starttime)))
+}
+
 /// Why process `pid` may be the git that owns `lock` with no handle on it, else `None`: a git process of the lock's owner,
 /// its working folder in the checkout or its git folder this one ([`works_on`]; `-C` needs no reading, git has moved there).
 /// What does not read is a holder. When it started is not asked: the clock it is told by may have been set since, and a lock
@@ -219,25 +252,12 @@ fn git_at_work(lock: &Path, lock_md: &fs::Metadata, proc: &Path, pid: &str) -> O
     let unread = |what: &str, e: &dyn std::fmt::Display| {
         Some(format!("pid {pid} runs as the lock's owner and its {what} does not read: {e}"))
     };
-    match fs::metadata(&dir) {
-        Ok(md) if md.uid() == lock_md.uid() => {}
-        Err(e) if !is_pid_gone(&e) => return unread("owner", &e),
-        _ => return None,
-    }
-    // fail-open-allow: a process that ended owns no lock; any other unread stat is carried out as a holder
-    let stat = match fs::read(dir.join("stat")) {
-        Ok(raw) => match read_stat(&raw) {
-            Some(Some(stat)) => stat,
-            Some(None) => return None,
-            None => return unread("stat", &"not a stat line"),
-        },
-        Err(e) if is_pid_gone(&e) => return None,
-        Err(e) => return unread("stat", &e),
+    let (comm, _) = match git_worker(dir.as_path(), lock_md.uid(), pid) {
+        Err(why) => return Some(why),
+        Ok(None) => return None,
+        Ok(Some(found)) => found,
     };
-    if !stat.comm.starts_with("git") {
-        return None;
-    }
-    let at_work = || Some(format!("pid {pid} ({}) is at work in this checkout", stat.comm));
+    let at_work = || Some(format!("pid {pid} ({comm}) is at work in this checkout"));
     let Some(gitdir) = lock.parent() else {
         return unread("checkout", &"the lock has no parent");
     };
@@ -410,12 +430,8 @@ fn holds_open(lock_id: (u64, u64), uid: u32, proc: &Path, pid: &str) -> Option<F
     None
 }
 
-fn read_lock_and_pids(path: &Path, proc: &Path) -> Result<(fs::Metadata, PathBuf, Vec<String>), String> {
-    let lock_md = fs::symlink_metadata(path).map_err(|e| format!("the lock could not be read: {e}"))?;
-    if lock_md.file_type().is_symlink() {
-        return Err("the lock path is a symlink".to_string());
-    }
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+/// Every pid the process table shows, sorted: the names that are all digits.
+fn pid_names(proc: &Path) -> Result<Vec<String>, String> {
     let entries = fs::read_dir(proc).map_err(|e| format!("the process table could not be read: {e}"))?;
     let mut pids: Vec<String> = Vec::new();
     for entry in entries {
@@ -431,7 +447,16 @@ fn read_lock_and_pids(path: &Path, proc: &Path) -> Result<(fs::Metadata, PathBuf
         }
     }
     pids.sort();
-    Ok((lock_md, real, pids))
+    Ok(pids)
+}
+
+fn read_lock_and_pids(path: &Path, proc: &Path) -> Result<(fs::Metadata, PathBuf, Vec<String>), String> {
+    let lock_md = fs::symlink_metadata(path).map_err(|e| format!("the lock could not be read: {e}"))?;
+    if lock_md.file_type().is_symlink() {
+        return Err("the lock path is a symlink".to_string());
+    }
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((lock_md, real, pid_names(proc)?))
 }
 
 /// Why a git process of this checkout's owner may be at work on it, else `None`: the process table's own proof
@@ -446,24 +471,10 @@ pub fn git_process_at_work(gitdir: &Path, proc: &Path) -> Option<String> {
         Ok(md) => md,
         Err(e) => return Some(format!("the git dir does not read, so nothing rules a git out: {e}")),
     };
-    let entries = match fs::read_dir(proc) {
-        Ok(rd) => rd,
-        Err(e) => return Some(format!("the process table could not be read: {e}")),
+    let pids = match pid_names(proc) {
+        Ok(pids) => pids,
+        Err(why) => return Some(why),
     };
-    let mut pids: Vec<String> = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) if is_pid_gone(&e) => continue,
-            Err(e) => return Some(format!("the process table could not be read: {e}")),
-        };
-        if let Ok(name) = entry.file_name().into_string() {
-            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
-                pids.push(name);
-            }
-        }
-    }
-    pids.sort();
     let stand = gitdir.join("index.lock");
     pids.into_iter().find_map(|pid| {
         settled(
@@ -618,7 +629,7 @@ pub fn heal_stale_lock(
     if fs::symlink_metadata(gitdir.join(RECORD_NAME)).is_ok() {
         return kept("a previous shared-ff pass left an in-flight record");
     }
-    for marker in IN_FLIGHT_MARKERS {
+    for marker in OPERATION_MARKERS.iter().chain(IN_FLIGHT_MARKERS) {
         if fs::symlink_metadata(gitdir.join(marker)).is_ok() {
             return kept(&format!("a git operation is in flight ({marker})"));
         }
@@ -672,3 +683,332 @@ pub fn heal_stale_lock(
     ))
 }
 
+
+// A ref lock is written by a git that creates it, CLOSES it, and renames it later, so "no process has it open" proves
+// nothing here, and "no git at work in this checkout" never comes true in a busy shared folder: linked worktrees share
+// these refs, so some git is always here. So a ref lock is judged by TWO LOOKS instead:
+//
+//   1. When it is first seen (key: path, inode, ctime) remember the gits at work on this repository then, each by its pid
+//      and the tick it started at. A git that starts later cannot be its holder.
+//   2. At a later look, [`REF_LOCK_MIN_AGE_S`] on: the same lock (same key) still stands and every remembered git has
+//      ended (its pid gone, or another start tick) -> dead: rename it into `.git/fleet-stale-locks/` (never delete) and
+//      say it once with its age. One remembered git alive -> it stays. Anything of `/proc` that does not read counts as
+//      alive. The memory lives in the pass, so after a restart it begins anew.
+//
+// [`git_at_work`] looks at the main checkout only and is left as it is for `index.lock`; a ref lock is judged against the
+// COMMON folder, so a git of a linked worktree ([`worktree_gitdirs`]) counts too.
+// ---------------------------------------------------------------------------
+
+/// Seconds a ref lock must have stood since it was first seen before the second look judges it dead.
+pub const REF_LOCK_MIN_AGE_S: f64 = 60.0;
+pub const REF_LOCK_BEAT_S: u64 = 90;
+/// The depth of the walk under `refs/`: git's own refs are three deep at most (`refs/remotes/origin/main`).
+const REF_WALK_DEPTH: usize = 16;
+
+/// What stands for one ref lock: its path and the inode and ctime that say it is the same file, not another that took its
+/// name while this one was moved.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RefLockKey {
+    pub path: PathBuf,
+    pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: u32,
+}
+
+impl RefLockKey {
+    fn of(path: &Path, md: &fs::Metadata) -> Self {
+        Self { path: path.to_path_buf(), ino: md.ino(), ctime: md.ctime(), ctime_nsec: md.ctime_nsec() as u32 }
+    }
+
+    fn same_file(&self, md: &fs::Metadata) -> bool {
+        (self.ino, self.ctime, self.ctime_nsec) == (md.ino(), md.ctime(), md.ctime_nsec() as u32)
+    }
+}
+
+/// A git at work on this repository when a ref lock was first seen, and the tick it started at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remembered {
+    /// Its pid and the tick it started at: gone, or another tick, says it ended.
+    Git { pid: String, start: u64 },
+    /// Incomplete evidence: discard this observation and require two fresh looks.
+    Unread(String),
+}
+
+impl Remembered {
+    /// Whether this git has ended: its pid gone, or the tick it started at no longer its own. A zombie has given its
+    /// handles back, so it holds nothing. What does not read counts as alive.
+    fn ended(&self, proc: &Path) -> bool {
+        match self {
+            Remembered::Unread(_) => false,
+            // fail-open-allow: a stat that does not read says nothing of the git that may still hold this lock
+            Remembered::Git { pid, start } => match fs::read(proc.join(pid).join("stat")) {
+                Ok(raw) => match read_stat(&raw) {
+                    Some(Some(stat)) => stat.starttime != *start,
+                    Some(None) => true,
+                    None => false,
+                },
+                Err(e) if is_pid_gone(&e) => true,
+                Err(_) => false,
+            },
+        }
+    }
+}
+
+/// Check `packed-refs.lock` and every namespace under `refs/` on each look. Use directory entry types where available
+/// so ordinary refs need neither a stat nor a full path. Only lock candidates need fresh metadata.
+fn ref_locks(gitdir: &Path) -> Vec<(PathBuf, fs::Metadata)> {
+    let mut out = Vec::new();
+    let packed = gitdir.join("packed-refs.lock");
+    if let Ok(md) = fs::symlink_metadata(&packed) {
+        if md.file_type().is_file() {
+            out.push((packed, md));
+        }
+    }
+    let refs = gitdir.join("refs");
+    if !fs::symlink_metadata(&refs).is_ok_and(|md| md.is_dir()) {
+        return out;
+    }
+    let mut walk = vec![(refs, 0usize)];
+    while let Some((dir, depth)) = walk.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < REF_WALK_DEPTH {
+                    walk.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() && Path::new(&entry.file_name()).extension() == Some(OsStr::new("lock")) {
+                // The name may have been replaced since read_dir. Recheck without following a link.
+                let Ok(md) = entry.metadata() else { continue };
+                if md.is_file() {
+                    out.push((entry.path(), md));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The git folders that share this repository's refs: the common folder itself, and each linked worktree's own, whose
+/// `.git` is a file naming `<common>/worktrees/<name>/gitdir`.
+fn worktree_gitdirs(common: &Path) -> Vec<PathBuf> {
+    let mut out = vec![common.to_path_buf()];
+    let Ok(rd) = fs::read_dir(common.join("worktrees")) else { return out };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        let Ok((raw, _)) = read_no_follow(&dir.join("gitdir"), POINTER_MAX_BYTES, false) else { continue };
+        let text = String::from_utf8_lossy(&raw);
+        let named = text.trim();
+        if named.is_empty() {
+            continue;
+        }
+        // The folder itself is what shares these refs and what a git names as its GIT_DIR; the pointer only says
+        // whether this folder is a registered worktree, and can name a folder that is gone.
+        out.push(dir);
+    }
+    out
+}
+
+/// The gits at work on this repository now, each by the tick it started at. `Err(why)` when the process table does not
+/// read, so nothing can be ruled out and every remembered git stays alive.
+fn gits_at_work(common: &Path, proc: &Path) -> Result<Vec<Remembered>, String> {
+    let owner = fs::metadata(common).map_err(|e| format!("the git folder does not read, so nothing rules a git out: {e}"))?;
+    let gitdirs = worktree_gitdirs(common);
+    let mut out = Vec::new();
+    for pid in pid_names(proc)? {
+        let dir = proc.join(&pid);
+        // fail-open-allow: a process that ended owns no lock; any other unread stat is carried out as a holder
+        let (comm, start) = match git_worker(&dir, owner.uid(), &pid) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(why) => {
+                out.push(Remembered::Unread(why));
+                continue;
+            }
+        };
+        // As [`git_at_work`], but against every folder that shares these refs: a git in a linked worktree writes here too.
+        let cwd = match fs::read_link(dir.join("cwd")) {
+            Ok(to) => to,
+            Err(e) if is_pid_gone(&e) => continue,
+            Err(e) => {
+                out.push(Remembered::Unread(format!("pid {pid} runs as the owner and its working folder does not read: {e}")));
+                continue;
+            }
+        };
+        let read = |name: &str| read_no_follow(&dir.join(name), PROC_READ_MAX_BYTES, false).map(|(raw, _)| raw);
+        let environ = match read("environ") {
+            Ok(raw) => raw,
+            Err(e) if is_pid_gone(&e) => continue,
+            Err(_) => {
+                out.push(Remembered::Unread(format!("pid {pid} ({comm}) runs as the owner and its environment does not read")));
+                continue;
+            }
+        };
+        let cmdline = match read("cmdline") {
+            Ok(raw) => raw,
+            Err(e) if is_pid_gone(&e) => continue,
+            Err(_) => {
+                out.push(Remembered::Unread(format!("pid {pid} ({comm}) runs as the owner and its words do not read")));
+                continue;
+            }
+        };
+        let mut unread = None;
+        let mut holder = false;
+        for gitdir in &gitdirs {
+            let Ok(gitdir_md) = fs::metadata(gitdir) else { continue };
+            // The checkout may be gone while its administrative directory still serves GIT_DIR.
+            // Keep checking that directory and explicit names even without a checkout inode.
+            let (root, top_id) = checkout_root_for_gitdir(gitdir)
+                .and_then(|root| fs::metadata(&root).ok().map(|md| (root, file_id(&md))))
+                .unwrap_or_else(|| (gitdir.clone(), file_id(&gitdir_md)));
+            match dir_inside_targets(&dir.join("cwd"), &cwd, &root, top_id, gitdir, file_id(&gitdir_md)) {
+                Ok(true) => {
+                    holder = true;
+                    break;
+                }
+                Ok(false) => match works_on(&dir, &environ, &cmdline, gitdir) {
+                    Ok(true) => {
+                        holder = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
+                    Err(e) => {
+                        unread = Some(format!("pid {pid} ({comm}) runs as the owner and its git folder cannot be read: {e}"));
+                        break;
+                    }
+                },
+                Err(e) if is_pid_gone(&e) => break,
+                // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
+                Err(e) => {
+                    unread = Some(format!("pid {pid} ({comm}) runs as the owner and its working folder cannot be read: {e}"));
+                    break;
+                }
+            }
+        }
+        // As [`git_at_work`]: a git that is at work holds, and one whose folder does not read holds too.
+        if holder {
+            out.push(Remembered::Git { pid, start });
+        } else if let Some(why) = unread {
+            out.push(Remembered::Unread(why));
+        }
+    }
+    Ok(out)
+}
+
+/// One repository's ref locks and the memory the two looks stand on. The beat holds it, so a restart begins anew.
+#[derive(Default)]
+pub struct RefLockWatch {
+    seen: BTreeMap<PathBuf, (RefLockKey, f64, Vec<Remembered>)>,
+}
+
+impl RefLockWatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One look over `root`'s ref locks. A lock first seen is remembered with the gits at work then and left; the same
+    /// lock at a later look, [`REF_LOCK_MIN_AGE_S`] on, whose every remembered git has ended, is dead: moved into
+    /// `.git/fleet-stale-locks/` and said once with its age. Nothing else is touched: another owner's file, a link, a
+    /// folder with an operation in flight, and a lock a git of a later start could own. A lock that no longer stands is
+    /// forgotten, so a git that concluded its write and a lock another git left later are each judged on their own.
+    ///
+    /// -> one `(line, key)` per moved lock, the key the same for one lock each pass, so it is told once.
+    pub fn look(&mut self, root: &Path, now_s: f64, proc: &Path) -> Vec<(String, String)> {
+        let gitdir = match fs::metadata(root.join(".git")) {
+            Ok(md) if md.is_dir() => root.join(".git"),
+            _ => return Vec::new(),
+        };
+        if fs::canonicalize(&gitdir).ok().as_deref() != Some(gitdir.as_path()) {
+            return Vec::new();
+        }
+        let locks = ref_locks(&gitdir);
+        // What stands in THIS repository now: the memory keeps only these of its, so a lock that is gone is forgotten.
+        // One watch serves every checkout of the registry, so the locks of the others stay: a look over one forgets none.
+        let standing: Vec<PathBuf> = locks.iter().map(|(path, _)| path.clone()).collect();
+        self.seen.retain(|path, _| !path.starts_with(&gitdir) || standing.contains(path));
+        if locks.is_empty() {
+            return Vec::new();
+        }
+        let my_uid = effective_uid();
+        let workers = match gits_at_work(&gitdir, proc) {
+            Ok(gits) if !gits.iter().any(|git| matches!(git, Remembered::Unread(_))) => gits,
+            // An incomplete look neither authorizes a move nor pins the lock forever.
+            // Only this repository loses its observations; the next clean look is first.
+            _ => {
+                self.seen.retain(|path, _| !path.starts_with(&gitdir));
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for (path, md) in &locks {
+            let key = RefLockKey::of(path, md);
+            let stood = match self.seen.get(path) {
+                Some((seen, first_s, gits)) if seen.same_file(md) => (now_s - first_s, gits.clone()),
+                _ => {
+                    // The first look: remember the gits at work on this repository then. A git that starts later cannot
+                    // be its holder, so this is the only look that can say who holds it.
+                    self.seen.insert(path.clone(), (key.clone(), now_s, workers.clone()));
+                    continue;
+                }
+            };
+            let (stood_s, gits) = stood;
+            let age_s = now_s - (md.mtime() as f64 + (md.mtime_nsec() as f64 / 1e9));
+            if stood_s < REF_LOCK_MIN_AGE_S {
+                continue;
+            }
+            // A git remembered at the first look that is still here holds it; one that started after cannot.
+            if gits.iter().any(|git| !git.ended(proc)) {
+                continue;
+            }
+            if OPERATION_MARKERS.iter().any(|marker| fs::symlink_metadata(gitdir.join(marker)).is_ok()) {
+                continue;
+            }
+            if md.uid() != my_uid || md.nlink() != 1 {
+                continue;
+            }
+            // A closed descriptor proves nothing, but an open one vetoes the move even
+            // for a non-git writer. Unread descriptors also require fresh evidence.
+            if open_file_holder(path, proc).is_some() {
+                self.seen.remove(path);
+                continue;
+            }
+            let aside = gitdir.join(ASIDE_DIR);
+            if fs::create_dir_all(&aside).is_err() {
+                continue;
+            }
+            match fs::symlink_metadata(&aside) {
+                Ok(found) if found.file_type().is_dir() => {}
+                _ => continue,
+            }
+            let stamp = utc_stamp(now_s);
+            let tail = path.strip_prefix(&gitdir).unwrap_or(path.as_path()).to_path_buf();
+            // Flat: the ref it came from with its slashes made one word, the moment it was moved, the moment twice
+            // over, so two locks of one ref left in the same second do not land on one name.
+            let named = tail.display().to_string().replace('/', "-");
+            let dest = aside.join(format!("{named}.{stamp}.{}", unix_nanos()));
+            let fresh = match fs::symlink_metadata(path) {
+                Ok(md) => md,
+                Err(_) => continue,
+            };
+            if !key.same_file(&fresh) {
+                continue;
+            }
+            if fs::rename(path, &dest).is_err() {
+                continue;
+            }
+            out.push((
+                format!(
+                    "moved {}'s {} aside: {} min old, every git remembered at its first look has ended; kept at {}",
+                    root.display(),
+                    path.display(),
+                    (age_s / 60.0).floor() as i64,
+                    dest.display()
+                ),
+                format!("shared-ff-ref-lock:{}:{}:{}:{}.{}", root.display(), key.path.display(), key.ino, key.ctime, key.ctime_nsec),
+            ));
+        }
+        out
+    }
+}

@@ -405,6 +405,20 @@ impl ExportLists {
         ExportLists { names, needles, patterns, digest }
     }
 
+    /// Whether `text` holds a private name, a needle or a secret's shape; Err where a list does not read.
+    pub fn holds(&self, text: &str) -> Result<bool, String> {
+        let names = self.names.as_ref().map_err(Clone::clone)?;
+        let needles = self.needles.as_ref().map_err(Clone::clone)?;
+        Ok(!name_hits(text, names).is_empty()
+            || !needle_hits(text.to_lowercase().as_bytes(), needles).is_empty()
+            || self.patterns.iter().any(|(_, shape)| shape.is_match(text)))
+    }
+
+    /// The files of the lists that do not read, by name: while one is missing [`ExportLists::holds`] says nothing is clean.
+    pub fn missing(&self) -> Vec<&'static str> {
+        [(NAMES_FILE, self.names.is_err()), (NEEDLES_FILE, self.needles.is_err())].into_iter().filter(|(_, gone)| *gone).map(|(file, _)| file).collect()
+    }
+
     /// The digest of the names and needles files' bytes and the compiled secret shapes.
     pub fn digest(&self) -> &str {
         &self.digest

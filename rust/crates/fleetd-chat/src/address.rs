@@ -133,10 +133,12 @@ pub fn addressee_tokens(text: &str) -> Vec<String> {
             && t.get(i + 1).is_some_and(char::is_ascii_alphanumeric)
         {
             let j = scan_while(&t, i + 1, |c| !addressee_stop(c) && c != '\u{60}');
+            let token = &t[i + 1..j];
             // `@scope/name@version` is a package, not a seat.
-            let package = t.get(j) == Some(&'@') && t[i + 1..j].contains(&'/');
-            if !package && (j == t.len() || addressee_stop(t[j])) {
-                out.push(t[i + 1..j].iter().collect());
+            let package = t.get(j) == Some(&'@') && token.contains(&'/');
+            let multi_slash = token.iter().filter(|&&c| c == '/').count() > 1;
+            if !package && !multi_slash && (j == t.len() || addressee_stop(t[j])) {
+                out.push(token.iter().collect());
                 i = j;
                 continue;
             }
@@ -543,5 +545,21 @@ mod tests {
         // `mentions_any` is the one reader over a list of names, and reads the text as typed.
         assert!(mentions_any("thanks @DAVE.", std::slice::from_ref(&dave)));
         assert!(!mentions_any("thanks nobody.", &[dave]));
+    }
+
+    #[test]
+    fn a_two_slash_token_is_no_addressee() {
+        // The case: a post quoting a model name reads no addressee, so no MALFORMED disclosure can fire.
+        assert!(addressee_tokens("error says @cf/google/gemma-4-26b-a4b-it is unavailable").is_empty());
+        assert!(addressee_tokens("@a/b/c/d @x/y/z/w").is_empty());
+        // @seat, @seat/child and @all are kept, even beside the model name.
+        assert_eq!(
+            addressee_tokens("quoting @cf/google/gemma-4-26b-a4b-it, ask @dave, @seat/child and @all"),
+            vec!["dave", "seat/child", "all"]
+        );
+        // A wrong name with one slash still reaches the door, which says MALFORMED or unknown.
+        assert_eq!(addressee_tokens("@badseat/child go"), vec!["badseat/child"]);
+        // A package `@scope/name@version` stays no addressee as before.
+        assert!(addressee_tokens("run @scope/name@version please").is_empty());
     }
 }

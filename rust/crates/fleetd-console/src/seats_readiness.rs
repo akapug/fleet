@@ -4,6 +4,7 @@
 
 use crate::backing::{read_cached_bounded_bytes, PageData, ReadError};
 use fleetd_infra::json::truthy;
+use fleetd_infra::refcheck::{valid_git_token, valid_ref_name};
 use fleetd_infra::time::state_age;
 use fleetd_seats::gather::{Watched, UPSTREAM_CLEAR, UPSTREAM_DARK};
 use fleetd_seats::host::Settings as SeatSettings;
@@ -61,24 +62,6 @@ fn preview_list(items: &[String]) -> String {
             items.len() - PREVIEW_MAX
         )
     }
-}
-
-fn valid_git_token(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && !s.contains("..")
-        && !s.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
-}
-
-fn valid_ref_name(s: &str) -> bool {
-    valid_git_token(s)
-        && !s.starts_with(['/', '+', '.'])
-        && !s.ends_with(['/', '.'])
-        && !s.ends_with(".lock")
-        && !s.contains("//")
-        && !s.contains("/.")
-        && !s.contains("@{")
-        && !s.contains([':', '~', '^', '?', '*', '[', '\\'])
 }
 
 fn expand_path(raw: &str) -> PathBuf {

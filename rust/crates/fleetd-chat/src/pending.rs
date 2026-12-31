@@ -1385,6 +1385,10 @@ pub fn warm_owed_index(store: &ChatStore) {
     crate::owedindex::warm_index(store);
 }
 
+pub fn last_posted(store: &ChatStore, who: &str) -> Option<f64> {
+    crate::owedindex::last_posted(store, who)
+}
+
 impl Pending<'_> {
     fn cursor(&self, room: &str, seat: &str, session: Option<&str>) -> Result<Option<CursorOffsets>, Fault> {
         let mut name = format!("{}.cursor.{}", slug(room), seat_key(seat));
@@ -2195,15 +2199,15 @@ impl Pending<'_> {
         out
     }
 
-    /// `reader` is who asks: a seat that moves is not told the rows that wait for its move, whoever else asks is.
+    /// `reader` is who asks: a seat is not told the rows that are not for its running turn, whoever else asks is.
     pub(crate) fn render_authorized(&self, auth: &crate::readop::AuthorizedSeat, outbound: bool, reader: &str) -> Vec<String> {
         let seat = auth.seat.as_str();
         let shown = self.pending_at_authorized(auth, Some(50), crate::readop::now_epoch() as f64);
         let Shown { items, total, counts, owed, prose, done_hidden, overflow_unresolved, faults, .. } = shown;
         let mut inbound = self.owed_half(seat);
-        let for_move = auth.aliases.iter().any(|own| crate::names::recipient_matches(own, reader)).then(|| crate::look::ForAfterMove::of(self.store, self.settings, seat)).flatten();
+        let for_later = auth.aliases.iter().any(|own| crate::names::recipient_matches(own, reader)).then(|| crate::look::ForLater::of(self.store, self.settings, seat)).flatten();
         let mut waiting = None;
-        if let (Some(kept), Ok((n, rows, _))) = (&for_move, &mut inbound) {
+        if let (Some(kept), Ok((n, rows, _))) = (&for_later, &mut inbound) {
             let found = rows.len();
             rows.retain(|r| !kept.keeps_id(&r.id));
             *n -= (found - rows.len()) as i64;
@@ -2401,6 +2405,9 @@ const VERDICTS: [&str; 5] = ["agreed", "agree", "concur", "outcome", "finding"];
 /// The words that say a row waits for nothing.
 const NO_ANSWER: [&str; 4] = ["no reply needed", "no answer needed", "nothing needed", "no action needed"];
 
+/// The mark a writer ends a row with to say it waits for no reply ([`crate::look::wants_nothing`]).
+pub(crate) const NO_REPLY: &str = "[NO REPLY]";
+
 /// The explicit read request shared by the inbox and a bundling watch, without the inbox's prose heuristics.
 pub(crate) fn read_first_tag(lead: &str) -> bool {
     ["READ FIRST", "READ-FIRST"].iter().any(|t| address::has_tag(lead, t))
@@ -2455,16 +2462,20 @@ fn names_commit(low: &str) -> bool {
     })
 }
 
+/// Whether a row says itself that it waits for no answer: it ends `[NO REPLY]`, the mark [`crate::look::wants_nothing`] reads.
+pub(crate) fn says_no_reply(row: &Row) -> bool {
+    text_of(row).trim_end().ends_with(NO_REPLY)
+}
+
 /// Whether the row itself says it waits for an answer of one of `names`: [`is_named_ask`], a meld invite or a sealed ask.
-/// By its form, never by its words: a finished report and a pointer to another room read like asks.
 pub(crate) fn waits_for_answer(row: &Row, names: &[String]) -> bool {
-    is_named_ask(row, names) || is_invite(row, names) || sealed_ask_of(row, names)
+    !says_no_reply(row) && (is_named_ask(row, names) || is_invite(row, names) || sealed_ask_of(row, names))
 }
 
 /// Whether the row is put to one of `names` and asks for a read, a release or an answer in plain text ([`asks_for_read`]).
 pub(crate) fn waits_for_read(row: &Row, names: &[String], asks: &dyn Fn(&str) -> bool) -> bool {
     let text = text_of(row);
-    names_seat(row, text, names) && asks_for_read(text, asks)
+    !says_no_reply(row) && names_seat(row, text, names) && asks_for_read(text, asks)
 }
 
 /// [`is_ask`], or an `[ASK]` that names one of `names` the same way: the asks the answer clock counts (reach.rs).

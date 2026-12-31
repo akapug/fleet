@@ -63,6 +63,18 @@ var (
 	nodeSleep = time.Sleep
 )
 
+// driveLines is what fabd says of each solid-state drive of a node.list row (its drive_wear), a line each.
+func driveLines(row map[string]any) []string {
+	wear, _ := row["drive_wear"].(map[string]any)
+	drives, _ := wear["drives"].([]any)
+	lines := make([]string, 0, len(drives))
+	for _, one := range drives {
+		d, _ := one.(map[string]any)
+		lines = append(lines, strings.TrimSpace(fmt.Sprintf("%s %s", fabd.Str(d["name"]), fabd.Str(d["model"])))+": "+fabd.Str(d["said"]))
+	}
+	return lines
+}
+
 // nodeStates is each computer of node.list on one line: up, NO or LATE (its probe), and the hold on it.
 func nodeStates(nodes []any) string {
 	var b strings.Builder
@@ -76,6 +88,9 @@ func nodeStates(nodes []any) string {
 			up = "yes"
 		}
 		fmt.Fprintf(&b, "%-12s up %-4s hold %s\n", fabd.PyStr(row["node"]), up, fabd.HoldWord(row))
+		for _, line := range driveLines(row) {
+			fmt.Fprintf(&b, "  drive %s\n", line)
+		}
 	}
 	return b.String()
 }
@@ -171,6 +186,16 @@ func cmdNode(argv []string) int {
 			return answerErr(err)
 		}
 		fmt.Println(holdLine(node, reply))
+		if table, err := fabd.CallRetrying(binding, proto.Request{Op: "node.list"}, ""); err == nil {
+			rows, _ := table["nodes"].([]any)
+			for _, raw := range rows {
+				if row, _ := raw.(map[string]any); fabd.Str(row["node"]) == node {
+					for _, line := range driveLines(row) {
+						fmt.Println("  drive " + line)
+					}
+				}
+			}
+		}
 		if lent, _ := last["lent"].(map[string]any); lent != nil {
 			fmt.Printf("  lent, for %s; %s\n", strings.Join(strWords(lent["projects"]), ", "), fabd.Str(lent["end"]))
 		}

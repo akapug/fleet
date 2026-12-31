@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -15,13 +17,34 @@ const (
 	maxSupersedeBranchBytes = maxLaneBytes - 17
 )
 
-// SupersedeBranch returns the branch a checkout is on, or "" on a detached HEAD or shared branch
-// (main/master). Soft: a submit hint never fails a submit.
+// branchCache holds the branch a checkout is on, read once per folder for the life of the process. One
+// submit asks for it three times (SupersedeKey, and LaneHead and ServesWords through SubmitLane); every
+// ask after the first reuses the answer, so a submit starts `git symbolic-ref` once, not three times.
+// Keyed by the absolute folder path so two spellings of one checkout share the one answer.
+var branchCache sync.Map // repoDir (abs) -> branch (string)
+
+// ResetBranchCache clears the branch cache. Test-only: a test that switches branches in the same folder
+// must reset the cache, since a real submit never does (one submit = one process = one branch state).
+func ResetBranchCache() {
+	branchCache.Range(func(key, _ any) bool {
+		branchCache.Delete(key)
+		return true
+	})
+}
+
 func SupersedeBranch(repoDir string) string {
+	key := repoDir
+	if abs, err := filepath.Abs(repoDir); err == nil {
+		key = abs
+	}
+	if cached, ok := branchCache.Load(key); ok {
+		return cached.(string)
+	}
 	branch, err := Git(repoDir, "symbolic-ref", "-q", "--short", "HEAD")
 	if err != nil || branch == "main" || branch == "master" {
-		return ""
+		branch = ""
 	}
+	branchCache.Store(key, branch)
 	return branch
 }
 

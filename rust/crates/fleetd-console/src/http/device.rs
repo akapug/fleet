@@ -2,9 +2,11 @@
 //! The viewer list admits reads, not sign-in. No loopback bootstrap here: a program
 //! running as the same Linux user could press that button too. The owner-door hook
 //! constrains cooperating agents but is not evidence of a human at the keyboard.
-use super::{cookie_for_listener, cookie_value, token_equal, Console, HttpRequest, HttpResponse};
+use super::{cookie_for_listener, cookie_value, holds, token_equal, Console, HttpRequest, HttpResponse};
 use crate::listen::ListenerKind;
+use crate::people::Listed;
 use fleetd_infra::device_map;
+use fleetd_room::people::To;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -60,7 +62,6 @@ pub(super) fn hub_post(path: &str) -> bool {
                 | "/api/owner/node"
                 | "/api/owner/piece"
                 | "/api/owner/projects/state"
-                | "/api/owner/prune"
                 | "/api/owner/reboot-plan"
                 | "/api/owner/ship/mode"
                 | "/api/owner/skill"
@@ -84,6 +85,9 @@ pub(super) type Lookup = Arc<dyn Fn(SocketAddr) -> Option<DeviceMatch> + Send + 
 
 pub enum DeviceMatch {
     Verified(OwnerDevice),
+    /// The device of somebody on the owner's list of people, by the same proof: `console.visitors` names its login, and neither
+    /// the owner's lists nor a worker's hold it. It is nobody's session: http/visitor.rs answers it and nothing else does.
+    Listed(Listed),
     /// The daemon named the device and the owner's lists read: it is not his, or it is a worker. Nothing admits on this variant.
     NotEnrolled,
     MissingWorker(String),
@@ -98,6 +102,14 @@ pub struct OwnerDevice {
     pub(super) unmapped: Vec<String>,
 }
 
+/// Whom the owner's list of people says is at the device. The owner's own login and a worker's device are nobody here.
+fn listed_person(settings: &Map<String, Value>, binding: &str) -> Option<Listed> {
+    let (login, id) = binding.rsplit_once('/')?;
+    let list = settings.get(crate::people::KEY).filter(|list| list.as_array().is_some_and(|lines| !lines.is_empty()))?;
+    if login_ok(settings, login) || device_map::pairs(settings.get(device_map::KEY))?.contains_key(id) { return None; }
+    Listed::find(Some(list), login, binding)
+}
+
 impl OwnerDevice {
     /// The caller supplies fresh effective settings, a complete Fab register and the
     /// local daemon's verified (login, stable node ID, current name) for this socket.
@@ -107,9 +119,10 @@ impl OwnerDevice {
         (login, id, name): (String, String, String),
     ) -> Option<DeviceMatch> {
         let binding = format!("{login}/{id}");
-        if !enrolled(settings, &binding)? {
-            return Some(DeviceMatch::NotEnrolled);
-        }
+        let listed = if enrolled(settings, &binding)? { None } else {
+            let Some(listed) = listed_person(settings, &binding) else { return Some(DeviceMatch::NotEnrolled) };
+            Some(listed)
+        };
         if name.is_empty() || name.len() > 255 || name.contains(char::is_control) {
             return None;
         }
@@ -123,7 +136,11 @@ impl OwnerDevice {
         };
         let set_up = excluded.values().any(|worker| device_map::states(&excluded, worker));
         if let Some(worker) = unmapped.iter().find(|w| !set_up || named_like(w)) {
-            return Some(DeviceMatch::MissingWorker(worker.clone()));
+            // What to do about it is told to the owner alone.
+            return Some(if listed.is_some() { DeviceMatch::NotEnrolled } else { DeviceMatch::MissingWorker(worker.clone()) });
+        }
+        if let Some(listed) = listed {
+            return Some(DeviceMatch::Listed(listed));
         }
         Some(DeviceMatch::Verified(Self {
             binding,
@@ -191,16 +208,17 @@ impl Console {
         &self.settings.write_routes == crate::registry::default_write_routes()
     }
 
+    /// Extend the session bound to this device, for someone who has `right`.
     pub(super) fn device_cookie(
         &self,
         request: &HttpRequest,
         device: &OwnerDevice,
+        right: Option<To>,
     ) -> Option<String> {
-        let token = cookie_value(request.header("cookie"), "fleet_owner");
-        if token.is_empty() {
+        if !self.device_holds(request, device, right) {
             return None;
         }
-        self.authority.renew_device_cookie(&token, &device.binding)
+        self.authority.renew_device_cookie(&cookie_value(request.header("cookie"), "fleet_owner"), &device.binding)
     }
 
     pub(super) fn controls_response(
@@ -210,7 +228,7 @@ impl Console {
         device: Option<&OwnerDevice>,
         listener: ListenerKind,
     ) -> HttpResponse {
-        let Some(cookie) = device.and_then(|d| self.device_cookie(request, d)) else {
+        let Some(cookie) = device.and_then(|d| self.device_cookie(request, d, Some(To::ReadPage))) else {
             return HttpResponse::plain(403, "Sign in on this device from the console first.");
         };
         let mut response = if target.path == CONTROLS {
@@ -258,8 +276,14 @@ impl Console {
         {
             return refused();
         }
+        // The press says whose device this is, not who sits at it: somebody else's session there is never traded for the
+        // owner's, and neither is one that nobody answers for. He signs out first.
+        let token = cookie_value(request.header("cookie"), "fleet_owner");
+        if !matches!(self.session(&token, Some(&device.binding)), Ok(who) if who.is_none() || holds(who.as_ref(), Some(To::ReadPage))) {
+            return HttpResponse::json(403, json!({"error":"Somebody else is signed in on this device. Sign out first.","code":"someone_else"}));
+        }
         let Some(cookie) = self
-            .device_cookie(request, device)
+            .device_cookie(request, device, Some(To::ReadPage))
             .or_else(|| self.authority.mint_device_cookie(&device.binding))
         else {
             return refused();
@@ -279,13 +303,9 @@ impl Console {
         response
     }
 
-    pub(super) fn device_cookie_valid(
-        &self,
-        request: &HttpRequest,
-        device: &OwnerDevice,
-    ) -> bool {
+    fn device_holds(&self, request: &HttpRequest, device: &OwnerDevice, right: Option<To>) -> bool {
         let token = cookie_value(request.header("cookie"), "fleet_owner");
-        !token.is_empty() && self.authority.valid_device_cookie(&token, &device.binding)
+        holds(self.session(&token, Some(&device.binding)).ok().flatten().as_ref(), right)
     }
 
     pub(super) fn device_write(
@@ -293,11 +313,12 @@ impl Console {
         request: &HttpRequest,
         device: &OwnerDevice,
         listener: ListenerKind,
+        right: Option<To>,
     ) -> Option<String> {
         if !same_page(request, listener) || !token_equal(request.header("x-fleet-page")?, &self.write_token) {
             return None;
         }
-        self.device_cookie(request, device)
+        self.device_cookie(request, device, right)
     }
 
     /// Same checks as [`Self::device_write`], without extending the bound session or returning a cookie.
@@ -306,10 +327,11 @@ impl Console {
         request: &HttpRequest,
         device: &OwnerDevice,
         listener: ListenerKind,
+        right: Option<To>,
     ) -> bool {
         same_page(request, listener)
             && request.header("x-fleet-page").is_some_and(|t| token_equal(t, &self.write_token))
-            && self.device_cookie_valid(request, device)
+            && self.device_holds(request, device, right)
     }
 }
 

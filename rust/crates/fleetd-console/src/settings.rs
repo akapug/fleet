@@ -91,8 +91,8 @@ impl Default for PageBudgets {
                 ("roster", 262_144), ("nodes", 393_216), ("guards", 196_608),
             ]),
             script_bytes: btree(&[
-                ("*", 4_096), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192), ("models", 9_216),
-                ("signing", 4_096), ("nodes", 6_144), ("actuators", 6_144),
+                ("*", 4_096), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192),
+                ("signing", 4_096), ("nodes", 6_144),
             ]),
             linked: btree(&[("*", 0)]),
             requests: btree(&[("*", 1), ("signing", 2)]),
@@ -122,6 +122,7 @@ settings_struct! {
         village: bool = false,
         bind_host: String = "127.0.0.1".into(),
         host_name: String = default_host_name(),
+        name: String = DEFAULT_CONSOLE_NAME.into(),
         lan_name: String = String::new(),
         canonical_host: String = "127.0.0.1".into(),
         port: u16 = 7433,
@@ -244,6 +245,15 @@ settings_struct! {
     }
 }
 
+pub const DEFAULT_CONSOLE_NAME: &str = "fleet";
+
+pub fn valid_console_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 24
+        && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+        && name.chars().any(|c| c.is_alphanumeric())
+}
+
 /// `console.host_name`'s default, `fleet-{hostname}.localhost`, expanded with this machine's short host name.
 pub fn default_host_name() -> String {
     crate::listen::expand_name(crate::listen::DEFAULT_HOST_NAME, &crate::listen::machine_short_hostname())
@@ -343,7 +353,7 @@ impl ConsoleSettings {
         Ok(())
     }
 
-    pub fn refuse_bad_names(&mut self) -> Vec<String> {
+    pub fn refuse_bad_names(&mut self, map: &Map<String, Value>) -> Vec<String> {
         let mut refused = Vec::new();
         if !self.host_name.is_empty() {
             if let Err(e) =
@@ -359,6 +369,13 @@ impl ConsoleSettings {
             {
                 refused.push(e);
                 self.lan_name.clear();
+            }
+        }
+        if let Some(v) = map.get("console.name").and_then(Value::as_str) {
+            if !valid_console_name(v) {
+                refused.push(format!(
+                    "console.name {v:?} is not 1 to 24 characters of letters, digits, spaces and dashes with at least one letter or digit; the default name stands"
+                ));
             }
         }
         refused
@@ -408,7 +425,7 @@ impl ConsoleSettings {
             "signing" => self.signing_ttl_s,
             "plan" => self.plan_ttl_s,
             "map" => self.map_ttl_s,
-            "activity" | "fire" | "experts" | "rainbow-compact" => self.refresh_s as f64,
+            "activity" | "burndown" | "fire" | "experts" | "rainbow-compact" => self.refresh_s as f64,
             _ => 0.0,
         }
     }
@@ -435,6 +452,9 @@ impl ConsoleSettings {
         }
         if let Some(v) = map.get("console.host_name").and_then(Value::as_str) {
             self.host_name = expanded(v);
+        }
+        if let Some(v) = map.get("console.name").and_then(Value::as_str) {
+            if valid_console_name(v) { self.name = v.to_owned(); }
         }
         if let Some(v) = map.get("console.lan_name").and_then(Value::as_str) {
             self.lan_name = expanded(v);
@@ -628,6 +648,8 @@ settings_struct! {
         max_header_bytes: usize = 65_536,
         max_body_bytes: usize = 65_536,
         console_port: u16 = 0,
+        console_bind_error: String = String::new(),
+        name: String = DEFAULT_CONSOLE_NAME.into(),
         receipt_lock_wait_ms: u64 = 5_000,
         receipt_lock_poll_ms: u64 = 10,
         receipt_said_tail: usize = 20,
@@ -653,6 +675,9 @@ impl OwnerDoorSettings {
     pub fn apply_overrides(&mut self, map: &Map<String, Value>) {
         if let Some(v) = map.get("console.host_name").and_then(Value::as_str) {
             self.host_name = expanded(v);
+        }
+        if let Some(v) = map.get("console.name").and_then(Value::as_str) {
+            if valid_console_name(v) { self.name = v.to_owned(); }
         }
         if let Some(v) = nonempty_str(map, "owner_web.bind_host") {
             self.bind_host = v.to_owned();

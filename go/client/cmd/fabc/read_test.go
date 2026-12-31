@@ -79,6 +79,21 @@ func TestLogAliasesPageFinishedJob(t *testing.T) {
 	}
 }
 
+func TestLogOfAJobFabdEndedEndsWithWhy(t *testing.T) {
+	setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op == "job.get" {
+			return map[string]any{"ok": true, "job": fabdtest.Job("FAILED", map[string]any{"exit_code": -1, "reason": "SILENT: no output and no CPU for 300s"})}
+		}
+		return map[string]any{"ok": true, "text": base64.StdEncoding.EncodeToString([]byte("banner\n")), "next": 7, "eof": true}
+	})
+	for _, argv := range [][]string{{"job", "log", "job-silent"}, {"log", "job-silent"}, {"log", "job-silent", "-n", "2"}} {
+		_, out, _ := captureLogCommand(t, argv...)
+		if !strings.HasPrefix(out, "banner\n") || !strings.HasSuffix(out, ": SILENT: no output and no CPU for 300s\n") {
+			t.Fatalf("%v: the log's end does not say why: %q", argv, out)
+		}
+	}
+}
+
 func TestLogAliasesKeepLineSnapshot(t *testing.T) {
 	for _, verb := range []string{"tail", "log", "logs"} {
 		t.Run(verb, func(t *testing.T) {

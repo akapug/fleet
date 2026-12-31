@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of these rules, written into every row, and the oldest a client may still speak. Raised only when an older
 /// program would decide something wrongly, because a raised number shuts rooms on every step back, on a public home too.
-pub const CORE: u64 = 1;
+pub const CORE: u64 = 2;
+/// Projects that never opt into call restrictions stay writable by core 1.
+pub(crate) const BASE_CORE: u64 = 1;
 pub const OLDEST: u64 = 1;
 /// The id this home's own Fleet stands under in its rooms; its agents win over outside Fleets on collision.
 pub const LOCAL_FLEET_ID: &str = "local";
@@ -27,6 +29,24 @@ pub struct Caller {
     /// The outside name behind it: a Fleet's id, or a channel's name for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+    /// A Fleet that is here for a time, by the key it was let in with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit: Option<Visit>,
+}
+
+/// Another Fleet that is here for a time. On its [`Caller`] it says what that Fleet may; on each of its agents
+/// ([`Agent::visit`]) it says to everybody else in which rooms they stand, and until when.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Visit {
+    /// These rooms and no others.
+    pub rooms: Vec<String>,
+    /// The number of the last row before it came: it reads what came after.
+    pub after: u64,
+    /// When it is over (ms).
+    pub until: u64,
+    /// Its agents may call those of others here; else they answer who calls them.
+    #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
+    pub may_call: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,9 +162,78 @@ pub struct Project {
     #[serde(default)]
     pub given_up: BTreeSet<String>,
     /// Two agents of a room to the calls between them in the last hour, whoever called: the number of each row, and when
-    /// (ms). A person who speaks there empties them.
+    /// (ms). A person who speaks there empties them. Keys beginning `other:` instead hold
+    /// per-agent (count, UTC reset ms) pairs for the day and week, across rooms.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: BTreeMap<String, Vec<(u64, u64)>>,
+    /// A room and an agent to until when (ms) that agent is quiet there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quiet: BTreeMap<String, u64>,
+    /// Opening row id to advisory question. Results never enter the rule book.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub votes: BTreeMap<String, Vote>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Vote {
+    pub n: u64,
+    pub room_id: String,
+    pub body: String,
+    pub choices: Vec<String>,
+    pub until: u64,
+    pub mode: DecisionMode,
+    pub opener: String,
+    pub eligible: BTreeSet<String>,
+    /// Person id to the index of their last choice.
+    pub ballots: BTreeMap<String, usize>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VoteView {
+    pub vote_id: String,
+    pub room_id: String,
+    pub body: String,
+    pub choices: Vec<String>,
+    pub until: u64,
+    pub mode: DecisionMode,
+    pub eligible: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<String>,
+    pub can_vote: bool,
+    /// In the order of `choices`.
+    pub counts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mine: Option<String>,
+    pub status: VoteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner: Option<String>,
+    /// Who chose what, each person's last choice: ballots are visible in the room.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ballots: Vec<VoteBallot>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VoteBallot {
+    pub by: String,
+    pub choice: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoteStatus {
+    Open,
+    Winner,
+    Tie,
+    NoVotes,
+    NoConsensus,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionMode {
+    One,
+    Majority,
+    Unanimous,
 }
 
 /// The four words a meld turn may carry (`Said::meld`). Any other word is shown as `"says"`.
@@ -187,6 +276,9 @@ pub struct Agent {
     /// of an agent that runs on no Fleet: a Fleet's agent hears an answer by that work alone.
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
     pub reads_answers: bool,
+    /// Its Fleet is here for a time; none for one that belongs here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit: Option<Visit>,
 }
 
 /// The team that may read. `version` as in [`Part`].
@@ -255,6 +347,8 @@ pub struct Rule {
 }
 
 pub enum Allowed {
+    Callers,
+    OtherCalls,
     Words(&'static [&'static str]),
     /// 0 to this, written in digits.
     UpTo(u32),
@@ -263,6 +357,8 @@ pub enum Allowed {
 impl Allowed {
     pub(crate) fn holds(&self, value: &str) -> bool {
         match self {
+            Allowed::Callers => matches!(value, "everyone" | "members" | "owner" | "admins" | "nobody") || named_people(value).is_some(),
+            Allowed::OtherCalls => value == "none" || ceiling(value).is_some(),
             Allowed::Words(words) => words.contains(&value),
             Allowed::UpTo(most) => value
                 .parse()
@@ -271,14 +367,45 @@ impl Allowed {
     }
 }
 
+/// The home supplies these facts with each snapshot, never from the message or a display name.
+/// Missing facts confer neither admin rights nor an exemption from the ceiling.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CallContext {
+    #[serde(default)]
+    pub admins: BTreeSet<String>,
+    #[serde(default)]
+    pub agent_owners: BTreeMap<String, String>,
+    /// Agents that work for their owner alone: his word calls one, and that of his other agents. With no owner, nobody's.
+    #[serde(default)]
+    pub personal: BTreeSet<String>,
+}
+
+pub fn named_people(value: &str) -> Option<Vec<String>> {
+    let ids: Vec<String> = serde_json::from_str(value.strip_prefix("named:")?).ok()?;
+    (!ids.is_empty() && ids.iter().all(|id| !id.trim().is_empty())).then_some(ids)
+}
+
+pub(crate) fn ceiling(value: &str) -> Option<(&str, u32)> {
+    let (period, digits) = value.split_once(':')?;
+    let n = digits.parse::<u32>().ok()?;
+    (matches!(period, "day" | "week") && n > 0 && n.to_string() == digits).then_some((period, n))
+}
+
 /// Whose mention of an agent is a call, one word for every room of the project. Each word: `everyone` — whoever may
 /// write in the room, a guest too; `members` — owners and members, and the Fleets that speak for them, guests not;
 /// `owner` — the owners alone; `nobody` — no person and no agent (an answer to an agent's card still reaches that
-/// agent). A viewer writes nothing under any word.
+/// agent); `admins` — owners and admins; `named:` followed by a JSON array of person ids — only those people.
+/// A viewer writes nothing under any word.
 pub const WHO_MAY_CALL: Rule = Rule {
     name: "who_may_call",
-    allowed: Allowed::Words(&["everyone", "members", "owner", "nobody"]),
+    allowed: Allowed::Callers,
     default: "members",
+};
+/// `day:N` or `week:N` calls to each agent by others together. UTC weeks start Monday.
+pub const OTHER_CALLS: Rule = Rule {
+    name: "other_calls",
+    allowed: Allowed::OtherCalls,
+    default: "none",
 };
 /// How often agents may call one another before a person has to speak again (an answer that comes back to its asker is no call): in one chain of work and answers, and between
 /// the same two within an hour, whoever calls. After an hour they may go on without a person.
@@ -301,7 +428,13 @@ pub const CALL_ENDS_AFTER_HOURS: Rule = Rule {
     allowed: Allowed::UpTo(8760),
     default: "168",
 };
-pub const RULES: &[Rule] = &[WHO_MAY_CALL, AGENT_CALLS_IN_A_ROW, THREAD_REPLY, CALL_ENDS_AFTER_HOURS];
+/// A vote takes this rule at opening. No result changes a rule or starts work.
+pub const TEAM_DECISION: Rule = Rule {
+    name: "team_decision",
+    allowed: Allowed::Words(&["one", "majority", "unanimous"]),
+    default: "one",
+};
+pub const RULES: &[Rule] = &[WHO_MAY_CALL, OTHER_CALLS, AGENT_CALLS_IN_A_ROW, THREAD_REPLY, CALL_ENDS_AFTER_HOURS, TEAM_DECISION];
 
 /// What the owner set; a rule not named here holds its default.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -312,6 +445,10 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
+    pub(crate) fn call_ends_after_hours(&self) -> u32 {
+        self.value(&CALL_ENDS_AFTER_HOURS).parse().unwrap_or(0)
+    }
+
     pub fn value(&self, rule: &Rule) -> &str {
         self.values
             .get(rule.name)
@@ -435,6 +572,10 @@ pub enum Kind {
     Delete,
     React,
     Pin,
+    /// An agent is quiet in a room for a time, or no more: `agent_id`, and `until` (ms, 0 for now) beside it.
+    Quiet,
+    Vote,
+    Ballot,
     /// The five below are rows about the project; nobody posts them.
     Begin,
     /// Its rooms, agents or guests changed.
@@ -476,7 +617,7 @@ pub struct Said {
     pub work_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// Which agent of a Fleet speaks, when no `work_id` says it.
+    /// Which agent of a Fleet speaks, when no `work_id` says it; of a mute, which agent is quiet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// The message an edit, a delete, a sign or a pin is about.
@@ -582,7 +723,7 @@ pub enum WorkItem {
         /// What the rule said then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
-        /// When the same call may go (ms), if no person speaks before.
+        /// When the same call may go (ms), if no person speaks before; of a mute, when it ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<u64>,
     },
@@ -598,12 +739,27 @@ impl WorkItem {
         let WorkItem::Refused { agent_id, rule, name, value, until, .. } = self else {
             return None;
         };
+        let name = name.as_ref().unwrap_or(agent_id);
+        if rule == "quiet" {
+            return until.map(|until| quiet_here(name, until, when));
+        }
         let why = match (rule.as_str(), value.as_deref()) {
             ("who_may_call", Some("owner")) => "only the project's owner may call an agent here".into(),
             ("who_may_call", Some("members")) => {
                 "only the project's own people and agents may call an agent here".into()
             }
+            ("who_may_call", Some("admins")) => "only project owners and admins may call an agent here".into(),
+            ("who_may_call", Some("named")) => "only people named by the project owner may call an agent here".into(),
+            ("other_calls", Some(value)) => match (ceiling(value), until) {
+                (Some((period, n)), Some(at)) => {
+                    let calls = if n == 1 { "call" } else { "calls" };
+                    format!("others have used the limit of {n} {calls} per {period}. Try again at {}", when(*at))
+                }
+                _ => "the project's call limit is invalid".into(),
+            },
             ("who_may_call", _) => "this caller may not call an agent here".into(),
+            ("personal", _) => "it works for its owner alone".into(),
+            ("visit", _) => "a visitor answers here and calls no agent of its hosts".into(),
             ("agent_calls_in_a_row", Some("0")) => "agents may not call one another here".into(),
             ("agent_calls_in_a_row", times) => {
                 let times = match times {
@@ -611,14 +767,23 @@ impl WorkItem {
                     Some(n) => format!("{n} times in a row"),
                     None => "too often".to_owned(),
                 };
-                // The first full minute at which it is true.
-                let or = until.map(|at| format!(", or wait until {}", when(at.div_ceil(60_000) * 60_000)));
+                let or = until.map(|at| format!(", or wait until {}", minute(at, &when)));
                 format!("agents have called one another {times} here. A person has to speak first{}", or.unwrap_or_default())
             }
             (other, _) => format!("the project's rule {other} does not let it"),
         };
-        Some(format!("{} was not called: {why}.", name.as_ref().unwrap_or(agent_id)))
+        Some(format!("{name} was not called: {why}."))
     }
+}
+
+/// The first full minute at which a wait is over, as `when` writes it.
+fn minute(at: u64, when: impl Fn(u64) -> String) -> String {
+    when(at.div_ceil(60_000) * 60_000)
+}
+
+/// What is said of a quiet agent, to who calls it and to itself.
+pub(crate) fn quiet_here(name: &str, until: u64, when: impl Fn(u64) -> String) -> String {
+    format!("{name} is quiet here until {}.", minute(until, when))
 }
 
 /// The body of a row about the project.
@@ -658,6 +823,9 @@ pub struct Look {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<u64>,
+    /// Who the current edit names. An empty list explicitly replaces the original mentions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<Vec<String>>,
     /// Who took it away. Its words are shown to nobody from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_by: Option<String>,
@@ -704,6 +872,13 @@ pub struct Change {
     pub cards: BTreeMap<String, Option<Card>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: BTreeMap<String, Option<Vec<(u64, u64)>>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quiet: BTreeMap<String, Option<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub votes: BTreeMap<String, Option<Vote>>,
+    /// Question and choice index; the row's actor supplies the person id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ballot: Option<(String, usize)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub talked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -753,12 +928,6 @@ pub enum Op {
     Thread {
         room: String,
         root: String,
-        page: Page,
-    },
-    /// One page of the chat that says all these words now, whatever it said before; without a room all he may read.
-    Search {
-        room: Option<String>,
-        words: String,
         page: Page,
     },
     /// What an open line gets after number `after`; without a room all a Fleet or a person may read, guests not.
@@ -838,7 +1007,7 @@ pub enum Post {
         meld: Option<String>,
         from: Speaker,
     },
-    /// A question, or with `revises` a new wording of one.
+    /// A question, or with `revises` a new wording of one; that without choices ends it, and `body` says why.
     Card {
         body: String,
         choices: Vec<String>,
@@ -878,6 +1047,21 @@ pub enum Post {
         target: String,
         on: bool,
         from: Speaker,
+    },
+    /// A public, advisory question, identified by the opening row's id.
+    Vote {
+        body: String,
+        choices: Vec<String>,
+        until: u64,
+    },
+    Ballot {
+        vote_id: String,
+        choice: String,
+    },
+    /// An owner's or a member's: the agent says nothing new in this room until then (ms); 0 ends it.
+    Quiet {
+        agent_id: String,
+        until: u64,
     },
 }
 
@@ -1038,7 +1222,7 @@ pub struct Told {
 pub enum Why {
     /// His id stands among the mentions.
     Called,
-    /// The row he is answered with.
+    /// An answer to his words or in a thread he wrote in.
     Answered,
     /// The room is a private talk, and he is in it.
     Private,
@@ -1053,7 +1237,7 @@ pub enum Answer {
     Repeat(Box<Entry>),
     /// Nothing to do: the project already stands so.
     Same,
-    Home(Home),
+    Home(Box<Home>),
     Page(Rows),
     /// The look of the root stands with those of its answers.
     Thread {
@@ -1089,6 +1273,9 @@ pub enum Reply {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Home {
     pub id: String,
+    /// A number (including zero) means the home itself ends old questions. Older homes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ends_after_hours: Option<u32>,
     pub team_id: String,
     pub name: String,
     pub rooms: Vec<Room>,
@@ -1097,6 +1284,11 @@ pub struct Home {
     #[serde(default)]
     pub calls: Calls,
     pub cards: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<VoteView>,
+    /// Of the rooms it reads: the agents that are quiet there now, each to until when (ms).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quiet: BTreeMap<String, BTreeMap<String, u64>>,
     pub head: u64,
     pub start: u64,
 }
@@ -1144,6 +1336,8 @@ pub enum Refusal {
     Stale(u64),
     /// The Fleet that has the work.
     Taken(String),
+    /// The agent is quiet in this room until then (ms).
+    Quiet { name: String, until: u64 },
     /// This home is older than the rules the project was last decided under. It still reads.
     NewerRules,
     /// The client is older than these rules answer.

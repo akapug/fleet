@@ -12,12 +12,11 @@ pub const VERBS: &[&str] = &[
     "wallfront",
     "notary",
     "fold-child",
-    "fab-eval",
     "fab-alarm",
     "fab-share-check",
     "twice",
-    "interview",
     "project-setup",
+    "project-net",
     "watch",
     "guest",
     "desktop-wake",
@@ -50,8 +49,6 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
        fleetd fold-child --memory-bytes N
                                        one fold job (JSON on stdin) under a memory bound; the front's fold
                                        jobs run here, never in the front's own process
-       fleetd fab-eval stack|reading|overflow
-                                       evaluate fab stack or utilization JSON from stdin (pure reader)
        fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]
                                        one pass of the fab queue alarm (fab-queue-alarm-native timer)
        fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]
@@ -193,11 +190,9 @@ mod tests {
         assert_eq!(read(&["--version"]), Invocation::Version);
         assert_eq!(read(&["-V"]), Invocation::Version);
         assert_eq!(read(&["tick", "--bogus"]), Invocation::Verb("tick"));
-        assert_eq!(read(&["fab-eval", "stack"]), Invocation::Verb("fab-eval"));
         assert_eq!(read(&["commit-guard", "--help"]), Invocation::Verb("commit-guard"));
         assert_eq!(read(&["fab-share-check", "--json"]), Invocation::Verb("fab-share-check"));
         assert_eq!(read(&["box-weight", "--dry-run"]), Invocation::Verb("box-weight"));
-        assert_eq!(read(&["interview", "--global", "/srv/global", "--questions"]), Invocation::Verb("interview"));
         assert_eq!(read(&["watch", "--global", "/srv/global", "--", "cargo", "--help"]), Invocation::Verb("watch"));
         assert_eq!(read(&["desktop-wake", "--here", "--state-root", "/srv/global"]), Invocation::Verb("desktop-wake"));
         assert_eq!(read(&["export", "approve-spans", "--sha256", &"0".repeat(64)]), Invocation::Verb("export"));

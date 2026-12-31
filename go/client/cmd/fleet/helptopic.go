@@ -84,6 +84,10 @@ func helpTopic(table *routeTable, release string, args []string, route func(prod
 		route(product, append(append([]string{}, words...), "--help"))
 		return routeOutcome{served: true}
 	}
+	if page := consolePageTopic(asked); page != "" && verb == "" {
+		fmt.Print(commandhelp.Render(page + "\n"))
+		return routeOutcome{served: true}
+	}
 	if next := nearestCommand(table, release, product, words); verb == "" || next != "" {
 		fmt.Fprintf(os.Stderr, "fleet help: unknown command %q (a typo, or not in this build); fleet --help lists what fleet 0.1 serves. Nothing changed.\n", asked)
 		nearestHint(next)
@@ -92,4 +96,13 @@ func helpTopic(table *routeTable, release string, args []string, route func(prod
 	fmt.Printf("fleet help: %s is not in fleet 0.1 yet: no handler here serves it, so it has no usage to show. %s\n",
 		asked, movedNext(table, release, product, verb, asked))
 	return routeOutcome{served: true}
+}
+
+func consolePageTopic(asked string) string {
+	switch asked {
+	case "fleet friend", "fleet friends":
+		return "friend is not a verb: a friend is let into your console by a press on its Guards page. Sign in with `fleet door`, open Settings > Guards, and under \"People of this Fleet\" open \"Let in a friend who looks in\". Nothing changed."
+	default:
+		return ""
+	}
 }

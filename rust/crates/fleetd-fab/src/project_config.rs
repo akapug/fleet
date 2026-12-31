@@ -108,7 +108,7 @@ pub(crate) fn check(doc: &Value) -> Result<(), FabError> {
         rustc_ram_temps(Some(&doc))?;
         target_ram(Some(&doc))?;
         SharedBase::of(Some(&doc))?;
-        SharedBase::under(Some(&doc), "shared_packages")?;
+        SharedPackages::of(Some(&doc))?;
         crate::no_sync::quiet_sync(Some(&doc))?;
     }
     Ok(())
@@ -124,35 +124,92 @@ pub(crate) fn target_ram(doc: Option<&Value>) -> Result<Option<bool>, FabError> 
 }
 
 /// `ci.shared_base`: a project's Rust jobs on a node read one shared warm folder and write in a layer of their own.
-/// `{"nodes": true | [names], "origin": URL, "fill": "SHELL LINE"}`; none or false: off. The origin is where the project's main is read
+/// `{"nodes": true | [names], "origin": URL, "branch": NAME, "fill": "SHELL LINE"}`; none or false: off. Without `nodes`: on every node, but
+/// only with a layer that lies in memory (`auto`). `branch`: main's name, where the repository's record does not say it. The origin is where the project's main is read
 /// (`fab mirror ensure --repo`): what fills the folder is never taken from a job's word. A node that cannot do it gives warm
 /// slots as before. What the folder holds is what the jobs of the last day built, read from their cargo words; a project whose jobs
 /// build through a script of its own names in `fill` the line that builds the same, run in main's tree in the words' place.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SharedBase { nodes: Option<Vec<String>>, pub origin: String, pub fill: Option<String> }
+pub(crate) struct SharedBase { nodes: Option<Vec<String>>, pub origin: String, pub branch: Option<String>, pub fill: Option<String>, pub auto: bool }
+
+/// The key of a repository's record that says where its main is read, written by an admin alone (admin.repo.add `origin`).
+pub(crate) const REPO_ORIGIN_KEY: &str = "origin";
+
+/// An address fabd will fetch from by itself and keeps as written: https, http, ssh, git, `user@host:path` or an absolute path.
+/// None with a password or a token in it: it would stand in the record, in a mirror's config and in the log.
+pub(crate) fn repo_origin(o: &str) -> Result<(), FabError> {
+    let authority = |rest: &str| rest.split('/').next().unwrap_or_default().to_owned();
+    let ok = !o.starts_with('-') && !o.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#') && !o.contains("::")
+        && match o.split_once("://") {
+            Some(("https" | "http" | "git", rest)) => !authority(rest).contains('@'),
+            Some(("ssh", rest)) => authority(rest).rsplit_once('@').is_none_or(|(user, _)| !user.contains([':', '@'])),
+            Some(_) => false,
+            None => o.starts_with('/') || o.split_once(':').is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !authority(path).contains('@')),
+        };
+    ok.then_some(()).ok_or_else(|| FabError::bad_request("origin must be an https, ssh or git address, user@host:path or an absolute path, with no password or token in it"))
+}
 
 impl SharedBase {
     pub(crate) fn on(&self, host: &str) -> bool { self.nodes.as_ref().is_none_or(|n| n.iter().any(|n| n == host)) }
 
-    pub(crate) fn of(doc: Option<&Value>) -> Result<Option<Self>, FabError> { Self::under(doc, "shared_base") }
+    /// What holds for one repository: the project's setting, and where it says nothing the address an admin recorded for
+    /// the repository (`auto`: on every node, but only with a layer that lies in memory). Neither, or false: off.
+    pub(crate) fn for_repo(doc: Option<&Value>, origin: Option<&str>) -> Option<Self> {
+        let unset = doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("shared_base")).is_none_or(Value::is_null);
+        match origin.filter(|_| unset) {
+            Some(origin) => Some(Self { nodes: None, origin: origin.to_owned(), branch: None, fill: None, auto: true }),
+            None => Self::of(doc).ok().flatten(),
+        }
+    }
 
-    /// The setting `ci.<key>` in this form: `shared_base` (Cargo), `shared_packages` (JavaScript, crate::pkg_base; its jobs with
-    /// docker read them too, so only for a project none of whose containers mounts the checkout: it would find no packages there).
-    pub(crate) fn under(doc: Option<&Value>, key: &str) -> Result<Option<Self>, FabError> {
-        let bad = || FabError::bad_request(format!(r#"ci.{key} must be false or {{"nodes": true or a list of node names, "origin": the git address main is read from}}{}"#, if key == "shared_base" { r#", and "fill": a shell line, where a script of the project builds"# } else { ". Only where no container of a job mounts the checkout: it finds node_modules empty" }));
-        let map = match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get(key)) {
+    pub(crate) fn of(doc: Option<&Value>) -> Result<Option<Self>, FabError> {
+        let bad = || FabError::bad_request(r#"ci.shared_base must be false or {"origin": the git address main is read from}: on every node, in memory alone; with "nodes": true or a list of node names, there, and on a drive too. Beside it "branch": main's name where it is not main, and "fill": a shell line, where a script of the project builds"#);
+        let map = match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("shared_base")) {
             None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
-            Some(Value::Object(map)) if map.keys().all(|k| k == "nodes" || k == "origin" || k == "fill" && key == "shared_base") => map,
+            Some(Value::Object(map)) if map.keys().all(|k| matches!(k.as_str(), "nodes" | "origin" | "branch" | "fill")) => map,
             Some(_) => return Err(bad()),
         };
-        let nodes = match map.get("nodes") {
-            Some(Value::Bool(true)) => None,
-            Some(Value::Array(names)) => Some(names.iter().map(|n| n.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(bad)?),
-            _ => return Err(bad()),
-        };
+        let auto = !map.contains_key("nodes");
+        let nodes = if auto { None } else { nodes_of(map).ok_or_else(bad)? };
         let origin = map.get("origin").and_then(Value::as_str).filter(|o| !o.is_empty() && !o.starts_with('-') && !o.contains(|c: char| c.is_whitespace() || c.is_control())).ok_or_else(bad)?;
         let fill = map.get("fill").map(|f| f.as_str().filter(|f| !f.trim().is_empty() && !f.contains(char::is_control)).map(str::to_owned).ok_or_else(bad)).transpose()?;
-        Ok(Some(Self { nodes, origin: origin.to_owned(), fill }))
+        if auto { repo_origin(origin)?; }
+        let branch = map.get("branch").map(|b| b.as_str().filter(|b| !b.is_empty() && !b.starts_with('-') && !b.contains("..") && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)))
+            .map(str::to_owned).ok_or_else(bad)).transpose()?;
+        Ok(Some(Self { nodes, origin: origin.to_owned(), branch, fill, auto }))
+    }
+}
+
+/// `nodes` of such a setting: true (None: every node) or their names.
+fn nodes_of(map: &Map<String, Value>) -> Option<Option<Vec<String>>> {
+    match map.get("nodes")? {
+        Value::Bool(true) => Some(None),
+        Value::Array(names) => names.iter().map(|n| n.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().map(Some),
+        _ => None,
+    }
+}
+
+/// `ci.shared_packages`: a project's jobs read its JavaScript packages as a node prepared them once
+/// (crate::pkg_base). Not set: on, on every node, but for jobs with docker, whose containers would find
+/// node_modules empty where they mount the checkout. false: off. `{"nodes": true | [names]}`: on there, for its
+/// jobs with docker too.
+pub(crate) struct SharedPackages { nodes: Option<Vec<String>>, named: bool }
+
+impl SharedPackages {
+    pub(crate) fn of(doc: Option<&Value>) -> Result<Self, FabError> {
+        let bad = || FabError::bad_request(r#"ci.shared_packages must be false (off) or {"nodes": true or a list of node names}: on there for jobs with docker too, so only where no container of a job mounts the checkout: it finds node_modules empty. Not set: on, but for jobs with docker"#);
+        match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("shared_packages")) {
+            None | Some(Value::Null) => Ok(Self { nodes: None, named: false }),
+            Some(Value::Bool(false)) => Ok(Self { nodes: Some(Vec::new()), named: true }),
+            Some(Value::Object(map)) if map.keys().all(|k| k == "nodes" || k == "origin") => Ok(Self { nodes: nodes_of(map).ok_or_else(bad)?, named: true }),
+            Some(_) => Err(bad()),
+        }
+    }
+
+    /// fab's word to node `host` for a job of this project (engine::PACKAGES_ENV); None: nothing is said.
+    pub(crate) fn word(&self, host: &str, docker: bool) -> Option<&'static str> {
+        if self.nodes.as_ref().is_some_and(|n| !n.iter().any(|n| n == host)) { return None; }
+        Some(if docker && !self.named { "docker" } else { "use" })
     }
 }
 

@@ -381,7 +381,14 @@ export interface FactTable {
     args: [{ readonly at: string; readonly target: string | null; readonly destination: string | null; readonly seconds: number }];
     answer: readonly string[];
   };
-  /** seat_attribution `_scan_commits`: the first commit of `revs` past `excluded` (at most `cap`) that credits a model
+  /** What the parent of the GitHub fork at `destination` lends a push: `commits`, the commits its public branches stand at now that
+   * this clone holds, and `said`, the sentence for a refusal that still stands (empty where `destination` is no GitHub address).
+   * GitHub names the parent; no remote, ref or setting of the clone counts. */
+  "git.fork_parent": {
+    args: [{ readonly at: string; readonly target: string | null; readonly destination: string; readonly seconds: number }];
+    answer: { readonly commits: readonly string[]; readonly said: string };
+  };
+  /** seat_attribution `_scan_commits`: the first commit of `revs` past `excluded` (at most `cap`; below 0, all) that credits a model
    * (`attribution.credit` with `marks` and `models`), as [sha, what credits it]; `rc` is rev-list's exit code. Null when
    * git could not run or ran past `seconds`. */
   "git.scan_commits": {
@@ -757,8 +764,9 @@ export interface FactTable {
    * but its event must not be flipped live until each reads from Rust.
   */
   /** `hubcost.on_the_hub(call.environ)`: whether this box is the hub the guard judges a call on, or `not_moved`
-   * when `hub_compute.scope` or the node registry is absent/ambiguous. `as_typed`: the answer may not change the command. */
-  "hubcost.env": { args: []; answer: ({ readonly on_the_hub: boolean } | { readonly not_moved: string }) & { readonly as_typed?: boolean } };
+   * when `hub_compute.scope` or the node registry is absent/ambiguous. `limits_only`: a call gets its scope and
+   * nothing else of the rule. `as_typed`: the answer may not change the command. */
+  "hubcost.env": { args: []; answer: ({ readonly on_the_hub: boolean; readonly limits_only?: boolean } | { readonly not_moved: string }) & { readonly as_typed?: boolean } };
   /** `_owner_lifted(call.environ)`: FAB_ALLOW_LOCAL_SUITE=1 AND a file no agent writes, BOTH halves. A read. */
   "hubcost.owner_lifted": { args: []; answer: boolean };
   /** `scan_reason(local, environ, cwd_unsettled)`: the reason the scan precheck refuses, a `not_moved` deferral

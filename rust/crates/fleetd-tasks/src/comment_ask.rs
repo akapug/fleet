@@ -454,7 +454,37 @@ pub(crate) fn notify_comment(
             .collect()
     };
     lines.extend(tell_workers_of_comment(t, row, id, by, &snippet, machine, &aliases, &asked));
+    lines.extend(tell_no_cure(t, row, id, by, note, &aliases));
     lines
+}
+
+fn tell_no_cure(
+    t: &crate::Tasks,
+    row: &crate::record::Row,
+    id: &str,
+    by: &str,
+    note: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Vec<String> {
+    if crate::record::closed(row) || !crate::brief::no_cure_verdict(note) {
+        return Vec::new();
+    }
+    let owner = crate::record::owner_of(row);
+    // No owner to tell, or the owner said it: the owner never tells itself.
+    if owner.is_empty() || fleetd_bones::seat_passes::lifecycle::same_seat(owner, by, aliases) {
+        return Vec::new();
+    }
+    if !crate::actuator::is_project_lead_with_aliases(t.root(), crate::verbs::tagged_project(row), by, aliases) {
+        return Vec::new();
+    }
+    let digest = fleetd_infra::crypto::sha256_hex(format!("{id}\0{}\0{}", by.to_ascii_lowercase(), note.trim()).as_bytes());
+    let key = format!("task-no-cure:{id}:{}", &digest[..16]);
+    let snippet = snippet_of(note);
+    let body = format!(
+        "[ACT] {id}: {by} ended this row (\"{snippet}\") — close it with that comment as the reason: `fab task close {id} --because \"<why>\"`, or withdraw; it is held and offered to nobody."
+    );
+    let next = format!("fab task close {id}");
+    vec![crate::handoff::post_keyed_next(t, owner, &body, &key, Some(&next))]
 }
 
 /// Highest non-beacon delivery cursor byte offset for `owner` in `room` across seat-wide and
@@ -677,23 +707,23 @@ mod tests {
 
     #[test]
     fn an_owed_comment_reaches_the_seat_it_names() {
-        let roster = ["fleet-demolc", "seat-expert", "seat-neon"];
+        let roster = ["fleet-demomc", "seat-expert", "seat-neon"];
         let none = BTreeMap::new();
         // The comment names the seat as the one owed: it wakes.
         assert_eq!(
-            owed_seats("task/27041 is owed to @fleet-demolc to close it.", "seat-neon", &none, Some("seat-expert"), known(&roster)),
-            ["fleet-demolc".to_owned()]
+            owed_seats("task/27041 is owed to @fleet-demomc to close it.", "seat-neon", &none, Some("seat-expert"), known(&roster)),
+            ["fleet-demomc".to_owned()]
         );
         // It says the debt is the reader's without naming them: the row's own owner carries it.
         assert_eq!(
-            owed_seats("Read clean at 11:53 PM PT; it is owed to you.", "seat-expert", &none, Some("fleet-demolc"), known(&roster)),
-            ["fleet-demolc".to_owned()]
+            owed_seats("Read clean at 11:53 PM PT; it is owed to you.", "seat-expert", &none, Some("fleet-demomc"), known(&roster)),
+            ["fleet-demomc".to_owned()]
         );
         // A `SEEN:` line reports what was read and owes nothing; an unknown owner is not invented; the author
         // never owes themselves.
-        assert!(owed_seats("SEEN: it is owed to you.", "seat-expert", &none, Some("fleet-demolc"), known(&roster)).is_empty());
+        assert!(owed_seats("SEEN: it is owed to you.", "seat-expert", &none, Some("fleet-demomc"), known(&roster)).is_empty());
         assert!(owed_seats("it is owed to you.", "seat-expert", &none, Some("seat-nobody"), known(&roster)).is_empty());
-        assert!(owed_seats("it is owed to you.", "fleet-demolc", &none, Some("fleet-demolc"), known(&roster)).is_empty());
+        assert!(owed_seats("it is owed to you.", "fleet-demomc", &none, Some("fleet-demomc"), known(&roster)).is_empty());
         assert!(targets("Read by @seat-expert.", "seat-neon", &none, known(&roster)).is_empty());
         // A comment saying the work is NOT owed to the seat wakes nobody, and a word that merely holds "owed"
         // (`followed`, `showed`, `allowed`, `borrowed`) names nothing that is owed.

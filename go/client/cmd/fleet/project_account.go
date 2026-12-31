@@ -20,17 +20,15 @@ func asksProjectKey(words []string) string {
 	case len(words) < 3 || asksHelp(words[2:]):
 	case words[0] == "projects" && words[1] == "account" && slices.Contains(words[2:], "--api-key") && slices.Contains(words[2:], "--apply"):
 		return "The project's Claude API key (it is not shown): "
-	case words[0] == "room" && words[1] == "join" && slices.ContainsFunc(words[2:], func(w string) bool { return strings.HasPrefix(w, "callers=") }):
+	case words[0] == "room" && words[1] == "join":
 		// This program does not know what is joined, so the words fit a first join and a later one.
 		return "The key that the owner of the room gave you (it is not shown; if the project is in this room already, press Enter and the key it has stays): "
-	case words[0] == "room" && words[1] == "join":
-		return "The key that the owner of the room gave you (it is not shown): "
 	}
 	return ""
 }
 
 // strayRoomKey says that `fleet room join` carries more than an address, a project, the short names key=NAME and room=ROOM, and
-// the ids of callers=ID[,ID], so that one of its words may be the key. The server knows which words are right; this one only holds back what could be a key.
+// the lists of callers=ID[,ID] and agents=NAME[,NAME], so that one of its words may be the key. The server knows which words are right; this one only holds back what could be a key.
 func strayRoomKey(words []string) bool {
 	if len(words) < 2 || words[0] != "room" || words[1] != "join" || asksHelp(words[2:]) {
 		return false
@@ -44,7 +42,7 @@ func strayRoomKey(words []string) bool {
 			kind, long = "url", false
 		case given && (name == "key" || name == "room"):
 			kind, long = name, len(value) > 32 && name == "key" || len(value) > 80
-		case given && name == "callers":
+		case given && (name == "callers" || name == "agents"):
 			kind, long = name, slices.ContainsFunc(strings.Split(value, ","), func(id string) bool { return len(id) > 48 || strings.HasPrefix(id, "sk-") })
 		case given || strings.HasPrefix(word, "-") || strings.HasPrefix(word, "sk-"):
 			return true
@@ -57,7 +55,7 @@ func strayRoomKey(words []string) bool {
 	return false
 }
 
-const strayRoomKeyNote = "fleet room join: say only the address of the home and the project, who there may call its agents as callers=ID[,ID], and where the usual ones do not fit key=NAME (at most 32 signs) and room=ROOM. A key is never an argument, since the words of a command stand in your shell's history and in the list of processes. Nothing was sent. If one of these was the key, ask for a new one; then: fleet room join HOME-URL PROJECT, which asks for it"
+const strayRoomKeyNote = "fleet room join: say only the address of the home and the project, who there may call its agents as callers=ID[,ID], agents of your other projects as agents=NAME[,NAME], and where the usual ones do not fit key=NAME (at most 32 signs) and room=ROOM. A key is never an argument, since the words of a command stand in your shell's history and in the list of processes. Nothing was sent. If one of these was the key, ask for a new one; then: fleet room join HOME-URL PROJECT, which asks for it"
 
 // strayProjectKey says that `fleet projects account ... --api-key` carries more than the project's name, which may be the key
 // itself. It is refused here, unsent and unshown.

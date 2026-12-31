@@ -273,9 +273,22 @@ const CLAIMED: &str = "claimed:";
 /// The owner's stamped event counts only past the filing, so a
 /// row its owner filed and never answered is not answered by its own `add`. No owner act is no answer.
 pub fn answered(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
+    answered_acts(row, owner_lower, seat_aliases, None)
+}
+
+/// Whether the row's owner had answered it before `before` (epoch seconds): [`answered`] over only the acts older than the write stamped at `before`.
+pub fn answered_before(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>, before: f64) -> bool {
+    answered_acts(row, owner_lower, seat_aliases, Some(before))
+}
+
+/// [`answered`], and [`answered_before`] when `before` names an instant: acts at or after it do not count.
+fn answered_acts(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>, before: Option<f64>) -> bool {
     let (mut mine, mut theirs): (Option<f64>, Option<f64>) = (None, None);
     let mut act = |by: Option<&str>, at: Option<f64>| {
         let Some(at) = at.filter(|a| a.is_finite()) else { return };
+        if before.is_some_and(|b| at >= b) {
+            return;
+        }
         let slot = if by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) { &mut mine } else { &mut theirs };
         *slot = Some(slot.map_or(at, |s| s.max(at)));
     };
@@ -306,6 +319,32 @@ pub fn answered(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, 
     act(None, row.get("custody_updated").and_then(parse_ts_epoch));
     act(None, filed);
     mine.is_some_and(|m| theirs.is_none_or(|t| m >= t))
+}
+
+/// Whether a seat — anyone but fleetd's own bookkeeping — acted on `row` after `after` (epoch seconds): the same act walk as [`answered`] (the inline comments, the touch, the stamped event), an act being a `by`/`at` pair stamped later than `after` whose actor is not `fleetd`.
+pub fn acted_after(row: &Value, after: f64) -> bool {
+    let act = |by: Option<&str>, at: Option<f64>| {
+        at.filter(|a| a.is_finite() && *a > after)
+            .is_some() && !by.is_some_and(|b| b.trim().eq_ignore_ascii_case("fleetd"))
+    };
+    for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        // Native comments carry `at`; handoffs and older comments carry `ts`.
+        let at = c.get("at").and_then(parse_ts_epoch).or_else(|| c.get("ts").and_then(parse_ts_epoch));
+        if act(c.get("by").and_then(Value::as_str), at) {
+            return true;
+        }
+    }
+    if let Some(touch) = row.get("touched") {
+        if act(touch.get("by").and_then(Value::as_str), touch.get("ts").and_then(parse_ts_epoch)) {
+            return true;
+        }
+    }
+    if let Some(stamp) = row.as_object().and_then(crate::record::answer_stamp) {
+        if act(stamp.get("by").and_then(Value::as_str), stamp.get("at").and_then(parse_ts_epoch)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// One sweep over the bound reads and door. Err is a latch that will not read or write: nothing is typed past it.

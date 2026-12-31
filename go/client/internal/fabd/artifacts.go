@@ -120,6 +120,10 @@ func artifactProbePath(base string) (string, error) {
 	}
 }
 
+// A download is read once and thrown away: one of at most artifactKeep stays in memory, where that has artifactKeepRoom
+// free, so that only the unpacked files reach a drive.
+var artifactKeep, artifactKeepRoom int64 = 512 << 20, 4 << 30
+
 var artifactDiskFree = func(path string) (int64, error) {
 	_, free, err := diskBytes(path)
 	return free, err
@@ -209,7 +213,12 @@ func fetchArtifactsOnce(b *Binding, project, jobID, base string, one *oneArtifac
 	if one != nil {
 		request.Fields["file"] = one.path
 	}
-	reply, err := CallSink(b, request, tarPath, most, artifactWait)
+	sink := sinkTo{path: tarPath, limit: most}
+	if held := memoryScratch(artifactKeepRoom); held != "" {
+		defer os.RemoveAll(held)
+		sink.first, sink.keep = filepath.Join(held, "artifacts.tar"), artifactKeep
+	}
+	reply, err := callSinkKept(b, request, sink, artifactWait)
 	if err != nil {
 		var full *SinkFull
 		var cut *Unreachable
@@ -222,7 +231,7 @@ func fetchArtifactsOnce(b *Binding, project, jobID, base string, one *oneArtifac
 		case isNoArtifacts(err) && jobStoppedByHand(b, project, jobID):
 			time.Sleep(cancelArtifactWait)
 			errLine("artifact delivery of %s was asked before its run had ended; asking once more after %s", jobID, cancelArtifactWait)
-			again, againErr := CallSink(b, request, tarPath, most, artifactWait)
+			again, againErr := callSinkKept(b, request, sink, artifactWait)
 			switch {
 			case againErr == nil:
 				reply = again
@@ -246,6 +255,13 @@ func fetchArtifactsOnce(b *Binding, project, jobID, base string, one *oneArtifac
 	}
 	if one != nil && reply["file"] != one.path {
 		return fail(errors.New("this fabd does not serve --file: it answered with the whole delivery, which was deleted"))
+	}
+	if sink.first != "" {
+		if _, err := os.Lstat(tarPath); errors.Is(err, os.ErrNotExist) {
+			tarPath = sink.first
+		} else if err != nil {
+			return fail(err)
+		}
 	}
 	need, err := tarPayload(tarPath)
 	if err != nil {

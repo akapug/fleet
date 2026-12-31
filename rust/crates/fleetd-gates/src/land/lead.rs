@@ -28,6 +28,38 @@ const LEAD_AUTHORED_MAX_BYTES: usize = 2 << 20;
 const LEAD_SEATS_CAP: usize = 512;
 const LEAD_SEATS_MAX_BYTES: usize = 2 << 20;
 
+/// The settled [`FileStamp`] read-through the four `cached_*` readers share: `path`'s `T` comes from `cache`
+/// while its stamp holds, else the file is read and `parse`d; a file that does not read or parse drops the
+/// entry, and a parsed value is held only when the stamp did not move under the read.
+fn cached_stamp<T: Clone>(
+    cache: &Mutex<StatCache<PathBuf, T>>,
+    path: &Path,
+    parse: impl Fn(&[u8]) -> Option<T>,
+    payload: impl Fn(&T) -> usize,
+) -> Option<T> {
+    let pre = FileStamp::of_file(path);
+    if let Some(stamp) = pre.filter(FileStamp::settled) {
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).cloned() {
+            return Some(hit);
+        }
+    }
+    let Some(raw) = read_regular(path).ok() else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        return None;
+    };
+    let Some(value) = parse(&raw) else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        return None;
+    };
+    if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(path)) {
+        if pre_stamp == post_stamp && post_stamp.settled() {
+            let cost = payload(&value);
+            cache.lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), post_stamp, value.clone(), cost);
+        }
+    }
+    Some(value)
+}
+
 fn empty_settings_doc() -> Arc<Map<String, Value>> {
     static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))
@@ -45,31 +77,13 @@ fn settings_cache() -> &'static Mutex<SettingsCache> {
 /// Settled `FileStamp`-cached read of `<home>/_global/settings.json`; empty map when absent or unreadable.
 pub(super) fn cached_settings_doc(home: &Path) -> Arc<Map<String, Value>> {
     let path = home.join("_global").join("settings.json");
-    let pre = FileStamp::of_file(&path);
-    if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(doc) = settings_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp).cloned() {
-            return doc;
-        }
-    }
-    let Ok(raw) = read_regular(&path) else {
-        settings_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-        return empty_settings_doc();
-    };
-    let Ok(map) = fleetd_infra::json::decode::<Map<String, Value>>(&raw) else {
-        settings_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-        return empty_settings_doc();
-    };
-    let doc = Arc::new(map);
-    if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(&path)) {
-        if pre_stamp == post_stamp && post_stamp.settled() {
-            let payload = std::mem::size_of::<Map<String, Value>>().saturating_add(fleetd_infra::filecache::json_map_heap_bytes(&doc));
-            settings_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(path, post_stamp, Arc::clone(&doc), payload);
-        }
-    }
-    doc
+    cached_stamp(
+        settings_cache(),
+        &path,
+        |raw| fleetd_infra::json::decode::<Map<String, Value>>(raw).ok().map(Arc::new),
+        |doc| std::mem::size_of::<Map<String, Value>>().saturating_add(fleetd_infra::filecache::json_map_heap_bytes(doc)),
+    )
+    .unwrap_or_else(empty_settings_doc)
 }
 
 #[derive(Clone)]
@@ -90,45 +104,34 @@ fn registry_cache() -> &'static Mutex<RegistryCache> {
 
 fn cached_registry_projects(fleet_home: &Path) -> Option<Arc<[RegistryProject]>> {
     let path = fleet_home.join("_global/registry.json");
-    let pre = FileStamp::of_file(&path);
-    if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(rows) = registry_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp).cloned() {
-            return Some(rows);
-        }
-    }
-    let Ok(Some(Value::Object(reg))) = read_json_optional(&path) else {
-        registry_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-        return None;
-    };
-    let projects = reg.get("projects").and_then(Value::as_object)?;
-    let mut names: Vec<&String> = projects.keys().collect();
-    names.sort();
-    let mut out = Vec::new();
-    for name in names {
-        let Some(rec) = projects.get(name).and_then(Value::as_object) else { continue };
-        let Some(rec_path) = rec.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-        let room = rec.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        out.push(RegistryProject { name: name.clone(), path: rec_path.to_owned(), room });
-    }
-    let payload: usize = out
-        .iter()
-        .map(|p| {
-            std::mem::size_of::<RegistryProject>()
-                + p.name.capacity()
-                + p.path.capacity()
-                + p.room.as_ref().map_or(0, String::capacity)
-        })
-        .fold(0usize, usize::saturating_add);
-    let rows: Arc<[RegistryProject]> = out.into();
-    if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(&path)) {
-        if pre_stamp == post_stamp && post_stamp.settled() {
-            registry_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(path, post_stamp, Arc::clone(&rows), payload);
-        }
-    }
-    Some(rows)
+    cached_stamp(
+        registry_cache(),
+        &path,
+        |raw| {
+            let Ok(Value::Object(reg)) = fleetd_infra::json::decode::<Value>(raw) else { return None };
+            let projects = reg.get("projects").and_then(Value::as_object)?;
+            let mut names: Vec<&String> = projects.keys().collect();
+            names.sort();
+            let mut out = Vec::new();
+            for name in names {
+                let Some(rec) = projects.get(name).and_then(Value::as_object) else { continue };
+                let Some(rec_path) = rec.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+                let room = rec.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+                out.push(RegistryProject { name: name.clone(), path: rec_path.to_owned(), room });
+            }
+            Some(out.into())
+        },
+        |rows| {
+            rows.iter()
+                .map(|p| {
+                    std::mem::size_of::<RegistryProject>()
+                        + p.name.capacity()
+                        + p.path.capacity()
+                        + p.room.as_ref().map_or(0, String::capacity)
+                })
+                .fold(0usize, usize::saturating_add)
+        },
+    )
 }
 
 type AuthoredLeads = BTreeMap<String, Vec<String>>;
@@ -143,48 +146,38 @@ fn authored_cache() -> &'static Mutex<AuthoredCache> {
 }
 
 fn cached_authored_leads(auth_path: &Path) -> Option<Arc<AuthoredLeads>> {
-    let pre = FileStamp::of_file(auth_path);
-    if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(map) = authored_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(auth_path, &stamp).cloned() {
-            return Some(map);
-        }
-    }
-    let Ok(Some(Value::Object(doc))) = read_json_optional(auth_path) else {
-        authored_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(auth_path);
-        return None;
-    };
-    let projects = doc.get("projects").and_then(Value::as_object)?;
-    let mut leads_by_key: AuthoredLeads = BTreeMap::new();
-    for (key, proj) in projects {
-        let Some(members) = proj.get("team").and_then(|t| t.get("members")).and_then(Value::as_array) else {
-            continue;
-        };
-        let seats: Vec<String> = members
-            .iter()
-            .filter(|m| role_is_lead(m.get("role")))
-            .filter_map(|m| m.get("seat").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        if !seats.is_empty() {
-            leads_by_key.insert(key.clone(), seats);
-        }
-    }
-    let payload: usize = leads_by_key.iter().fold(std::mem::size_of::<AuthoredLeads>(), |acc, (k, v)| {
-        let vec_b = v.capacity().saturating_mul(std::mem::size_of::<String>())
-            + v.iter().map(String::capacity).fold(0usize, usize::saturating_add);
-        acc.saturating_add(std::mem::size_of::<(String, Vec<String>)>() + 32)
-            .saturating_add(k.capacity())
-            .saturating_add(vec_b)
-    });
-    let map = Arc::new(leads_by_key);
-    if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(auth_path)) {
-        if pre_stamp == post_stamp && post_stamp.settled() {
-            authored_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(auth_path.to_path_buf(), post_stamp, Arc::clone(&map), payload);
-        }
-    }
-    Some(map)
+    cached_stamp(
+        authored_cache(),
+        auth_path,
+        |raw| {
+            let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(raw) else { return None };
+            let projects = doc.get("projects").and_then(Value::as_object)?;
+            let mut leads_by_key: AuthoredLeads = BTreeMap::new();
+            for (key, proj) in projects {
+                let Some(members) = proj.get("team").and_then(|t| t.get("members")).and_then(Value::as_array) else {
+                    continue;
+                };
+                let seats: Vec<String> = members
+                    .iter()
+                    .filter(|m| role_is_lead(m.get("role")))
+                    .filter_map(|m| m.get("seat").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                if !seats.is_empty() {
+                    leads_by_key.insert(key.clone(), seats);
+                }
+            }
+            Some(Arc::new(leads_by_key))
+        },
+        |map| {
+            map.iter().fold(std::mem::size_of::<AuthoredLeads>(), |acc, (k, v)| {
+                let vec_b = v.capacity().saturating_mul(std::mem::size_of::<String>())
+                    + v.iter().map(String::capacity).fold(0usize, usize::saturating_add);
+                acc.saturating_add(std::mem::size_of::<(String, Vec<String>)>() + 32)
+                    .saturating_add(k.capacity())
+                    .saturating_add(vec_b)
+            })
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -213,35 +206,23 @@ fn seats_cache() -> &'static Mutex<SeatsCache> {
 }
 
 fn cached_seat_lead_info(path: &Path) -> Option<SeatLeadInfo> {
-    let pre = FileStamp::of_file(path);
-    if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(info) = seats_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).cloned() {
-            return Some(info);
-        }
-    }
-    let Ok(Some(Value::Object(obj))) = read_json_optional(path) else {
-        seats_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-        return None;
-    };
-    let info = SeatLeadInfo {
-        seat: obj.get("seat").and_then(Value::as_str).map(str::to_owned),
-        project: obj.get("project").and_then(Value::as_str).map(str::to_owned),
-        is_lead: role_is_lead(obj.get("role")),
-        room: obj.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        // Seat records carry no `attendance` (only roster rows do — the beacon pass writes it there), so the
-        // live listener has nothing to answer here and the record's own words decide, cached by its stamp.
-        inactive: record_static_inactive(&obj),
-    };
-    if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(path)) {
-        if pre_stamp == post_stamp && post_stamp.settled() {
-            let payload = seat_lead_info_bytes(&info);
-            seats_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(path.to_path_buf(), post_stamp, info.clone(), payload);
-        }
-    }
-    Some(info)
+    cached_stamp(
+        seats_cache(),
+        path,
+        |raw| {
+            let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(raw) else { return None };
+            Some(SeatLeadInfo {
+                seat: obj.get("seat").and_then(Value::as_str).map(str::to_owned),
+                project: obj.get("project").and_then(Value::as_str).map(str::to_owned),
+                is_lead: role_is_lead(obj.get("role")),
+                room: obj.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                // Seat records carry no `attendance` (only roster rows do — the beacon pass writes it there), so the
+                // live listener has nothing to answer here and the record's own words decide, cached by its stamp.
+                inactive: record_static_inactive(&obj),
+            })
+        },
+        seat_lead_info_bytes,
+    )
 }
 
 fn read_json_optional(path: &Path) -> Result<Option<Value>, String> {

@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"encoding/json"
@@ -23,8 +23,13 @@ const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N] [--json]
 	"       fab book HOST started [--id B | --holder NAME] [--unit U,U]\n" +
 	"       fab book HOST touch [--id B | --holder NAME] --why TEXT\n" +
 	"       fab book HOST purpose [--id B] [--purpose TEXT | TEXT...]\n" +
+	"touch says what a quiet run is (it loads the node too little to show): your booking then stands 12 h more as one with work,\n" +
+	"  and you say it again after that. Only the booking's own seat can.\n" +
 	"--unit U names the systemd units (or slice) the run's own programs are in when they run outside fab: what they hold of\n" +
 	"  --mem-gb is then counted once, not kept from other jobs a second time.\n" +
+	"--holder NAME books it for a seat or for a login (any seat of it). Seat bookings match the job's declared seat within the\n" +
+	"  fleet, not proof of identity. Unlabelled jobs of the holder login also count.\n" +
+	"  A job draws with fab test --booking ID: it runs on HOST, or waits for it.\n" +
 	"--cores N is N CPUs (threads), as everywhere in fab. A booking is one of two kinds:\n" +
 	"  flexible (no --fixed): the CPUs are yours when you need them; idle ones are lent to waiting jobs.\n" +
 	"--at TIME is HH:MM, 3PM or 3:04PM (the next one), or 'YYYY-MM-DD HH:MM', in your own time zone. The round holds nothing\n" +
@@ -524,8 +529,8 @@ func cmdBook(args []string) int {
 			fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; it had lent its cores to queued work: %s, and no new job takes them\n",
 				fabd.Str(book["holder"]), host, fabd.Str(book["id"]), jobs)
 		} else {
-			fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n",
-				fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
+			fmt.Printf("fab book: %s's booking of %s (book=%s) marked started. A run that shows no work is still released, as a hold without work: say what runs, fab book %s touch --id %s --why 'WHAT RUNS'\n",
+				fabd.Str(book["holder"]), host, fabd.Str(book["id"]), host, fabd.Str(book["id"]))
 		}
 		fixedCoresSaid(host, book)
 		return 0

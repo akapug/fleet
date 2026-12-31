@@ -58,23 +58,26 @@ const carryMaxBytes = 16 << 10
 var carrySession = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // foldKind is the fold a missed call belongs to: "compact" or "resume" for a SessionStart, "precompact" for a PreCompact,
-// "" for any other call.
-func foldKind(event string, payload []byte) (kind, session string) {
+// "" for any other call. A subagent's own compaction (non-empty agent_id) shares the parent's session_id; it must not
+// read the parent seat's carry or score the parent session.
+func foldKind(event string, payload []byte) (kind, session, agent string) {
 	if event != "SessionStart" && event != "PreCompact" {
-		return "", "" // the common miss: no payload parse
+		return "", "", "" // the common miss: no payload parse
 	}
 	var head struct {
 		Source  string `json:"source"`
 		Session string `json:"session_id"`
+		Agent   string `json:"agent_id"`
 	}
 	_ = json.Unmarshal(payload, &head)
+	head.Agent = strings.TrimSpace(head.Agent)
 	switch {
 	case event == "SessionStart" && (head.Source == "compact" || head.Source == "resume"):
-		return head.Source, head.Session
+		return head.Source, head.Session, head.Agent
 	case event == "PreCompact":
-		return "precompact", head.Session
+		return "precompact", head.Session, head.Agent
 	}
-	return "", ""
+	return "", "", ""
 }
 
 // readCarry is one published file and when it was written, or "" when it is absent, unreadable, blank or past
@@ -106,9 +109,15 @@ func readCarry(path string) (text string, at time.Time, big, blank bool) {
 // it carried ("" for a call that is no fold); and whether the fold met an owner file marked owed, which its caller counts
 // in a row of its own.
 func carryOnMiss(sockPath, event string, payload []byte) (text, note string, owed bool) {
-	kind, session := foldKind(event, payload)
+	kind, session, agent := foldKind(event, payload)
 	if kind == "" {
 		return "", "", false
+	}
+	if agent != "" {
+		// Subagents share their parent's session_id; never print the parent seat's carry into a helper or score
+		// the parent session in scores.jsonl. fleetd holds undelivered helper SessionStart notes in
+		// <session>.<agent>.held.txt for the helper's next PostToolUse.
+		return "", "fold:" + kind + " carry=helper-skip", false
 	}
 	if !carrySession.MatchString(session) || session == "." || session == ".." {
 		return "", "fold:" + kind + " carry=none (no session id)", false

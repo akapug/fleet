@@ -27,6 +27,8 @@ use super::{
 const SENSOR_LOG_DEFAULT_MAX_BYTES: u64 = 4 << 20;
 /// The fewest whole lines a sensor-log trim keeps.
 const SENSOR_LOG_MIN_LINES: usize = 1024;
+/// Rules whose session state only remembers what was counted or said: written whole by rename, and not synced.
+const NUDGE_MEMORY: [&str; 2] = ["angle-wait", "lead-hand"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CounterFileRecord {
@@ -318,18 +320,36 @@ impl FleetEffectSink {
         let path = self.state_root.join(".state").join("hook-events.jsonl");
         let mut row = Map::new();
         row.insert("ts".into(), Value::String(now_rfc3339()));
-        if let Some((kind, detail)) = crate::hooktext::parse_over_budget_event(name) {
+        let over_budget = crate::hooktext::parse_over_budget_event(name)
+            .map(|(kind, detail)| (kind.to_string(), detail.to_string()));
+        if let Some((kind, detail)) = &over_budget {
             row.insert(
                 "name".into(),
                 Value::String(crate::hooktext::OVER_BUDGET_EVENT.to_string()),
             );
-            row.insert("kind".into(), Value::String(kind.to_string()));
-            row.insert("detail".into(), Value::String(detail.to_string()));
+            row.insert("kind".into(), Value::String(kind.clone()));
+            row.insert("detail".into(), Value::String(detail.clone()));
         } else {
             row.insert("name".into(), Value::String(name.to_string()));
         }
         row.insert("receipt".into(), Value::String(receipt.key()));
-        append_jsonl_locked(&path, &Value::Object(row), &self.config).map_err(SinkError::Transient)
+        let Some((kind, detail)) = over_budget else {
+            return append_jsonl_locked(&path, &Value::Object(row), &self.config)
+                .map_err(SinkError::Transient);
+        };
+        ensure_parent(&path).map_err(SinkError::Transient)?;
+        let _guard = self
+            .config
+            .acquire_lock(&with_suffix(&path, ".lock"))
+            .map_err(SinkError::Transient)?;
+        let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+        if crate::hooktext::over_budget_said_today(&self.state_root, &kind, &detail, now) {
+            return Ok(());
+        }
+        append_jsonl_raw(&path, &Value::Object(row), &self.config)
+            .map_err(SinkError::Transient)?;
+        crate::hooktext::mark_over_budget_said(&self.state_root, &kind, &detail, now);
+        Ok(())
     }
 
     fn apply_set_counter(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -492,16 +512,27 @@ impl FleetEffectSink {
         if current_version != expect {
             return Err(SinkError::Conflict(format!("set_state version is {current_version}, expected {expect}")));
         }
-        let next_version = expect.saturating_add(1);
-        let doc = serde_json::to_vec(&SessionStateRecord {
-            version: next_version,
-            state: value.clone(),
-        })
-        .map_err(|e| SinkError::Transient(io_err(e)))?;
-        ensure_parent(&path).map_err(SinkError::Transient)?;
-        replace_atomic(&path, &doc, self.config.replace_options())
+        let kept = expect > 0
+            && crate::facts::seat::read_json_cached(&path)
+                .ok()
+                .flatten()
+                .is_some_and(|held| held["version"] == serde_json::json!(expect) && held["state"] == value);
+        let next_version = if kept { expect } else { expect.saturating_add(1) };
+        if !kept {
+            let doc = serde_json::to_vec(&SessionStateRecord {
+                version: next_version,
+                state: value.clone(),
+            })
             .map_err(|e| SinkError::Transient(io_err(e)))?;
-        crate::facts::seat::cache_json_written(&path, serde_json::json!({ "version": next_version, "state": value }));
+            ensure_parent(&path).map_err(SinkError::Transient)?;
+            if NUDGE_MEMORY.contains(&rule) {
+                replace_unsynced(&path, &doc, self.config.replace_options())
+            } else {
+                replace_atomic(&path, &doc, self.config.replace_options())
+            }
+            .map_err(|e| SinkError::Transient(io_err(e)))?;
+            crate::facts::seat::cache_json_written(&path, serde_json::json!({ "version": next_version, "state": value }));
+        }
         let mut calls = guard.entries.get(&key).map(|e| e.calls.clone()).unwrap_or_default();
         calls.push_back(receipt.call_id.clone());
         while calls.len() > self.config.dedup_ring_capacity.max(1) { calls.pop_front(); }
@@ -1327,6 +1358,55 @@ mod failopen_wave4_tests {
             Err(SinkError::Transient(_))
         ), "record_event must refuse symlinked hook-events.jsonl");
         assert_eq!(fs::read(&victim_events).unwrap(), b"SENTINEL\n", "decoy events file must remain untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_event_of_one_over_budget_kind_and_detail_is_written_once_a_day_by_all_writers() {
+        let root = scratch_dir("over-budget-once");
+        fs::create_dir_all(root.join(".state")).unwrap();
+        let event = |name: String| fx(json!({"op": "record_event", "args": {"name": name}}));
+        std::thread::scope(|scope| {
+            for writer in 0..6 {
+                let root = root.clone();
+                scope.spawn(move || {
+                    let sink = FleetEffectSink::new(&root, EffectsConfig::default());
+                    let kind = if writer % 2 == 0 { "away" } else { "inbox" };
+                    let event = event(format!("hooktext.over-budget:{kind}:61 chars past posture line budget"));
+                    for call in 0..4 {
+                        sink.apply(&rcpt(&format!("once-{writer}-{call}")), &event).unwrap();
+                    }
+                });
+            }
+        });
+        let rows: Vec<Value> = fs::read_to_string(root.join(".state").join("hook-events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let mut kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap_or("")).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, vec!["away", "inbox"], "one line a kind and detail from all writers: {rows:?}");
+        assert!(rows.iter().all(|r| r["name"] == "hooktext.over-budget"), "{rows:?}");
+        // A file of another day (day 0 here, written through the one writer) is no memory: the same complaint is written
+        // again today. Any other record_event is written every time.
+        crate::hooktext::mark_over_budget_said(&root, "away", "61 chars past posture line budget", 0.0);
+        let sink = FleetEffectSink::new(&root, EffectsConfig::default());
+        sink.apply(&rcpt("once-next-day"), &event("hooktext.over-budget:away:61 chars past posture line budget".into())).unwrap();
+        for n in 0..2 {
+            sink.apply(&rcpt(&format!("plain-{n}")), &event("ping".into())).unwrap();
+        }
+        let rows: Vec<Value> = fs::read_to_string(root.join(".state").join("hook-events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap_or("")).collect();
+        assert_eq!(
+            names,
+            vec!["hooktext.over-budget", "hooktext.over-budget", "hooktext.over-budget", "ping", "ping"],
+            "{rows:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

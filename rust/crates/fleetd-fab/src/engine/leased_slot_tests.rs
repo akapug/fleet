@@ -71,7 +71,7 @@ fn only_a_slot_its_node_names_a_live_holder_of_answers_for_a_job_not_read_yet() 
         for index in [0, 1] {
             engine.scratch_book.lock().unwrap().learn(key.clone(), Sample {
                 job_id: format!("previous-{index}"), memory_bytes: None, memory_sampled: false, scratch_bytes: Some(54 * gib), scratch_peak: false,
-                compiler_use: Some(CompilerUse::Rust), scratch_target: Some(ScratchTarget::LeasedSlot), unmetered: false,
+                compiler_use: Some(CompilerUse::Rust), scratch_target: Some(ScratchTarget::LeasedSlot), unmetered: false, failed: false,
                 tmp: None, slot_use: Some(compiler_use::SlotUse { host: "n".into(), index, room_bytes: Some(3 * gib),
                     lease_bytes: Some(50 * gib), exit_bytes: Some(51 * gib), kept: true, at_ms: 1000 }), host: "n".into(), land: false, cargo: None,
             });
@@ -105,7 +105,7 @@ fn a_shared_folder_is_credit_for_the_jobs_that_read_it_alone() {
         let key = JobEngine::slot_key(&next);
         engine.scratch_book.lock().unwrap().learn(key.clone(), Sample {
             job_id: "previous".into(), memory_bytes: None, memory_sampled: false, scratch_bytes: Some(54 * gib), scratch_peak: false,
-            compiler_use: Some(CompilerUse::Rust), scratch_target: Some(ScratchTarget::LeasedSlot), unmetered: false,
+            compiler_use: Some(CompilerUse::Rust), scratch_target: Some(ScratchTarget::LeasedSlot), unmetered: false, failed: false,
             tmp: None, slot_use: Some(compiler_use::SlotUse { host: "n".into(), index: 1, room_bytes: Some(3 * gib),
                 lease_bytes: Some(50 * gib), exit_bytes: Some(51 * gib), kept: true, at_ms: 1000 }), host: "n".into(), land: false, cargo: None,
         });

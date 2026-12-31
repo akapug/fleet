@@ -242,7 +242,7 @@ pub fn check_at_write(look: &str, must: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a must is ONE word of the shape a seat name has (`fleet-demotc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
+/// Whether a must is ONE word of the shape a seat name has (`fleet-demovc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
 /// A phrase is a phrase of the answer and passes; a single such word is a name, and a name of a moment reading is a
 /// state that passes.
 pub fn check_at_write_row(look: &str, must: &str) -> Result<(), String> {
@@ -748,26 +748,26 @@ mod tests {
             let look = look_of(&row("task/5", raw, must));
             assert!(look.as_ref().and_then(reading_of).is_none(), "ran: {raw:?} {must:?}");
         }
-        assert!(check_at_write("question idle-seat", "fleet-demotc-qwen-2").is_err(), "a seat name on a moment reading is a state");
-        assert!(check_at_write("question lane-fill", "fleet-demotc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demovc-qwen-2").is_err(), "a seat name on a moment reading is a state");
+        assert!(check_at_write("question lane-fill", "fleet-demovc-qwen-2").is_err());
         assert!(check_at_write("question idle-seat", "seat idle now").is_ok());
-        assert!(check_at_write("question main", "fleet-demotc-qwen-2").is_ok(), "all other looks are unchanged");
+        assert!(check_at_write("question main", "fleet-demovc-qwen-2").is_ok(), "all other looks are unchanged");
     }
 
     #[test]
     fn a_stored_moment_look_with_a_seat_name_is_not_run() {
         // The writer refuses it (the check the row's own must gets at write).
-        assert!(check_at_write("question idle-seat", "fleet-demotc-qwen-2").is_err());
-        assert!(check_at_write("question lane-fill", "fleet-demotc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demovc-qwen-2").is_err());
+        assert!(check_at_write("question lane-fill", "fleet-demovc-qwen-2").is_err());
         // The runner does NOT run it: reading_of reads as no reading, so the look is never asked of the reader.
-        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demotc-qwen-2")).expect("a look");
+        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demovc-qwen-2")).expect("a look");
         assert!(reading_of(&moment).is_none(), "a stored moment look with a seat name must not run");
-        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demotc-qwen-2")).expect("a look");
+        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demovc-qwen-2")).expect("a look");
         assert!(reading_of(&moment2).is_none(), "a stored moment look with a seat name must not run");
         // must not change: rows written rightly still run.
         let phrase = look_of(&row("task/3", "question idle-seat", "seat idle now")).expect("a look");
         assert_eq!(reading_of(&phrase), Some(Reading::Question("idle-seat".to_owned())), "a phrase must still run");
-        let other = look_of(&row("task/4", "question main", "fleet-demotc-qwen-2")).expect("a look");
+        let other = look_of(&row("task/4", "question main", "fleet-demovc-qwen-2")).expect("a look");
         assert_eq!(reading_of(&other), Some(Reading::Question("main".to_owned())), "an all-other look is unchanged");
         let setting = look_of(&row("task/5", "setting tasks.work_default", "probe")).expect("a look");
         assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.work_default".into()])));

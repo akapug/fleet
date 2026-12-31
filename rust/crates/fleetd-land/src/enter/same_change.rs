@@ -46,6 +46,51 @@ pub fn same(git: &Merger, main: &Oid, read: &Oid, tip: &Oid) -> Said<bool> {
     same_on(git, (&from, read), (&to, tip))
 }
 
+/// The files the whole change of `commit` touches, against where it parts from main. None named: nobody can say what it is.
+pub fn change_of(git: &Merger, main: &Oid, commit: &Oid) -> Said<Vec<Vec<u8>>> {
+    let Some(from) = fork(git, main, commit)? else { return Ok(Vec::new()) };
+    Ok(touched(git, &from, commit, &[])?.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Whether two commits that change the same files, `paths`, make the same change of them, though neither need hold the other:
+/// each file reads the same, empty lines and blanks at a line's end apart. git's patch-id would not do: it tells an added
+/// empty line apart.
+pub fn read_alike(git: &Merger, read: &Oid, tip: &Oid, paths: &[Vec<u8>]) -> Said<bool> {
+    let text = |id: &str| -> Said<Vec<u8>> {
+        let bytes = content(git, id)?;
+        if bytes.contains(&0) {
+            return Ok(bytes);
+        }
+        Ok(bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(&b'\n'))
+    };
+    for (head, _) in touched(git, read, tip, paths)? {
+        let words: Vec<&str> = head.split(' ').collect();
+        let [was, is, old, new, "M"] = words[..] else { return Ok(false) };
+        if was.trim_start_matches(':') != is || text(old)? != text(new)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Each file that differs, with what git says of it: the two modes, the two ids and a letter.
+fn touched(git: &Merger, from: &Oid, to: &Oid, paths: &[Vec<u8>]) -> Said<Vec<(String, Vec<u8>)>> {
+    let mut cmd = git.command(&["--literal-pathspecs", "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", from.as_str(), to.as_str(), "--"]);
+    cmd.args(paths.iter().map(|p| OsStr::from_bytes(p)));
+    let out = git.run(cmd, None)?;
+    let mut words = out.split(|b| *b == 0);
+    let mut all = Vec::new();
+    while let (Some(head), Some(path)) = (words.next(), words.next()) {
+        all.push((String::from_utf8_lossy(head).into_owned(), path.to_vec()));
+    }
+    Ok(all)
+}
+
+/// Whether one of these files differs between two commits.
+pub fn differ(git: &Merger, from: &Oid, to: &Oid, paths: &[Vec<u8>]) -> Said<bool> {
+    Ok(!touched(git, from, to, paths)?.is_empty())
+}
+
 /// Whether `tip` changes `to` as `read` changes `from`, where `to` is `from` with what main brought since.
 pub fn same_on(git: &Merger, (from, read): (&Oid, &Oid), (to, tip): (&Oid, &Oid)) -> Said<bool> {
     let (was, is) = (diff(git, from, read, &[])?, diff(git, to, tip, &[])?);

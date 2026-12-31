@@ -36,7 +36,7 @@ fn wait_s(l: &Land) -> Option<u64> {
     (l.at_ms >= *asked_ms).then(|| (l.at_ms - *asked_ms) / 1000)
 }
 
-fn fmt_wait(s: u64) -> String {
+pub(crate) fn fmt_wait(s: u64) -> String {
     if s < 60 { return format!("{s}s"); }
     if s < 3600 {
         let (m, rem) = (s / 60, s % 60);

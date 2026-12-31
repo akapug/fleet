@@ -16,13 +16,13 @@ sh scripts/install
 
 The script names any missing tool before it writes anything, builds the server and Fab, builds the command line and stages it with the rules and guides under `~/.fleet/_global/artifacts/fleet/runtime`. It then links `live` to that release and prints three lines for your shell profile. After a change, commit it, run the script again and restart `fleetd`. Without a new commit it builds nothing new.
 
-To build only the server and Fab by hand:
+To build only the server, Fab and the landing engine by hand:
 
 ```sh
-( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
 ```
 
-[docs/build-from-source.md](docs/build-from-source.md) shows how to stage and link those two programs yourself. It also says how the running server keeps the clone you installed from on `main`, and how to stop that. Use a second clone for your own branches, or turn it off.
+[docs/build-from-source.md](docs/build-from-source.md) shows how to stage and link these programs yourself. It also says how the running server keeps the clone you installed from on `main`, and how to stop that. Use a second clone for your own branches, or turn it off.
 
 ## How it is put together
 

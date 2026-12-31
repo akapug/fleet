@@ -50,10 +50,14 @@ impl ProductionRuleHost {
         let mut modes = GuardModes::of_value(live_pass.get(fleetd_infra::guardmodes::KEY));
         let mut owner_pass = crate::owner_turn_pass::TurnPass::new(call, call.peer_environ().unwrap_or(&self.config.environ), &self.config.global_dir, &live_pass);
         // A turn somebody from outside called for (crate::outside_turn): what the owner eased is eased for his Fleet alone.
-        let outside = self.outside_marks(call, &live_pass);
-        if outside.as_ref().is_some_and(|(_, marks, _)| !matches!(marks, Ok(rows) if rows.is_empty())) {
-            owner_pass.shut();
-            modes = modes.only(crate::outside_turn::RULE);
+        let mut outside = self.outside_marks(call, &live_pass);
+        if let Some((_, marks, _)) = &mut outside {
+            let marked = |marks: &crate::outside_turn::Marks| !matches!(marks, Ok(rows) if rows.is_empty());
+            // His pass is for his own words: a member's row beside them shuts it too.
+            if marked(marks) { owner_pass.shut(); }
+            // A member of the project is no guest in its own Fleet: nothing else is narrower for him.
+            if let Ok(rows) = marks { rows.retain(|mark| !mark.member); }
+            if marked(marks) { modes = modes.only(crate::outside_turn::RULE); }
         }
         let turned = std::cell::RefCell::new(Vec::new());
         let stands = |rung: &str, reason: String| modes.stands(rung, reason, &mut turned.borrow_mut());
@@ -173,7 +177,7 @@ impl ProductionRuleHost {
         let rewritten_call = pre_rewrite.map(|command| call.with_command(command));
         let eval_base = rewritten_call.as_ref().unwrap_or(call);
 
-        // 2. Run the hosted batch ONCE through `BoundHostedHost::run_for_settlement`.
+        // 2. Run the hosted batch ONCE through `BoundHostedHost::run_for_settlement_answering`.
         // 2. With the chat-delivery deferral the chat duty's boundary pass answers as it arrives: its beat, the entry it
         //    publishes and its cursor moves are After effects, settled with the answer and never for a call left unanswered.
         let payload = eval_base.payload();
@@ -987,8 +991,10 @@ impl ProductionRuleHost {
                     self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
                 }
             }
+            Event::SessionEnd => {
+                self.outside_helper_session_end(call);
+            }
             Event::SessionStart
-            | Event::SessionEnd
             | Event::StopFailure => {}
         }
 

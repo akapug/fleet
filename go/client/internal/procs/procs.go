@@ -25,10 +25,30 @@ const (
 	Default = 1
 )
 
+// handed marks a GOMAXPROCS that ForChild put into a child client's environment: that child takes it out again, so no
+// program it starts inherits a cap the caller never set.
+const handed = "FLEET_CLIENT_GOMAXPROCS_HANDED"
+
 func init() {
+	if os.Getenv(handed) != "" {
+		// The runtime already started with it.
+		os.Unsetenv("GOMAXPROCS")
+		os.Unsetenv(handed)
+		return
+	}
 	if n := Cap(os.Getenv); n > 0 {
 		runtime.GOMAXPROCS(n)
 	}
+}
+
+// ForChild is env for a compiled client this process becomes, with the cap there before that client's runtime
+// starts: a cap set in init comes after the runtime has already woken threads for the other processors.
+func ForChild(env []string) []string {
+	n := Cap(os.Getenv)
+	if n == 0 {
+		return env
+	}
+	return append(env, "GOMAXPROCS="+strconv.Itoa(n), handed+"=1")
 }
 
 // Cap is the processor count the environment asks for, 0 for the runtime's own choice.

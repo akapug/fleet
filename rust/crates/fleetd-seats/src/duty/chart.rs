@@ -30,6 +30,7 @@ pub fn plain(right: &str) -> Option<&str> {
         "tool_secrets.grant" => "give tools their secrets",
         "pause.write" => "pause work",
         identity::AUTOSWITCH_RUN => "switch accounts",
+        identity::READS_ONLY => "read, and change nothing",
         other => other,
     })
 }

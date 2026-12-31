@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 const GATE: &str = "land.gate_cmd";
 const QUICK: &str = "land.quick_cmd";
 const RISKY: &str = "land.risky_paths";
+/// So many words one call of `settings set` takes with all that stands beside them: the store refuses more than 64 tokens.
+const WORDS_A_CALL: usize = 25;
 const RISKY_PROMPT: &str = "Which files should land flagged for your veto and a second reader?";
 const OUTWARD: &str = "judge.outward_allowed";
 const ON: &str = fleetd_land::project::ON;
@@ -44,6 +46,14 @@ const FIRST_JOB: Duration = Duration::from_secs(180);
 const STANDS: Duration = Duration::from_secs(45);
 /// How long an add waits for another one of the same project.
 const OTHER: Duration = Duration::from_secs(900);
+#[cfg(not(test))]
+const INIT_RETRY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const INIT_RETRY: Duration = Duration::from_millis(5);
+#[cfg(not(test))]
+const ENGINE_POLL: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const ENGINE_POLL: Duration = Duration::from_millis(5);
 
 /// The front's answer: this process, in the caller's terminal, with the PATH the door runs the same commands with.
 pub(crate) fn exec(global: &Path, words: &[String]) -> Value {
@@ -144,15 +154,18 @@ fn has(flags: &[String], flag: &str) -> bool {
     flags.iter().any(|f| f == flag)
 }
 
+/// One line to standard output.
 fn say(line: &str) {
-    println!("{line}");
-    drop(std::io::stdout().flush()); // fail-open-allow: a closed terminal is no reason to stop half way
+    let mut out = std::io::stdout().lock();
+    drop(writeln!(out, "{line}")); // fail-open-allow: a closed pipe says nothing of the act; the exit code does
+    drop(out.flush()); // fail-open-allow: a closed terminal is no reason to stop half way
 }
 
 /// What a person types; Err at the end of the input, and then nothing is written.
 fn asked(question: &str, take: &str) -> Result<String, String> {
-    print!("\n{question} [{take}] ");
-    drop(std::io::stdout().flush()); // fail-open-allow: the question is asked all the same
+    let mut out = std::io::stdout().lock();
+    drop(write!(out, "\n{question} [{take}] ")); // fail-open-allow: the question is asked all the same
+    drop(out.flush()); // fail-open-allow: the question is asked all the same
     let mut line = String::new();
     match std::io::stdin().lock().read_line(&mut line) {
         Ok(n) if n > 0 => Ok(line.trim().to_owned()),
@@ -322,7 +335,11 @@ impl Tree<'_> {
                 }
                 let end = file[..hit.end()].trim_end_matches('/').len();
                 let path = file[end..].find('/').map_or_else(|| file.clone(), |i| format!("{}/**", &file[..end + i]));
-                paths.push(path.replace(['[', ']', '{', '}', '\\'], "?"));
+                let path = path.replace(['[', ']', '{', '}', '\\'], "?");
+                // `[id]` and `[name]` are the same here, and the setting refuses a word that stands already.
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
             }
             if count > 0 {
                 found.insert(kind, (count, paths));
@@ -715,7 +732,7 @@ impl Setup {
                 job()
             }
             // Another add at this moment may be setting it up.
-            Err(why) => (0..3).any(|_| (std::thread::sleep(Duration::from_secs(1)), job().is_ok()).1).then_some(()).ok_or(why),
+            Err(why) => (0..3).any(|_| (std::thread::sleep(INIT_RETRY), job().is_ok()).1).then_some(()).ok_or(why),
         }
     }
 
@@ -732,7 +749,7 @@ impl Setup {
                     went = Err(keeper::comes_back(&self.fleet_home, &self.name).unwrap_or_default());
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(ENGINE_POLL);
             }
         }
         if went.is_err() {
@@ -751,7 +768,7 @@ impl Setup {
             if since.elapsed() > STANDS * 3 {
                 return Err(format!("its engine still stands. Next: fleet-land stop {}, then the same again", quote(&self.name)));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(ENGINE_POLL);
         }
         book["engine"] = Value::Null;
         self.write_book(book)
@@ -1162,9 +1179,12 @@ impl Setup {
                 .filter(|w| !held_risky.iter().any(|h| h == *w))
                 .map(String::as_str)
                 .collect();
-            if !add_risky.is_empty() {
-                let words: Vec<&str> = add_risky.iter().flat_map(|w| ["--add", *w]).collect();
+            for part in add_risky.chunks(WORDS_A_CALL) {
+                let (words, refused): (Vec<&str>, usize) = (part.iter().flat_map(|w| ["--add", *w]).collect(), missing.len());
                 set("fab", RISKY, &words, book, &mut call, &mut missing)?;
+                if missing.len() > refused {
+                    break;
+                }
             }
         }
         if let Some(slug) = outward {
@@ -1385,6 +1405,16 @@ mod tests {
         }).unwrap();
         assert_eq!(calls2, vec!["fab:land.quick_cmd", "fab:land.risky_paths", "fleet:judge.outward_allowed"]);
         assert!(missing2.len() == 1 && missing2[0].0 == RISKY && missing2[0].1.contains("ask @lead-seat") && book2["settings"][RISKY].is_null() && book2["outward"] == json!("acme/other"));
+        let many: Vec<String> = (0..60).map(|n| format!("money=shop/billing-{n}/**")).collect();
+        let (mut sent, mut book3) = (Vec::new(), json!({"git": {}, "settings": {}, "outward": null}));
+        let missing3 = setup.write_settings_with(&[], false, (&many, None), "many", &mut book3, |_, a| {
+            assert!(a.len() <= 64, "{} tokens", a.len());
+            sent.extend(a.windows(2).filter(|w| w[0] == "--add").map(|w| w[1].to_owned()));
+            Ok(String::new())
+        }).unwrap();
+        let tree = Tree { root: &setup.root, sha: "", files: ["app/[id]/billing/a.ts", "app/[name]/billing/a.ts", "app/[id]/billing/b.ts"].map(str::to_owned).to_vec() };
+        assert_eq!(tree.risky()["money"], (3, vec!["app/?id?/billing/**".to_owned(), "app/?name?/billing/**".to_owned()]), "a word stands once");
+        assert!(missing3.is_empty() && sent == many && !book3["settings"][RISKY].is_null(), "{missing3:?} {sent:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1445,40 +1475,120 @@ with tempfile.TemporaryDirectory() as home:
         for d in [fleet_home.join("_global/land"), fab_home.join("shop"), fab_home.join("_global"), programs.clone(), root.clone()] { std::fs::create_dir_all(d).unwrap(); }
         let state = [fleet_home.join("_global/land/shop.added"), fleet_home.join("_global/settings.json"), fab_home.join("shop/settings.json"), root.join(".git/config")];
         // Both programs write each setting where the real ones do, refuse what the file "refuses" names, and keep a copy of all
-        // that is written before each call and after it: what an add leaves that is stopped there.
-        let program = format!(r#"#!/usr/bin/env python3
-import json, os, shutil, sys
-w, h, state = sys.argv[1:], {home}, {state}
-def copy():
-    d = h + '/stops/%03d' % len(os.listdir(h + '/stops'))
-    os.mkdir(d)
-    for n, f in enumerate(state):
-        if os.path.exists(f): shutil.copy(f, d + '/%d' % n)
-copy()
-no = open(h + '/refuses').read().split()
-if 'fresh' in no:
-    if w[0] in ('projects', 'settings'): assert sys.stdin.isatty()
-    if w[0] == 'test' and not os.path.exists(h + '/ready'): sys.exit('not set up')
-    if w[0] == 'init-local':
-        assert w == ['init-local', '--project', 'shop']
-        print('This computer:')
-        if sys.stdin.isatty(): input('Leave that much to you and your agents? ')
-        print('Fab keeps its own defaults. To use the plan: fabd fit --state-root /example --apply')
-        open(h + '/ready', 'w').close()
-if any(n in w for n in no): sys.exit('refused: ' + ' '.join(no))
-if w[0] == 'projects' and w[1] == 'add':
-    open(h + '/listed', 'w').write(json.load(open(state[2])).get('land.main', 'land') if os.path.exists(state[2]) else 'land')
-if w[0] == 'settings':
-    at = state[2] if '--project' in w else state[1]
-    doc = json.load(open(at)) if os.path.exists(at) else {{}}
-    if w[1] == 'revert': doc.pop(w[2], None)
-    elif w[3] in ('--add', '--drop'):
-        if (w[4] in doc.get(w[2], [])) == (w[3] == '--add'): sys.exit('REFUSED; nothing written: nothing to change')
-        doc[w[2]] = [w[4]] if w[3] == '--add' else []
-    else: doc[w[2]] = w[3]
-    json.dump(doc, open(at, 'w'))
-copy()
-"#, home = json!(home), state = json!(state));
+        // that is written before each call and after it (when stops/ exists): what an add leaves that is stopped there.
+        let program = format!(r#"#!/bin/sh
+set -eu
+h={home}
+s0={s0}
+s1={s1}
+s2={s2}
+s3={s3}
+copy() {{
+    [ -d "$h/stops" ] || return 0
+    n=0
+    [ -f "$h/stops_n" ] && IFS= read -r n < "$h/stops_n" || true
+    printf '%s\n' "$((n + 1))" > "$h/stops_n"
+    d=$(printf '%s/stops/%03d' "$h" "$n")
+    mkdir "$d"
+    [ -e "$s0" ] && cp "$s0" "$d/0" || true
+    [ -e "$s1" ] && cp "$s1" "$d/1" || true
+    [ -e "$s2" ] && cp "$s2" "$d/2" || true
+    [ -e "$s3" ] && cp "$s3" "$d/3" || true
+}}
+copy
+no=""
+[ -f "$h/refuses" ] && IFS= read -r no < "$h/refuses" || true
+case " $no " in *" fresh "*)
+    case "${{1:-}}" in projects|settings) [ -t 0 ] || exit 1 ;; esac
+    if [ "${{1:-}}" = "test" ] && [ ! -e "$h/ready" ]; then
+        echo "not set up" >&2
+        exit 1
+    fi
+    if [ "${{1:-}}" = "init-local" ]; then
+        [ "$#" -eq 3 ] && [ "$2" = "--project" ] && [ "$3" = "shop" ] || exit 1
+        echo 'This computer:'
+        if [ -t 0 ]; then
+            printf 'Leave that much to you and your agents? '
+            IFS= read -r _ || true
+        fi
+        echo 'Fab keeps its own defaults. To use the plan: fabd fit --state-root /example --apply'
+        : > "$h/ready"
+    fi
+;; esac
+for n in $no; do
+    for arg in "$@"; do
+        if [ "$arg" = "$n" ]; then
+            echo "refused: $no" >&2
+            exit 1
+        fi
+    done
+done
+if [ "${{1:-}}" = "projects" ] && [ "${{2:-}}" = "add" ]; then
+    val="land"
+    if [ -e "$s2" ]; then
+        IFS= read -r raw < "$s2" || raw=""
+        case "$raw" in *'"land.main":"keep"'*|*'"land.main": "keep"'*) val="keep" ;; esac
+    fi
+    printf '%s' "$val" > "$h/listed"
+fi
+if [ "${{1:-}}" = "settings" ]; then
+    at="$s1"
+    for arg in "$@"; do
+        if [ "$arg" = "--project" ]; then at="$s2"; break; fi
+    done
+    raw=""
+    [ -e "$at" ] && IFS= read -r raw < "$at" || true
+    tmp="$at.$$.tmp"
+    out=$(awk -v raw="$raw" -v subcmd="$2" -v key="$3" -v a4="${{4:-}}" -v a5="${{5:-}}" '
+    BEGIN {{
+        s = raw
+        gsub(/^[ \t\r\n]*\{{|\}}[ \t\r\n]*$/, "", s)
+        while (match(s, /"([^"\\]|\\.)*"[ \t]*:[ \t]*("([^"\\]|\\.)*"|\[[^\]]*\])/)) {{
+            pair = substr(s, RSTART, RLENGTH)
+            s = substr(s, RSTART + RLENGTH)
+            sub(/^[ \t]*,[ \t]*/, "", s)
+            colon = index(pair, ":")
+            k = substr(pair, 1, colon - 1)
+            sub(/^[ \t]*"/, "", k); sub(/"[ \t]*$/, "", k)
+            v = substr(pair, colon + 1)
+            sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+            kv[k] = v
+        }}
+        if (subcmd == "revert") {{
+            delete kv[key]
+        }} else if (a4 == "--add" || a4 == "--drop") {{
+            has = (key in kv) && index(kv[key], "\"" a5 "\"") > 0
+            if (has == (a4 == "--add")) {{
+                print "REFUSED; nothing written: nothing to change" > "/dev/stderr"
+                exit 1
+            }}
+            kv[key] = (a4 == "--add") ? ("[\"" a5 "\"]") : "[]"
+        }} else {{
+            esc = a4
+            gsub(/\\/, "\\\\", esc)
+            gsub(/"/, "\\\"", esc)
+            kv[key] = "\"" esc "\""
+        }}
+        printf "{{"
+        first = 1
+        for (k in kv) {{
+            if (!first) printf ","
+            printf "\"%s\":%s", k, kv[k]
+            first = 0
+        }}
+        printf "}}\n"
+    }}')
+    printf '%s\n' "$out" > "$tmp"
+    mv "$tmp" "$at"
+fi
+copy
+"#,
+            home = quote(&home.display().to_string()),
+            s0 = quote(&state[0].display().to_string()),
+            s1 = quote(&state[1].display().to_string()),
+            s2 = quote(&state[2].display().to_string()),
+            s3 = quote(&state[3].display().to_string()),
+        );
         for name in ["fleet", "fab"] {
             std::fs::write(programs.join(name), &program).unwrap();
             std::fs::set_permissions(programs.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1490,6 +1600,11 @@ copy()
         std::fs::copy(&state[3], home.join("config")).unwrap();
         let setup = |flags: &[&str]| Setup { programs: Some(programs.clone()), fleet_home: fleet_home.clone(), fab_home: fab_home.clone(), door_path: "/usr/bin:/bin".into(), root: root.clone(), name: "shop".into(), flags: flags.iter().map(|f| (*f).to_owned()).chain(["--apply".to_owned()]).collect() };
         let log = fleet_home.join("_global/land/shop.jsonl");
+        let on_list = |path: &Path| {
+            let Ok(raw) = std::fs::read(path) else { return false };
+            let Ok(doc) = serde_json::from_slice::<Value>(&raw) else { return false };
+            doc.get(ON).and_then(Value::as_array).is_some_and(|on| on.iter().any(|v| v.as_str() == Some("shop")))
+        };
         let add = |flags: &[&str], refuses: &str| {
             std::fs::write(home.join("refuses"), refuses).unwrap();
             let (over, end) = std::sync::mpsc::channel::<()>();
@@ -1498,7 +1613,7 @@ copy()
                 s.spawn(|| {
                     let (mut held, end) = (None, end);
                     while end.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                        let wanted = keeper::keeps(&fleet_home, "shop") && setup(&[]).words("fleet", ON).is_ok_and(|on| on.contains(&"shop".to_owned()));
+                        let wanted = keeper::keeps(&fleet_home, "shop") && on_list(&state[1]);
                         if wanted && held.is_none() { held = fleetd_infra::fs::LockGuard::try_exclusive(&log).ok(); }
                         if !wanted { held = None; }
                     }
@@ -1512,7 +1627,7 @@ copy()
             for f in state.iter().chain([&log]) { drop(std::fs::remove_file(f)); }
             std::fs::copy(home.join("config"), &state[3]).unwrap();
             drop(std::fs::remove_dir_all(home.join("stops")));
-            std::fs::create_dir(home.join("stops")).unwrap();
+            drop(std::fs::remove_file(home.join("stops_n")));
         };
         // The test command, whether an engine is kept for it and named, and whether all is done.
         let now = || {
@@ -1556,6 +1671,7 @@ copy()
         }
         // Stopped before and after each call: the same add without a word more comes to the same end, and so does one after it.
         clear();
+        std::fs::create_dir(home.join("stops")).unwrap();
         add(flags, "").unwrap();
         assert_eq!(now(), done(), "{flags:?}");
         let stops = home.join("copies");
@@ -1653,5 +1769,82 @@ copy()
         let got = setup.caller_seat_in(Some("old-setup"));
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(got.as_deref(), Some("new-setup"), "Setup::caller_seat kept old FLEET_CHAT_NAME: {got:?}");
+    }
+
+    #[test]
+    fn a_closed_pipe_does_not_stop_the_add() {
+        // Run as the child (ADD_TEST_PIPE set by the parent below), this branch points standard output at a pipe whose
+        // reading end is closed at once, runs the add, and exits with its code. Run by a filter it sets the ground up and
+        // spawns that child, so the closed standard output touches the add and nothing of the harness running these tests.
+        if std::env::var_os("ADD_TEST_PIPE").is_some() {
+            let home = std::path::PathBuf::from(std::env::var("ADD_TEST_HOME").expect("the child is given ADD_TEST_HOME"));
+            fleetd_infra::fs::stdout_onto_closed_pipe().expect("standard output onto a closed pipe");
+            let (fleet_home, fab_home, programs, root) = (home.join("fleet"), home.join("fab"), home.join("programs"), home.join("shop"));
+            let setup = Setup {
+                door_path: programs.display().to_string(),
+                programs: Some(programs),
+                fleet_home,
+                fab_home,
+                root,
+                name: "shop".into(),
+                flags: ["--apply", "--test", "none", "--quick", "none", "--risky", "none"].iter().map(|f| (*f).to_owned()).collect(),
+            };
+            // The exit code tells the outcome: a closed pipe says nothing of it. A panic on the closed pipe is the fault this
+            // test is about, so it is caught here and told by the exit code, not by the harness.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup.add()));
+            std::process::exit(match done { Ok(Ok(())) => 0, _ => 1 });
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("project-setup-closed-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (fleet_home, fab_home, programs, root) = (home.join("fleet"), home.join("fab"), home.join("programs"), home.join("shop"));
+        for d in [fleet_home.join("_global/land"), fab_home.join("shop"), fab_home.join("_global"), programs.clone(), root.clone()] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::create_dir(home.join("stops")).unwrap();
+        std::fs::write(home.join("refuses"), "").unwrap();
+        // A repository with a commit and no tool file: the add finds no test or quick check, and with --test none --quick
+        // none runs nothing on main, so the only act left is putting the project on the list.
+        std::fs::write(root.join("README.md"), "one\n").unwrap();
+        let git = |args: &[&str]| {
+            let ran = trunk_git(&root, args, false);
+            assert!(ran.ok(), "{args:?}: {}", ran.err);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "README.md"]);
+        git(&["-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-qm", "one"]);
+        // Both programs write each setting where the real ones do, and put the project on the list (`listed`) when asked to
+        // add it. Nothing is refused here: the point is the closed pipe, not a refusal.
+        let state = [fleet_home.join("_global/land/shop.added"), fleet_home.join("_global/settings.json"), fab_home.join("shop/settings.json"), root.join(".git/config")];
+        let program = format!(r#"#!/usr/bin/env python3
+import json, os, sys
+w, h, state = sys.argv[1:], {home}, {state}
+if w[0] == 'projects' and w[1] == 'add':
+    open(h + '/listed', 'w').write('listed')
+if w[0] == 'settings':
+    at = state[2] if '--project' in w else state[1]
+    doc = json.load(open(at)) if os.path.exists(at) else {{}}
+    if w[1] == 'revert': doc.pop(w[2], None)
+    else: doc[w[2]] = w[3]
+    json.dump(doc, open(at, 'w'))
+"#, home = json!(home), state = json!(state));
+        for name in ["fleet", "fab"] {
+            std::fs::write(programs.join(name), &program).unwrap();
+            std::fs::set_permissions(programs.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The add runs in a child of this binary, alone, with its standard output a pipe whose reading end is closed at once,
+        // as `| head` does. Before the cure the first printed line panics and the child dies without adding; after it the add
+        // goes on to its end and the project stands on the list.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1", "project_setup::tests::a_closed_pipe_does_not_stop_the_add"])
+            .env("ADD_TEST_HOME", home.display().to_string())
+            .env("ADD_TEST_PIPE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let said = child.stderr.take().map(|mut s| { let mut t = String::new(); use std::io::Read; let _ = s.read_to_string(&mut t); t }).unwrap_or_default();
+        let ended = child.wait().unwrap();
+        let on_list = home.join("listed").is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(ended.success(), "the add did not come to its end: child exited {ended}; stderr: {said}");
+        assert!(on_list, "the project is not on the list; stderr: {said}");
     }
 }

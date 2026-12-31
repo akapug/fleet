@@ -4,8 +4,9 @@
 //!
 //! * COPY-ONLY. A source is opened read-only and never renamed, rewritten or removed. A changed transcript lands in
 //!   today's dated dir, or a "<date>.<n>" revision dir when that path is taken: never over another file.
-//! * NEVER LOSES A BYTE. An archived snapshot goes only when drop_superseded proves its bytes an exact prefix of the
-//!   source's new snapshot, logs the removal to condense.jsonl, fsyncs, and only then removes it.
+//! * NEVER LOSES A BYTE. An archived snapshot's name goes only when its bytes are proved an exact prefix of the
+//!   source's new snapshot: the removal is logged to condense.jsonl and fsynced first. A transcript that only grew
+//!   keeps its file, moved into today's dir and appended to (`extend`); any other change is a new whole copy.
 //! * FAIL-OPEN per file: an unreadable transcript is reported and the run goes on; the manifest records only landed
 //!   copies, so a failure retries next run.
 //! * FAIL-SAFE on space: the whole plan must fit the dest filesystem plus a GiB, or nothing is copied.
@@ -693,18 +694,24 @@ fn prefix_sha(old: &Path, new: &Path, buf: usize) -> io::Result<Option<String>> 
     Ok(Some(h.hexdigest()))
 }
 
-/// THE ONE removal of an archived snapshot: old goes only when prefix_sha proves its bytes an exact prefix of new, a
-/// different file. The removal row is appended to condense.jsonl and fsynced, with every directory from the kept
-/// snapshot and the log to the root, BEFORE the remove. -> the removed size, or None when old stays.
-// writes: ~/corpus-archive; asked fleet corpus backup
+/// THE removal of an archived snapshot that another file supersedes: old goes only when prefix_sha proves its bytes an
+/// exact prefix of new, a different file. -> the removed size, or None when old stays.
 fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) -> Option<u64> {
-    let receipt = state_path(dest, CONDENSED).ok()?;
     let size = fs::symlink_metadata(old).ok()?.len();
     let sha = prefix_sha(old, new, buf).ok()??;
     let (ma, mb) = (fs::metadata(old).ok()?, fs::metadata(new).ok()?);
     if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
         return None;
     }
+    record_then_remove(dest, old, new, (size, &sha), why).then_some(size)
+}
+
+/// THE ONE removal of a name in the archive, of bytes the caller has proved `new` to hold at its start. The removal row
+/// is appended to condense.jsonl and fsynced, with every directory from the kept snapshot and the log to the root,
+/// BEFORE the remove.
+// writes: ~/corpus-archive; asked fleet corpus backup
+fn record_then_remove(dest: &str, old: &Path, new: &Path, (size, sha): (u64, &str), why: &str) -> bool {
+    let Ok(receipt) = state_path(dest, CONDENSED) else { return false };
     let row = json!({"ts": now_ts(), "path": relpath(old, dest), "size": size, "sha256": sha, "by": relpath(new, dest), "why": why});
     let logged = (|| -> io::Result<()> {
         open_no_follow(new, OpenOptions::new().read(true), true)?.sync_all()?;
@@ -736,9 +743,68 @@ fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) ->
         }
         Ok(())
     })();
-    logged.ok()?;
-    fs::remove_file(old).ok()?;
-    Some(size)
+    logged.is_ok() && fs::remove_file(old).is_ok()
+}
+
+/// A grown transcript whose archived snapshot is still its exact beginning gets only its new end written: that file
+/// moves (a second name in today's dated dir, then the old name's removal, so a whole dated dir another program carries
+/// away is never written into) and only then is appended to. -> (its path, the sha256 of its bytes); None: not such a
+/// file, to be copied whole. A file with a second name (a cut between the two steps, a removal that failed) is never
+/// written, and the caller keeps one two sources share from here. Bytes in the archive are only ever added: a cut
+/// mid-way leaves a longer beginning, which a later run finishes.
+// writes: ~/corpus-archive; asked fleet corpus backup
+fn extend(row: &Row, prior: &Path, dest: &str, date: &str, cost: &mut Cost, buf: usize) -> io::Result<Option<(PathBuf, String)>> {
+    let Ok(mut old) = open_no_follow(prior, OpenOptions::new().read(true).append(true), false) else { return Ok(None) };
+    let meta = old.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Ok(None);
+    }
+    let old_len = meta.len();
+    // fail-open-allow: as copy_one's full copy opens its source.
+    let mut src = File::open(&row.p)?;
+    let mut h = fleetd_infra::crypto::Sha256Running::new();
+    let (mut held, mut chunk) = (vec![0u8; buf], vec![0u8; buf]);
+    let mut left = old_len;
+    while left > 0 {
+        let want = left.min(buf as u64) as usize;
+        let n = read_up_to(&mut old, &mut held[..want])?;
+        if n == 0 || read_up_to(&mut src, &mut chunk[..n])? != n || held[..n] != chunk[..n] {
+            return Ok(None);
+        }
+        h.update(&chunk[..n]);
+        cost.read_bytes = Some(cost.read_bytes.unwrap_or(0) + n as u64);
+        left -= n as u64;
+    }
+    let mut n = src.read(&mut chunk)?;
+    if n == 0 {
+        return Ok(Some((prior.to_path_buf(), h.hexdigest())));
+    }
+    let old_sha = h.clone().hexdigest();
+    let today = prior.strip_prefix(dest).ok().and_then(|p| p.components().next())
+        .and_then(|d| d.as_os_str().to_str())
+        .is_some_and(|d| d == date || d.strip_prefix(date).is_some_and(|r| r.starts_with('.')));
+    let at = if today {
+        prior.to_path_buf()
+    } else {
+        let Ok(at) = land(prior, dest, date, &row.rel) else { return Ok(None) };
+        if !record_then_remove(dest, prior, &at, (old_len, &old_sha), &format!("backup {}", row.p)) {
+            return Ok(None);
+        }
+        at
+    };
+    if old.metadata()?.nlink() != 1 {
+        return Ok(None);
+    }
+    while n > 0 {
+        old.write_all(&chunk[..n])?;
+        h.update(&chunk[..n]);
+        cost.read_bytes = Some(cost.read_bytes.unwrap_or(0) + n as u64);
+        n = src.read(&mut chunk)?;
+    }
+    old.sync_all()?;
+    let when = UNIX_EPOCH + Duration::from_nanos(row.mtns.max(0) as u64);
+    old.set_times(fs::FileTimes::new().set_accessed(when).set_modified(when))?;
+    Ok(Some((at, h.hexdigest())))
 }
 
 /// Link scratch tmp into <dest>/<date>/<rel>, or the first free <date>.<n>/<rel>: never over another file.
@@ -773,11 +839,13 @@ enum Landed {
 /// into the first free slot. A hash equal to the recorded one means the bytes are archived already (mtime churn): the
 /// scratch goes and the cursor is refreshed.
 // writes: ~/corpus-archive; asked fleet corpus backup
-fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, refs: &mut HashMap<String, Vec<String>>,
+fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, shared: &HashSet<String>,
             cost: &mut Cost, st: &Settings) -> io::Result<(Landed, u64)> {
     let prev = man.get(&row.p).and_then(Value::as_object).cloned().unwrap_or_default();
     let prev_dest = ent_str(&prev, "dest").filter(|d| !d.is_empty()).map(str::to_string);
     let prior = prev_dest.as_ref().map(|d| Path::new(dest).join(d));
+    // A snapshot the manifest names for a second source too is kept as it stands: neither written nor removed.
+    let supersede = st.dedup_prefix && prev_dest.as_ref().is_some_and(|d| !shared.contains(d));
     let first = Path::new(dest).join(date).join(&row.rel);
     if let Some(parent) = first.parent() {
         fs::create_dir_all(parent)?;
@@ -786,6 +854,18 @@ fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, ref
     let buf = st.compare_buffer_bytes.max(1);
     let mut owned = false;
     let result = (|| -> io::Result<(Landed, u64, String, String)> {
+        if let (Some(prior), true) = (&prior, supersede) {
+            if let Some((at, sha)) = extend(row, prior, dest, date, cost, buf)? {
+                let state = if &at != prior {
+                    Landed::Superseded
+                } else if ent_str(&prev, "sha") == Some(sha.as_str()) {
+                    Landed::Refreshed
+                } else {
+                    Landed::Copied
+                };
+                return Ok((state, 0, relpath(&at, dest), sha));
+            }
+        }
         let mut src = File::open(&row.p)?;
         let mut out = open_no_follow(&tmp, OpenOptions::new().write(true).create_new(true).mode(0o666), false)?;
         owned = true;
@@ -811,7 +891,7 @@ fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, ref
         drop(out);
         let dst = land(&tmp, dest, date, &row.rel)?;
         let dest_rel = relpath(&dst, dest);
-        let gone = match (&prior, st.dedup_prefix) {
+        let gone = match (&prior, supersede) {
             (Some(prior), true) => drop_superseded(dest, prior, &dst, &format!("backup {}", row.p), buf),
             _ => None,
         };
@@ -824,16 +904,6 @@ fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, ref
         let _ = fs::remove_file(&tmp); // dest-side scratch only
     }
     let (state, freed, dest_rel, sha) = result?;
-    if let (Landed::Superseded, Some(old)) = (&state, &prev_dest) {
-        for other in refs.remove(old).unwrap_or_default() {
-            if other != row.p {
-                if let Some(Value::Object(ent)) = man.get_mut(&other) {
-                    ent.insert("dest".into(), json!(dest_rel));
-                    refs.entry(dest_rel.clone()).or_default().push(other);
-                }
-            }
-        }
-    }
     man.insert(row.p.clone(), json!({"sz": row.sz, "mtns": row.mtns as i64, "sha": sha, "dest": dest_rel, "ts": now_ts()}));
     Ok((state, freed))
 }
@@ -1026,10 +1096,10 @@ fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], global_dir: &st
             rep.cost = cost;
             return Ok(rep);
         }
-        let mut refs: HashMap<String, Vec<String>> = HashMap::new();
-        for (src, ent) in &man {
-            if let Some(d) = ent.as_object().and_then(|e| ent_str(e, "dest")).filter(|d| !d.is_empty()) {
-                refs.entry(d.to_string()).or_default().push(src.clone());
+        let (mut named, mut shared) = (HashSet::new(), HashSet::new());
+        for d in man.values().filter_map(|e| e.as_object().and_then(|e| ent_str(e, "dest"))).filter(|d| !d.is_empty()) {
+            if !named.insert(d.to_string()) {
+                shared.insert(d.to_string());
             }
         }
         cost.read_bytes = Some(0);
@@ -1042,7 +1112,7 @@ fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], global_dir: &st
                 now_there.into_iter().filter(|r| gone.remove(&file_name(&r.p)).is_some()).collect()
             };
             for r in round {
-                match copy_one(&r, dest, &rep.date, &mut man, &mut refs, &mut cost, st) {
+                match copy_one(&r, dest, &rep.date, &mut man, &shared, &mut cost, st) {
                     Ok((Landed::Copied, _)) => rep.copied += 1,
                     Ok((Landed::Refreshed, _)) => rep.refreshed += 1,
                     Ok((Landed::Superseded, freed)) => {

@@ -52,7 +52,7 @@ pub struct Bundle {
 /// Whether a row says itself that it waits for nothing: it opens as an FYI or ends with `[NO REPLY]`, and asks for nothing
 /// in its lead tags.
 fn wants_nothing(text: &str, lead: &str) -> bool {
-    (crate::address::declared_fyi(text) || text.trim_end().ends_with("[NO REPLY]"))
+    (crate::address::declared_fyi(text) || text.trim_end().ends_with(crate::pending::NO_REPLY))
         && !["ACT", "ASK", "ANSWER"].iter().any(|t| crate::address::has_tag(lead, t))
         && !crate::pending::read_first_tag(lead)
 }
@@ -65,9 +65,9 @@ pub(crate) fn never_bundled(settings: &crate::settings::Settings, seat: &str, ro
     let lead = crate::address::lead_tokens(text);
     crate::needs_act::owner_message(row, settings)
         || crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
-        || (room == crate::store::dm_room(seat) && !wants_nothing(text, &lead))
+        || (crate::store::is_lane_of(room, seat) && !wants_nothing(text, &lead))
         || crate::address::has_tag(&lead, "P0")
-        || (crate::post::from_a_room_elsewhere(row) && crate::pending::names_seat(row, text, names))
+        || (crate::post::brings_a_person(row) && crate::pending::names_seat(row, text, names))
         || (!crate::wait::is_service_sender(settings, row) && (crate::pending::waits_for_answer(row, names)
             || crate::pending::read_first_tag(&lead) && crate::pending::names_seat(row, text, names)))
 }
@@ -190,55 +190,115 @@ pub fn passes_restart(store: &ChatStore, settings: &crate::settings::Settings, s
     crate::needs_act::owner_message(row, settings) || direct_order(store, settings, seat, row, now)
 }
 
-pub(crate) struct ForAfterMove<'a> {
+/// The rows that are not for the turn that runs, as every way the seat itself reads chat asks.
+pub(crate) struct ForLater<'a> {
     store: &'a ChatStore,
     settings: &'a crate::settings::Settings,
     seat: &'a str,
-    to: String,
+    until: Until,
     names: Vec<String>,
     /// The rows it was shown before: no news, so read as ever.
     had: BTreeSet<String>,
+    /// A member asks in one of those it kept: he sits before the page, so the turn is to end for him.
+    member: std::cell::Cell<bool>,
+    /// Who asks in the turn that runs: a row of another from outside is not for it.
+    first: Option<crate::delivery::AskedFirst>,
     now: f64,
 }
 
-impl<'a> ForAfterMove<'a> {
+/// What a running turn does for a member whose question waits: said beside its tool calls and in the room alike.
+pub(crate) const END_FOR_HIM: &str = "finish the step you are at and end your turn";
+
+enum Until {
+    /// The seat's move into this folder.
+    Moved(String),
+    /// The end of the turn that began then, and the rows the doorbell still holds from before it.
+    OwnTurn { began: f64, held: BTreeSet<String> },
+    /// The end of what another asks ([`crate::delivery::AskedFirst`]); no turn is told.
+    Asker,
+}
+
+impl<'a> ForLater<'a> {
     pub(crate) fn of(store: &'a ChatStore, settings: &'a crate::settings::Settings, seat: &'a str) -> Option<Self> {
-        let to = moving(store, seat)?;
+        let mut first = None;
+        let (until, given) = match moving(store, seat) {
+            Some(to) => (Until::Moved(to), BTreeSet::new()),
+            None => {
+                first = crate::delivery::AskedFirst::of(store, settings, seat);
+                match crate::delivery::outside_turn(store, settings, seat).filter(|turn| turn.runs()) {
+                    Some(turn) => {
+                        let held = doorbell::load(store, seat).map(|st| st.unrung.iter().filter_map(|e| e.get("id")?.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                        (Until::OwnTurn { began: turn.began, held }, turn.given)
+                    }
+                    None if first.is_some() => (Until::Asker, BTreeSet::new()),
+                    None => return None,
+                }
+            }
+        };
         let mut had = crate::delivery::whole_ids(store, seat).unwrap_or_default();
         had.extend(crate::delivery::handed_ids(store, seat));
+        had.extend(given);
         let mut names: Vec<String> = crate::roster::aliases_for(store, seat).into_iter().collect();
         names.push(seat.to_owned());
-        Some(Self { store, settings, seat, to, names, had, now: crate::readop::now_epoch_f64() })
+        Some(Self { store, settings, seat, until, names, had, member: Default::default(), first, now: crate::readop::now_epoch_f64() })
     }
 
     pub(crate) fn keeps(&self, row: &Row) -> bool {
         let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
         !self.had.contains(word("id"))
             && !self.names.iter().any(|name| crate::names::recipient_matches(word("from"), name))
-            && crate::needs_act::addresses(self.settings, row, &self.names)
-            && !passes_restart(self.store, self.settings, self.seat, row, self.now)
+            && match &self.until {
+                Until::Moved(_) => crate::needs_act::addresses(self.settings, row, &self.names) && !passes_restart(self.store, self.settings, self.seat, row, self.now),
+                // One from before this turn that no doorbell holds may be what the turn was started for: it is read as ever.
+                until => crate::delivery::calls_from_outside(self.settings, row, &self.names)
+                    && (matches!(until, Until::OwnTurn { began, held } if held.contains(word("id")) || crate::readop::parse_ts_epoch(word("ts")).is_some_and(|at| at as f64 >= began.floor()))
+                        || self.first.as_ref().is_some_and(|first| first.keeps(self.settings, row)))
+                    && { if crate::delivery::member_asks(self.settings, row, &self.names).is_some() { self.member.set(true); } true },
+            }
     }
 
-    /// [`Self::keeps`] of the row `id` names. One that does not read is kept: it comes after the move, and nothing is lost.
+    /// [`Self::keeps`] of the row `id` names. One that does not read is kept for a move: it comes after it, and nothing is lost.
     pub(crate) fn keeps_id(&self, id: &str) -> bool {
-        crate::locate::row_by_id_for_seat(self.store, id, self.seat).is_none_or(|(_, row)| self.keeps(&row))
+        crate::locate::row_by_id_for_seat(self.store, id, self.seat).map_or(self.moves(), |(_, row)| self.keeps(&row))
+    }
+
+    /// Whether the rows wait for a move. Such a row is still shown to a seat that asks for it by its id; one from outside is not.
+    pub(crate) fn moves(&self) -> bool { matches!(self.until, Until::Moved(_)) }
+
+    /// What a list of rooms says of a kept row that is a room's last.
+    pub(crate) fn said_last(&self) -> &'static str {
+        if self.moves() { "a message that waits for your move" } else { "a question from outside, which comes in a turn of its own" }
     }
 
     /// What stands in the place of `n` kept rows; None for none.
     pub(crate) fn said(&self, n: usize) -> Option<String> {
+        let Until::Moved(to) = &self.until else {
+            let (rows, come) = if n == 1 { ("a question from outside waits".to_owned(), "it comes in a turn of its own") } else { (format!("{n} questions from outside wait"), "they come in turns of their own") };
+            let act = if self.member.get() { format!("A member of the project asks: {END_FOR_HIM}") } else { "Do nothing for it now".to_owned() };
+            return (n > 0).then(|| format!("fleet chat: {rows}; {come}. {act}."));
+        };
         let (rows, come) = if n == 1 { ("one message waits".to_owned(), "it comes") } else { (format!("{n} messages wait"), "they come") };
-        (n > 0).then(|| format!("fleet chat: {rows} for your move to {}; {come} to you there. Do nothing for it here: end your turn, and the move is made.", crate::render::launder(&self.to)))
+        (n > 0).then(|| format!("fleet chat: {rows} for your move to {}; {come} to you there. Do nothing for it here: end your turn, and the move is made.", crate::render::launder(to)))
     }
 
     /// Why a kept row takes no ack yet: closed here it would never come to the new folder.
     pub(crate) fn said_of_ack(&self) -> String {
-        format!("waits for your move to {}; it comes to you there, so ack it there", crate::render::launder(&self.to))
+        let Until::Moved(to) = &self.until else { return "came from outside and comes in a turn of its own, so ack it there".to_owned() };
+        format!("waits for your move to {}; it comes to you there, so ack it there", crate::render::launder(to))
     }
 
     /// The first line of a kept row the seat asked for by its id or number.
     pub(crate) fn said_first(&self) -> String {
-        format!("fleet chat: this is for after your move to {}: do it there, not here. It comes to you there.", crate::render::launder(&self.to))
+        let Until::Moved(to) = &self.until else { return self.said(1).unwrap_or_default() };
+        format!("fleet chat: this is for after your move to {}: do it there, not here. It comes to you there.", crate::render::launder(to))
     }
+}
+
+/// `rows` without those that wait for something ([`ForLater`]): what a Stop may hold its turn for.
+pub fn not_for_later(store: &ChatStore, seat: &str, mut rows: Vec<(String, Row)>) -> Vec<(String, Row)> {
+    let settings = store.settings();
+    if let Some(later) = ForLater::of(store, &settings, seat) { rows.retain(|(_, row)| !later.keeps(row)); }
+    rows
 }
 
 /// Whether `row` is fleet's own notice telling a long-running turn to end for its queued restart (`tell_long_turn`).
@@ -264,8 +324,24 @@ fn rest_aside(store: &ChatStore, seat: &str, st: &mut doorbell::DoorbellState, n
 pub fn turn_running(store: &ChatStore, session: Option<&str>, now: f64) -> bool {
     session
         .filter(|s| !s.is_empty())
-        .and_then(|s| fleetd_seats::gather::hook_edges(&store.global_dir, s, now))
+        .and_then(|s| fleetd_seats::gather::hook_edges(store.fleet_global(), s, now))
         .is_some_and(|edges| edges_running(edges, now, doorbell::BUSY_HOOK_S))
+}
+
+/// How soon a parked waiter looks again whether the turn is over that keeps a row from outside waiting.
+const OWN_TURN_RECHECK_S: f64 = 1.0;
+
+/// How long a told turn is taken to run on without a word of its hooks: one call may last that long, and an end that nobody told
+/// holds a row from outside no longer.
+const SILENT_TURN_S: f64 = 900.0;
+
+/// Whether a turn of `seat` runs that a row from outside would stop, as its program told it ([`crate::delivery::outside_turn`]).
+/// The hooks' record is read by the session that turn began in: a roster names the chat's, and no hook writes by that one. A
+/// helper's call counts, for the turn may wait for it longer than [`SILENT_TURN_S`].
+pub(crate) fn told_turn_runs(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, now: f64) -> bool {
+    let Some(turn) = crate::delivery::outside_turn(store, settings, seat).filter(|turn| turn.runs()) else { return false };
+    let (call, opened, ended) = turn.session.and_then(|s| fleetd_seats::gather::hook_times(store.fleet_global(), &s, now)).unwrap_or_default();
+    edges_running((Some(call.map_or(turn.began, |at| at.max(turn.began))), opened, ended), now, SILENT_TURN_S)
 }
 
 /// The turn a hook record's (call, opened, ended) edges describe is running: a call or a turn start after its last turn
@@ -275,6 +351,25 @@ pub fn edges_running((call, opened, ended): (Option<f64>, Option<f64>, Option<f6
         return false;
     };
     ended.is_none_or(|e| e < active) && now - active < window
+}
+
+/// Of the rows from outside that would ring now, those of the asker who comes first, and the rest. A member's question goes before a
+/// guest's, and nobody's before one that the agent has not answered yet ([`crate::delivery::AskedFirst`]).
+fn one_askers(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, theirs: Aside) -> (Aside, Aside) {
+    let first = crate::delivery::AskedFirst::of(store, settings, seat);
+    let row = |e: &serde_json::Map<String, Value>| Some(crate::locate::row_by_id_for_seat(store, e.get("id")?.as_str()?, seat)?.1);
+    let (free, mut later): (Vec<_>, Vec<_>) = theirs.unrung.into_iter().partition(|e| first.as_ref().is_none_or(|first| row(e).is_none_or(|row| !first.before(settings, &row))));
+    let (asks, guests): (Vec<_>, Vec<_>) = free.into_iter().partition(|e| crate::render::truthy(e.get("asks")));
+    // One that rang before is named beside a new one, and would mark that one's turn.
+    let new = asks.into_iter().chain(guests).map(|e| (true, e)).chain(theirs.owed.into_iter().map(|e| (false, e))).collect();
+    let (now, rest) = crate::delivery::first_asker(settings, new, |(_, e)| row(e));
+    let split = |of: Vec<(bool, _)>| {
+        let (unrung, owed): (Vec<_>, Vec<_>) = of.into_iter().partition(|(new, _)| *new);
+        Aside { owed: owed.into_iter().map(|(_, e)| e).collect(), unrung: unrung.into_iter().map(|(_, e)| e).collect() }
+    };
+    let mut others = split(rest);
+    others.unrung.append(&mut later);
+    (split(now), others)
 }
 
 fn open_doorbell(store: &ChatStore, seat: &str) -> Result<(crate::store::RoomLockGuard, doorbell::DoorbellState)> {
@@ -315,9 +410,12 @@ pub(crate) fn look_bundled(
     let (_lock, mut st) = open_doorbell(store, seat)?;
     let mut stale = false;
     let pace_rest = answers_only(store, &settings, seat, now);
+    let last_turn = crate::delivery::outside_turn(store, &settings, seat).map(|turn| turn.began.abs());
+    let told = last_turn.is_some();
     for f in found {
         let ev = WakeEvent { room: f.room.clone(), rows: vec![f.row.clone()], at: f.at, start: f.start, line: f.line.clone() };
-        if doorbell::record(&settings, &mut st, &ev, seat, names, now) {
+        let own_turn = (told && crate::delivery::calls_from_outside(&settings, &f.row, names)).then(|| crate::delivery::member_asks(&settings, &f.row, names).is_some());
+        if doorbell::record_row(&settings, &mut st, &ev, seat, names, now, own_turn) {
             // An answer this seat waits on is not held by the gap between wakes, else two seats each wait it out.
             if crate::delivery::answers_ask_of(store, &f.room, &f.row, seat) {
                 if let Some(entry) = st.unrung.last_mut() {
@@ -368,8 +466,50 @@ pub(crate) fn look_bundled(
         }
     }
     let held = st.owed.len() + st.unrung.len();
+    if told {
+        let rooms: BTreeSet<String> = st.unrung.iter().filter_map(|e| e.get("room")?.as_str().map(str::to_owned)).collect();
+        let shown: BTreeSet<String> = rooms.iter().flat_map(|room| crate::delivery::shown_past(store, &settings, room, seat, session)).collect();
+        let token = |e: &serde_json::Map<String, Value>| Some(crate::cursor::occurrence(e.get("at")?.get(0)?.as_u64()?, e.get("at")?.get(1)?.as_u64()?, e.get("start")?.as_u64()?));
+        st.unrung.retain(|e| token(e).is_none_or(|token| !shown.contains(&token)));
+    }
     let moved = doorbell::forget_read(store, &settings, &mut st, seat, session, now);
     stale |= moved || st.owed.len() + st.unrung.len() != held;
+    let busy = turn_running(store, session, now);
+    let decide = |st: &doorbell::DoorbellState| match bundle {
+        Some((b, at_once)) => doorbell::bundle_due(&settings, st, now, busy, at_once, if whole_scan { b.every } else { 0.0 }, b.flush),
+        None => (doorbell::due(&settings, st, now, catch_up, busy), doorbell::next_check(&settings, st, now, busy)),
+    };
+    // A row from outside opens a turn of its own: it rings in none that runs, and not with one of ours or right behind it.
+    if told {
+        let theirs = doorbell::outside_aside(&mut st, false);
+        if !theirs.is_empty() {
+            // Its hooks may still say that the turn runs, a moment after its end was told. A ring stands until a turn began after it.
+            let runs = busy || told_turn_runs(store, &settings, seat, now)
+                || st.last.is_some_and(|last| now - last < RESTART_RECHECK_S && last_turn.is_none_or(|began| began <= last));
+            // One asker at a time: the others' rows ring in the turns after it.
+            let (theirs, others) = if runs { (theirs, Aside::default()) } else { one_askers(store, &settings, seat, theirs) };
+            let asks = !runs && theirs.unrung.iter().any(|e| crate::render::truthy(e.get("asks")));
+            let mut waits = Aside::default();
+            if asks {
+                // The agent ended its turn for him ([`crate::boundary`]): his question comes first, and ours after it.
+                (waits.owed, waits.unrung) = (std::mem::take(&mut st.owed), std::mem::take(&mut st.unrung));
+                st = doorbell::with_aside(st, theirs);
+                let first = doorbell::outside_aside(&mut st, true);
+                (waits.owed, waits.unrung) = ([waits.owed, std::mem::take(&mut st.owed)].concat(), [waits.unrung, std::mem::take(&mut st.unrung)].concat());
+                st = doorbell::with_aside(st, first);
+            } else if runs || decide(&st).0.is_some() {
+                waits = theirs;
+            } else {
+                st = doorbell::with_aside(st, theirs);
+            }
+            if !waits.is_empty() || !others.unrung.is_empty() {
+                let recheck_at = now + OWN_TURN_RECHECK_S;
+                rest_until = Some(rest_until.map_or(recheck_at, |r| r.min(recheck_at)));
+            }
+            aside.extend(waits);
+            aside.extend(others);
+        }
+    }
     let aside_keys = aside.keys();
     let carried: BTreeSet<String> = found.iter().map(Found::key).filter(|k| !aside_keys.contains(k)).collect();
     stale |= doorbell::settle_uncarried(store, &settings, &mut st, &carried, whole_scan);
@@ -377,11 +517,6 @@ pub(crate) fn look_bundled(
         st.last = Some(now);
         stale = true;
     }
-    let busy = turn_running(store, session, now);
-    let decide = |st: &doorbell::DoorbellState| match bundle {
-        Some((b, at_once)) => doorbell::bundle_due(&settings, st, now, busy, at_once, if whole_scan { b.every } else { 0.0 }, b.flush),
-        None => (doorbell::due(&settings, st, now, catch_up, busy), doorbell::next_check(&settings, st, now, busy)),
-    };
     let why = decide(&st).0;
     let offer = why.map(|w| doorbell::offer(store, &settings, &mut st, seat, w, session).0);
     if let Some(rid) = offer.as_deref() {

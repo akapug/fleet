@@ -13,6 +13,7 @@
 
 mod lane_reds;
 pub mod lands;
+mod lints;
 mod past;
 pub(crate) mod requests;
 pub mod stand;
@@ -475,14 +476,16 @@ pub fn measured(land: &Held, binds: &Binds) -> fleetd_bones::land_passes::Measur
     })
 }
 
-/// The escalation seat (`tasks.trunk_keeper.escalation_seat`, fab), read at each use: None names nobody.
-pub fn escalation(fab_home: &Path) -> Option<String> {
-    let doc = crate::land::shared::override_doc(fab_home);
-    crate::land::shared::over(&doc, "tasks.trunk_keeper.escalation_seat", now()).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-fn now() -> f64 {
-    secs(fleetd_bones::clock::utc_to_system_time(fleetd_bones::clock::now_utc()))
+/// The escalation seat (`tasks.trunk_keeper.escalation_seat`, fab), read at each use through the same
+/// `Product::fab` resolver `fab settings get` answers with: the project's own override when it names one, else the
+/// host's — the seat the command prints for `--project`. `project` is the project a tell is about; None reads the
+/// host's alone. None names nobody; a settings file that does not read is every default, the land's rule.
+pub fn escalation(fleet_home: &Path, fab_home: &Path, project: Option<&str>) -> Option<String> {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    let fab = Product::fab(fab_home, Some(&fleet_home.join("_global")), Catalog::shipped_fab_arc());
+    let (v, _) = fab.lookup(crate::escalation::KEY, project)?;
+    let seat = v.as_str()?.trim();
+    (!seat.is_empty()).then(|| seat.to_owned())
 }
 
 fn ref_sha(repo: &Path, common: Option<&Path>, full_ref: &str, timeout: Duration) -> Option<String> {

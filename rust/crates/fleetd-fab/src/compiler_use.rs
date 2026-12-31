@@ -378,6 +378,8 @@ pub struct Sample {
     /// `Some(None)` is a recorded none request, never a classifier's default.
     pub compiler_use: Option<CompilerUse>, pub scratch_target: Option<ScratchTarget>,
     pub unmetered: bool,
+    /// Its job failed, or was killed: its memory teaches its own kind alone, never its family's prior.
+    pub failed: bool,
     /// A leased-slot run's room and slot, apart (the lookup's `slot-v2`): what `scratch_need_on` charges a node.
     pub slot_use: Option<SlotUse>,
     /// Its RAM tmp's use (the lookup's `tmp-v1`); None for a run whose tmp was on disk.
@@ -615,6 +617,7 @@ impl ScratchBook {
                     };
                     if replace { old.memory_bytes = Some(bytes); old.memory_sampled = sample.memory_sampled; }
                 }
+                old.failed |= sample.failed;
                 if terminal {
                     if sample.scratch_bytes.is_some() {
                         old.scratch_bytes = sample.scratch_bytes; old.scratch_peak = sample.scratch_peak; old.scratch_target = sample.scratch_target;
@@ -760,7 +763,7 @@ impl ScratchBook {
         let (mut witnessed, mut secondary, mut scoped_peak, mut scoped_kinds) = (Vec::new(), Vec::new(), 0u64, BTreeSet::new());
         for ((project, repo, kind, _host), row) in self.rows.iter().filter(|(_, r)| r.family.as_deref() == Some(family)) {
             let (local, mut local_witness) = (scope == Some((project.as_str(), repo.as_str())), false);
-            for (s, used) in mode_samples(&row.samples, metric, target) {
+            for (s, used) in mode_samples(&row.samples, metric, target).filter(|(s, _)| metric != Metric::MemoryBytes || !s.failed) {
                 // Legacy scratch and sampled memory get their own p90 so neither can dilute witnessed runs.
                 let tagged = s.scratch_target.is_some();
                 match metric {
@@ -951,7 +954,7 @@ pub fn prior_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
                 Sample { job_id: jstr(s, "job").unwrap_or_default().to_owned(), memory_bytes: None, memory_sampled: false,
                     scratch_bytes: Some(scratch as u64), scratch_peak: false, compiler_use: jstr(s, "compiler_use").and_then(|c| CompilerUse::parse(c).ok()),
                     scratch_target: jstr(s, "scratch_target").and_then(ScratchTarget::parse),
-                    unmetered, slot_use: None, tmp: None, host: jstr(row, "node").unwrap_or_default().to_owned(), land: false, cargo: None }));
+                    unmetered, failed: false, slot_use: None, tmp: None, host: jstr(row, "node").unwrap_or_default().to_owned(), land: false, cargo: None }));
         }
     }
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));

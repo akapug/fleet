@@ -578,6 +578,7 @@ struct Case<'a> {
     between: Vec<Landed>,
     /// Main after 0, 1, 2, ... of the changes between.
     heads: Vec<Place>,
+    pre_first: Option<Place>,
     /// Where everything is proven: the newest head the standing runner listed, for it is built already and all hunts share it;
     /// before the first listing, the newest one.
     head: Option<Place>,
@@ -640,6 +641,9 @@ impl Blame<'_> {
             again.rounds += case.rounds;
             case = again;
         }
+        if matches!(end, End::NoChange) {
+            case.probe_before_first()?;
+        }
         let back = case.back_landings(&end);
         let says = case.says.map(|s| s.line);
         match case.spared.take().filter(|_| end == End::Cured) {
@@ -698,7 +702,7 @@ impl Blame<'_> {
     }
 
     fn case_with<'a>(&'a self, red: &'a Red, picker: Option<&'a dyn BisectPick>) -> Case<'a> {
-        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, red_on: BTreeSet::new(), solo_red: BTreeSet::new(), unbuilt: BTreeMap::new(), says: None, green: std::sync::OnceLock::new(), green_on: None, spared: None, search_is_good: false, builds: None, overlay: None, overlay_commits: BTreeSet::new() }
+        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), pre_first: None, gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, red_on: BTreeSet::new(), solo_red: BTreeSet::new(), unbuilt: BTreeMap::new(), says: None, green: std::sync::OnceLock::new(), green_on: None, spared: None, search_is_good: false, builds: None, overlay: None, overlay_commits: BTreeSet::new() }
     }
 
     fn green_runs(&self) -> usize {
@@ -1127,6 +1131,7 @@ impl Case<'_> {
                 // Nothing is known of what lies before the log, so its first row is nobody's fault here: a project brings
                 // its red tests along, and its last commit before Fleet must not go for them.
                 if landings(&rows).next().zip(self.between.first()).is_some_and(|((_, first), b)| first.place.commit == b.place.commit) {
+                    self.pre_first = Some(self.heads[0].clone());
                     self.heads = vec![self.between.remove(0).place];
                     self.read_heads();
                     if self.between.is_empty() {
@@ -2863,6 +2868,23 @@ impl Case<'_> {
         Ok(Made::Place(base))
     }
 
+    fn probe_before_first(&mut self) -> Result<(), Fault> {
+        let Some(parent) = self.pre_first.clone() else { return Ok(()) };
+        let check = Check::Test(self.red.test.clone());
+        let rows = self.part.log.after(0, usize::MAX)?;
+        let asked = rows.iter().any(|e| match &e.event {
+            Event::Answered(p) => p.check == check && p.place.commit == parent.commit && matches!(p.answer, Answer::Passed | Answer::Failed),
+            Event::PassedBatch(b) => b.place.commit == parent.commit && b.tests.iter().any(|t| t.test == self.red.test),
+            _ => false,
+        });
+        if asked {
+            return Ok(());
+        }
+        // fail-open-allow: no answer leaves the hunt as it was, and the words then claim no more than the log shows
+        let _ = self.ask_solo(&[parent]);
+        Ok(())
+    }
+
     /// Proof round: asks this red's test alone (never coalesced with another test in a shared job).
     fn ask_solo(&mut self, places: &[Place]) -> Result<Vec<Proof>, Stop> {
         self.ask_solo_but(places, &BTreeSet::new())
@@ -3008,7 +3030,7 @@ mod tests {
         let oid = Oid::try_from("b".repeat(40)).unwrap();
         let at = Oid::try_from("c".repeat(40)).unwrap();
         let touched: crate::kinds::Names = (0..files).map(|n| format!("pkg/f{n}.rs")).collect();
-        let of = Landed { change: ChangeId(lane.into()), author: author.into(), place: Place { commit: oid.clone(), tree: oid.clone(), parent: oid }, touched: Touched { paths: touched, ..Default::default() }, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+        let of = Landed { change: ChangeId(lane.into()), author: author.into(), place: Place { commit: oid.clone(), tree: oid.clone(), parent: oid }, touched: Touched { paths: touched, ..Default::default() }, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None };
         let since = Since { change: Some(ChangeId("lane/other-1230".into())), commit: at, paths: ["pkg/f3.rs".into()].into(), author: landed_by.map(String::from) };
         (of, since)
     }
@@ -3017,12 +3039,12 @@ mod tests {
     #[test]
     fn take_out_of_a_wide_change_goes_when_only_strangers_land_in_its_files() {
         let none = &|_: &BTreeSet<String>| false;
-        let (of, stranger) = wide(107, "fleet-demomc", "lane/neon-15865-wave26c-1230", Some("fleet-demotc-qwen-2"));
+        let (of, stranger) = wide(107, "fleet-demonc", "lane/neon-15865-wave26c-1230", Some("fleet-demovc-qwen-2"));
         assert!(may_be_the_cure(&[stranger], none, &of).is_none(), "a stranger's file of a wide change is no cure");
-        let (of, own_author) = wide(107, "fleet-demomc", "lane/neon-15865-wave26c-1230", Some("fleet-demomc"));
+        let (of, own_author) = wide(107, "fleet-demonc", "lane/neon-15865-wave26c-1230", Some("fleet-demonc"));
         assert!(may_be_the_cure(&[own_author], none, &of).is_some(), "the author's own landing is still asked");
         // The count decides where wide begins, not taste: a change of 22 files, the widest a green answer came from, stops as ever.
-        let (of, stranger_narrow) = wide(22, "fleet-demomc", "lane/neon-15865-docs-misc-1228", Some("fleet-demotc-qwen-2"));
+        let (of, stranger_narrow) = wide(22, "fleet-demonc", "lane/neon-15865-docs-misc-1228", Some("fleet-demovc-qwen-2"));
         assert!(may_be_the_cure(&[stranger_narrow], none, &of).is_some(), "a narrow change is stopped by a file it touched");
     }
 
@@ -3048,7 +3070,7 @@ mod tests {
         let head = Place { commit: oid("a"), tree: oid("a"), parent: oid("1") };
         let without = Place { commit: oid("b"), tree: oid("b"), parent: oid("a") };
 
-        let landed = Landed { change: ChangeId("c1".into()), author: "a".into(), place: head.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+        let landed = Landed { change: ChangeId("c1".into()), author: "a".into(), place: head.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None };
         let mk = |place: &Place, answer: Answer, job: &str, started_ms: u64| Proof { check: Check::Test(test.clone()), place: place.clone(), answer, inputs: None, runner: "box-a".into(), job: job.into(), started_ms, ended_ms: started_ms + 1, core_ms: 1 , tests_ms: 0 };
         let reds = [mk(&head, Answer::Failed, "r1", 0), mk(&head, Answer::Failed, "r2", 10)];
         let twice = Twice::shown(&reds, std::slice::from_ref(&landed), 10, true).expect("two distinct reds on one_place");

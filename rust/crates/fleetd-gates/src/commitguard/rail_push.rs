@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fleetd_store::settings::catalog::Catalog;
+use fleetd_store::registry_publish::forkparent;
 use fleetd_store::settings::products::Product;
 use fleetd_infra::pyjson::PyJson;
 use serde_json::Value;
@@ -364,7 +365,9 @@ pub fn lease_fence(args: &[String], repo: &Repo, global: &Path, custody_root: im
     if rc != 0 {
         return rc;
     }
-    check("authorship", &mut |err| authorship(repo, top, remote, &lines, s, err))
+    // git hands the hook the address it pushes to, after its own rewriting.
+    let address = args.get(1).filter(|url| !url.is_empty()).map_or(remote, String::as_str);
+    check("authorship", &mut |err| authorship(repo, top, remote, address, &lines, s, err))
 }
 
 fn fence_rung(repo: &Repo, custody_root: impl FnOnce() -> Result<PathBuf, String>, remote: &str, lines: &[Push], top: Option<&Path>, s: Option<&Settings>, err: &mut dyn Write) -> i32 {
@@ -493,24 +496,26 @@ fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings
 // ------------------------------------------------------------------------------------------------ authorship (rides it)
 
 const AUTHOR_RUNG: &str = "[fab authorship]";
+/// GitHub's two answers about a fork's parent, together; asked only before a refusal.
+const PARENT_WAIT: Duration = Duration::from_secs(20);
 
 /// The owner's attribution words and walk cap (`judge.attribution_marks`, `judge.attribution_models`, casefolded, and
 /// `judge.attribution_max_commits`), read the same way for the push rung and the land rung.
-fn attribution_words(s: &Settings) -> (Vec<String>, Vec<String>, u64) {
+fn attribution_words(s: &Settings) -> (Vec<String>, Vec<String>, i64) {
     let words = |key: &str| -> Vec<String> {
         s.fleet(key).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
             .filter_map(|w| w.as_str().map(fleetd_infra::attribution::py_casefold)).collect()
     };
-    let cap = s.fleet("judge.attribution_max_commits").and_then(|v| v.as_u64()).unwrap_or(200);
+    let cap = s.fleet("judge.attribution_max_commits").and_then(|v| v.as_i64()).filter(|n| *n >= 0).unwrap_or(200);
     (words("judge.attribution_marks"), words("judge.attribution_models"), cap)
 }
 
-fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, cap: u64, marks: &[String], models: &[String])
+fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, cap: i64, marks: &[String], models: &[String])
     -> Result<Option<(String, String)>, String> {
     let feed: String = not.iter().map(|sha| format!("^{sha}\n")).collect();
     let fmt = "--format=%x1e%H%x00%an <%ae>%x00%cn <%ce>%x00%B";
     let max = format!("--max-count={cap}");
-    let mut args = vec!["rev-list", "--no-commit-header", "--ignore-missing", max.as_str(), fmt];
+    let mut args = vec!["--no-replace-objects", "rev-list", "--no-commit-header", "--ignore-missing", max.as_str(), fmt];
     if let Some(r) = tracking {
         args.extend(["--not", r, "--not"]);
     }
@@ -532,7 +537,7 @@ fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, 
     Ok(None)
 }
 
-fn credited(repo: &Repo, remote: &str, lines: &[Push], s: &Settings) -> Result<Option<String>, String> {
+fn credited(repo: &Repo, remote: &str, address: &str, lines: &[Push], s: &Settings, forks: &forkparent::Read) -> Result<Option<String>, String> {
     let writes: Vec<&str> = lines.iter()
         .filter(|[_, new, _, _]| !is_zero(new) && repo.git(&["cat-file", "-e", &format!("{new}^{{commit}}")]).ok())
         .map(|[_, new, _, _]| new.as_str())
@@ -556,10 +561,33 @@ fn credited(repo: &Repo, remote: &str, lines: &[Push], s: &Settings) -> Result<O
     held.sort();
     held.dedup();
     let not_remotes = tracking.as_ref().map(|t| format!("--remotes={}", t.trim_start_matches("refs/remotes/").trim_end_matches('/')));
-    for new in writes {
-        if let Some((sha, cut)) = first_credit(repo, new, &held, not_remotes.as_deref(), cap, &marks, &models)? {
-            return Ok(Some(format!("commit {sha} carries `{cut}`, and no AI authoring line reaches a remote. Rewrite that commit on your lane (`git commit --amend` or a rebase of it) as the owner's name, then push.")));
+    let mut said = String::new();
+    let mut checked_parent = false;
+    let mut lent = false;
+    for new in &writes {
+        let Some(mut hit) = first_credit(repo, new, &held, not_remotes.as_deref(), cap, &marks, &models)? else { continue };
+        if !checked_parent {
+            checked_parent = true;
+            let parent = forkparent::lent(address, PARENT_WAIT, forks, |args, input| {
+                let o = repo.git_in(args, Some(input.as_bytes()));
+                o.rc.map(|rc| (rc, o.text()))
+            });
+            said = parent.said;
+            lent = !parent.commits.is_empty();
+            held.extend(parent.commits);
         }
+        if lent {
+            // All of what is left: behind the parent's commits the first `cap` may not reach ours.
+            // Keep the already-proven `hit` if the uncapped rescan errors (fail-closed).
+            match first_credit(repo, new, &held, not_remotes.as_deref(), -1, &marks, &models) {
+                Ok(Some(ours)) => hit = ours,
+                Ok(None) => continue,
+                Err(_) => {}
+            }
+        }
+        let (sha, cut) = hit;
+        let line = format!("commit {sha} carries `{cut}`, and no AI authoring line reaches a remote. Rewrite that commit on your lane (`git commit --amend` or a rebase of it) as the owner's name, then push. {said}");
+        return Ok(Some(line.trim_end().to_owned()));
     }
     Ok(None)
 }
@@ -607,7 +635,7 @@ pub fn land_authorship(args: &[String], repo: &Repo, global: &Path, out: &mut dy
     rc
 }
 
-fn authorship(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings, err: &mut dyn Write) -> i32 {
+fn authorship(repo: &Repo, top: &Path, remote: &str, address: &str, lines: &[Push], s: &Settings, err: &mut dyn Write) -> i32 {
     let mode = s.fleet("judge.attribution_mode").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "refuse".into());
     if mode == "off" {
         return 0;
@@ -615,7 +643,8 @@ fn authorship(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Setting
     let trunk = trunk_destination(top);
     let trunk_push = lines.iter().any(|[_, _, rref, _]| rref == "refs/heads/main" || rref == "refs/heads/master" || *rref == trunk);
     let repo = Repo { root: top.to_path_buf(), env: repo.env.clone() };
-    match credited(&repo, remote, lines, s) {
+    let env = repo.env.clone();
+    match credited(&repo, remote, address, lines, s, &move |fork, wait| forkparent::read(fork, &env, wait)) {
         Err(why) if trunk_push => {
             say(err, &format!("{AUTHOR_RUNG} REFUSED: UNKNOWN: the push's commits could not be read ({why}), and a push to the trunk does not pass unread"));
             2
@@ -729,6 +758,88 @@ mod tests {
         let legacy = Some((CLAIMS_KEY, root.0.join("chat/.claims.json")));
         let why = claims_file(&root.0, legacy).unwrap_err();
         assert!(why.contains("settings.json"), "{why}");
+    }
+
+    // danger: secret: git's own push hook lets a commit of ours that credits a model go to a fork, beside the project's own
+    // (the shell check's half: fleetd-hooks seat_attribution_guard.rs a_fork_takes_its_projects_own_commits_and_none_of_ours)
+    #[test]
+    fn a_fork_takes_its_projects_own_commits_and_none_of_ours() {
+        let root = ClaimsRoot::new();
+        let git = |dir: &Path, args: &[&str]| {
+            let repo = Repo::at(dir);
+            let out = repo.git(&[&["-c", "user.name=Owner", "-c", "user.email=owner@example.com"], args].concat());
+            assert!(out.ok(), "{args:?}: {}", out.err_text());
+            out.text().trim().to_owned()
+        };
+        let (fork, work) = (root.0.join("fork.git"), root.0.join("work"));
+        for (dir, how) in [(&fork, "--bare"), (&work, "--initial-branch=main")] {
+            std::fs::create_dir(dir).unwrap();
+            git(dir, &["init", "-q", how]);
+        }
+        let commit = |said: &str| {
+            git(&work, &["commit", "-q", "--allow-empty", "-m", said]);
+            git(&work, &["rev-parse", "HEAD"])
+        };
+        const CREDIT: &str = "Co-Authored-By: Claude <bot@example.com>";
+        let base = commit("root");
+        git(&work, &["push", "-q", fork.to_str().unwrap(), "main"]);
+        let theirs = commit(&format!("the project's own\n\n{CREDIT}"));
+        let clean = commit("clean work of ours");
+        let ours = commit(&format!("ours\n\n{CREDIT}"));
+        git(&work, &["update-ref", "refs/remotes/origin/main", &ours]);
+
+        let (repo, s) = (Repo::at(&work), Settings::at(&root.0, &work));
+        let github = |heads: &[&str]| {
+            let heads: Vec<String> = heads.iter().map(|head| (*head).to_owned()).collect();
+            move |fork: &str, _: Duration| {
+                assert_eq!(fork, "us/widget");
+                Ok(forkparent::Parent { slug: "them/widget".into(), heads: heads.clone() })
+            }
+        };
+        let push = |tip: &str, address: &str, forks: &forkparent::Read| {
+            let lines: [Push; 1] = [["main".into(), tip.into(), "refs/heads/ours".into(), "0".repeat(40)]];
+            credited(&repo, fork.to_str().unwrap(), address, &lines, &s, forks).unwrap()
+        };
+        let address = "https://github.com/us/widget.git";
+        let refused = |said: Option<String>, commit: &str, why: &str| {
+            let said = said.expect(why);
+            assert!(said.contains(&commit[..12]) && said.contains(why), "{commit} {why}: {said}");
+        };
+        assert_eq!(push(&clean, address, &github(&[&theirs])), None, "the project's own commit goes to its fork");
+        refused(push(&ours, address, &github(&[&theirs])), &ours, "GitHub names them/widget as the parent");
+        refused(push(&clean, address, &github(&[&base, &"a".repeat(40)])), &theirs, "1 of them this clone has not fetched");
+        refused(push(&clean, address, &|_, _| Err("GitHub names no parent of us/widget".into())), &theirs, "GitHub names no parent of us/widget");
+        // A clone with a hole behind the first commits: the read of all that is left fails, and the commit found first stays refused.
+        let (empty, holed) = (root.0.join("empty.git"), root.0.join("holed"));
+        for (dir, how) in [(&empty, "--bare"), (&holed, "--initial-branch=main")] {
+            std::fs::create_dir(dir).unwrap();
+            git(dir, &["init", "-q", how]);
+        }
+        let made = |said: &str| {
+            git(&holed, &["commit", "-q", "--allow-empty", "-m", said]);
+            git(&holed, &["rev-parse", "HEAD"])
+        };
+        let lent = made("the project's own");
+        git(&holed, &["checkout", "-q", "--orphan", "ours"]);
+        let hole = made("root");
+        made("one");
+        made("two");
+        let ours = made(&format!("ours\n\n{CREDIT}"));
+        std::fs::remove_file(holed.join(format!(".git/objects/{}/{}", &hole[..2], &hole[2..]))).unwrap();
+        root.settings(r#"{"judge.attribution_max_commits":2}"#);
+        let (clone, few) = (Repo::at(&holed), Settings::at(&root.0, &holed));
+        let (marks, models, cap) = attribution_words(&few);
+        assert!(first_credit(&clone, &ours, &[], None, cap, &marks, &models).unwrap().is_some(), "the first read does not reach the hole");
+        assert!(first_credit(&clone, &ours, std::slice::from_ref(&lent), None, -1, &marks, &models).is_err(), "the second does");
+        let lines: [Push; 1] = [["ours".into(), ours.clone(), "refs/heads/ours".into(), "0".repeat(40)]];
+        let said = credited(&clone, empty.to_str().unwrap(), address, &lines, &few, &github(&[&lent]));
+        refused(said.expect("a found credit outlives a read that fails"), &ours, "no AI authoring line reaches a remote");
+
+        // No GitHub address, or one that git sends to a folder: nobody is asked.
+        let nobody = |_: &str, _: Duration| -> Result<forkparent::Parent, String> { panic!("asked") };
+        refused(push(&clean, fork.to_str().unwrap(), &nobody), &theirs, "then push.");
+        git(&work, &["config", &format!("url.{}/.pushInsteadOf", root.0.display()), "https://github.com/us/"]);
+        refused(push(&clean, address, &nobody), &theirs, "url.insteadOf");
     }
 
     #[test]

@@ -1044,7 +1044,8 @@ impl Product {
             Some(until_iso.as_deref()),
             extra,
         )?;
-        // What a guessed end goes back to, read from the record just made.
+        // What a guessed end goes back to, read from the record just made. It gates the one line below (a word-end is
+        // said only when the record it wrote is live); the line itself names the reason word, not the value.
         let back = ends_by_reason
             .then(|| timed::live_restore(&Value::Object(pairs.clone()), canon, now))
             .flatten()
@@ -1086,14 +1087,16 @@ impl Product {
             out.insert(1, held.said());
         }
         match (&reason, &back) {
-            (Some(Reason::Ends { why, .. }), Some(back)) => {
+            (Some(Reason::Ends { phrase, .. }), Some(_)) => {
+                let iso = until_iso.as_deref().unwrap_or_default();
                 let keep = if opts.word_edit.is_some() {
                     format!("`{} settings revert {canon}`, then the same words with --pin", self.name)
                 } else {
-                    "--pin".to_string()
+                    "the same line with another reason".to_string()
                 };
-                let iso = until_iso.as_deref().unwrap_or_default();
-                out.insert(1, format!("  ends {iso}: {why}; then back to {back}. keep it: {keep}"));
+                out.insert(1, format!(
+                    "  ends {iso} because the reason says {phrase:?}; to keep it: {keep}"
+                ));
             }
             (Some(Reason::Open { phrase }), _) if until_iso.is_none() => out.insert(1, format!(
                 "  no end: the reason ends on a condition ({phrase:?}), which no clock reads; it stands until `{} settings \
@@ -1234,7 +1237,7 @@ impl Product {
                 let parsed = if matches!(kind, "text" | "choice") {
                     Value::Str(trimmed.to_string())
                 } else {
-                    super::cli::parse_cli_value(kind, trimmed, false)
+                    super::cli::parse_cli_value_marked(kind, trimmed, false, matches!(entry.get("spaced"), Some(Value::Bool(true))))
                 };
                 catalog::value_error(canon, &parsed, entry, root)
                     .is_none()

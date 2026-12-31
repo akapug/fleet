@@ -2,7 +2,7 @@
 use crate::node_power::NodePower;
 use crate::node_runner::{NodeRunner, SshCallOpts};
 use fleetd_infra::time::UtcTimestamp;
-use crate::store::{FabStore, JobState, NodeBooking, NodeRecord, StoreSnapshot};
+use crate::store::{FabStore, JobRecord, JobState, NodeBooking, NodeRecord, StoreSnapshot};
 use crate::{now_ms, FabConfig, FabError};
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
 use serde_json::{json, Map, Value};
@@ -47,10 +47,17 @@ pub const DEFAULT_GC_WAITER_AFTER_S: u64 = 120;
 const GC_WAITER_PATIENCE_S: u64 = 180;
 /// A slot used within this many seconds stays whoever waits: its next job may be on its way.
 const WAITER_SLOT_IDLE_S: &str = "60";
+/// A job waits this long for memory before idle warm slots kept in memory go for it
+/// ([`NodeGcBook::free_ram_slots`]), and a node's next such pass comes this long after its last.
+const RAM_SLOTS_WAITER_S: u64 = 30;
+/// A job sent to the overflow volume for want of at most this much room gets it made, for the next one, where the
+/// hot store is in memory ([`NodeGcBook::overflowed_need_mb`]): about one idle warm slot.
+const OVERFLOWED_SHORT_MAX: u64 = 16 << 30;
 /// node.hot_tmpfs_evict_for_admission: on a node whose hot store is memory-backed (tmpfs/ramfs, the probe's hot_io_memory),
 /// its warm build output is RAM that memory admission counts as taken. A job that has waited node.gc_waiter_after_s there
 /// for free RAM alone gets a pass that frees that much of the hot store: cold build units, then idle unleased slots, least
-/// recently used first, never a leased or freshly used one. false leaves such a job to the cap and the fill line.
+/// recently used first, never a leased or freshly used one. On a node that keeps only warm slots in memory (ci.target_ram), the
+/// same goes for those ([`RAM_SLOTS_WAITER_S`]). false leaves such a job to the cap and the fill line.
 pub const DEFAULT_HOT_TMPFS_EVICT_FOR_ADMISSION: bool = true;
 pub const DEFAULT_GC_TARGET_SWEEP_DAYS: u64 = 3;
 pub const DEFAULT_GC_TARGET_CHILD_AGE_S: u64 = 86_400;
@@ -60,6 +67,16 @@ pub const DEFAULT_GC_CACHE_CAP_GB: u64 = 40;
 /// whole (job.artifacts_received); 0 keeps it for its days.
 pub const GC_OUT_FETCHED_H: &str = "node.gc_out_fetched_h";
 pub const DEFAULT_GC_OUT_FETCHED_H: u64 = 24;
+/// node.gc_job_room_no_exit_h: hours an orphaned job room (`hot/jobs/att_*`, `fab-spill/att_*`) with no `.exit` record
+/// stays before node GC reaps it (0: falls back to `node.gc_keep_days`).
+pub const GC_JOB_ROOM_NO_EXIT_H: &str = "node.gc_job_room_no_exit_h";
+pub const DEFAULT_GC_JOB_ROOM_NO_EXIT_H: u64 = 6;
+/// node.gc_job_room_green_h: hours a job room whose `.exit` reads `0` stays before node GC reaps it (0: `node.gc_keep_days`).
+pub const GC_JOB_ROOM_GREEN_H: &str = "node.gc_job_room_green_h";
+pub const DEFAULT_GC_JOB_ROOM_GREEN_H: u64 = 4;
+/// node.gc_job_room_red_h: hours a job room whose `.exit` reads a non-zero integer stays before node GC reaps it (0: `node.gc_keep_days`).
+pub const GC_JOB_ROOM_RED_H: &str = "node.gc_job_room_red_h";
+pub const DEFAULT_GC_JOB_ROOM_RED_H: u64 = 48;
 /// node.gc_cache_hold: `NAME|HOURS` words, live. A repo's cache folder of that name (<hot>/cache/<repo key>/NAME,
 /// in a job FAB_CACHE_HOME/NAME) used within HOURS counts as in use: neither the cache cap nor a disk short of room
 /// removes it. Such a disk moves it to the node's overflow volume, a link in its place
@@ -134,11 +151,18 @@ pub struct NodeGcCaps {
     pub free_mb: u64,
     /// What `free_mb` is made of, for the pass's reason; None when its refusal does not say.
     pub free_parts: Option<FreeParts>,
+    /// Nobody waits: `free_mb` is what a job on the overflow volume was short of ([`NodeGcBook::overflowed_need_mb`]).
+    pub overflowed: bool,
     /// The job `free_mb` is for has waited [`GC_WAITER_PATIENCE_S`].
     pub waited_long: bool,
     /// The MiB of RAM a job waiting on this memory-backed hot store's node is short ([`NodeGcBook::waiting_ram_short_mb`]),
     /// which the pass frees from the hot store; 0 when none waits or the hot store is on disk.
     pub ram_short_mb: u64,
+    /// The hot store is in memory ([`memory_backed`]): its cache cap counts what may not be taken too.
+    pub hot_in_ram: bool,
+    /// The same on a node that keeps warm slots in memory beside a hot store on disk (ci.target_ram): what a pass of their own
+    /// takes of the idle ones for such a job ([`NodeGcBook::free_ram_slots`]). 0 when none waits or they hold less than it is short of.
+    pub ram_slots_short_mb: u64,
     /// The MiB the node's overflow volume keeps free of the held cache folders a pass moves there; None while it is not
     /// lent (engine::overflow_lent_keep_mb), and then none moves.
     pub overflow_keep_mb: Option<u64>,
@@ -281,6 +305,9 @@ pub struct NodeGcPolicy {
     pub gc_cache_cap_gb: u64,
     pub gc_out_fetched_h: u64,
     pub gc_out_cold_keep_days: u64,
+    pub gc_job_room_no_exit_h: u64,
+    pub gc_job_room_green_h: u64,
+    pub gc_job_room_red_h: u64,
     /// [`MIRROR_GC_S`] and [`MIRROR_GC`] as the script's `$34`.
     pub mirror_gc: String,
     pub slots_max: BTreeMap<String, u32>,
@@ -320,7 +347,10 @@ impl NodeGcPolicy {
             free_mb: 0,
             free_parts: None,
             waited_long: false,
+            overflowed: false,
             ram_short_mb: 0,
+            hot_in_ram: memory_backed(node),
+            ram_slots_short_mb: 0,
             overflow_keep_mb: None,
             docker_reclaim: caps.and_then(|c| c.get(RECLAIM_CAPABILITY)).and_then(Value::as_bool),
         }
@@ -368,6 +398,9 @@ impl NodeGcPolicy {
             gc_cache_cap_gb: u("node.gc_cache_cap_gb", DEFAULT_GC_CACHE_CAP_GB),
             gc_out_fetched_h: u(GC_OUT_FETCHED_H, DEFAULT_GC_OUT_FETCHED_H),
             gc_out_cold_keep_days: u(crate::cold_outputs::GC_OUT_COLD_KEEP_DAYS, crate::cold_outputs::DEFAULT_GC_OUT_COLD_KEEP_DAYS),
+            gc_job_room_no_exit_h: u(GC_JOB_ROOM_NO_EXIT_H, DEFAULT_GC_JOB_ROOM_NO_EXIT_H).min(GC_OUT_MAX),
+            gc_job_room_green_h: u(GC_JOB_ROOM_GREEN_H, DEFAULT_GC_JOB_ROOM_GREEN_H).min(GC_OUT_MAX),
+            gc_job_room_red_h: u(GC_JOB_ROOM_RED_H, DEFAULT_GC_JOB_ROOM_RED_H).min(GC_OUT_MAX),
             mirror_gc: format!("{} {MIRROR_GC}", u(MIRROR_GC_S, DEFAULT_MIRROR_GC_S).min(MIRROR_GC_MAX)),
             slots_max: crate::node_runner::slots_max_words(cfg),
             gc_waiter_after_s: u("node.gc_waiter_after_s", DEFAULT_GC_WAITER_AFTER_S),
@@ -513,6 +546,10 @@ pub struct NodeGcBook {
     policy: NodeGcPolicy,
     /// node.gc_cache_hold in force, as [`parse_cache_hold`] gives it: fabd's policy, then the live setting of each round.
     cache_hold: Mutex<String>,
+    /// Live `(no_exit_h, green_h, red_h)` job room retention hours (config.set over fabd.json policy).
+    job_room_ages: Mutex<(u64, u64, u64)>,
+    /// Newline-separated live attempt IDs per host according to fabd's store snapshot (passed to REMOTE_GC_SH `$40`).
+    live_attempts: Mutex<BTreeMap<String, String>>,
     /// fabd's own placement.* words, under the live ones ([`Self::overflow_keep_mb`]), and how old a node reading may be.
     placement: (BTreeMap<String, Value>, u64),
     /// Held while [`NODE_GC_TAKEN_FILE_NAME`] is read and written again.
@@ -531,11 +568,14 @@ impl NodeGcBook {
         if policy.gc_every_s == 0 {
             eprintln!("fabd: periodic node GC is off: node.gc_every_s is 0; no nodes scanned, no report written");
         }
+        let job_room_ages = (policy.gc_job_room_no_exit_h, policy.gc_job_room_green_h, policy.gc_job_room_red_h);
         Self {
             path: config.data_dir.join(NODE_GC_FILE_NAME),
             file_mode: config.state_file_mode,
             policy,
             cache_hold: Mutex::new(config.extra.get(GC_CACHE_HOLD).and_then(|v| parse_cache_hold(v).ok()).unwrap_or_default()),
+            job_room_ages: Mutex::new(job_room_ages),
+            live_attempts: Mutex::new(BTreeMap::new()),
             placement: (config.extra.iter().filter(|(k, _)| k.starts_with("placement.")).map(|(k, v)| (k.clone(), v.clone())).collect(), config.reading_max_age_ms),
             taken: Mutex::new(()),
             entries: Mutex::new(None),
@@ -547,6 +587,33 @@ impl NodeGcBook {
 
     pub fn path(&self) -> &Path { &self.path }
     pub fn policy(&self) -> &NodeGcPolicy { &self.policy }
+
+    /// Refresh live-readable GC settings (`node.gc_cache_hold`, `node.gc_job_room_*_h`) from `snap.settings`.
+    pub fn sync_live_settings(&self, snap: &StoreSnapshot) {
+        if let Some(words) = snap.settings.get(GC_CACHE_HOLD).and_then(|v| parse_cache_hold(v).ok()) {
+            if let Ok(mut hold) = self.cache_hold.lock() { *hold = words; }
+        }
+        let live_h = |k: &str, d: u64| snap.settings.get(k).and_then(Value::as_u64).filter(|n| *n <= GC_OUT_MAX).unwrap_or(d);
+        if let Ok(mut ages) = self.job_room_ages.lock() {
+            *ages = (
+                live_h(GC_JOB_ROOM_NO_EXIT_H, self.policy.gc_job_room_no_exit_h),
+                live_h(GC_JOB_ROOM_GREEN_H, self.policy.gc_job_room_green_h),
+                live_h(GC_JOB_ROOM_RED_H, self.policy.gc_job_room_red_h),
+            );
+        }
+    }
+
+    /// Refresh live settings and fabd's live attempts list for `host` from `snap`.
+    pub fn sync_live_host(&self, snap: &StoreSnapshot, host: &str) {
+        self.sync_live_settings(snap);
+        let atts: String = snap.attempts.values()
+            .filter(|a| a.host == host && a.state.is_live())
+            .map(|a| format!("{}\n", a.attempt_id))
+            .collect();
+        if let Ok(mut map) = self.live_attempts.lock() {
+            map.insert(host.to_owned(), atts);
+        }
+    }
     /// [`NodeGcCaps::overflow_keep_mb`] of `node` now.
     pub fn overflow_keep_mb(&self, snap: &StoreSnapshot, node: &NodeRecord, now_ms_val: u64) -> Option<u64> {
         crate::engine::overflow_lent_keep_mb(&self.placement.0, self.placement.1, snap, node, now_ms_val)
@@ -750,7 +817,7 @@ impl NodeGcBook {
         let (cap_s, idle_s, sweep_s) = (caps.target_gb.to_string(), GC_IDLE_S.to_string(), pol.gc_target_sweep_days.to_string());
         // A waiter asks for exact free space, not a tighter rounded fill percentage.
         let (child_s, cache_s, floor_s) = (pol.gc_target_child_age_s.to_string(), caps.cache_gb.to_string(), pol.placement_floor_mb.to_string());
-        let (waiter_s, ram_s, claim_grace_s) = (caps.free_mb.to_string(), caps.ram_short_mb.to_string(), pol.gc_claim_start_grace_s.to_string());
+        let (waiter_s, ram_s, claim_grace_s) = (caps.free_mb.to_string(), if caps.ram_slots_short_mb > 0 { format!("r{}", caps.ram_slots_short_mb) } else { caps.ram_short_mb.to_string() }, pol.gc_claim_start_grace_s.to_string());
         let (slot_idle_s, slots_s) = (GC_SLOT_IDLE_S.to_string(), caps.slots.to_string());
         let fetched_s = pol.gc_out_fetched_h.to_string();
         let reclaim_s = if caps.docker_reclaim.unwrap_or(pol.gc_docker_reclaim) { "1" } else { "0" };
@@ -759,12 +826,15 @@ impl NodeGcBook {
         let (bind_roots, never) = (pol.gc_docker_bind_roots.join("\n"), pol.gc_never.join("\n"));
         let (grace_s, keep_s, keep_max_s) = (pol.gc_docker_grace_s.to_string(), pol.gc_docker_keep_default_s.to_string(), pol.gc_docker_keep_max_s.to_string());
         let hold = self.cache_hold.lock().map(|h| h.clone()).unwrap_or_default();
+        let (no_exit_h, green_h, red_h) = self.job_room_ages.lock().map(|a| *a).unwrap_or((pol.gc_job_room_no_exit_h, pol.gc_job_room_green_h, pol.gc_job_room_red_h));
+        let room_ages_s = format!("{no_exit_h} {green_h} {red_h}");
+        let fabd_live_s = self.live_attempts.lock().ok().and_then(|m| m.get(host).cloned()).unwrap_or_default();
         let keep_free_s = caps.overflow_keep_mb.map(|mb| mb.to_string()).unwrap_or_default();
         let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.gc_timeout_s)), own: true, ..SshCallOpts::default() };
         let cold = self.path.parent().map_or_else(|| ColdMirrors::off(host), |dir| ColdMirrors::read(dir, host));
         let (cpct, cpm, cgb, cn) = (cold.pct.to_string(), cold.keep_free_permille.to_string(), cold.max_move_gb.to_string(), cold.max_moves.to_string());
         let out = runner.ssh(host, REMOTE_GC_SH, &[&days_s, &fill_s, reclaim_s, &pol.gc_docker_reclaim_image, &cap_s, &idle_s, &sweep_s, &child_s, &cache_s, &floor_s, &waiter_s, docker_s, &grace_s, &keep_s, &keep_max_s,
-            &cpct, &cold.cold, &cold.subdir, &cold.node, &cpm, &cgb, &cn, &cold.doc, &ram_s, &claim_grace_s, &slot_idle_s, &slots_s, "1", &fetched_s, &hold, &keep_free_s, if dry { "1" } else { "0" }, if caps.waited_long { WAITER_SLOT_IDLE_S } else { "" }, &pol.mirror_gc, &bind_roots, &never, bind_s], opts).map_err(|e| e.message)?;
+            &cpct, &cold.cold, &cold.subdir, &cold.node, &cpm, &cgb, &cn, &cold.doc, &ram_s, &claim_grace_s, &slot_idle_s, &slots_s, "1", &fetched_s, &hold, &keep_free_s, if dry { "1" } else { "0" }, if caps.waited_long { WAITER_SLOT_IDLE_S } else { "" }, &pol.mirror_gc, &bind_roots, &never, bind_s, if caps.hot_in_ram { "1" } else { "0" }, &room_ages_s, &fabd_live_s], opts).map_err(|e| e.message)?;
         if out.rc == 75 && out.stdout.starts_with("gc: busy: ") {
             return Ok(Err(out.stdout.lines().next().unwrap_or("gc: busy: busy").to_owned()));
         }
@@ -859,6 +929,19 @@ impl NodeGcBook {
             && node.extra.get("sampled_at").and_then(Value::as_i64) <= state.get("gc_skip_at").and_then(Value::as_i64)
     }
 
+    /// Take idle warm slots kept in memory (ci.target_ram) for a job that waits for `host`'s memory alone: a pass of nothing else
+    /// (REMOTE_GC_SH `$24`), so the periodic one keeps its hour.
+    fn free_ram_slots(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64) {
+        let mut found = map_of([("ram_slots_at", json!(moment_s))]);
+        let mut said = None;
+        if let Ok(Ok((report, rc))) = self.exec_remote_gc(runner, host, self.policy.gc_keep_days, caps, false) {
+            let line = format!("a waiting job is {} MB short of free RAM: {}", caps.ram_slots_short_mb, report.lines().rfind(|l| l.starts_with("class target_ram:")).unwrap_or("no idle warm slot in memory"));
+            found.insert("ram_slots_line".to_owned(), json!(if rc == 0 { line.clone() } else { format!("{line} (rc {rc})") }));
+            said = Some(line);
+        }
+        let _ = self.note(executor_id, host, found, said.as_deref());
+    }
+
     pub fn run_node_turn(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64, skip: Option<&str>) -> bool {
         let pol = &self.policy;
         if pol.gc_every_s == 0 { return false; }
@@ -875,6 +958,10 @@ impl NodeGcBook {
         if said_asleep {
             let _ = self.note(executor_id, host, map_of([("gc_skip_at", Value::Null), ("gc_skip_why", Value::Null)]), None);
         }
+        if skip.is_none() && caps.ram_slots_short_mb > 0 && moment_s.saturating_sub(state.get("ram_slots_at").and_then(Value::as_i64).unwrap_or(0)) >= interval_i64(RAM_SLOTS_WAITER_S) {
+            self.free_ram_slots(runner, executor_id, host, caps, moment_s);
+        }
+        let caps = NodeGcCaps { ram_slots_short_mb: 0, ..caps };
         let last = state.get("last_gc_at").and_then(Value::as_i64);
         let mut reason = match last {
             Some(ts) if moment_s.saturating_sub(ts) < interval_i64(pol.gc_every_s) => None,
@@ -927,7 +1014,8 @@ impl NodeGcBook {
                             let land = if p.land_mb > 0 { format!(" + {} held for land work", p.land_mb) } else { String::new() };
                             format!(" (its own {} + {} still owed to {} running jobs + {} kept free{land})", p.own_mb, p.claimed_mb, p.claimants, p.keep_mb)
                         }).unwrap_or_default();
-                        reason = Some(format!("a waiting job is {gap} MB short of free disk: {free_mb} MB free, {} needed{parts}", caps.free_mb));
+                        let who = if caps.overflowed { "job sent to the overflow volume" } else { "waiting job" };
+                        reason = Some(format!("a {who} is {gap} MB short of free disk: {free_mb} MB free, {} needed{parts}", caps.free_mb));
                     } else if ram_due {
                         reason = Some(format!("a waiting job is {} MB short of free RAM beside a memory-backed hot store", caps.ram_short_mb));
                     }
@@ -971,14 +1059,13 @@ impl NodeGcBook {
     pub fn collect_candidates(&self, snap: &StoreSnapshot, asleep: &BTreeSet<String>, now_ms_val: u64) -> Vec<(String, String, Option<&'static str>, NodeGcCaps)> {
         if self.policy.gc_every_s == 0 { return Vec::new(); }
         // A config.set lands in the store's settings; what fabd started with stands until one does.
-        if let Some(words) = snap.settings.get(GC_CACHE_HOLD).and_then(|v| parse_cache_hold(v).ok()) {
-            if let Ok(mut hold) = self.cache_hold.lock() { *hold = words; }
-        }
+        self.sync_live_settings(snap);
         let mut out = Vec::new();
         for node in snap.nodes.values() {
             if Self::node_excluded(&self.policy, node) {
                 continue;
             }
+            self.sync_live_host(snap, &node.host);
             let exec = node.executor.as_deref().or(self.policy.default_executor.as_deref()).unwrap_or("nodes");
             let held = Self::node_held(snap, node, now_ms_val);
             let skip = if self.is_asleep(exec, node, asleep) { Some(SKIP_ASLEEP) } else { held.then_some(SKIP_HELD) };
@@ -987,8 +1074,15 @@ impl NodeGcBook {
                 caps.idle_mb = crate::probe::SlotNow::of(node).and_then(|s| s.idle).map_or(0, |i| i.values().sum::<u64>() >> 20);
             }
             (caps.free_mb, caps.free_parts, caps.waited_long) = self.waiting_need_mb(snap, &node.host, caps.short_max_mb(), now_ms_val);
+            if memory_backed(node) && caps.free_mb == 0 {
+                caps.free_mb = self.overflowed_need_mb(snap, &node.host, now_ms_val);
+                caps.overflowed = caps.free_mb > 0;
+            }
             if memory_backed(node) && self.policy.hot_tmpfs_evict_for_admission {
-                caps.ram_short_mb = self.waiting_ram_short_mb(snap, &node.host, caps.target_gb, now_ms_val);
+                caps.ram_short_mb = self.waiting_ram_short_mb(snap, &node.host, caps.target_gb, self.policy.gc_waiter_after_s, now_ms_val);
+            } else if let Some(idle) = node.extra.get(crate::probe::RAM_SLOTS_IDLE_KEY).and_then(Value::as_u64).filter(|_| self.policy.hot_tmpfs_evict_for_admission) {
+                let short = self.waiting_ram_short_mb(snap, &node.host, caps.target_gb, self.policy.gc_waiter_after_s.min(RAM_SLOTS_WAITER_S), now_ms_val);
+                caps.ram_slots_short_mb = if short <= idle >> 20 { short } else { 0 };
             }
             caps.overflow_keep_mb = self.overflow_keep_mb(snap, node, now_ms_val);
             out.push((exec.to_owned(), node.host.clone(), skip, caps));
@@ -1014,11 +1108,25 @@ impl NodeGcBook {
             .map_or((0, None, false), |(long, need, _, r)| (need.div_ceil(1 << 20), FreeParts::of(r, need), long))
     }
 
-    /// The most MiB of free RAM a job waiting `node.gc_waiter_after_s` on `host`'s memory alone is short there (its last
-    /// refusal's `placement_memory`, engine.rs QueueBlocker::memory_refusal), or 0; read only for a memory-backed hot store,
-    /// whose bytes are that RAM. As for disk, a job short of more than half of what the warm slots may hold is left to the queue.
-    fn waiting_ram_short_mb(&self, snap: &StoreSnapshot, host: &str, target_gb: u64, now_ms_val: u64) -> u64 {
-        let after_ms = self.policy.gc_waiter_after_s.saturating_mul(1000);
+    /// The most MiB free that a job now running on `host`'s overflow volume would have needed on the hot store, when it was short of
+    /// at most [`OVERFLOWED_SHORT_MAX`] there; or 0. One short of more is where it belongs: on the drive.
+    fn overflowed_need_mb(&self, snap: &StoreSnapshot, host: &str, now_ms_val: u64) -> u64 {
+        if self.policy.gc_waiter_after_s == 0 { return 0; }
+        let recent = |j: &JobRecord| j.state.is_live() || j.finished_ms.is_some_and(|f| now_ms_val.saturating_sub(f) <= GC_IDLE_S * 1000);
+        snap.jobs.values().filter(|j| j.assigned_host.as_deref() == Some(host) && recent(j))
+            .filter_map(|j| {
+                let r = j.extra.get(crate::engine::SCRATCH_VOLUME_KEY)?.get("refused")?;
+                let b = |k: &str| r[k].as_u64();
+                let need = [b("need_bytes")?, b("claimed_bytes")?, b("reserve_bytes")?, b("keep_bytes")?].into_iter().fold(0, u64::saturating_add);
+                (need > b("free_bytes")? && need - b("free_bytes")? <= OVERFLOWED_SHORT_MAX).then(|| need.div_ceil(1 << 20))
+            }).max().unwrap_or(0)
+    }
+
+    /// The most MiB of free RAM a job waiting `after_s` on `host`'s memory alone is short there (its last
+    /// refusal's `placement_memory`, engine.rs QueueBlocker::memory_refusal), or 0; read only where warm slots are kept in
+    /// memory, whose bytes are that RAM. As for disk, a job short of more than half of what the warm slots may hold is left to the queue.
+    fn waiting_ram_short_mb(&self, snap: &StoreSnapshot, host: &str, target_gb: u64, after_s: u64, now_ms_val: u64) -> u64 {
+        let after_ms = after_s.saturating_mul(1000);
         if after_ms == 0 { return 0; }
         snap.jobs.values()
             .filter(|j| j.state == JobState::Accepted && now_ms_val.saturating_sub(if j.queued_ms > 0 { j.queued_ms } else { j.created_ms }) >= after_ms)
@@ -1090,7 +1198,7 @@ impl NodeGcBook {
             }
             retention.turn(&|| book.is_stopped());
             let mut delay_s = if !nodes { u64::MAX } else if book.policy.gc_fill_check_s > 0 {
-                book.policy.gc_every_s.min(book.policy.gc_fill_check_s)
+                book.policy.gc_every_s.min(book.policy.gc_fill_check_s).min(RAM_SLOTS_WAITER_S)
             } else {
                 book.policy.gc_every_s
             };

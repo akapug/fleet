@@ -80,7 +80,7 @@ Use this when an always-on Linux box (a workstation, home server, or desktop on 
 
 Run all Fleet and Fab commands on the always-on box—**do not install `fleetd` or `fabd` on the thin client**.
 
-1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local`. Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
+1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local --as both`: tests then run on the box behind your agents and never crowd them out (`--as hub`: none run there; [what the words mean](which-computer.md#say-what-the-computer-is-for)). Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
 2. Choose the window host that runs on the box:
    - **Orca:** taken first where it is installed; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
    - **herdr:** start herdr on the box, then run:

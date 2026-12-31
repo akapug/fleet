@@ -321,14 +321,16 @@ fn ssh_config_of_with(
     }
 }
 
-/// `ssh <args>` (`-G`), or None when the push may not run plain `ssh` directly to GitHub.
+/// `ssh <args>` (`-G`), or None when the push may not run plain `ssh` directly to GitHub. With no push
+/// above this rung (a commit's `--readers` question) the argv vetted is the plain `git push` of this
+/// repository: the same settings, environment and `ssh -G` are asked as at a push.
 fn ssh_config_of(repo: Option<&Repo>, args: &[String]) -> Option<String> {
     // OpenSSH reads `~/.ssh/config` in the account's home, not in `$HOME`.
     let home = fleetd_infra::account::own_home()?;
     let user = home.join(".ssh");
     let system = std::path::PathBuf::from("/etc/ssh");
     let roots = [(user.join("config"), user), (system.join("ssh_config"), system)];
-    ssh_config_of_with(repo, args, &super::history::push_argv, &roots, &home)
+    ssh_config_of_with(repo, args, &|| super::history::push_argv_or_plain(), &roots, &home)
 }
 
 const GH_REST_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1370,6 +1372,62 @@ mod tests {
             assert!(ssh_config_of_with(Some(&hidden), &args, &good_argv, &roots, &home).is_none(), "{key}");
             assert!(repo.git(&["config", "--unset", key]).ok());
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_config_of_with_proves_the_plain_push_when_no_push_is_above() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hostpath-ssh-nopush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (repo_dir, bin_dir, home) = (root.join("repo"), root.join("bin"), root.join("home"));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let fake_ssh = bin_dir.join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nprintf 'user git\\nhostname github.com\\nport 22\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut repo = Repo::at(&repo_dir);
+        repo.env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        repo.env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        repo.env.push(("PATH".into(), format!("{}:{orig_path}", bin_dir.display())));
+        for k in ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"] {
+            repo.env.push((k.into(), String::new()));
+        }
+        assert!(repo.git(&["init", "-q", "-b", "main"]).ok());
+
+        let roots = [(home.join(".ssh/config"), home.join(".ssh"))];
+        let args = ssh_github_args(concat!("git", "@github.com:Org/Repo.git")).unwrap();
+        // The production closure (`ssh_config_of`): no git push runs above a test process, so the proof is
+        // made for the plain `git push` of this repository — an empty command line.
+        let proof = &|| crate::commitguard::history::push_argv_or_plain();
+
+        let out = ssh_config_of_with(Some(&repo), &args, proof, &roots, &home);
+        assert!(out.as_deref().is_some_and(ssh_config_is_plain_github), "no push above and a plain ssh set-up is proven: {out:?}");
+
+        // What makes a push unproven keeps doing so with no push above.
+        for key in ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"] {
+            let mut r = repo.clone();
+            r.env.push((key.into(), "evil".into()));
+            assert!(ssh_config_of_with(Some(&r), &args, proof, &roots, &home).is_none(), "{key}");
+        }
+        for (key, val) in [("core.sshCommand", "evil"), ("ssh.variant", "simple"), ("remote.origin.receivepack", "evil-receive-pack")] {
+            assert!(repo.git(&["config", key, val]).ok());
+            assert!(ssh_config_of_with(Some(&repo), &args, proof, &roots, &home).is_none(), "{key}");
+            assert!(repo.git(&["config", "--unset", key]).ok());
+        }
+
+        // A pre-push hook above the guard whose push argv the walk cannot see (exec -a, a renamed git) is unproven.
+        let read = |p: &str| match p {
+            "/proc/200/cmdline" => Some(b"sh\0/repo/.git/hooks/pre-push\0".to_vec()),
+            "/proc/200/status" => Some(b"Name:\tsh\nPPid:\t1\n".to_vec()),
+            _ => None,
+        };
+        let hook_only = &|| crate::commitguard::history::push_argv_or_plain_of(200, &read);
+        assert!(ssh_config_of_with(Some(&repo), &args, hook_only, &roots, &home).is_none(), "a pre-push hook above with no push stays unproven");
 
         let _ = std::fs::remove_dir_all(&root);
     }

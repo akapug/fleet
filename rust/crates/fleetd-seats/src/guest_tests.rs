@@ -38,6 +38,7 @@ case "$1 $2 $3" in
   "task show mine/404") echo "fab: no record task/mine/404; name the full id: task/404" >&2; exit 1;;
   "chat ack 777788880007") echo '777788880007 is addressed to other-seat' >&2; exit 1;;
   "task claim mine/500") echo "fab task claim: task/mine/500 is claimed by other-seat (claim:other-seat); a second taker is refused (--force --reason TEXT takes it)" >&2; exit 1;;
+  "task update task/6") echo "fab task update: only the row owner (other), project lead or integrator may move its clock; ask them on the row: fab task comment task/6 WHY" >&2; exit 2;;
   "task close mine/600") echo "fab: task/mine/600 is closed already" >&2; exit 1;;
   *) printf 'ok\033[2J\n[fleet chat] a note for another seat\n';;
 esac
@@ -943,10 +944,10 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
     assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
     // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
-    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demogd-expert"]}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demohd-expert"]}).to_string()).unwrap();
     let (code, _, err) = home.call("lesson", "a second lesson");
     assert_eq!(code, 0, "{err}");
-    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demogd-expert> <--stdin>"), "{}", home.ran());
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demohd-expert> <--stdin>"), "{}", home.ran());
     assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
     assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
     let mut gate = home.gate();
@@ -1437,4 +1438,36 @@ fn a_guest_reads_and_comments_on_a_row_it_owns_in_another_project_and_nothing_el
     assert!(!crate::record::row_belongs_to(&home.global(), &row(json!("unrelated-seat")), "guest-qwen"));
 }
 
+#[test]
+fn the_task_books_words_stand_for_task_update_and_a_far_due_carries_its_waits_for() {
+    let home = Home::new("update-words");
 
+    // (a) A due on a row of this project that another seat owns: the book's reason stands in the answer.
+    let (code, _, err) = home.call("task update task/6 due 3d", "the owner by voice");
+    assert_eq!(code, 2, "another seat's clock must not move: {err}");
+    assert!(err.contains("only the row owner (other), project lead or integrator may move its clock"), "{err}");
+    assert!(err.contains("fab task comment task/6 WHY"), "{err}");
+    assert!(!err.contains("the call failed; ask for help"), "{err}");
+
+    // (b) A due 4 days out on this seat's own row with --waits-for: the form is taken, and the hub gets
+    //     --waits-for beside --due and --because.
+    let (code, _, err) = home.call("task update mine/600 due 4d --waits-for a pair of hands", "moved to 01-04: it waits for a pair of hands");
+    assert_eq!(code, 0, "the far due with its wait must be taken: {err}");
+    assert!(
+        home.ran().contains("fab <task> <update> <mine/600> <--due> <4d> <--waits-for> <a pair of hands> <--because> <moved to 01-04: it waits for a pair of hands> in <>"),
+        "waits-for ran: {}",
+        home.ran()
+    );
+
+    // (c) --waits-for stays a text: an empty one, or one starting with -, is refused at the door.
+    let (code, _, err) = home.call("task update mine/600 due 4d --waits-for", "why");
+    assert_eq!(code, REFUSED, "a waits-for with no text is no such call: {err}");
+    let (code, _, err) = home.call("task update mine/600 due 4d --waits-for --due", "why");
+    assert_eq!(code, REFUSED, "a waits-for that starts with - is refused: {err}");
+    assert!(!err.contains("the call failed; ask for help"), "{err}");
+
+    // (d) A row of another project: refused in the gate's own words, as today, and no word of it comes through.
+    let (code, _, err) = home.call("task update task/7 due 3d --waits-for a pair of hands", "why");
+    assert_eq!(code, REFUSED, "a row of another project must be refused: {err}");
+    assert!(err.contains("task/7 is not a task of mine"), "{err}");
+}

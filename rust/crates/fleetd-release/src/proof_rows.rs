@@ -113,3 +113,30 @@ pub fn owed(global: &Path, repo: &Path, now_secs: u64) -> Vec<Row> {
     let harm1 = load_fleet_settings(global, now_secs).map(|cfg| harm1_runs(&harm1_store(&cfg, global))).unwrap_or_default();
     [row("boot", BOOT, &boot_runs(global), repo), row("harm1", HARM1, &harm1, repo)].into_iter().flatten().collect()
 }
+
+/// A walk can finish after another release took its place. Deliver each red receipt,
+/// not just the current one. A retry after losing the write uses the same page key.
+pub fn tell_walks(global: &Path, mut page: impl FnMut(&str, &str, &str) -> Result<(), String>) -> Result<usize, String> {
+    use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
+    let dir = global.join(crate::proofs::STATE_DIR);
+    let mut sent = 0;
+    let mut failed = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name();
+        let Some(sha) = name.to_str().and_then(|n| n.strip_prefix("walks-")).and_then(|n| n.strip_suffix(".json")) else { continue };
+        if !fleetd_infra::crypto::is_lower_hex(sha, 40) { continue; }
+        let Some(mut doc) = receipt(&entry.path()) else { continue };
+        if doc["release"] != sha || doc["ok"] != false || !doc["told"].is_null() { continue; }
+        let (Some(author), Some(error), Some(log)) = (doc["author"].as_str(), doc["error"].as_str(), doc["log"].as_str()) else { continue };
+        let key = format!("release-walks/{sha}");
+        let body = format!("Live {sha}: Linux pack, stop and Remove it: {error}. Log: {log}");
+        if let Err(e) = page(author, &crate::releaselag::render_page(&key, author, &body), &key) {
+            failed.push(format!("{key} to {author}: {e}"));
+            continue;
+        }
+        doc["told"] = doc["author"].clone();
+        replace_atomic(&entry.path(), doc.to_string().as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())?;
+        sent += 1;
+    }
+    if failed.is_empty() { Ok(sent) } else { Err(failed.join("; ")) }
+}

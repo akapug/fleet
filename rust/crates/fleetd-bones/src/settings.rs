@@ -221,6 +221,10 @@ impl Live {
         Live(Arc::new(LiveCell { root: root.to_path_buf(), held: Mutex::new((None, Arc::new(start.clone()))) }))
     }
 
+    pub fn root(&self) -> &Path {
+        &self.0.root
+    }
+
     pub fn now(&self) -> Arc<Settings> {
         let stamp = std::fs::symlink_metadata(self.0.root.join("settings.json"))
             .ok()

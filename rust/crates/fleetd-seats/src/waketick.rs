@@ -315,8 +315,10 @@ pub fn held(global: &Path, btime: Option<f64>) -> bool {
     btime.is_some_and(|b| at >= b)
 }
 
-pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> {
-    let Ok(entries) = std::fs::read_dir(state_dir(global).join(LIVE_DIR)) else { return BTreeMap::new() };
+pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> { pre_boot_set(global, boot).seats }
+
+fn pre_boot_set(global: &Path, boot: &str) -> crate::wake::live_set::LiveSet {
+    let Ok(entries) = std::fs::read_dir(state_dir(global).join(LIVE_DIR)) else { return Default::default() };
     let newest = entries
         .flatten()
         .filter_map(|e| {
@@ -326,11 +328,8 @@ pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> {
             Some((e.metadata().ok()?.modified().ok()?, id))
         })
         .max_by(|a, b| a.0.cmp(&b.0));
-    let Some((_, id)) = newest else { return BTreeMap::new() };
-    match crate::wake::read::live_set(global, &id) {
-        Ok(Some(set)) => set.seats,
-        _ => BTreeMap::new(),
-    }
+    let Some((_, id)) = newest else { return Default::default() };
+    crate::wake::read::live_set(global, &id).ok().flatten().unwrap_or_default()
 }
 
 /// Only ticks identify the manager within a boot. Keep its first epoch estimate for comparing dated live-set
@@ -385,6 +384,8 @@ pub fn live_of(census: &crate::census::Census) -> Live {
         .collect()
 }
 
+/// A member dropped here goes to `ended`, over boots too, until it is live again. No pass reads that name, so none starts it;
+/// a person's surfaces do (`observations::ended_fact`), or the agent would read At rest though nobody put it to rest.
 #[allow(clippy::too_many_arguments)] // the fleet dir, the boot, its btime, the reading, its completeness, the held seats and the clock
 ///
 /// A seat a pending mass crash names (`held`, the seat waker's crash not yet passed over) is never dropped so: the census
@@ -420,12 +421,20 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     }
     let (n_live, mut n_held) = (seats.len(), 0);
     // The earlier boot's set seeds this boot's once; after that a member missing from this boot's set was dropped by it.
-    let candidates: Map<String, Value> = if first { pre_boot(global, boot).into_iter().collect() } else { before.clone() };
+    let ended_before: Map<String, Value> = doc.get("ended").and_then(Value::as_object).cloned().unwrap_or_default();
+    let (candidates, mut ended): (Map<String, Value>, Map<String, Value>) = if first {
+        let earlier = pre_boot_set(global, boot);
+        (earlier.seats.into_iter().collect(), earlier.ended.into_iter().collect())
+    } else {
+        (before.clone(), ended_before.clone())
+    };
     for (seat, entry) in candidates {
         if seats.contains_key(&seat) || !entry.is_object() {
             continue;
         }
+        let gone = json!({"last_live": entry.get("last_live"), "at": stamp(now)});
         if last_live(&entry).is_some_and(|a| now - a > crate::wake::live_set::CARRY_DEFAULT_S) {
+            ended.insert(seat, gone);
             continue; // not read live within the carry bound: gone
         }
         let was_live = before.get(&seat).and_then(|e| e.get("via")).and_then(Value::as_str).is_some_and(|v| v == "live" || v == "process");
@@ -436,6 +445,7 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
             continue;
         }
         if complete && was_live {
+            ended.insert(seat, gone);
             continue; // live this boot, now confirmed gone
         }
         let mut carried = entry;
@@ -444,11 +454,12 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     }
     let n_carried = seats.len() - n_live - n_held;
     let n_carried = if n_held > 0 { format!("{n_carried} carried, {n_held} held for the mass-crash pass") } else { format!("{n_carried} carried") };
-    if seats == before {
+    ended.retain(|seat, _| !seats.contains_key(seat));
+    if seats == before && ended == ended_before {
         return format!("{n_live} live, {n_carried}; unchanged");
     }
     let mut out = json!({"v": 1, "boot_id": boot, "btime": (btime.unwrap_or(0.0) as i64).to_string(), "written": stamp(now),
-                         "seats": seats, "writer": "fleetd seat-wake"});
+                         "seats": seats, "ended": ended, "writer": "fleetd seat-wake"});
     if let Some(r) = doc.get("recipes") {
         out["recipes"] = r.clone();
     }

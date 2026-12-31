@@ -1198,15 +1198,6 @@ pub struct ApartEngine {
 }
 
 impl ApartEngine {
-    pub fn new(engine: Arc<dyn Engine>, limits: ApartLimits) -> Self {
-        Self::with_pool(
-            engine,
-            limits,
-            Arc::new(ApartTracker::new()),
-            DEFAULT_POOL_SIZE,
-        )
-    }
-
     pub fn with_pool(
         engine: Arc<dyn Engine>,
         limits: ApartLimits,
@@ -1350,7 +1341,7 @@ mod idle_tests {
 export const descriptor = { id: "idle-evict", events: ["PreToolUse"], phase: "judge", cost: "cheap", facts: [], effects: [] };
 export function judge() { return { kind: "abstain" }; }
 "#).unwrap();
-        let engine = ApartEngine::new(inner, limits);
+        let engine = ApartEngine::with_pool(inner, limits, Arc::new(ApartTracker::new()), DEFAULT_POOL_SIZE);
         let call = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap();
         let mut facts: Box<dyn FactHost> = Box::new(Empty);
         engine.run_chain(&[&compiled], &call, &mut facts, Hold::EVERY, &mut |_, _, _| true);

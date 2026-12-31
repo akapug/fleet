@@ -1,8 +1,12 @@
-//! The second try of a face the agent service refused for now (crate::agentmint::Unsent::ForNow). Fleet binds a face with its
-//! holder's name (`face.binding` pair); until the agent service does too, it answers kaomoji_taken to a face two seats share.
-//! The claim stands in fleet and says so once; the seat's record keeps the face (crate::agentmint::UNSENT_FIELD), and this
-//! pass sends it again every `agentmint.face_retry_s`. It speaks only when the answer changed. A pass with nothing kept, or
-//! with `agentmint.face_mirror` off, asks the service nothing.
+//! The second try of a face the agent service refused for now (crate::agentmint::Unsent::ForNow: no answer, a timeout, a
+//! server fault). The claim stands in fleet and says so once; the seat's record keeps the face
+//! (crate::agentmint::UNSENT_FIELD), and this pass sends it again every `agentmint.face_retry_s`. It speaks only when the
+//! answer changed. A pass with nothing kept, or with `agentmint.face_mirror` off, asks the service nothing.
+//!
+//! A face the service answers for good is NOT kept here and not sent again (crate::agentmint::Unsent::ForGood): kaomoji_taken
+//! (another agent there wears it, for good — the agent service keeps a face unique there), kaomoji_immutable, and
+//! scope_globs_denied (that key lacks the right; it is not sent again, so claim it again once the key holds the right). Those are said once at the
+//! claim and leave nothing in the record for this pass to resend.
 
 use crate::bodies::{Emitted, Pass, Seams, Worker};
 use crate::SeatsDuty;

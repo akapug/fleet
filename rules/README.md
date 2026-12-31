@@ -7,7 +7,7 @@ Examples:
 - [force_push.ts](force_push.ts) refuses a forced push to the main branch.
 - [file_write.ts](file_write.ts) protects host files and stops git commands that destroy uncommitted work.
 - [credential_read.ts](credential_read.ts) refuses a command that sends a private key or secrets file over the network.
-- [shared_checkout.ts](shared_checkout.ts) keeps the checkout many agents work from as it is: its files, its branch, its hooks and the addresses of its remotes.
+- [shared_checkout.ts](shared_checkout.ts) keeps the checkout many agents work from as it is: its files, its branch, its hooks and the addresses of its remotes. It also refuses a command that would delete all the work folders beside it at once.
 - [stash_lane.ts](stash_lane.ts) stops an agent from taking another lane's stashed work.
 - [pkill_pattern.ts](pkill_pattern.ts) refuses a `pkill` pattern that would hit far more than intended, and a `kill` that would end every program of the account.
 

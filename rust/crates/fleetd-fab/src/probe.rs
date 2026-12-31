@@ -474,6 +474,8 @@ pub struct RemoteAnswer {
     /// (`<work volume>/fab-spill/.target`) as its last exit left it; None when the answer read no work volume. Never
     /// credited against the hot store's free space, whose slots go by the same names.
     pub work_slot_idle_bytes: Option<BTreeMap<String, u64>>,
+    /// `ram_slot_idle`, the same of the warm slots kept in memory (ci.target_ram), summed; 0 where none are kept.
+    pub ram_slots_idle_bytes: u64,
     /// `io_psi_full_avg60`: the node-wide I/O full stall, whatever is read for the node's own
     /// stall; the overflow volume's health bar reads it (engine overflow_health, OVERFLOW_MAX_IO_FULL_PCT).
     pub host_io_full_pct: Option<f64>,
@@ -765,6 +767,7 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
             ProbeOutcome::Answered(RemoteAnswer {
                 boot_id: boot.to_owned(), load_1m, clock_off_s: clock_off(&tags, start, now_ms()), mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
                 hot_disk_bytes, hot_disk_mount, io_next_job_pct: next_job_stall(&tags), work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
+                ram_slots_idle_bytes: idle_lines(&tags, "ram_slot_idle").map_or(0, |slots| slots.values().sum()),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
                 book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
                 outside_mem: tags.iter().filter_map(|l| l.strip_prefix("outside_mem ")?.split_once(' ')).filter_map(|(b, path)| Some((path.to_owned(), b.parse().ok()?))).collect(),
@@ -832,6 +835,8 @@ pub trait NodeProber: Send + Sync {
     fn rust_targets(&self, _host: &str, _timeout: Duration) -> Option<RustTargetInventory> { None }
     /// Local Playwright browser builds under `node.browsers_dir`; `None` leaves registered proof alone.
     fn browsers(&self, _host: &str) -> Option<Vec<String>> { None }
+    /// This computer's drive wear as engine::drive_wear asks it; `None` where the host is not this computer.
+    fn drives(&self, _host: &str) -> Option<String> { None }
 }
 
 /// Local /proc and cgroup sensors plus the local rustup and Playwright browser inventory.
@@ -923,6 +928,13 @@ impl NodeProber for LocalHostProber {
         if !self.handles(host) { return None; }
         self.browsers_dir.as_deref().map(scan_browsers_dir)
     }
+    fn drives(&self, host: &str) -> Option<String> {
+        if !self.handles(host) { return None; }
+        let mut ask = std::process::Command::new("sh");
+        ask.args(["-c", crate::engine::drive_wear::ASK_SH]);
+        // A failed asking is an answer without its end: asked again in an hour.
+        Some(fleetd_infra::child::capped(&mut ask, None, Duration::from_secs(30), 64 << 10).map(|out| out.out_text()).unwrap_or_default())
+    }
 }
 
 fn target_record<'a>(output: &'a str, kind: &str, qualified: bool) -> Option<Vec<&'a str>> {
@@ -963,6 +975,8 @@ pub(crate) const HOST_IO_FULL_KEY: &str = "host_io_full";
 pub(crate) const ONE_JOB_STALL_KEY: &str = "one_job_stall";
 /// A node record's leased warm slots as its last answered probe read them, beside the hot disk it read (`SlotNow`).
 pub(crate) const SLOT_NOW_KEY: &str = "slot_now";
+/// The bytes of a node's warm slots in memory (ci.target_ram) that no job holds, as its last answered probe read them; absent at 0.
+pub(crate) const RAM_SLOTS_IDLE_KEY: &str = "ram_slots_idle_bytes";
 pub(crate) const BROWSERS_KEY: &str = "browsers";
 
 /// Each running attempt's leased warm slot as one probe answer read it (`slot_now_kb`), in the same script and after
@@ -1057,6 +1071,11 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
         node.extra.insert("hot_io_memory".into(), json!(true));
     } else if !matches!(outcome, ProbeOutcome::Skipped) {
         node.extra.remove("hot_io_memory");
+    }
+    match outcome {
+        ProbeOutcome::Answered(a) if a.ram_slots_idle_bytes > 0 => { node.extra.insert(RAM_SLOTS_IDLE_KEY.to_owned(), json!(a.ram_slots_idle_bytes)); }
+        ProbeOutcome::Skipped => {}
+        _ => { node.extra.remove(RAM_SLOTS_IDLE_KEY); }
     }
     match outcome {
         ProbeOutcome::Skipped => {}
@@ -1704,6 +1723,18 @@ impl NodeProbeRunner {
     pub fn probe_once(&self) {
         if self.is_stopped() { return; }
         let hosts = self.hosts();
+        for host in &self.visited { self.engine.note_visited(host); }
+        // This computer's drives are read also where it is no node: it holds Fleet and its agents all the same.
+        if self.engine.drives_due_here() {
+            // It may take half a minute, and must not keep the engine, and so fabd's lock, past its end.
+            let (prober, engine) = (Arc::clone(&self.prober), Arc::downgrade(&self.engine));
+            // Marked as asked first, so the next sweeps do not ask again beside it.
+            self.engine.note_drives(crate::engine::drive_wear::HERE, "");
+            let _ = thread::Builder::new().name("fabd-drives".to_owned()).spawn(move || {
+                let answer = prober.drives(crate::engine::drive_wear::HERE);
+                if let (Some(answer), Some(engine)) = (answer, engine.upgrade()) { engine.note_drives(crate::engine::drive_wear::HERE, &answer); }
+            });
+        }
         if hosts.is_empty() { return; }
         if let (Some(remote), Ok(guard)) = (&self.remote, self.store.lock()) {
             remote.follow_cache_credit(guard.snapshot().settings.get(crate::node_runner::CACHE_CREDIT_PRESSURE));
@@ -1747,7 +1778,8 @@ impl NodeProbeRunner {
                 let stopped = || stopped.load(Ordering::SeqCst);
                 if stopped() { return; }
                 // Before the box's own clock begins: the wait for fabd's store is fabd's, not the box's silence.
-                let held = store.lock().ok().and_then(|g| tools.held(g.snapshot().nodes.get(&host_w)?, now_ms()));
+                let (held, drives_due) = store.lock().ok().map_or((None, false), |g| g.snapshot().nodes.get(&host_w)
+                    .map_or((None, false), |n| (tools.held(n, now_ms()), crate::engine::drive_wear::due(g.snapshot().drive_wear.get(&host_w), now_ms()))));
                 let started = Instant::now();
                 slot_w.with(|s| s.asked_at = Some(started));
                 let remaining = || (started + timeout).saturating_duration_since(Instant::now());
@@ -1766,7 +1798,7 @@ impl NodeProbeRunner {
                     let left = remaining();
                     let probe_start_ms = now_ms();
                     let mut replies = if left.is_zero() { BTreeMap::new() }
-                        else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left), &held) };
+                        else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left), &held, drives_due) };
                     let (late, got) = (remaining().is_zero(), replies.remove(&host_w));
                     if late && matches!(&got, Some(Ok(out)) if out.rc == 0) { note_thrown(&store, &host_w, started.elapsed()); }
                     let reply = if late { None } else { got };
@@ -1780,7 +1812,11 @@ impl NodeProbeRunner {
                         targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
                     }
                     publish(&outcome, Some(targets));
-                    if matches!(outcome, ProbeOutcome::Answered(_)) { engine.give_dead_holds(&host_w); engine.settle_silent(&host_w); }
+                    if matches!(outcome, ProbeOutcome::Answered(_)) {
+                        engine.give_dead_holds(&host_w);
+                        engine.settle_silent(&host_w);
+                        if let Some(Ok(out)) = reply.as_ref().filter(|_| drives_due) { engine.note_drives(&host_w, &out.stdout); }
+                    }
                 } else {
                     let outcome = prober.probe(&host_w, timeout);
                     publish(&outcome, None);
@@ -1791,6 +1827,9 @@ impl NodeProbeRunner {
                             inv.asks = tools.asks;
                             inv.browsers = prober.browsers(&host_w).map_or(Value::Null, |b| json!(b));
                             if !stopped() { Self::commit_outcome(&store, &engine, &host_w, &ProbeOutcome::Skipped, quarantine_ms, Some(inv), true); }
+                        }
+                        if drives_due && !stopped() {
+                            if let Some(answer) = prober.drives(&host_w) { engine.note_drives(&host_w, &answer); }
                         }
                     }
                 }
@@ -3593,7 +3632,7 @@ mod remote_probe_tests {
         let dir = std::env::temp_dir().join(format!("fleetd-held-{}-{}", std::process::id(), now_ms()));
         let cfg = crate::node_runner::NodeRunnerConfig::from_fab_config(&FabConfig::for_dir(dir.join("state")));
         let says = |held: &str| {
-            let out = run_login_probe(&crate::node_runner::placement_probe_script(&cfg, 0.0, Duration::from_secs(20), held).0, &dir, &dir);
+            let out = run_login_probe(&crate::node_runner::placement_probe_script(&cfg, 0.0, Duration::from_secs(20), held, false).0, &dir, &dir);
             assert!(out.contains("\nclock 1") && out.contains("\nhot_disk_kb ") && out.contains("\nbrowsers -"), "{out}");
             (out.contains("\nos linux\n"), out.contains("\nrust") || out.contains("\nprobe "))
         };
@@ -3724,7 +3763,7 @@ mod remote_probe_tests {
             "vm": {"versions": ["fakevm@2.0.0-2", "fakevm@2.0.0-3"]},
             "hung": {"versions": ["fakehung@1.0"]},
         }));
-        let (script, _) = crate::node_runner::placement_probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg), 0.0, Duration::from_secs(5), "");
+        let (script, _) = crate::node_runner::placement_probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg), 0.0, Duration::from_secs(5), "", false);
         let stdout = run_login_probe(&script, &dir, &home);
         let held = match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, 0.0) {
             ProbeOutcome::Answered(a) => a.probes,

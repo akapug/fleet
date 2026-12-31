@@ -908,7 +908,7 @@ impl OwnNames {
     }
 }
 
-/// What this repository calls itself, lower-cased: its name in this host's project registry, the last part and full `owner/name` slug of its origin's address, and by its manifests at `rev` the name of its top package.json and Cargo.toml, and the one scope its packages share ([`shared_package_scope`]; unscoped or unparseable sub-packages, or two scopes, name none, since one may be a neighbour's).
+/// What this repository calls itself, lower-cased: its name in this host's project registry, the last part and full `owner/name` slug of its origin's address, and by its manifests at `rev` the name of its top package.json and Cargo.toml, and the one scope its packages share ([`shared_package_scope`]; unparseable sub-packages, two scopes, or one that fewer packages carry than carry none, name none, since it may be a neighbour's).
 pub(super) fn own_names_at(repo: &Repo, rev: Option<&str>) -> OwnNames {
     let disabled = |why: &'static str| OwnNames {
         names: std::collections::BTreeMap::new(),
@@ -1104,15 +1104,13 @@ fn package_scope(name: &str) -> Option<&str> {
     (!scope.is_empty() && !pkg.is_empty()).then_some(scope)
 }
 
-/// The one `@scope` shared by every sub-package down to two folders (`*/package.json`, `*/*/package.json`) at `rev`
-/// (and matching the top `package.json`'s own scope when scoped). Only top-level JSON `"name"` fields count; any
-/// unscoped, non-blob, or unparseable sub-package, or two different scopes, names none. checks/pushed.go asks the same.
+/// The one `@scope` shared by every sub-package down to two folders (`*/package.json`, `*/*/package.json`) at `rev` (and matching the top `package.json`'s own scope when scoped).
 fn shared_package_scope(repo: &Repo, rev: &str, top_scope: Option<&str>) -> Option<String> {
     let listed = repo.git(&["ls-tree", "-r", "-z", "--end-of-options", rev]);
     if !listed.ok() {
         return None;
     }
-    let mut oids = BTreeSet::new();
+    let mut packages = Vec::new();
     for entry in listed.out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let tab = entry.iter().position(|b| *b == b'\t')?;
         let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else { continue };
@@ -1124,24 +1122,29 @@ fn shared_package_scope(repo: &Repo, rev: &str, top_scope: Option<&str>) -> Opti
         if mode == "120000" || kind != "blob" {
             return None;
         }
-        oids.insert(oid.to_owned());
+        packages.push(oid.to_owned());
     }
     let mut scopes = BTreeSet::new();
     if let Some(s) = top_scope {
         scopes.insert(s.to_lowercase());
     }
-    let blobs = git::batch_blobs(repo, &oids).ok()?;
-    for oid in &oids {
+    let blobs = git::batch_blobs(repo, &packages.iter().cloned().collect()).ok()?;
+    let (mut scoped, mut without) = (0, 0);
+    for oid in &packages {
         let raw = blobs.get(oid)?;
         let doc: serde_json::Value = serde_json::from_slice(raw).ok()?;
         let name = doc.get("name").and_then(serde_json::Value::as_str)?;
-        let scope = package_scope(name)?;
+        let Some(scope) = package_scope(name) else {
+            without += 1;
+            continue;
+        };
+        scoped += 1;
         scopes.insert(scope.to_lowercase());
         if scopes.len() > 1 {
             return None;
         }
     }
-    (scopes.len() == 1).then(|| scopes.into_iter().next().unwrap_or_default())
+    (scopes.len() == 1 && (without == 0 || scoped > without)).then(|| scopes.into_iter().next().unwrap_or_default())
 }
 
 /// The name in a Cargo.toml's `[package]` table.

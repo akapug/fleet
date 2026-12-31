@@ -394,6 +394,89 @@ pub fn replace_object_member(
     Ok((out, previous))
 }
 
+/// One string as Go's encoding/json writes it, HTML characters escaped.
+fn go_string(text: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for c in text.chars() {
+        match c {
+            '"' => out.extend_from_slice(br#"\""#),
+            '\\' => out.extend_from_slice(br"\\"),
+            '\n' => out.extend_from_slice(br"\n"),
+            '\r' => out.extend_from_slice(br"\r"),
+            '\t' => out.extend_from_slice(br"\t"),
+            '\u{8}' => out.extend_from_slice(br"\b"),
+            '\u{c}' => out.extend_from_slice(br"\f"),
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes()),
+            c if c < ' ' => out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes()),
+            c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Go's compaction of one raw value: no space outside strings, and the HTML characters escaped inside them.
+fn go_compact(raw: &str, out: &mut Vec<u8>) {
+    let (mut quoted, mut escaped) = (false, false);
+    for c in raw.chars() {
+        if !quoted && matches!(c, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        if matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}') {
+            out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        quoted ^= c == '"' && !escaped;
+        escaped = quoted && c == '\\' && !escaped;
+    }
+}
+
+/// The object with its member `name` cut to `{"head":..,"bytes":..,"sha256":..}` where that member's own text passes
+/// `over` bytes: byte for byte the hook client's cap (go/client/cmd/fleet current_hook_frame_cap.go capHookPayload, a Go map
+/// of raw values: keys sorted, the last of a repeated key standing, values compacted). Some(None): it fits as it is.
+/// None: not an object in UTF-8.
+pub fn go_cut_member(raw: &[u8], name: &str, over: usize) -> Option<Option<Vec<u8>>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let members: std::collections::BTreeMap<String, &str> =
+        pieces(raw)?.0.into_iter().map(|p| p.key.map(|key| (key, &text[p.value]))).collect::<Option<_>>()?;
+    let Some(long) = members.get(name).filter(|value| value.len() > over) else { return Some(None) };
+    let mut head = over;
+    while !long.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut out = vec![b'{'];
+    for (i, (key, value)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        go_string(key, &mut out);
+        out.push(b':');
+        if key == name {
+            out.extend_from_slice(br#"{"head":"#);
+            go_string(&long[..head], &mut out);
+            out.extend_from_slice(br#","bytes":"#);
+            out.extend_from_slice(long.len().to_string().as_bytes());
+            out.extend_from_slice(br#","sha256":"#);
+            go_string(&crate::crypto::sha256_hex(long.as_bytes()), &mut out);
+            out.push(b'}');
+        } else {
+            go_compact(value, &mut out);
+        }
+    }
+    out.push(b'}');
+    Some(Some(out))
+}
+
+/// Put `"key":value` last into an encoded, non-empty object, `value` as its own bytes. `key` needs no escaping.
+pub fn append_member(object: &mut Vec<u8>, key: &str, value: &[u8]) {
+    object.pop();
+    object.extend_from_slice(b",\"");
+    object.extend_from_slice(key.as_bytes());
+    object.extend_from_slice(b"\":");
+    object.extend_from_slice(value);
+    object.push(b'}');
+}
+
 /// Incremental character-by-character skipper for a streamed JSON object (`{...}`),
 /// tracking string quoting, escapes, and nested object depth across chunk boundaries.
 #[derive(Clone, Debug, Default)]

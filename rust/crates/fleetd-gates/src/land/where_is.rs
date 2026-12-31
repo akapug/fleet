@@ -169,15 +169,36 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
     let landed = format!("landed as {} ({}) {}", &commit[..12], l.change.0, ago(at_ms / 1000));
     let global = home.join("_global");
     let version = live_release_commit(&global);
+    // The newest row for the change after this landing decides, as the engine's own follow reads it (fleetd-land bad.rs
+    // `goes`): a landing after a take-out brings the change back, and a take-out after a landing takes it out. Scan after
+    // the landing at `at`, not from it: the landing itself is not a row that brings the change back. An undo-landing
+    // (undoes) is the take-out's own row, not a landing that brings it back, so it does not decide.
+    let after = rows.get(at + 1..).unwrap_or_default();
+    let newest = after.iter().rev().find_map(|e| match &e.event {
+        Event::Landed(l2) if l2.change == l.change && l2.undoes.is_none() => Some(true),
+        Event::TakenOut { change, .. } if *change == l.change && l.undoes.is_none() => Some(false),
+        _ => None,
+    });
+    let back = match newest {
+        Some(true) => after.iter().rev().find_map(|e| match &e.event {
+            Event::Landed(l2) if l2.change == l.change && l2.undoes.is_none() => Some((l2.place.commit.as_str(), l2, e.at_ms)),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let (run_commit, run_landed) = match back {
+        Some((c, l2, at_ms2)) => (c, format!("landed again as {} ({}) {}", &c[..12], l2.change.0, ago(at_ms2 / 1000))),
+        None => (commit, landed.clone()),
+    };
     // None: this project has no versions here.
-    let live = version.as_deref().and_then(|v| match under(commit, v) {
+    let live = version.as_deref().and_then(|v| match under(run_commit, v) {
         Ok(true) => {
             let since = live_estate_root(&global).and_then(|root| {
                 let state: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("follow-state.json")).ok()?).ok()?; // fail-open-allow: with no record it is said as live, without a time
-                state["landed_to_live"][commit][1].as_f64()
+                state["landed_to_live"][run_commit][1].as_f64()
             });
             let said = since.map_or_else(|| format!("live in {}", &v[..12]), |s| format!("live since {} in {}", clock(s as u64), &v[..12]));
-            Some((true, fabd_follows(&global, &store, commit).map_or(said.clone(), |fabd| format!("{said}, {fabd}"))))
+            Some((true, fabd_follows(&global, &store, run_commit).map_or(said.clone(), |fabd| format!("{said}, {fabd}"))))
         }
         Ok(false) => {
             // The follower holds one release on trial (`release_follower::on_trial`): the front runs `to` since `at`, and
@@ -195,7 +216,7 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
                 None => false,
             };
             let said = match held {
-                Some((_, to, at)) => match under(commit, &to) {
+                Some((_, to, at)) => match under(run_commit, &to) {
                     // `to` is read from a record on disk, so a short one is said as it stands, never sliced past its end.
                     Ok(true) => format!("on trial since {} in {}", clock(at), to.get(..12).unwrap_or(&to)),
                     Ok(false) => "waiting: in no version yet".into(),
@@ -207,16 +228,6 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
             };
             Some((false, said))
         }
-        _ => None,
-    });
-    // The newest row for the change after this landing decides, as the engine's own follow reads it (fleetd-land bad.rs
-    // `goes`): a landing after a take-out brings the change back, and a take-out after a landing takes it out. Scan after
-    // the landing at `at`, not from it: the landing itself is not a row that brings the change back. An undo-landing
-    // (undoes) is the take-out's own row, not a landing that brings it back, so it does not decide.
-    let after = rows.get(at + 1..).unwrap_or_default();
-    let newest = after.iter().rev().find_map(|e| match &e.event {
-        Event::Landed(l2) if l2.change == l.change && l2.undoes.is_none() => Some(true),
-        Event::TakenOut { change, .. } if *change == l.change && l.undoes.is_none() => Some(false),
         _ => None,
     });
     let out = match newest {
@@ -231,7 +242,20 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
         let still = if has { "; the live version still has it" } else { "" };
         return Some((4, format!("taken out of main by {} {} ({because}); it was {landed}{still}", &by.as_str()[..12], ago(out_ms / 1000))));
     }
-    let engine = engine_holds(&global, &store, &l.touched.paths, commit, bound);
+    let taken_back = match back {
+        Some((c, _, at_ms2)) => after.iter().rev().find_map(|e| match &e.event {
+            Event::TakenOut { change, commit, .. } if *change == l.change => {
+                // The take-out's own commit and wall clock, then the landing that brought it back: both named, in the
+                // brief's words. The take-out's commit (`commit`) is the undo that took it out; the landing's commit
+                // (`c`) is the one that put it back on main.
+                Some(format!("taken out by {} {}, on main again as {} {}", &commit.as_str()[..12], clock(e.at_ms / 1000), &c[..12], clock(at_ms2 / 1000)))
+            }
+            _ => None,
+        }),
+        None => None,
+    };
+    let engine = back.map(|(_, l2, _)| engine_holds(&global, &store, &l2.touched.paths, run_commit, bound)).flatten()
+        .or_else(|| engine_holds(&global, &store, &l.touched.paths, run_commit, bound));
     let engine = engine.map_or_else(String::new, |s| format!(", {s}"));
     let (send, got) = mpsc::channel();
     let log = log_of(home, name);
@@ -252,7 +276,13 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
         Err(_) => "not read yet, ask again in a minute".into(),
     };
     let live = live.map_or_else(String::new, |(_, said)| format!(", {said}"));
-    Some((0, format!("{landed}, on main{live}{engine}; tests behind it: {tests}")))
+    // A change taken out and landed again says both, in the brief's words: the take-out, then "on main again as <sha>
+    // <clock>", then the live or waiting words. One never taken out says the landing alone, as today.
+    let head = match taken_back {
+        Some(said) => format!("{said}{live}{engine}"),
+        None => format!("{run_landed}, on main{live}{engine}"),
+    };
+    Some((0, format!("{head}; tests behind it: {tests}")))
 }
 
 const ENGINE_PATHS: [&str; 2] = ["rust/crates/fleetd-land/", "rust/crates/fleetd-gates/src/land/"];

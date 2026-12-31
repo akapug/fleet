@@ -1,12 +1,13 @@
 
 use crate::{base64_encode, FabConfig, FabError};
+use fleetd_infra::assistant::is_executable_file;
 use fleetd_infra::crypto::hex_decode_lower;
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -78,10 +79,6 @@ fn service_user() -> Result<String, FabError> {
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| FabError::internal("unable to determine gateway service user"))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
 fn probe_door_bridge_support(path: &Path, patience: Duration) -> Result<(), String> {

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// The follower timer's period (OnUnitActiveSec in [`render_units`]): one tick of the release-lag page's own wait.
 pub const TICK_S: u64 = 300;
+const FETCH_LIMIT_S: u64 = 60;
 
 /// The `systemd-run` command that schedules a one-shot wake of the follower `delay_s` seconds from now.
 pub fn wake_argv(delay_s: u64, unit: &str) -> Vec<String> {
@@ -48,6 +49,8 @@ pub trait Host {
     fn run_fenced(&mut self, _argv: &[String], _cwd: &Path, _lock: &InheritedLock) -> (i32, String) {
         (-1, "this host does not support fenced activation".to_owned())
     }
+    /// [`Host::run`], killed past `limit_s` when that is sooner than the host's own bound.
+    fn run_within(&mut self, argv: &[String], cwd: &Path, _limit_s: u64) -> (i32, String) { self.run(argv, cwd) }
     /// [`Host::run_fenced`], killed past `limit_s` when that is sooner than the host's own bound.
     fn run_fenced_within(&mut self, argv: &[String], cwd: &Path, lock: &InheritedLock, _limit_s: u64) -> (i32, String) {
         self.run_fenced(argv, cwd, lock)
@@ -153,6 +156,9 @@ impl Host for RealHost<'_> {
     }
     fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
         self.run_command(argv, cwd, None, self.timeout_s)
+    }
+    fn run_within(&mut self, argv: &[String], cwd: &Path, limit_s: u64) -> (i32, String) {
+        self.run_command(argv, cwd, None, limit_s.min(self.timeout_s))
     }
     fn run_fenced(&mut self, argv: &[String], cwd: &Path, lock: &InheritedLock) -> (i32, String) {
         self.run_command(argv, cwd, Some(lock), self.timeout_s)
@@ -315,10 +321,10 @@ pub(super) fn fetch_main(host: &mut dyn Host, repo: &Path, fact: &mut FollowFact
         let lower = output.to_ascii_lowercase();
         code == -2 || lower.contains("timed out") || lower.contains("timeout")
     };
-    let (mut code, mut output) = host.run(&args, repo);
+    let (mut code, mut output) = host.run_within(&args, repo, FETCH_LIMIT_S);
     let beaten = code != 0 && (output.contains("incorrect old value provided") || output.contains("cannot lock ref"));
     let retry = code != 0 && timed_out(code, &output);
-    if retry || beaten { (code, output) = host.run(&args, repo); }
+    if retry || beaten { (code, output) = host.run_within(&args, repo, FETCH_LIMIT_S); }
     if code != 0 {
         let failure = if timed_out(code, &output) { "timed out" } else { "failed" };
         let again = if retry { " after one timeout retry" } else if beaten { " after another fetch beat it to the ref once" } else { "" };

@@ -98,7 +98,7 @@ impl TurnedDown {
         std::iter::once(("mode", self.mode.word())).chain(rule).collect()
     }
 
-    /// Count it for a guard outside the hook chain, which writes its own rows (fleetd-hooks settle/friction.rs).
+    /// Count it for a guard outside the hook chain, which writes its own rows (fleetd-hooks settle/friction_rows.rs).
     #[cfg(unix)]
     pub fn count(&self, global_dir: &std::path::Path, prefix: &str, seat: Option<&str>) {
         let guard = self.split().0.unwrap_or(&self.id);

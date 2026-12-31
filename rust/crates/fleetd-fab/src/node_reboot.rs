@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use crate::node_stop::Stop;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const ROUND_S: u64 = 30;
@@ -462,8 +462,7 @@ pub struct NodeReboot {
     own_boot: Option<String>,
     /// Every box's record as it is on disk. One that cannot be read stops them all: it may be of a restart under way.
     rows: Mutex<Rows>,
-    turn: Mutex<()>, stopped: AtomicBool,
-    wake: Arc<(Mutex<bool>, Condvar)>,
+    turn: Mutex<()>, stop: Stop,
 }
 
 impl Drop for NodeReboot {
@@ -494,27 +493,18 @@ impl NodeReboot {
     pub fn new(config: &FabConfig, store: Store, engine: Arc<JobEngine>, transport: Arc<dyn RebootTransport>, own_boot: Option<String>) -> Self {
         let dir = config.data_dir.join("reboot");
         let rows = Mutex::new(load(&dir));
-        Self { config: config.clone(), store, engine, transport, dir, own_boot, rows, turn: Mutex::new(()), stopped: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), Condvar::new())) }
+        Self { config: config.clone(), store, engine, transport, dir, own_boot, rows, turn: Mutex::new(()), stop: Stop::default() }
     }
 
-    pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut stopped) = self.wake.0.lock() {
-            *stopped = true;
-            self.wake.1.notify_all();
-        }
-    }
+    pub fn stop(&self) { self.stop.stop(); }
 
     pub fn spawn(this: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let weak = Arc::downgrade(this);
-        let wake = Arc::clone(&this.wake);
+        let stop = this.stop.clone();
         std::thread::Builder::new().name("fabd-reboot".to_owned()).spawn(move || loop {
-            let Ok(guard) = wake.0.lock() else { return };
-            let Ok((stopped, _)) = wake.1.wait_timeout_while(guard, Duration::from_secs(ROUND_S), |s| !*s) else { return };
-            if *stopped { return; }
-            drop(stopped);
+            if !stop.wait(Duration::from_secs(ROUND_S)) { return; }
             let Some(owner) = weak.upgrade() else { return };
-            if owner.stopped.load(Ordering::SeqCst) { return; }
+            if stop.stopped() { return; }
             owner.round(now_s());
         })
     }
@@ -588,7 +578,7 @@ impl NodeReboot {
             if let Err(e) = done { eprintln!("fabd: reboot: {host}: {e}"); }
         }
         for host in policy.listed().into_iter().filter(|h| nodes.contains(h) && plain_name(h)) {
-            if self.stopped.load(Ordering::SeqCst) { return; }
+            if self.stop.stopped() { return; }
             let row = self.row(&host);
             if row.phase != Phase::Idle { continue; }
             if row.after_due > 0 && epoch >= row.after_due { self.after_step(&policy, &host, &row, epoch); }

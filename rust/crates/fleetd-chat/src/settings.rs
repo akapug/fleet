@@ -58,6 +58,11 @@ impl Settings {
         Self { file: self.file.clone(), pinned: Some(self.overrides()) }
     }
 
+    /// [`Self::snapshot`] for a caller to whom settings that do not read are not settings that say nothing.
+    pub fn try_snapshot(&self) -> std::io::Result<Self> {
+        Ok(Self { file: self.file.clone(), pinned: Some(self.try_overrides()?) })
+    }
+
     /// The settings root's overrides, parsed once per change: kept while the file stands at the settled stamp it was
     /// read at (crate::statkey), so a lookup costs a stat, not a read of every product's keys. A change is read on the
     /// next lookup. An absent file is a reading kept the same way.

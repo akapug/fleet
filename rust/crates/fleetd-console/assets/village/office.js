@@ -154,7 +154,7 @@ export function buildOffice(agents, hubGroup, THREE, buildLiveFigures) {
   const officeRoot = new THREE.Group();
   officeRoot.name = 'officeRoot';
 
-  const list = (Array.isArray(agents) ? agents : []).filter((a) => a && a.session);
+  const list = (Array.isArray(agents) ? agents : []).filter((a) => a && (a.label || a.agent));
   officeRoot.userData.count = list.length;
   if (!list.length || !hubGroup) return officeRoot; // no live agents, or no hub yet → empty office
 

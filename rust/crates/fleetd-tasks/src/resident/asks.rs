@@ -556,10 +556,24 @@ struct ChatAsks {
     repo: Option<PathBuf>,
     root: PathBuf,
     seats: Option<SeatNames>,
+    window_s: f64,
+    next_scan: Option<SystemTime>,
 }
 
 impl Body for ChatAsks {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        // A dir wake can win the clock turn even when the deadline is also due. Always
+        // compare to the original beat and re-arm only the remainder, never a new second.
+        const BEAT: Duration = Duration::from_secs(1);
+        if ctx.trigger.starts_with("dir:") {
+            if let Some(left) = self.next_scan.and_then(|at| at.duration_since(ctx.now).ok()) {
+                if !left.is_zero() && left <= BEAT {
+                    ctx.wake_in(left);
+                    return Outcome::Unchanged;
+                }
+            }
+        }
+        self.next_scan = None;
         let now = secs(ctx.now);
         let knobs = Knobs::of(&values(&self.root));
         let files = match room_files(&self.chat_dir) {
@@ -952,7 +966,16 @@ impl Body for ChatAsks {
             state.seeded = true;
         }
         let asks_cut = now - RETAIN_HORIZONS * knobs.horizon_s;
-        state.asks.retain(|_, r| r.at >= asks_cut);
+        // First-commit discharge reads this map, not the files. If an obligation falls
+        // inside this beat, a reply on the last dir wake must not wait behind its remedy.
+        self.next_scan = ctx.now.checked_add(BEAT);
+        state.asks.retain(|_, r| {
+            let due = r.at + self.window_s;
+            if r.state == OPEN && now <= due && due <= now + BEAT.as_secs_f64() {
+                self.next_scan = None;
+            }
+            r.at >= asks_cut
+        });
         let outbound_cut = now - RETAIN_HORIZONS * knobs.outbound_horizon_s;
         state.outbound.retain(|_, r| r.at >= outbound_cut);
         if let Some(why) = &state.last_err {
@@ -1146,14 +1169,13 @@ struct SubFirstCommit {
     state: Arc<Mutex<AsksState>>,
     opener: Opener,
     root: PathBuf,
-    first_commit_min: Option<f64>,
+    window_s: f64,
 }
 
 impl Body for SubFirstCommit {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
         let knobs = Knobs::of(&values(&self.root));
-        let window_s = self.first_commit_min.map_or(knobs.window_s, |m| m.max(0.0) * 60.0);
         let due: Vec<AskRecord> = {
             let guard = hold(&self.state);
             open_asks(&guard, now, knobs.horizon_s, None).into_iter().cloned().collect()
@@ -1162,7 +1184,7 @@ impl Body for SubFirstCommit {
         for r in due {
             let aid = r.id.clone();
             let state = Arc::clone(&self.state);
-            let deadline = r.at + window_s;
+            let deadline = r.at + self.window_s;
             let late_read = now - deadline > 2.0 * knobs.poll_s;
             let to_str = r.to.iter().map(|t| format!("@{t}")).collect::<Vec<_>>().join(",");
             let ob = Obligation {
@@ -1173,7 +1195,7 @@ impl Body for SubFirstCommit {
                 args: json!({
                     "seat": r.from, "ask": aid, "to": r.to,
                     "lanes": r.lanes.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "at": r.at, "late_read": late_read, "window_min": (window_s / 60.0) as i64,
+                    "at": r.at, "late_read": late_read, "window_min": (self.window_s / 60.0) as i64,
                 }),
                 why: format!("build ask {aid} to {to_str} at {}; met by a commit on its lane or a reply naming it with a sha", clock_hm(r.at)),
                 keep_breached: false,
@@ -1293,6 +1315,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
     let state: Arc<Mutex<AsksState>> = Arc::default();
     let root = bones.state_root().to_path_buf();
     let knobs = Knobs::of(&values(&root));
+    let window_s = binds.first_commit_min.map_or(knobs.window_s, |m| m.max(0.0) * 60.0);
     let tell_wake = Arc::clone(&binds.tell);
     bones.remedy(REMEDY_WAKE, true, Box::new(move |b: &Breach| wake(&tell_wake, b)))?;
     let tell_hb = binds.tell;
@@ -1322,7 +1345,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
             due_in: None,
             at_start: false,
             doc: "each open build ask opens first-commit/<id> on its asker".into(),
-            body: Box::new(SubFirstCommit { state: Arc::clone(&state), opener: bones.opener(), root: root.clone(), first_commit_min: binds.first_commit_min }),
+            body: Box::new(SubFirstCommit { state: Arc::clone(&state), opener: bones.opener(), root: root.clone(), window_s }),
         },
     )?;
     bones.mount(
@@ -1366,7 +1389,10 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
             due_in: None,
             at_start: true,
             doc: "chat rooms read past per-room cursors for build asks, replies and senders' last posts".into(),
-            body: Box::new(ChatAsks { state: Arc::clone(&state), chat_dir: binds.chat_dir, repo: binds.repo, root: root.clone(), seats: binds.seats }),
+            body: Box::new(ChatAsks {
+                state: Arc::clone(&state), chat_dir: binds.chat_dir, repo: binds.repo, root: root.clone(),
+                seats: binds.seats, window_s, next_scan: None,
+            }),
         },
     )?;
     Ok(Handle { state, root })
@@ -1386,6 +1412,76 @@ mod security_tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn burst_scans_on_fixed_beats_then_reads_the_silent_tail() {
+        // Borrow a real clock context but drive the burst in virtual time. No watched inputs:
+        // only the source's own wake_in can bring the final write to the reader.
+        struct Burst(ChatAsks, std::sync::mpsc::Sender<(String, Vec<u64>)>);
+        impl Body for Burst {
+            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+                use std::io::Write;
+                let source = &mut self.0;
+                let room = source.chat_dir.join("room.jsonl");
+                let trigger = ctx.trigger.clone();
+                let mut seen = Vec::new();
+                if trigger == "start" {
+                    let start = ctx.now;
+                    let mut file = fs::File::create(&room).unwrap();
+                    for n in 0..300 {
+                        writeln!(file, "{}", json!({"from": "lead", "id": n.to_string()})).unwrap();
+                        ctx.now = start + Duration::from_millis(n * 10);
+                        if n != 0 {
+                            ctx.trigger = "dir:chat".into();
+                        }
+                        source.run(ctx);
+                        if hold(&source.state).cursors[&room].2 == file.metadata().unwrap().len() {
+                            seen.push(n);
+                        }
+                    }
+                } else {
+                    source.run(ctx);
+                    if hold(&source.state).cursors[&room].2 == fs::metadata(&room).unwrap().len() {
+                        seen.push(299);
+                    }
+                    // Explicit refresh inside the beat opens an ask due in 500 ms.
+                    let mut file = OpenOptions::new().append(true).open(room).unwrap();
+                    writeln!(file, "{}", json!({"from":"lead", "id":"aaaaaaaaaaaa", "dm":"builder",
+                        "text":"CLASS: cure CURE: check lane/beat"})).unwrap();
+                    ctx.trigger = "asked".into();
+                    source.run(ctx);
+                    assert_eq!(hold(&source.state).asks["aaaaaaaaaaaa"].state, OPEN);
+                    writeln!(file, "{}", json!({"from":"builder", "id":"bbbbbbbbbbbb",
+                        "text":"@lead first commit deadbeef1234 on lane/beat"})).unwrap();
+                    ctx.now += Duration::from_millis(499);
+                    ctx.trigger = "dir:chat".into();
+                    source.run(ctx);
+                    assert_eq!(hold(&source.state).asks["aaaaaaaaaaaa"].state, MET);
+                }
+                self.1.send((trigger, seen)).unwrap();
+                Outcome::Unchanged
+            }
+        }
+        let root = std::env::temp_dir().join(format!("g5-asks-burst-{}", std::process::id()));
+        let chat_dir = root.join("chat");
+        fs::create_dir_all(&chat_dir).unwrap();
+        let bones = Bones::start(&root).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = ChatAsks {
+            state: Arc::default(), chat_dir, repo: None, root: root.clone(), seats: None,
+            window_s: 0.5, next_scan: None,
+        };
+        bones.mount(SOURCE, Mount {
+            inputs: vec![], due_in: None, at_start: true, doc: "synthetic burst".into(),
+            body: Box::new(Burst(source, tx)),
+        }).unwrap();
+        let burst = rx.recv_timeout(crate::testwait::patience()).unwrap();
+        let tail = rx.recv_timeout(crate::testwait::patience());
+        bones.stop();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(burst, ("start".into(), vec![0, 100, 200]));
+        assert_eq!(tail.unwrap(), ("deadline".into(), vec![299]));
+    }
 
     #[test]
     fn at_time_handles_non_finite_and_overflow_epochs() {

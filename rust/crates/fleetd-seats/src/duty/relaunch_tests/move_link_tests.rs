@@ -126,6 +126,6 @@ fn pane_folder_gone_reads_on_status_and_typing_stamps_moved_at() {
     let r = MoveEnv::stopped("mtyped", false);
     assert_eq!(r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]).0, 0);
     assert!(r.record()["moved_at"].get("typed_at").is_none());
-    assert!(matches!(crate::duty::seat_type_as(&r.env.duty, "me", "fleet-demolc", "wake"), crate::duty::TypeAs::Sent(_)));
+    assert!(matches!(crate::duty::seat_type_as(&r.env.duty, "me", "fleet-demomc", "wake"), crate::duty::TypeAs::Sent(_)));
     assert!(r.record()["moved_at"]["typed_at"].is_f64(), "{}", r.record());
 }

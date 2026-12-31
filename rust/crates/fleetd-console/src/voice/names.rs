@@ -1,7 +1,7 @@
 //! A spoken name and the agent it is, also where it was heard a little wrong.
 
 /// Strip leading articles and trailing space-separated role words (`"the gpu AI lead"` -> `"gpu AI"`)
-/// without altering hyphenated seat names like `"fleet-demofc-expert"`.
+/// without altering hyphenated seat names like `"fleet-demogc-expert"`.
 pub(crate) fn strip_spoken_seat_qualifiers(raw: &str) -> String {
     let mut s = raw.trim().trim_start_matches('@').trim();
     loop {
@@ -45,7 +45,7 @@ pub(crate) fn is_name_of(said: &str, names: &[&str]) -> bool {
 /// `"LeadClaud"` -> `"lead-claude-next"`, `"the gpu AI lead"` -> `"gpu-ai-claude"`) strictly
 /// against the active routing table seats.
 ///
-/// Rejects nonexistent invented seats like `"fleet-demofc-expert"` (Contract §5) because generic
+/// Rejects nonexistent invented seats like `"fleet-demogc-expert"` (Contract §5) because generic
 /// tokens (`fleet`, `expert`, `seat`, `lead`) do not count as distinguishing matches!
 pub(crate) fn match_seat_by_sound(requested: &str, valid_seats: &[String]) -> Option<String> {
     match seats_by_sound(requested, valid_seats).as_slice() {
@@ -238,8 +238,8 @@ mod tests {
     fn match_seat_by_sound_matches_mishearings_and_rejects_nonexistent_seats() {
         let table = vec![
             "beta-claude-next".to_owned(),
-            "fleet-demokc-expert".to_owned(),
-            "fleet-demogd-expert".to_owned(),
+            "fleet-demolc-expert".to_owned(),
+            "fleet-demohd-expert".to_owned(),
             "harbor-neon".to_owned(),
             "project-a-platform-claude".to_owned(),
         ];
@@ -252,7 +252,7 @@ mod tests {
             Some("beta-claude-next")
         );
         // Nonexistent seat names must NEVER match land/seats expert!
-        assert_eq!(match_seat_by_sound("fleet-demofc-expert", &table), None);
+        assert_eq!(match_seat_by_sound("fleet-demogc-expert", &table), None);
         assert_eq!(match_seat_by_sound("ghost-404", &table), None);
         // A common word is no name: his order would go out in his name to an agent he did not name.
         let short = ["harbor-neon", "wren-codex"].map(str::to_owned);

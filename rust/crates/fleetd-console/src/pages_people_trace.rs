@@ -131,6 +131,11 @@ pub fn draw_seats_page(
     let on = look::tab_on(&tabs(reads.village), query);
     let one = qstr(query, "seat");
     let mut out = format!(r#"<section class="panel" data-view="seats">{}"#, crate::navplan::strip_on("seats", crate::navplan::Here { route: "/seats", on: one.is_empty().then_some(on), keep: "", held: if reads.village {&[("village", "Village")]} else {&[]} }, true));
+    if one.is_empty() && on == "village" && reads.village && !hand.signed_in {
+        out.push_str(&look::sheet("village", r#"<p class="sub">Sign in to see the village</p>"#));
+        out.push_str("</section>");
+        return out;
+    }
     if data.state == "unknown" {
         let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
         let _ = write!(out, r#"<p class="notice warn"><span class="pill warn">not read</span> {} <small>read {} ago</small></p></section>"#, esc(why), ago_words(age_s));
@@ -722,14 +727,14 @@ fn stuck_why(r: &AgentRow<'_>, zone: &fleetd_infra::time::Zone) -> Option<String
         let reason = crate::seat_rest::stopped(&r.reason).filter(|_| r.reason.starts_with("meant to be awake ")).unwrap_or_else(|| r.reason.clone());
         return Some(if reason.is_empty() { word } else { format!("{word}: {}", clip(&reason, 120)) });
     }
+    // At rest it needs nobody: its row says At rest, and so does its page. A sensor that has not looked since says nothing of it.
+    if is_inactive(&r.state) || r.raw["asleep"].is_string() { return None; }
     if let Some(health) = r.caps.iter().find(|c| c.key == "health" && c.dot == "bad") {
         return Some(clip(&health.reading, 100));
     }
     if let Some(cred) = r.eleven.iter().find(|d| d.key == "cred_home" && d.dot == "bad" && d.reading.starts_with(fleetd_seats::health::NEEDS_SIGNIN)) {
         return Some(clip(&cred.reading, 100));
     }
-    // At rest it needs nobody: its row says At rest, and so does its page.
-    if is_inactive(&r.state) || r.raw["asleep"].is_string() { return None; }
     matches!(r.can.as_str(), "walled" | "refused").then(|| {
         let until = r.can_end.map_or_else(String::new, |t| format!(" until {}", local_clock(t, zone)));
         format!("{}{until}", if r.can == "walled" { "out of allowance" } else { "its account is refused" })
@@ -737,7 +742,7 @@ fn stuck_why(r: &AgentRow<'_>, zone: &fleetd_infra::time::Zone) -> Option<String
 }
 
 /// The open tasks in one agent's name, those under way first, then by priority, then the newest.
-fn tasks_of<'t>(rows: &'t [Value], seat: &str) -> Vec<(&'t Value, bool)> {
+pub(crate) fn tasks_of<'t>(rows: &'t [Value], seat: &str) -> Vec<(&'t Value, bool)> {
     let word = |r: &'t Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let mut own: Vec<(&Value, bool)> = rows.iter().filter(|r| word(r, "owner") == seat)
         .map(|r| (r, matches!(word(r, "state"), "in_progress" | "active" | "doing"))).collect();
@@ -1102,6 +1107,62 @@ pub(crate) fn seen(data: &PageData) -> Vec<Seen> {
     }).collect()
 }
 
+/// One living agent as the Agents page reads it, shared with the Village (`crate::village`) so the village uses the
+/// exact same rows (`agents_of`), filter, counts, and state words (`AgentRow::word()`) — nothing counted anew.
+pub(crate) struct VillageAgent {
+    pub seat: String,
+    pub state_word: String,
+    pub active: bool,
+    pub needs_help: bool,
+    pub working: bool,
+    pub resting: bool,
+    pub project: String,
+    pub machine: String,
+    pub harness: String,
+    pub session: String,
+    pub face: String,
+    pub avatar: String,
+    pub tint: String,
+    pub accent: String,
+}
+
+pub(crate) fn village_agents(data: &PageData) -> Vec<VillageAgent> {
+    let (now_s, zone) = (now_unix_s(), fleetd_infra::time::Zone::local());
+    agents_of(rows_of(data, "records"))
+        .map(|r| parse_agent_row(data, r, now_s, &zone))
+        .filter(|r| !is_left_out(&r.state) && !r.seat.is_empty())
+        .map(|r| {
+            let state_word = r.word().to_owned();
+            let active = r.active_now() || r.restarts();
+            let needs_help = r.needs_help() || is_proven_down(&r.state);
+            let working = says_working(&r.state);
+            let resting = !active && !needs_help;
+            let harness = if !r.program.is_empty() { r.program.clone() } else { r.family.clone() };
+            let face: String = r.face.chars().filter(|c| !c.is_control()).take(24).collect();
+            let hex = |k: &str| {
+                let v = pick(r.raw, &[k]);
+                if !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()) { v } else { String::new() }
+            };
+            VillageAgent {
+                seat: r.seat,
+                state_word,
+                active,
+                needs_help,
+                working,
+                resting,
+                project: r.project,
+                machine: pick(r.raw, &["machine"]),
+                harness,
+                session: pick(r.raw, &["session"]),
+                face,
+                avatar: pick(r.raw, &["avatar"]),
+                tint: hex("tint"),
+                accent: hex("accent"),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<String, Value>, statuses: impl FnOnce(&[(&str, &str, &str)]) -> Vec<Value>, zone: &fleetd_infra::time::Zone, global: &Path, hand: Hand<'_>) -> Vec<look_home::Going> {
     let now_s = now_unix_s();
     let rows: Vec<Option<AgentRow<'_>>> = seats.iter().map(|(seat, _)| {
@@ -1154,7 +1215,7 @@ pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<S
 fn trouble_of(r: &AgentRow<'_>, now_s: f64, zone: &fleetd_infra::time::Zone) -> Option<String> {
     let clock = |at: f64| zone.day_clock(at as i64, zone.date_at(now_s as i64));
     if let Some(why) = stuck_why(r, zone) {
-        let since = r.raw["down_since"].as_f64().map_or_else(|| format!(", last turn {}", if r.last_str == "-" { "not read" } else { &r.last_str }), |at| format!(" since {}", clock(at)));
+        let since = r.raw["down_since"].as_f64().map_or_else(|| format!(", last turn {}", if r.last_str.ends_with(" ago") { &r.last_str } else { "not read" }), |at| format!(" since {}", clock(at)));
         let down = is_proven_down(&r.state);
         // The reason of one that is down stands without its state's word, which the line opens with.
         let why = if down && !r.reason.is_empty() { &r.reason } else { &why };

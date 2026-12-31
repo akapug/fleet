@@ -9,7 +9,7 @@ use crate::pending;
 use crate::render::Row;
 use crate::statkey::{self, Lru, Stamp};
 use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -28,6 +28,10 @@ pub struct Pending {
     pub rows: Vec<(String, Row)>,
     /// What this read could not read (a rooms listing, a room, a cursor, the roster), each named.
     pub unread: Vec<String>,
+    /// Rooms whose unread tail was too long to count and whose owed record — the one `fleet chat pending` reads —
+    /// named no row waiting for this seat: [`advance`] moves the seat's read position in each past that tail, so the
+    /// next Stop does not count it again. A room with a waiting row, or whose record did not read, is not here.
+    pub advance: Vec<String>,
 }
 
 /// `latch_path(room, seat, session, kind)`: `<chat>/<slug(room)>.<kind>.<seat key>[.<sid8>]`.
@@ -323,6 +327,7 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => unread.push(format!("room {lane}: {e}")),
     }
+    rooms.extend(crate::viewer::people_lanes(store, seat));
     if failed {
         unread.push("the roster".to_string());
     }
@@ -343,6 +348,10 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
     let settings_key = StopSettingsKey::of(store, &settings);
     let roster_stamp = statkey::settled_opt(&store.chat_dir.join(".roster.json"));
     let mut out = Vec::new();
+    let mut advance = Vec::new();
+    // The owed record `fleet chat pending` reads for this seat, consulted once per Stop and only when a room's unread
+    // tail is too long to count: `Err` is its fault, which holds every such room as unread, as before.
+    let mut owed_record: Option<Result<(i64, Vec<crate::inbox::OwedRow>, i64), String>> = None;
     for room in order(&rooms, seat, primary, sc.home.as_deref()) {
         let RoomPlan::Scan { start, keep } = plan_room(store, &room, seat, session, &mut unread) else {
             continue;
@@ -359,16 +368,37 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
                 }
             }
         }
-        let (rows, whole) = boundary::pending_rows(store, &settings, &room, seat, session, &sc, start, keep.as_ref());
-        if !whole {
+        let (rows, read) = boundary::pending_rows_window(store, &settings, &room, seat, session, &sc, start, keep.as_ref());
+        let whole = read == boundary::WindowRead::Whole;
+        if read == boundary::WindowRead::Failed {
             unread.push(format!("room {room}: unread or truncated"));
         }
-        let held: Vec<Row> = if rows.is_empty() {
+        let mut held: Vec<Row> = if rows.is_empty() {
             Vec::new()
         } else {
             let (done, _) = pending::ack_states_for_names(store, &room, &canon_names);
             rows.into_iter().filter(|row| holds(&law, row, &names, &done, &keys)).collect()
         };
+        if read == boundary::WindowRead::Truncated {
+            // The tail past the window's cap was never counted: ask the record `fleet chat pending` reads whether a
+            // row there still waits for this seat. Nothing waits: the stop passes and the position moves past it
+            // ([`advance`]). Something waits: it holds with the row's id. The record unreadable: held once, as today.
+            let record = owed_record.get_or_insert_with(|| {
+                crate::pending::Pending { store, settings: &settings }.comms_owed_rows(seat)
+            });
+            match record {
+                Err(_) => unread.push(format!("room {room}: unread or truncated")),
+                Ok((_, owed, _)) => {
+                    let waiting: Vec<&crate::inbox::OwedRow> = owed.iter().filter(|o| o.room == room).collect();
+                    if waiting.is_empty() {
+                        advance.push(room.clone());
+                    } else {
+                        let counted: BTreeSet<String> = held.iter().filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+                        held.extend(waiting.into_iter().filter(|o| !counted.contains(&o.id)).map(owed_row));
+                    }
+                }
+            }
+        }
         // Only a whole read is remembered: a room that would not read is read again at the next Stop.
         if let (true, Some(k), Some(st)) = (whole, key, stamp) {
             let post_key = StopSettingsKey::of(store, &store.settings().snapshot());
@@ -380,7 +410,89 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         }
         out.extend(held.into_iter().map(|row| (room.clone(), row)));
     }
-    Pending { rows: out, unread }
+    Pending { rows: out, unread, advance }
+}
+
+/// The hold-line row an owed-index row stands as: the id `fleet chat ack` ends it by, the sender and stamp the comms
+/// read named, and its whole text when the index carried it. The record already judged the row owed and addressed;
+/// the window's own `holds` cannot re-judge a row it never read (the record does not carry its `dm`/`rfrom` fields),
+/// so the row joins the hold as the record wrote it — a row the record counts is never passed over.
+fn owed_row(owe: &crate::inbox::OwedRow) -> Row {
+    let mut m = Row::new();
+    m.insert("id".into(), json!(owe.id));
+    m.insert("from".into(), json!(owe.from));
+    if let Some(at) = owe.at.filter(|at| *at >= 0) {
+        m.insert("ts".into(), json!(crate::store::format_unix_ts(at as u64)));
+    }
+    if let Some(text) = &owe.text {
+        m.insert("text".into(), json!(text));
+    }
+    m
+}
+
+/// The cursor image [`advance`] commits for a proven-empty tail: [`crate::wake::baseline`]'s end-of-room position
+/// when it stands past `current`, else [`tail_end`]'s — baseline's tail window is `scan_cap_bytes`, so a room whose
+/// last row is larger than the cap leaves it no complete row to stand on and it answers the room's start instead.
+fn end_position(store: &ChatStore, room: &str, current: u64) -> crate::error::Result<Map<String, Value>> {
+    let base = crate::wake::baseline(store, room, false, None)?;
+    if base.get("off").and_then(Value::as_u64).unwrap_or(0) > current {
+        return Ok(base);
+    }
+    tail_end(store, room)
+}
+
+/// The cursor image at the offset just past the room file's last newline — the end of its last complete row —
+/// anchored on that row's id when the line reads. The backward scan is bounded; a file whose last newline lies
+/// further back does not read here and keeps its position for the next Stop.
+fn tail_end(store: &ChatStore, room: &str) -> crate::error::Result<Map<String, Value>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const STEP: u64 = 1 << 20;
+    const SCAN: u64 = 16 << 20;
+    let path = store.room_path(room);
+    let Some((mut fh, meta)) = fleetd_infra::fs::open_regular(&path)? else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "room log is not a regular file").into());
+    };
+    let (dev, ino, ct) = (meta.dev(), meta.ino(), meta.ctime() * 1_000_000_000 + meta.ctime_nsec());
+    let size = meta.size();
+    let mut width = STEP.min(size.max(1));
+    let (nl, buf, start) = loop {
+        let start = size.saturating_sub(width);
+        fh.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; (size - start) as usize];
+        fh.read_exact(&mut buf)?;
+        if let Some(p) = buf.iter().rposition(|b| *b == b'\n') {
+            break (start + p as u64, buf, start);
+        }
+        if start == 0 || width >= SCAN.min(size) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "room log holds no complete row in its tail").into());
+        }
+        width = (width * 2).min(SCAN).min(size);
+    };
+    let end = nl + 1;
+    // The row ending at `nl`: the bytes after the newline before it. Its id anchors the cursor when the line began
+    // inside the read and parses; a longer line leaves the position unanchored, as `wake::baseline`'s does.
+    let rid = buf[..(nl - start) as usize].iter().rposition(|b| *b == b'\n')
+        .map(|p| &buf[p + 1..(nl - start) as usize])
+        .or_else(|| (start == 0).then(|| &buf[..(nl - start) as usize]))
+        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+        .and_then(|row| row.get("id").and_then(Value::as_str).map(str::to_string));
+    let rid = rid.as_deref();
+    Ok(cursor::state(dev, ino, end, rid, Some(ct), false, end, cursor::Anchor::Key(rid.unwrap_or(""))))
+}
+
+/// Spend the unread tail [`pending`] proved empty: move this seat's read position in each of `rooms` to the newest row
+/// the room shows, so the next Stop does not count that tail again. Only the delivery cursor moves — the wake cursor
+/// still rings on what the room writes next. A room whose cursors will not write keeps its position and is consulted
+/// again at the next Stop.
+pub fn advance(store: &ChatStore, seat: &str, session: Option<&str>, rooms: &[String]) {
+    let Some(session) = session.filter(|s| !s.is_empty()) else { return };
+    for room in rooms {
+        let current = cursor::checked(store, room, seat, Some(session), false).0
+            .and_then(|c| c.get("off").and_then(Value::as_u64)).unwrap_or(0);
+        let Ok(end) = end_position(store, room, current) else { continue };
+        let Ok(_held) = cursor::moving(store, room, seat, Some(session)) else { continue };
+        let _ = cursor::commit(store, room, seat, Some(session), Some(end), None);
+    }
 }
 
 #[cfg(test)]

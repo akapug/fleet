@@ -254,18 +254,30 @@ pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, jud
         return (past, None);
     };
     let (takes, renders) = (takes_held(event), event.renders_notes());
+    let has_agent = payload.get("agent_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    // A helper's SessionStart (or any SessionStart carrying staged compaction/standing-order notes) has no
+    // client-side parent-carry fallback and does not take held notes. Emit `answer_held` with `said` so an
+    // undelivered answer (`!delivered` in `settle::answered`) prepends `said` ahead of any overflow in
+    // `.held.txt` for the next PostToolUse/UserPromptSubmit; when delivered, `settle` does not run.
+    let rollback_said = event == Event::SessionStart && (!staged.is_empty() || has_agent);
     if event == Event::SessionStart && staged.iter().any(|n| n.starts_with(crate::history::BRIEF_HEAD)) {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
         write_mark(&brief_mark(&path), epoch(), None, 0);
     }
+    let rollback_effect = |notes: &[String]| {
+        (!notes.is_empty())
+            .then(|| ValidatedEffect::from_value(&json!({"op": HELD, "args": {"file": path.to_string_lossy(), "said": notes}})).ok())
+            .flatten()
+    };
     // Nothing to cap and nothing to hand over: an event with nothing to hold writes nothing and touches no lock. A
     // note that fits is already what its answer renders; what waits is handed over only by an event that takes it.
     if past == 0 && all_fit && (renders || (judgment.notes.is_empty() && staged.is_empty())) && !(takes && path.exists()) {
         judgment.notes.extend(staged);
         told_brief(&path, payload, &judgment.notes);
-        return (0, None);
+        let effect = rollback_said.then(|| rollback_effect(&judgment.notes)).flatten();
+        return (0, effect);
     }
     let _holding = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(waiting) = read(&path) else {
@@ -313,13 +325,18 @@ pub(crate) fn fit(state_root: Option<&Path>, event: Event, payload: &Object, jud
         judgment.notes = said;
         told_brief(&path, payload, &judgment.notes);
     }
-    let effect = (!taken.is_empty())
-        .then(|| ValidatedEffect::from_value(&json!({"op": HELD, "args": {"file": path.to_string_lossy(), "said": taken}})).ok())
-        .flatten();
+    let effect = if !taken.is_empty() {
+        rollback_effect(&taken)
+    } else if rollback_said && renders {
+        rollback_effect(&judgment.notes)
+    } else {
+        None
+    };
     (past, effect)
 }
 
-/// An answer that never reached the seat gives back the held notes it took, ahead of what waits.
+/// An answer that never reached the seat gives back the held notes it took (or undelivered SessionStart
+/// notes), ahead of what waits.
 pub(crate) fn settle(state_root: &Path, effect: &ValidatedEffect) {
     let Some(path) = effect.args.get("file").and_then(Value::as_str).map(PathBuf::from) else { return };
     if path.parent() != Some(crate::powercompact::fallback::folder(state_root).as_path()) {
@@ -327,9 +344,17 @@ pub(crate) fn settle(state_root: &Path, effect: &ValidatedEffect) {
     }
     let mut notes: Vec<String> =
         effect.args.get("said").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if notes.is_empty() {
+        return;
+    }
+    let head_len = notes.len();
     let _holding = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(waiting) = read(&path) {
+    if let Ok(mut waiting) = read(&path) {
+        waiting.retain(|w| !notes.contains(w));
         notes.extend(waiting);
+        while notes.len() > head_len && json!(&notes).to_string().len() as u64 > HELD_MAX_BYTES {
+            notes.pop();
+        }
         let _ = write(&path, &notes);
     }
 }
@@ -413,16 +438,17 @@ mod tests {
         let staged = vec!["L".repeat(40), "R".repeat(40), "B".repeat(50)];
         let (past, effect) = fit(Some(&d), Event::SessionStart, &payload("s-staged"), &mut start, staged.clone(), 100);
         assert_eq!(past, 0, "staged overflow must not count as over-limit");
-        assert!(effect.is_none());
+        assert!(effect.is_some(), "staged SessionStart emits rollback effect for undelivered said notes");
         assert_eq!(start.notes, vec!["chat".to_owned(), staged[0].clone(), staged[1].clone()]);
         let mut tool = judged(&[]);
         let (past2, _) = fit(Some(&d), Event::PostToolUse, &payload("s-staged"), &mut tool, Vec::new(), 100);
         assert_eq!((past2, tool.notes), (0, vec![staged[2].clone()]));
 
-        // Real unstaged overflow on SessionStart still returns past > 0.
+        // Real unstaged overflow on SessionStart still returns past > 0 and emits no rollback for a plain main seat.
         let mut unexpected = judged(&[&"U".repeat(120)]);
-        let (past_real, _) = fit(Some(&d), Event::SessionStart, &payload("s-real"), &mut unexpected, Vec::new(), 100);
+        let (past_real, effect_real) = fit(Some(&d), Event::SessionStart, &payload("s-real"), &mut unexpected, Vec::new(), 100);
         assert_eq!(past_real, 20, "unexpected unstaged overflow must still be counted");
+        assert!(effect_real.is_none(), "main-seat SessionStart without staged notes uses carry.go on miss");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -467,5 +493,134 @@ mod tests {
     fn a_lane_leaves_out_the_lines_already_said() {
         assert_eq!(unsaid("A one\nB two\n[fleet] full text", "head\nA one"), "B two\n[fleet] full text");
         assert_eq!(unsaid("A one\n[fleet] full text", "A one\nB two"), "");
+    }
+
+    fn helper_payload(session: &str, agent: &str) -> Object {
+        json!({"session_id": session, "agent_id": agent, "source": "compact"}).as_object().unwrap().clone()
+    }
+
+    fn run_answered(state_root: &Path, event: Event, payload: &Object, effect: Option<ValidatedEffect>, delivered: bool) {
+        let settings = std::collections::BTreeMap::new();
+        let env = crate::settle::record::Env { global_dir: state_root, state_root, settings: &settings, home: None };
+        let settlement = crate::settle::Settlement {
+            call_id: "c-helper".into(),
+            event,
+            payload: payload.clone().into(),
+            stderr: String::new(),
+            action: String::new(),
+            exit: 0,
+            denied: false,
+            at: 1_800_000_000.0,
+            after: effect.into_iter().collect(),
+            friction: Default::default(),
+            chat_name: None,
+            chat_dir: None,
+            canonical: None,
+            held_notes: Vec::new(),
+        };
+        crate::settle::answered(&env, &settlement, delivered, std::time::Duration::from_millis(1));
+    }
+
+    // danger: lost-data: if a helper's SessionStart(compact) misses delivery, its standing orders in `said` must not drop while overflow stays in `.held.txt`
+    #[test]
+    fn undelivered_session_start_helper_orders_prepend_ahead_of_overflow_for_next_tool() {
+        let d = root("helper-undelivered");
+        let p = helper_payload("s-helper", "a212843cf19d39e08");
+        let (banner, orders, lead_tail, brief) = ("banner".to_owned(), "O".repeat(70), "L".repeat(60), "B".repeat(60));
+        let mut start = judged(&[&banner]);
+        let (past, effect) = fit(
+            Some(&d),
+            Event::SessionStart,
+            &p,
+            &mut start,
+            vec![orders.clone(), lead_tail.clone(), brief.clone()],
+            100,
+        );
+        assert_eq!(past, 0);
+        assert_eq!(start.notes, vec![banner.clone(), orders.clone()]);
+        assert!(effect.is_some(), "SessionStart helper notes must emit answer_held rollback effect");
+        // Client timed out before delivery: settle runs with delivered=false and prepends said ahead of overflow.
+        run_answered(&d, Event::SessionStart, &p, effect, false);
+
+        let mut tool1 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool1, Vec::new(), 100);
+        assert_eq!(tool1.notes, vec![banner, orders], "standing orders must stand FIRST on next PostToolUse");
+
+        let mut tool2 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool2, Vec::new(), 100);
+        assert_eq!(tool2.notes, vec![lead_tail], "overflow follows standing orders in order");
+
+        let mut tool3 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool3, Vec::new(), 100);
+        assert_eq!(tool3.notes, vec![brief]);
+
+        let mut tool4 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool4, Vec::new(), 100);
+        assert!(tool4.notes.is_empty(), "delivered once, no duplicates");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // danger: lost-data: when a helper's SessionStart(compact) IS delivered, said notes must NOT duplicate into `.held.txt` and crowd out held overflow
+    #[test]
+    fn delivered_session_start_helper_orders_do_not_duplicate_into_held() {
+        let d = root("helper-delivered");
+        let p = helper_payload("s-helper", "a212843cf19d39e08");
+        let (banner, orders, lead_tail, brief) = ("banner".to_owned(), "O".repeat(70), "L".repeat(60), "B".repeat(60));
+        let mut start = judged(&[&banner]);
+        let (past, effect) = fit(
+            Some(&d),
+            Event::SessionStart,
+            &p,
+            &mut start,
+            vec![orders.clone(), lead_tail.clone(), brief.clone()],
+            100,
+        );
+        assert_eq!(past, 0);
+        assert_eq!(start.notes, vec![banner, orders]);
+        assert!(effect.is_some());
+        run_answered(&d, Event::SessionStart, &p, effect, true);
+
+        let mut tool1 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool1, Vec::new(), 100);
+        assert_eq!(tool1.notes, vec![lead_tail], "delivered standing orders must not repeat on PostToolUse");
+
+        let mut tool2 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool2, Vec::new(), 100);
+        assert_eq!(tool2.notes, vec![brief]);
+
+        let mut tool3 = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut tool3, Vec::new(), 100);
+        assert!(tool3.notes.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // danger: lost-data: even when all helper SessionStart(compact) notes fit within limit (fast path), an undelivered answer must roll them into `.held.txt`
+    #[test]
+    fn undelivered_session_start_helper_orders_that_all_fit_still_roll_back_to_held() {
+        let d = root("helper-fit-all");
+        let p = helper_payload("s-helper-fit", "a212843cf19d39e08");
+        let (banner, orders, brief) = ("banner".to_owned(), "O".repeat(30), "B".repeat(30));
+
+        // Delivered fast path: no `.held.txt` written.
+        let mut ok_start = judged(&[&banner]);
+        let (past_ok, eff_ok) = fit(Some(&d), Event::SessionStart, &p, &mut ok_start, vec![orders.clone(), brief.clone()], 100);
+        assert_eq!(past_ok, 0);
+        assert_eq!(ok_start.notes, vec![banner.clone(), orders.clone(), brief.clone()]);
+        assert!(eff_ok.is_some());
+        run_answered(&d, Event::SessionStart, &p, eff_ok, true);
+        let mut no_dup = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut no_dup, Vec::new(), 100);
+        assert!(no_dup.notes.is_empty(), "delivered fast-path SessionStart must not populate .held.txt");
+
+        // Undelivered fast path: settle writes said into `.held.txt` for the next PostToolUse.
+        let mut miss_start = judged(&[&banner]);
+        let (past_miss, eff_miss) = fit(Some(&d), Event::SessionStart, &p, &mut miss_start, vec![orders.clone(), brief.clone()], 100);
+        assert_eq!(past_miss, 0);
+        assert!(eff_miss.is_some());
+        run_answered(&d, Event::SessionStart, &p, eff_miss, false);
+        let mut next_tool = judged(&[]);
+        fit(Some(&d), Event::PostToolUse, &p, &mut next_tool, Vec::new(), 100);
+        assert_eq!(next_tool.notes, vec![banner, orders, brief]);
+        let _ = fs::remove_dir_all(&d);
     }
 }

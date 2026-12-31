@@ -56,7 +56,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
             return Ok(());
         }
     }
-    fleetd_infra::fs::replace_atomic(path, bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+    fleetd_infra::fs::replace_unsynced(path, bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 

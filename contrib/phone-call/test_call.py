@@ -225,8 +225,13 @@ class ShortWord(unittest.TestCase):
                 pass
             def do_GET(self):
                 if self.path.startswith('/console_voice'):
-                    with open(assets + self.path.split('?')[0], 'rb') as f:
-                        return self.out(f.read())
+                    name = self.path.split('?')[0]
+                    with open(assets + name, 'rb') as f:
+                        page = f.read()
+                    if name == '/console_voice.js':     # served with the rules in front of it (http/assets.rs)
+                        with open(assets + '/console_voice_rules.js', 'rb') as f:
+                            page = f.read().replace(b'export const', b'const', 1) + page
+                    return self.out(page)
                 self.out(b'' if 'stream=1' in self.path else ('<div class="room" data-room="dm-s" data-voice="%s"><div id="rows"></div><div data-live="/chat/x?stream=1"></div>'
                          '<form class="post" data-write="dm" data-seat="s"><textarea name="text"></textarea><button type="submit"></button></form></div>' % config).encode())
             def do_POST(self):

@@ -175,10 +175,8 @@ fn unread_lead(lead: &str, project: &str) -> String {
     format!(r#"<p>{} leads it, and no agent of that name reads messages here. <a href="/seats?tab=team&amp;project={}">Choose its lead</a></p>"#, esc(lead), qenc(project))
 }
 
-/// One project's own page, for the one whose project it is: how it stands, what landed last (`land`: when, and its title),
-/// what is under way, and the box to its lead. What is set once stands folded at the end (crate::navplan). `reads` says whether a message to an agent
-/// of that name is read (chat's own rule): a project added from a shell is led by `admin`, who is none.
-pub(crate) fn draw_project(data: &PageData, r: &Value, land: Option<(i64, String)>, reads: impl Fn(&str) -> bool, hand: Hand<'_>) -> String {
+/// One project's own page, for the one whose project it is: how it stands, what landed last (`land`: when, and its title), what is under way, and the box to its lead.
+pub(crate) fn draw_project(data: &PageData, r: &Value, land: Option<(i64, String)>, reads: impl Fn(&str) -> bool, hand: Hand<'_>, rules: bool) -> String {
     let (name, withheld, now) = (proj_name(r), crate::signed::withheld(data), now_epoch());
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     let (own_q, home_q) = (qenc(name), qenc(sopt(r, "home").unwrap_or(name)));
@@ -221,8 +219,9 @@ pub(crate) fn draw_project(data: &PageData, r: &Value, land: Option<(i64, String
     };
     let light = light_said(r, withheld);
     let no_press = data.facts.get("no_door").and_then(Value::as_str).filter(|_| !hand.press).map_or_else(String::new, |why| format!(r#"<p class="notice warn">{}</p>"#, esc(why)));
+    let rules = if rules { format!(r#"<p class="sub"><a href="/projects?project={own_q}&amp;tab={tab}">Rules</a></p>"#, tab = crate::project_rules::TAB) } else { String::new() };
     format!(
-        r#"<section class="panel proj" data-view="projects"><h1>{} {}{}</h1>{word}<h2>Last landed{}</h2><p>{}</p>{under}<!--project-lead--><h2>Tell the lead what you want</h2>{tell}<!--stop-press-->{SET_ONCE}{no_press}<dl><dt>Light</dt><dd>{}</dd><dt>Ships</dt><dd>{}</dd><dt>Team</dt><dd><a href="{team}">Change the team</a></dd>{}</dl></details><p class="sub"><a href="/projects">Every project</a></p></section>"#,
+        r#"<section class="panel proj" data-view="projects"><h1>{} {}{}</h1>{rules}{word}<h2>Last landed{}</h2><p>{}</p>{under}<!--project-lead--><h2>Tell the lead what you want</h2>{tell}<!--stop-press-->{SET_ONCE}{no_press}<dl><dt>Light</dt><dd>{}</dd><dt>Ships</dt><dd>{}</dd><dt>Team</dt><dd><a href="{team}">Change the team</a></dd>{}</dl></details><p class="sub"><a href="/projects">Every project</a></p></section>"#,
         esc(name), light_pill(r, ""), if bopt(r, "retired") { r#" <span class="pill">retired</span>"# } else { "" }, landed.0, landed.1,
         if light.is_empty() { "nobody has set one".to_owned() } else { esc(&light) }, ship_words(r),
         sopt(r, "path").map_or_else(String::new, |p| format!("<dt>Folder</dt><dd>{}</dd>", code_path(p))),

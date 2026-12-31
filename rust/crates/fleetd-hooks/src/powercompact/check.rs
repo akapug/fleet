@@ -24,6 +24,8 @@ use crate::facts::truthy;
 
 /// The check's record beside the score log, under the front's state root.
 pub const FILE: &str = "check.json";
+/// Seconds after a prompt before carry-check considers it settled.
+const CHECK_SETTLE_S: f64 = 30.0;
 /// Ids named in one finding; the count says the rest.
 const IDS_NAMED: usize = 5;
 /// A session's read position is dropped this long after its last compaction.
@@ -92,8 +94,6 @@ impl Knobs {
         let said: BTreeMap<String, Value> = keys.iter().map(|key| ((*key).to_owned(), setting(key))).filter(|(_, v)| !v.is_null()).collect();
         /// First carry-check lookback window in seconds.
         const CHECK_FIRST_WINDOW_S: f64 = 86_400.0;
-        /// Seconds after a prompt before carry-check considers it settled.
-        const CHECK_SETTLE_S: f64 = 30.0;
         /// Minimum character count for a turn-ending text to count as an answer.
         const CHECK_REPLY_CHARS: usize = 400;
         /// Lookback window in seconds when matching replies to owner words.
@@ -257,6 +257,62 @@ fn between<'a>(text: &'a str, open: &'a str) -> impl Iterator<Item = &'a str> + 
     text.split(open).skip(1).map(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("")).filter(|id| !id.is_empty())
 }
 
+/// Boundary evidence shared by the daily checker and the after-answer score.
+fn preserved(rec: &Map<String, Value>) -> HashSet<String> {
+    rec.get("compactMetadata").and_then(|m| m.get("preservedMessages")).and_then(|m| m.get("uuids"))
+        .and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .filter(|id| !id.is_empty()).map(str::to_owned).collect()
+}
+
+/// Replayed turns get fresh UUIDs. Match the original timestamp and the actual
+/// condensed entry (including the call ID for results), never a call alone.
+pub(super) fn replay_key(item: &Value) -> Option<String> {
+    let ts = item["ts"].as_str().filter(|s| !s.is_empty())?;
+    let kind = item["kind"].as_str()?;
+    let call = if kind == "tool_result" { item["id"].as_str()? } else { "" };
+    let text = item["text"].as_str()?;
+    Some(fleetd_infra::crypto::sha256_hex(&serde_json::to_vec(&(ts, kind, call, text)).ok()?))
+}
+
+/// Only the named boundary and old turns actually replayed at it. Never infer retention
+/// from earlier transcript text, a later response, or the UUID of a tool invocation.
+pub(super) fn held_turns(path: &Path, fold: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut kept = HashSet::new();
+    let mut replayed = HashSet::new();
+    let mut uses = HashMap::new();
+    let mut seq = 0;
+    let (mut answers, mut tools) = (Vec::new(), Vec::new());
+    // Usually the boundary has only just landed. Widen only when it is outside that window.
+    for bound in [512 * 1024, fleetd_seats::carry::FOLD_SCAN_BYTES] {
+        let Ok((bytes, cut)) = fleetd_infra::transcript::tail(path, bound) else { break };
+        let mut at = None;
+        for line in bytes.split_inclusive(|b| *b == b'\n').skip(usize::from(cut)) {
+            if !line.ends_with(b"\n") { break; }
+            if at.is_none() && !std::str::from_utf8(line).is_ok_and(|s| s.contains(BOUNDARY_NEEDLE)) { continue; }
+            let Ok(Value::Object(rec)) = serde_json::from_slice(line) else { continue };
+            if rec.get("isSidechain").is_some_and(truthy) { continue; }
+            if let Some(stamp) = compact_boundary(&rec) {
+                if at.is_some() { break; }
+                if stamp.is_some() && str_of(&rec, "uuid") == fold {
+                    kept = preserved(&rec);
+                    at = stamp;
+                }
+            } else if let Some(boundary) = at {
+                if !matches!(str_of(&rec, "type"), "assistant" | "user" | "attachment") { continue; }
+                let Some(time) = record_epoch(&rec) else { continue };
+                if time > boundary + CHECK_SETTLE_S { break; }
+                if time > boundary { continue; }
+                let id = str_of(&rec, "uuid");
+                if !id.is_empty() { kept.insert(id.to_owned()); }
+                super::attach::collect_tail_from_record(&rec, str_of(&rec, "timestamp"), &mut uses, &mut seq, &mut answers, &mut tools);
+                replayed.extend(answers.drain(..).chain(tools.drain(..)).filter_map(|item| replay_key(&item)));
+            }
+        }
+        if at.is_some() || !cut { break; }
+    }
+    (kept, replayed)
+}
+
 fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u64, u64)>, mut said: BTreeMap<String, Said>, knobs: &Knobs) -> Result<Read, String> {
     let file = open_transcript(transcript).map_err(|e| format!("its transcript does not open: {}", e.kind()))?;
     let meta = file.metadata().map_err(|e| format!("its transcript does not read: {}", e.kind()))?;
@@ -321,16 +377,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
         }
         if let Some(at) = compact_boundary(&rec) {
             let id = str_of(&rec, "uuid").to_owned();
-            let kept: HashSet<String> = rec
-                .get("compactMetadata")
-                .and_then(|m| m.get("preservedMessages"))
-                .and_then(|m| m.get("uuids"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+            let kept = preserved(&rec);
             let mut held = String::new();
             for u in &kept {
                 if let Some(text) = prior.get(u) {
@@ -673,7 +720,7 @@ struct Judged {
     /// Not proven lost, but his answer may be: told like a loss.
     doubt: Vec<(&'static str, String)>,
     unknown: Vec<String>,
-    /// Held, but not whole in context, or never recorded.
+    /// Held, but not whole in context.
     partly: Vec<String>,
     words: (usize, usize),
     /// Prompts that are only a login code or key, left out by the carry on purpose.
@@ -768,7 +815,10 @@ struct HelperFolds {
     lines: (usize, usize),
     /// Lines (back, orders) summed over short (`!whole`) compactions only, for the `helper-orders` finding.
     short_lines: (usize, usize),
-    /// Helpers whose transcript or start did not read.
+    /// Distinct helper files with a judged fold in the window or an unread transcript/start.
+    /// `of` counts judged compactions, not files: a single helper can compact many times.
+    transcripts: usize,
+    /// Of those files, how many could not be checked completely (at most once per file).
     unread: usize,
     /// Latest failing (short) helper compaction: `(at, agent_id, session)`.
     last: (f64, String, String),
@@ -870,16 +920,11 @@ fn read_helper(path: &Path, session: &str, (since, until): (f64, f64), knobs: &K
         }
     }
     let folds: Vec<_> = folds.into_iter().filter(|f| f.at > since && f.at <= until).collect();
-    if folds.iter().all(|f| f.orders.is_empty()) {
-        // A helper fleet gave nothing has nothing to lose; one read in part cannot be told.
-        out.unread += usize::from(!whole && !folds.is_empty());
-        return;
-    }
+    // Missing starts in a bounded read leave this transcript unverified, even when
+    // later folds in the same file have orders we can judge.
+    out.unread += usize::from(!whole && folds.iter().any(|f| f.orders.is_empty()));
     for fold in folds {
-        if fold.orders.is_empty() {
-            out.unread += usize::from(!whole);
-            continue;
-        }
+        if fold.orders.is_empty() { continue; }
         out.of += 1;
         let expected = if !fold.sub_had_safety && fold.post_has_safety {
             let narrowed = fold.orders.iter().filter(|(k, keep)| **keep || fold.back.contains(*k)).count();
@@ -1031,11 +1076,19 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
         None => out.unknown.push("no fold score was written for it".into()),
         Some(fid) => for (what, key) in [("open promises", "obligations"), ("relayed owner messages", "relayed")] {
             let n = |end: &str| fid.get(&format!("{key}_{end}")).and_then(Value::as_u64);
+            // Only classified doubts join the existing grouped pager. A proven loss
+            // already has its own finding, even if some other asks were unread.
+            let mut uncertain = |why: String| {
+                if key == "obligations" { out.doubt.push((key, why)); } else { out.unknown.push(why); }
+            };
             match (n("kept"), n("total")) {
-                (Some(_), Some(0)) if key == "obligations" => out.partly.push("open promises unknown: none was recorded".into()),
                 (Some(kept), Some(total)) if kept < total => out.lost.push((key, format!("{} of {total} {what} missing", total - kept))),
+                (Some(kept), Some(total)) if kept > total => uncertain(format!("inconsistent count of {what}")),
+                (Some(_), Some(_)) if key == "obligations" && fid.get("obligations_known") != Some(&Value::Bool(true)) => {
+                    uncertain("open promises were not verified".into());
+                }
                 (Some(_), Some(_)) => {}
-                _ => out.unknown.push(format!("the fold score has no count of {what}")),
+                _ => uncertain(format!("the fold score has no count of {what}")),
             }
         },
     }
@@ -1261,14 +1314,17 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
     // What its owner has not been told yet stays owed until a send succeeds.
     let mut owed: Vec<Value> = last.get("owed").and_then(Value::as_array).cloned().unwrap_or_default();
     owed.extend(findings.iter().filter(|f| f["state"] == "bad" || f["tell"] == true).cloned());
-    let state = if bad > 0 || short { "bad" } else if unknown > 0 { "unknown" } else if partly > 0 { "partly" } else { "good" };
+    // Tolerate at most 2% unread helper transcripts, never missing main-seat evidence.
+    // Integer division rounds down: one unread out of 49 is already too many.
+    let too_many_unread = helper_folds.unread > helper_folds.transcripts / 50;
+    let state = if bad > 0 || short { "bad" } else if unknown > 0 || too_many_unread { "unknown" } else if partly > 0 { "partly" } else { "good" };
     let mut doc = json!({
         "v": 1, "at": now, "since": since, "late_after": now + 2.0 * knobs.every_s, "state": state, "cursor": cursor, "sessions": positions,
         "seats": seats.len(), "compactions": {"good": good, "bad": bad, "unknown": unknown, "partly": partly},
         "words": {"held": words.0, "of": words.1}, "secrets_left_out": secrets_left_out, "helpers": {"held": helpers.0, "of": helpers.1},
         "answered_marks": answered_marks,
         "bests": {"right": bests.right, "wrong": bests.wrong, "silent": bests.silent, "early": bests.early},
-        "helper_folds": {"of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
+        "helper_folds": {"transcripts": helper_folds.transcripts, "of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
         "machine_words": machine, "findings": findings, "owed": owed,
     });
     doc["line"] = Value::String(head(&doc));
@@ -1295,7 +1351,9 @@ fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut 
         let seat = by_seat.entry(str_of(&manifest, "seat").to_owned()).or_default();
         for file in files {
             if read.insert(file.clone()) {
+                let before = (seat.of, seat.unread);
                 read_helper(&file, session, window, knobs, seat);
+                seat.transcripts += usize::from((seat.of, seat.unread) != before);
             }
         }
     }
@@ -1303,6 +1361,7 @@ fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut 
         all.of += folds.of;
         all.whole += folds.whole;
         all.lines = (all.lines.0 + folds.lines.0, all.lines.1 + folds.lines.1);
+        all.transcripts += folds.transcripts;
         all.unread += folds.unread;
         if folds.whole < folds.of {
             short = true;
@@ -1336,7 +1395,10 @@ fn head(doc: &Value) -> String {
         tail.push_str(&format!(". Compactions inside helpers that brought their standing orders back: {} of {}", of("helper_folds", "whole"), of("helper_folds", "of")));
     }
     if of("helper_folds", "unread") > 0 {
-        tail.push_str(&format!(". Helpers whose transcript did not read: {}", of("helper_folds", "unread")));
+        tail.push_str(&format!(
+            ". Helpers whose transcript did not read: {} of {} helper transcripts (not verified; up to 2% tolerated)",
+            of("helper_folds", "unread"), of("helper_folds", "transcripts"),
+        ));
     }
     let bests = |k: &str| of("bests", k);
     if bests("right") + bests("wrong") + bests("silent") + bests("early") > 0 {
@@ -1345,15 +1407,18 @@ fn head(doc: &Value) -> String {
             bests("right"), bests("wrong"), bests("silent"), bests("early"),
         ));
     }
+    if let Some(f) = doc["findings"].as_array().into_iter().flatten().find(|f| f["state"] == doc["state"]) {
+        tail.push_str(&format!(". {}", finding_line(f)));
+    }
     if all == 0 {
-        return format!("no compaction since the check before{tail}");
+        return format!("no main compaction counted since the check before{tail}");
     }
     let marks = doc["answered_marks"].as_u64().unwrap_or(0);
     let marks = if marks > 0 { format!(", {} with a wrong answered mark", marks) } else { String::new() };
     let (held, of) = (doc["words"]["held"].as_u64().unwrap_or(0), doc["words"]["of"].as_u64().unwrap_or(0));
     let (helpers_held, helpers_of) = (doc["helpers"]["held"].as_u64().unwrap_or(0), doc["helpers"]["of"].as_u64().unwrap_or(0));
     format!(
-        "{all} compactions of {} agents: {} lost something{marks}, {} could not be told, {} kept what was recorded but not all of it in context, {} kept everything. Owner messages in context: {held} of {of}. Running helpers kept: {helpers_held} of {helpers_of}. Machine lines counted as the owner's: {}{tail}",
+        "{all} compactions of {} agents: {} lost something{marks}, {} could not be told, {} kept what was recorded but not all of it in context, {} kept everything checked. Owner messages in context: {held} of {of}. Running helpers kept: {helpers_held} of {helpers_of}. Machine lines counted as the owner's: {}{tail}",
         doc["seats"], n("bad"), n("unknown"), n("partly"), n("good"), doc["machine_words"],
     )
 }
@@ -1443,349 +1508,5 @@ pub fn report(doc: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn collision_words() -> [super::super::owners::OwnerWord; 2] {
-        [9, 1].map(|n| super::super::owners::OwnerWord {
-            id: format!("12345678-0000-4000-8000-00000000000{n}"),
-            ts: format!("2026-12-28T01:00:00.{n}00Z"),
-            text: format!("synthetic request {n}"),
-            family: "claude".into(),
-            is_correction: false,
-            reply: super::super::replies::Reply::Unmarked,
-        })
-    }
-
-    // danger: lost-data: a partial inline run ends between two messages stamped in the same second.
-    #[test]
-    fn compact_identity_collision_inline_cut() {
-        use super::super::render::{words_alone, InlineCarry};
-        let words = collision_words();
-        let stamp = "2026-12-28T01:00:00Z";
-        let mut carry = InlineCarry { inline: 1, oldest: stamp.into(), newest: stamp.into(), ..Default::default() };
-        let render = |c: &InlineCarry| words_alone(&words, 4096, Path::new("synthetic"), Some(c));
-        assert!(render(&carry).contains(&words[1].text));
-        carry.inline = 2;
-        assert!(render(&carry).is_empty());
-        carry.inline = 1;
-        carry.oldest = words[0].ts.clone();
-        carry.newest = words[0].ts.clone();
-        let legacy = render(&carry);
-        assert!(legacy.contains(&words[1].text) && !legacy.contains(&words[0].text));
-    }
-
-    // danger: lost-data: shortening colliding IDs loses which owner request each reply mark belongs to.
-    #[test]
-    fn compact_identity_collision_reply_marks() {
-        let words = collision_words();
-        let read = Read {
-            words: words.iter().map(|w| (w.id.clone(), CheckedWord::of(1.0, &w.text))).collect(),
-            session: "synthetic".into(), folds: vec![], unread: None, bests: Ok(vec![]), settled: Ok(vec![]), ino: 1,
-        };
-        let wrong = |id: &str| {
-            let fold = Seen {
-                at: 2.0, held: format!("- [{id} 2026-12-28T01:00:00Z] [not answered]: synthetic request 1"),
-                said: BTreeMap::from([(words[0].id.clone(), Said { full: true, any: true, turn: false })]),
-                ..Default::default()
-            };
-            let result = judge(Path::new("synthetic"), &fold, (&read, &lineage::Lineage::default()), None, None,
-                &mut BTreeSet::new(), &Knobs::of(&|_| Value::Null));
-            result.doubt.iter().any(|(key, _)| *key == "answered-mark")
-        };
-        assert!(!wrong("12345678"));
-        assert!(!wrong(&words[1].id));
-        assert!(wrong(&words[0].id));
-        let block = super::super::render::words_alone(&words, 4096, Path::new("synthetic"), None);
-        assert!(words.iter().all(|w| block.contains(&w.id)));
-        let old = "- [12345678 2026-12-28T01:00:00Z] [not answered]: synthetic";
-        let mixed = super::super::render::CarryIds::new(["12345678", words[0].id.as_str()].into_iter());
-        assert_eq!(carry_reply_mark(old, "12345678", &mixed), None);
-        let unique = super::super::render::CarryIds::of(&words[..1]);
-        assert_eq!(carry_reply_mark(old, &words[0].id, &unique), Some("not answered"));
-    }
-
-
-    // danger: false-green: a later healthy helper fold must not overwrite an earlier failing short fold's id, timestamp, session, or line ratio.
-    #[test]
-    fn helper_pass_attributes_short_fold_not_later_healthy_fold() {
-        let dir = std::env::temp_dir().join(format!("g5-pc-helper-attr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = store_dir(&dir);
-        std::fs::create_dir_all(&store).unwrap();
-
-        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
-        let jsonl = |agent: &str, fold_at: f64, orders: &[String], back: &[String]| {
-            let h = |id: &str, ev: &str, body: &str, at: f64| {
-                json!({"type": "attachment", "isSidechain": true, "sessionId": agent, "uuid": format!("{agent}-{id}"), "timestamp": ts(at),
-                    "attachment": {"type": "hook_additional_context", "hookEvent": ev, "content": [body]}}).to_string()
-            };
-            let b = json!({"type": "system", "subtype": "compact_boundary", "isSidechain": true, "sessionId": agent,
-                "uuid": format!("{agent}-fold"), "timestamp": ts(fold_at), "compactMetadata": {"postTokens": 900}}).to_string();
-            format!("{}\n{b}\n{}\n", h("s", "SubagentStart", &orders.join("\n"), fold_at - 50.0), h("b", "SessionStart", &back.join("\n"), fold_at + 1.0))
-        };
-
-        let now = fleetd_infra::time::now_epoch().floor();
-        let (since, t_short, t_healthy) = (now - 300.0, now - 200.0, now - 100.0);
-        let orders: Vec<String> = (1..=35).map(|i| format!("standing order line {i}")).collect();
-        let pre_omit_orders: Vec<String> = [
-            "COUNT MODE: old wording for helper turns.",
-            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
-            "fleet physics",
-            "- TEST: once before landing.",
-            "- RECEIPTS: bind a tree.",
-            "- QUIET: no narration.",
-            "PREMISE close-a-task-row-criterion-fit: End your own finished row: Money, logins, deletes.",
-            "PREMISE public-push-release-money-and-logins-are-the-owners-call: Public pushes, releases, money, logins are his call.",
-            "PREMISE non-safety-1: Read a measurement tool parser.",
-            "PREMISE non-safety-2: Never add run totals by hand.",
-            "PREMISE non-safety-3: Measure through the entry point.",
-            "PREMISE non-safety-4: Grep every caller before grading.",
-            "PREMISE non-safety-5: Commits on your own lane are pre-authorized.",
-            "[fleet] full text: fleet store get <type>:<id>",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let post_omit_back: Vec<String> = [
-            "COUNT MODE: new wording for helper turns.",
-            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
-            crate::inject::SUBAGENT_OMIT_CLAUDE_MD_SAFETY_LINE,
-            "PREMISE close-a-task-row-criterion-fit: End your own finished row: Money, logins, deletes.",
-            "PREMISE public-push-release-money-and-logins-are-the-owners-call: Public pushes, releases, money, logins are his call.",
-            "[fleet] full text: fleet store get <type>:<id>",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        for (sess, agent, at, ord, back) in [
-            ("sess-short", "agent-a2ac53ff6e21f8a30", t_short, orders.as_slice(), &orders[..1]),
-            ("sess-healthy", "agent-aca3e81a9890e92e5", t_healthy, orders.as_slice(), &orders[..]),
-            ("sess-omit-ok", "agent-af6a2480b539c7c92", t_healthy + 10.0, pre_omit_orders.as_slice(), post_omit_back.as_slice()),
-        ] {
-            let sub = dir.join(format!("projects/-w/{sess}/subagents"));
-            std::fs::create_dir_all(&sub).unwrap();
-            std::fs::write(store.join(format!("{sess}.manifest.json")),
-                json!({"seat": "helper-seat", "transcript_path": dir.join(format!("projects/-w/{sess}.jsonl")).display().to_string()}).to_string()).unwrap();
-            std::fs::write(sub.join(format!("{agent}.jsonl")), jsonl(agent, at, ord, back)).unwrap();
-        }
-
-        let mut findings = Vec::new();
-        let (all, short) = helper_pass(&dir, (since, now), &Knobs::of(&|_| Value::Null), &mut findings);
-
-        assert!(short);
-        assert_eq!((all.of, all.whole), (3, 2), "omitClaudeMd transition must count whole; findings={findings:?}");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let f = &findings[0];
-        assert_eq!((f["fold"].as_str(), f["at"].as_f64(), f["session"].as_str()), (Some("a2ac53ff6e21f8a30"), Some(t_short), Some("sess-short")), "{f}");
-        assert!(f["what"][0].as_str().unwrap_or("").contains("1 of 3 compactions inside its helpers brought back less than half of their standing orders (1 of 35 lines came back)"), "{f}");
-
-        // Transitioning to omitClaudeMd while dropping the safety premises must still fail (no false-green).
-        let sub_bad = dir.join("projects/-w/sess-omit-bad/subagents");
-        std::fs::create_dir_all(&sub_bad).unwrap();
-        std::fs::write(store.join("sess-omit-bad.manifest.json"),
-            json!({"seat": "omit-bad-seat", "transcript_path": dir.join("projects/-w/sess-omit-bad.jsonl").display().to_string()}).to_string()).unwrap();
-        let dropped_safety = vec![crate::inject::SUBAGENT_OMIT_CLAUDE_MD_SAFETY_LINE.to_owned(), "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.".to_owned()];
-        std::fs::write(sub_bad.join("agent-a0000000000000bad.jsonl"), jsonl("agent-a0000000000000bad", t_healthy + 20.0, &pre_omit_orders, &dropped_safety)).unwrap();
-        let mut findings2 = Vec::new();
-        let (_, short2) = helper_pass(&dir, (since, now), &Knobs::of(&|_| Value::Null), &mut findings2);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(short2 && findings2.iter().any(|f| f["seat"] == "omit-bad-seat"), "{findings2:?}");
-    }
-
-    // danger: lost-data: a compaction caught inside its settle window is marked checked and skipped on every later pass, hiding any loss it had.
-    #[test]
-    fn unsettled_compaction_is_judged_on_next_pass_not_skipped_as_checked() {
-        let dir = std::env::temp_dir().join(format!("g5-pc-unsettled-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let front = dir.join("front");
-        let gstore = store_dir(&dir);
-        let fstore = store_dir(&front);
-        std::fs::create_dir_all(&gstore).unwrap();
-        std::fs::create_dir_all(&fstore).unwrap();
-        // Empty panetyped.jsonl so OwnerReader::readable() is true.
-        std::fs::create_dir_all(dir.join(".state")).unwrap();
-        std::fs::write(dir.join(".state/panetyped.jsonl"), "").unwrap();
-
-        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
-        let now = fleetd_infra::time::now_epoch().floor();
-        let fold_at = now - 5.0; // within settle_s (30s)
-
-        // Session A: fold_0 (settled, kept — including a chat-notification queued_command preserved only by uuid in
-        // preservedMessages.uuids with ring-wrap "\n| " and multi-line " | " / " ⏎ ") + fold_1 (within settle_s, loses owner messages).
-        let ow_rows = [
-            json!({"id": "w-wrap", "at": ts(now - 126.0), "to": "seat-a", "speaker": "owner", "speaker_by": "console", "device": "device", "place": {"room": "dm-seat-a"}, "text": "alpha beta gamma delta wrapped across ring line"}),
-            json!({"id": "w-pipe", "at": ts(now - 125.0), "to": "seat-a", "speaker": "owner", "speaker_by": "console", "device": "device", "place": {"room": "dm-seat-a"}, "text": "first line of note\nsecond line of note"}),
-            json!({"id": "w-break", "at": ts(now - 124.0), "to": "seat-a", "speaker": "owner", "speaker_by": "console", "device": "device", "place": {"room": "dm-seat-a"}, "text": "upper clause\nlower clause"}),
-        ];
-        std::fs::write(dir.join(".state/owner-words.jsonl"), ow_rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-        let t_a = dir.join("sess-a.jsonl");
-        let a_lines = [
-            json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-a", "uuid": "att-w1", "timestamp": ts(now - 200.0),
-                "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": "w1", "prompt": "keep the blue ledger intact", "timestamp": ts(now - 200.0)}}),
-            json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-a", "uuid": "effc-kept", "timestamp": ts(now - 120.0),
-                "attachment": {"type": "queued_command", "commandMode": "task-notification", "origin": {"kind": "task-notification"}, "prompt": "<result>[fleet chat dm -> seat-a] owner: alpha beta gamma\n| delta wrapped across ring line\n[fleet chat dm -> seat-a] owner: first line of note | second line of note\n[fleet chat dm -> seat-a] owner: upper clause \u{23ce} lower clause</result>", "timestamp": ts(now - 120.0)}}),
-            json!({"type":"queue-operation", "content":"<task-notification><task-id>a111</task-id><status>completed</status></task-notification>"}),
-            json!({"type":"queue-operation", "content":"<task-notification><task-id>b111</task-id><status>completed</status></task-notification>"}),
-            json!({"type":"user", "toolUseResult":{"status":"async_launched", "agentId":"a111"}}),
-            json!({"type":"user", "toolUseResult":{"backgroundTaskId":"b111"}}),
-            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a0", "timestamp": ts(now - 100.0),
-                "compactMetadata": {"preservedMessages": {"uuids": ["effc-kept"]}}}),
-            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a0", "timestamp": ts(now - 99.0),
-                "message": {"role": "user", "content": "keep the blue ledger intact"}}),
-            json!({"type": "assistant", "isSidechain": false, "uuid": "a-settle", "timestamp": ts(now - 50.0),
-                "message": {"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Continuing."}]}}),
-            json!({"type":"user", "timestamp":ts(now - 20.0), "toolUseResult":{"status":"async_launched", "agentId":"a222"}}),
-            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a1", "timestamp": ts(fold_at)}),
-            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a1", "timestamp": ts(fold_at + 1.0),
-                "message": {"role": "user", "content": "- work continues without it"}}),
-        ];
-        std::fs::write(&t_a, a_lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-        std::fs::write(gstore.join("sess-a.manifest.json"), json!({"seat": "seat-a", "transcript_path": t_a}).to_string()).unwrap();
-        let meta_a = std::fs::metadata(&t_a).unwrap();
-        owners::capture(&dir, t_a.to_str().unwrap(), Some((meta_a.len(), meta_a.ino(), meta_a.dev())), "sess-a", &OwnerReader::new(&dir));
-
-        // Session B: single fold within settle_s, no score row at all, loses owner message.
-        let t_b = dir.join("sess-b.jsonl");
-        let b_lines = [
-            json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-b", "uuid": "att-w2", "timestamp": ts(now - 120.0),
-                "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": "w2", "prompt": "never drop the red ledger", "timestamp": ts(now - 120.0)}}),
-            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-b1", "timestamp": ts(fold_at)}),
-            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-b1", "timestamp": ts(fold_at + 1.0),
-                "message": {"role": "user", "content": "- nothing about it"}}),
-        ];
-        std::fs::write(&t_b, b_lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-        std::fs::write(gstore.join("sess-b.manifest.json"), json!({"seat": "seat-b", "transcript_path": t_b}).to_string()).unwrap();
-
-        let scores = [
-            json!({"seat": "seat-a", "session_id": "sess-a", "fold_id": "fold-a0", "after_fold": "", "scored_at": now - 98.0, "status": "ok",
-                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}}),
-            json!({"seat": "seat-a", "session_id": "sess-a", "fold_id": "fold-a1", "after_fold": "", "scored_at": fold_at + 2.0, "status": "ok",
-                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}}),
-        ];
-        std::fs::write(fstore.join("scores.jsonl"), scores.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-
-        let ow_path = dir.join(".state/owner-words.jsonl");
-        let knobs = Knobs::of(&|k| if k == "quote_check.record_file" { json!(ow_path) } else { Value::Null });
-        let doc1 = run(&front, &dir, &knobs, &|| Some(Vec::new()), now).expect("pass 1 runs");
-        save(&front, &doc1).unwrap();
-        assert_eq!(doc1["compactions"]["good"], 1, "fold-a0 is already settled and good: {doc1}");
-        assert_eq!(doc1["compactions"]["unknown"], 2, "fold-a1 and fold-b1 are still being written: {doc1}");
-        assert_eq!(doc1["compactions"]["bad"], 0, "{doc1}");
-
-        // Next day: both deferred folds are now past settle_s and must be judged (and fold-a0 must not be re-judged).
-        let doc2 = run(&front, &dir, &knobs, &|| Some(Vec::new()), now + knobs.every_s + 60.0).expect("pass 2 runs");
-        save(&front, &doc2).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(doc2["compactions"]["good"], 0, "fold-a0 was already judged on pass 1: {doc2}");
-        assert_eq!(doc2["compactions"]["bad"], 2, "both previously unsettled folds must now be judged bad: {doc2}");
-        let findings = doc2["findings"].as_array().unwrap();
-        let fa = findings.iter().find(|f| f["fold"] == "fold-a1").expect("finding for fold-a1");
-        let fb = findings.iter().find(|f| f["fold"] == "fold-b1").expect("finding for fold-b1");
-        assert!(fa["what"].to_string().contains("4 of 4 owner messages missing") && fa["what"].to_string().contains("w1"), "{fa}");
-        assert!(fa["what"].to_string().contains("a222"), "a live helper is still owed: {fa}");
-        assert!(!fa["what"].to_string().contains("no fold score was written"), "fold-a1's score from pass 1 must be retained: {fa}");
-        assert!(fb["what"].to_string().contains("1 of 1 owner messages missing (w2)"), "{fb}");
-    }
-
-    // danger: lost-data: a precomputed summary predating a newer owner message must not fire answered-mark via substring
-    // collision, while a summary covering an older unanswered word or a wrong [answered] carry mark still fires.
-    #[test]
-    fn precomputed_summary_predating_owner_word_never_fires_answered_mark() {
-        let dir = std::env::temp_dir().join(format!("g5-pc-presum-mark-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (front, gstore, fstore) = (dir.join("front"), store_dir(&dir), store_dir(&dir.join("front")));
-        for p in [&gstore, &fstore, &dir.join(".state")] { std::fs::create_dir_all(p).unwrap(); }
-        std::fs::write(dir.join(".state/panetyped.jsonl"), "").unwrap();
-
-        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
-        let now = fleetd_infra::time::now_epoch().floor();
-        let (fold_at, sum_at) = (now - 120.0, now - 5020.0);
-        let ask = |sid: &str, id: &str, at: f64| json!({"type": "attachment", "isSidechain": false, "sessionId": sid, "uuid": format!("att-{id}"), "timestamp": ts(at),
-            "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": id,
-                "prompt": "please run bench firmware upgrade on station two now", "timestamp": ts(at)}});
-        let case = |sid: &str, id: &str, w_at: f64, sum: &str, mark: &str| {
-            let tp = dir.join(format!("{sid}.jsonl"));
-            let recs = [
-                ask(sid, id, w_at),
-                json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "uuid": format!("fold-{sid}"), "timestamp": ts(fold_at), "compactMetadata": {"precomputed": true}}),
-                json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": format!("sum-{sid}"), "timestamp": ts(sum_at), "message": {"role": "user", "content": sum}}),
-                json!({"type": "attachment", "isSidechain": false, "sessionId": sid, "uuid": format!("ss-{sid}"), "timestamp": ts(fold_at + 1.0),
-                    "attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart",
-                        "content": [format!("[fleet power-compact verbatim]\n  - [{id} {}] [{mark}]: please run bench firmware upgrade on station two now", ts(w_at))]}}),
-            ];
-            std::fs::write(&tp, recs.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-            std::fs::write(gstore.join(format!("{sid}.manifest.json")), json!({"seat": format!("seat-{sid}"), "transcript_path": tp}).to_string()).unwrap();
-            json!({"seat": format!("seat-{sid}"), "session_id": sid, "fold_id": format!("fold-{sid}"), "after_fold": "", "scored_at": fold_at + 2.0, "status": "ok",
-                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}})
-        };
-        let scores = [
-            case("s-post-ok", "w-post-ok", fold_at - 15.0, "- Earlier bench firmware upgrade ticket was closed cleanly.", "not answered"),
-            case("s-pre-bad", "w-pre-bad", sum_at - 600.0, "- Earlier bench firmware upgrade ticket was closed cleanly.", "not answered"),
-            case("s-carry-bad", "w-carry-bad", fold_at - 15.0, "- Unrelated precomputed summary line.", "answered 2026-12-28 10:25am PT"),
-        ];
-        std::fs::write(fstore.join("scores.jsonl"), scores.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-        let doc = run(&front, &dir, &Knobs::of(&|_| Value::Null), &|| Some(Vec::new()), now).expect("check runs");
-        let _ = std::fs::remove_dir_all(&dir);
-        let flagged: Vec<&str> = doc["findings"].as_array().into_iter().flatten()
-            .filter(|f| f["of"].as_array().is_some_and(|a| a.iter().any(|c| c == "answered-mark")))
-            .filter_map(|f| f["session"].as_str()).collect();
-        assert_eq!(flagged, vec!["s-carry-bad", "s-pre-bad"], "only pre-summary or wrong-carry cases should fire: {doc}");
-    }
-
-    // danger: lost-data: reworded helper standing-order boundary lines across deploys must match their canonical slot key
-    // in helper_pass, while actually dropping boundary lines must still fail helper-orders.
-    #[test]
-    fn helper_orders_reworded_boundary_lines_still_count_returned() {
-        let dir = std::env::temp_dir().join(format!("g5-pc-helper-reword-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = store_dir(&dir);
-        std::fs::create_dir_all(&store).unwrap();
-        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
-        let now = fleetd_infra::time::now_epoch().floor();
-        let (since, at) = (now - 300.0, now - 100.0);
-        let pre = [
-            "COUNT MODE: write no prose between tool calls.",
-            "If a person writes to you, first say in one line which helper you are, whose, where you run and what you work on.",
-            "If your next step needs a person's answer, ask your parent and end; do not wait for the person yourself.",
-            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
-        ];
-        let post_short = [
-            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
-            "COUNT MODE: write no prose between tool calls.",
-            "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.",
-            "Need a person? Ask your parent and end.",
-        ];
-        let post_dm = [
-            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
-            "COUNT MODE: write no prose between tool calls.",
-            "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.",
-            "Ask your parent (a person too): fleet dm demoqd-claude 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.",
-        ];
-        let dropped = ["Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers."];
-        for (seat, sess, agent, ord, back) in [
-            ("seat-ab84", "sess-ab84", "agent-ab842980ecd9b34ce", &pre[..], &post_short[..]),
-            ("seat-dm", "sess-dm", "agent-ad1234567890abcde", &post_short[..], &post_dm[..]),
-            ("seat-drop", "sess-drop", "agent-ad000000000000bad", &pre[..], &dropped[..]),
-        ] {
-            let sub = dir.join(format!("projects/-w/{sess}/subagents"));
-            std::fs::create_dir_all(&sub).unwrap();
-            std::fs::write(store.join(format!("{sess}.manifest.json")),
-                json!({"seat": seat, "transcript_path": dir.join(format!("projects/-w/{sess}.jsonl")).display().to_string()}).to_string()).unwrap();
-            let h = |id: &str, ev: &str, body: &[&str], t: f64| json!({"type": "attachment", "isSidechain": true, "sessionId": agent,
-                "uuid": format!("{agent}-{id}"), "timestamp": ts(t), "attachment": {"type": "hook_additional_context", "hookEvent": ev, "content": [body.join("\n")]}}).to_string();
-            let b = json!({"type": "system", "subtype": "compact_boundary", "isSidechain": true, "sessionId": agent,
-                "uuid": format!("{agent}-fold"), "timestamp": ts(at), "compactMetadata": {"postTokens": 900}}).to_string();
-            std::fs::write(sub.join(format!("{agent}.jsonl")), format!("{}\n{b}\n{}\n", h("s", "SubagentStart", ord, at - 50.0), h("b", "SessionStart", back, at + 1.0))).unwrap();
-        }
-        let mut findings = Vec::new();
-        let (all, short) = helper_pass(&dir, (since, now), &Knobs::of(&|_| Value::Null), &mut findings);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(short && all.of == 3 && all.whole == 2 && all.lines == (9, 12), "expected 4+4+1=9 of 12 lines back: lines={:?} findings={findings:?}", all.lines);
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0]["seat"].as_str(), Some("seat-drop"), "{findings:?}");
-    }
-
-}
+#[path = "../../tests/unit/powercompact/check/tests.rs"]
+mod tests;

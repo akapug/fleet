@@ -1,5 +1,5 @@
 
-use super::git::{show, Repo};
+use super::git::{merging_parents, show, Repo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -97,6 +97,17 @@ fn staged_state(repo: &Repo) -> State {
         .as_deref()
         .and_then(index_entries)
         .map_or((None, None), |(paths, oid)| (Some(paths), oid));
+    // A repository that has never had fab/modules.py has no seam declarations to read: the check has
+    // nothing to do and says nothing. Its trees are HEAD and, for a merge in progress, every parent;
+    // none of them holding the file and the index staging none means no census is owed. A repository
+    // that has the file in HEAD and loses it in the index still warns below.
+    if paths_in_index
+        .as_ref()
+        .is_some_and(|paths| !paths.contains(&b"fab/modules.py".to_vec()))
+        && proven_no_parent_has_catalogue(repo)
+    {
+        return State::Ok;
+    }
     staged(
         paths_in_index,
         || {
@@ -110,6 +121,33 @@ fn staged_state(repo: &Repo) -> State {
         // Bind the source to the same index observation as the path set; no symlink or checkout read.
         || read(repo, &["cat-file", "blob", catalogue_oid?], SOURCE_BYTES),
     )
+}
+
+/// Proves that no parent tree of this commit holds fab/modules.py. The parents are HEAD, and for a
+/// merge in progress each merged side ([`merging_parents`], which also reads the sides git names only
+/// in the environment before it writes MERGE_HEAD). An unborn HEAD names no tree at all, so it proves
+/// nothing either: the answer is then false, and the caller keeps the reading that warns. A failed read
+/// proves nothing and is not absence: the answer is then false too.
+fn proven_no_parent_has_catalogue(repo: &Repo) -> bool {
+    let parents = merging_parents(repo);
+    !parents.is_empty()
+        && parents.iter().all(|parent| {
+            match read(
+                repo,
+                &[
+                    "ls-tree",
+                    "-z",
+                    "--name-only",
+                    parent,
+                    "--",
+                    "fab/modules.py",
+                ],
+                PATH_BYTES,
+            ) {
+                Some(raw) => raw.is_empty(),
+                None => false,
+            }
+        })
 }
 
 fn staged(
@@ -1172,6 +1210,103 @@ text = f"{{literal}} {values[{1, 2}]:{width}}"
         assert_eq!(run(), (0, String::new()));
 
         git(&["rm", "-f", "--cached", "--", "fab/modules.py"]);
+        let (rc, report) = run();
+        assert_eq!(rc, 0, "{report}");
+        assert!(
+            report.starts_with("[fab seam-declare] WARNING: fab/modules.py"),
+            "{report}"
+        );
+        assert!(
+            report.ends_with("-- the staged seam-declaration check was NOT taken\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_merge_of_a_repository_that_never_had_the_catalogue_says_nothing_and_one_that_lost_it_warns() {
+        fn fixture(scratch: &Scratch) -> (Repo, Box<dyn Fn(&[&str])>, Box<dyn Fn() -> (i32, String)>) {
+            let root = &scratch.0;
+            let mut repo = Repo::at(root);
+            repo.env = [
+                ("GIT_DIR", root.join(".git")),
+                ("GIT_COMMON_DIR", root.join(".git")),
+                ("GIT_WORK_TREE", root.clone()),
+                ("GIT_INDEX_FILE", root.join("fixture.index")),
+                ("GIT_CONFIG_GLOBAL", PathBuf::from("/dev/null")),
+                ("GIT_CONFIG_NOSYSTEM", PathBuf::from("1")),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into_os_string().into_string().unwrap()))
+            .collect();
+            let git = {
+                let repo = repo.clone();
+                move |args: &[&str]| {
+                    let mut command = vec![
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                    ];
+                    command.extend_from_slice(args);
+                    let result = repo.git_read(
+                        &command,
+                        None,
+                        &["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"],
+                        65536,
+                    );
+                    assert!(result.ok(), "git {args:?}: {}", result.err_text());
+                }
+            };
+            let run = {
+                let repo = repo.clone();
+                move || {
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    let rc = super::super::rail_staged::invoke(
+                        &repo,
+                        "seam-declare",
+                        &["--staged".into()],
+                        &mut out,
+                        &mut err,
+                    );
+                    assert!(out.is_empty());
+                    (rc, String::from_utf8(err).unwrap())
+                }
+            };
+            (repo, Box::new(git), Box::new(run))
+        }
+
+        // A repository that never had the catalogue: its merge owes no census and says nothing.
+        let never = Scratch::new();
+        let (repo, git, run) = fixture(&never);
+        git(&["init", "-q", "--template="]);
+        fs::create_dir(repo.root.join("fab")).unwrap();
+        fs::write(repo.root.join("fab/alpha.py"), "# fixture\n").unwrap();
+        git(&["add", "--", "fab"]);
+        git(&["commit", "-q", "-m", "alpha"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        fs::write(repo.root.join("fab/beta.py"), "# fixture\n").unwrap();
+        git(&["add", "--", "fab"]);
+        git(&["commit", "-q", "-m", "beta"]);
+        git(&["checkout", "-q", "-"]);
+        git(&["merge", "-q", "--no-ff", "--no-commit", "other"]);
+        assert_eq!(run(), (0, String::new()));
+
+        // A repository that has the file in HEAD and loses it in the merge's index: still warned.
+        let lost = Scratch::new();
+        let (_repo, git, run) = fixture(&lost);
+        git(&["init", "-q", "--template="]);
+        fs::create_dir(lost.0.join("fab")).unwrap();
+        fs::write(lost.0.join("fab/alpha.py"), "# fixture\n").unwrap();
+        fs::write(lost.0.join("fab/modules.py"), MODULES).unwrap();
+        git(&["add", "--", "fab"]);
+        git(&["commit", "-q", "-m", "with catalogue"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        git(&["rm", "-q", "--", "fab/modules.py"]);
+        git(&["commit", "-q", "-m", "loses catalogue"]);
+        git(&["checkout", "-q", "-"]);
+        git(&["merge", "-q", "--no-ff", "--no-commit", "other"]);
         let (rc, report) = run();
         assert_eq!(rc, 0, "{report}");
         assert!(

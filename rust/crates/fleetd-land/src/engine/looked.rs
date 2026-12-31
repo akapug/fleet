@@ -58,7 +58,7 @@ fn test_id() -> TestId {
 }
 fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
     let touched = crate::kinds::Touched { paths: [path.to_owned()].into(), ..Default::default() };
-    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
+    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None }
 }
 
 /// What main took after this head, less what was taken out of it, as the door says it at a push.
@@ -222,7 +222,7 @@ impl Run for Main {
 }
 impl Shop for Main {
     fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> {
-        Ok(vec![Listed { test: test_id(), reads: None, danger: false }])
+        Ok(vec![Listed { test: test_id(), reads: None, danger: false, door: false }])
     }
 }
 impl Trees for Main {

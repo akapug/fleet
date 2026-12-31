@@ -74,10 +74,16 @@ pub(crate) use no_sync_sh;
 macro_rules! slot_torn_sh {
     () => { r#"
 _fab_slot_torn() {
-  local was= now= up e
-  [ -n "$1" ] && [ -r "$_LOG/$1.boot" ] || return 1
-  read -r was < "$_LOG/$1.boot"; read -r now < /proc/sys/kernel/random/boot_id
-  [ -n "$was" ] && [ -n "$now" ] && [ "$was" != "$now" ] || return 1
+  local was= now= up e k v
+  [ -n "$1" ] || return 1
+  if [ -r "$_LOG/$1.boot" ]; then
+    read -r was < "$_LOG/$1.boot"
+  elif [ -r "$_LOG/$1.meta" ]; then
+    while IFS=' ' read -r k v; do [ "$k" = boot ] && { was=$v; break; }; done < "$_LOG/$1.meta" 2>/dev/null
+  fi
+  [ -n "$was" ] || return 1
+  read -r now < /proc/sys/kernel/random/boot_id
+  [ -n "$now" ] && [ "$was" != "$now" ] || return 1
   [ -e "$_LOG/$1.exit" ] || return 0
   up=$(sed -n 's/^btime //p' /proc/stat); e=$(stat -c %Y -- "$_LOG/$1.exit" 2>/dev/null)
   [ -n "$up" ] && [ -n "$e" ] || return 0
@@ -141,10 +147,12 @@ print(before,'/',said())
         // holder "torn" ended just before the last thing its boot wrote; "held" ran long on after "old" ended; "cut" never ended.
         let script = concat!(slot_torn_sh!(), r#"cd "$1" && _LOG=$PWD && up=$(sed -n 's/^btime //p' /proc/stat)
 for h in old torn cut here; do echo earlier-boot > $h.boot; done; cat /proc/sys/kernel/random/boot_id > here.boot
-touch -d "@$((up - 5000))" old.exit; touch -d "@$((up - 1000))" torn.exit; touch -d "@$((up - 900))" last
-for h in old torn cut here none; do _fab_slot_torn $h; echo -n "$h=$? "; done"#);
+printf '0\n' > packed_torn.exit; printf 'meta-v1\nboot earlier-boot\n' > packed_torn.meta
+printf '0\n' > packed_here.exit; printf 'meta-v1\nboot %s\n' "$(cat /proc/sys/kernel/random/boot_id)" > packed_here.meta
+touch -d "@$((up - 5000))" old.exit; touch -d "@$((up - 1000))" torn.exit packed_torn.exit packed_here.exit; touch -d "@$((up - 900))" last
+for h in old torn cut here none packed_torn packed_here; do _fab_slot_torn $h; echo -n "$h=$? "; done"#);
         let out = Command::new("bash").args(["-c", script, "sh"]).arg(&dir).output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "old=1 torn=0 cut=0 here=1 none=1", "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "old=1 torn=0 cut=0 here=1 none=1 packed_torn=0 packed_here=1", "{out:?}");
     }
 }

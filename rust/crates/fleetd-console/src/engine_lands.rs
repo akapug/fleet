@@ -17,7 +17,7 @@ const INLINE_BYTES: u64 = 8 << 20;
 pub(crate) const STILL_READING: &str = "the landing log is still being read";
 /// The newest landings kept of each log, and as many of what was sent back.
 const KEEP: usize = 20_000;
-const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(600);
 
 /// The landings of a log, shared with whoever follows it.
 pub(crate) type Landed = Vec<Arc<Land>>;

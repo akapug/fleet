@@ -15,6 +15,7 @@ fleet chat meld join <room>
 fleet chat meld recv <room>
 fleet chat meld say <room> --marker YIELD|HOLD|DONE "<chunk>"
 fleet chat meld agree <room> <40-char-tip> [--author]
+fleet chat meld leave <room>
 fleet chat meld pack <room> [--round N] [--winner SEAT] [--print]
 ```
 
@@ -25,7 +26,7 @@ fleet chat meld pack <room> [--round N] [--winner SEAT] [--print]
 2. **Give takes**, one chunk per seat: what is wrong, what it would delete or change, a concrete cure or probe. A take
    proposes the next build step; one that asks for more measurement of a first version names the decision it would change.
    For anything a person will use it opens with the four answers (`/sop` §2). YIELD hands the floor, HOLD means still
-   working (never a blocking verdict), DONE closes.
+   working (never a blocking verdict), DONE closes. Not your subject: `leave`, and its rows name you no more.
 3. **Best take fixes.** The room says whose take is best; that seat makes this round's fixes while the others read. If it
    cannot build with the context it holds, it gives the build to the best-answering seat that can, and the rounds go on.
 4. **Hostile verify and repeat.** Others read the exact tip. After a real break, the best critique makes the next fixes.

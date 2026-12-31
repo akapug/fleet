@@ -251,13 +251,14 @@ pub(super) struct Passed<'a> {
     made: Made,
     /// Top commit of the checked slice, whose part graph governed the group type check.
     checked_tip: Oid,
+    passed_on: Place,
     /// Latest commit OID inserted into `door.made` by `going`; cleared once handed off to a landed/unknown push.
     inserted: Mutex<Option<Oid>>,
 }
 
 impl<'a> Passed<'a> {
-    pub(super) fn new(door: &'a Door<'a>, change: &'a ChangeId, made: Made, checked_tip: Oid) -> Self {
-        Self { door, change, made, checked_tip, inserted: Mutex::default() }
+    pub(super) fn new(door: &'a Door<'a>, change: &'a ChangeId, made: Made, checked_tip: Oid, passed_on: Place) -> Self {
+        Self { door, change, made, checked_tip, passed_on, inserted: Mutex::default() }
     }
 
     pub(super) fn keep_made(&self) {
@@ -390,7 +391,8 @@ impl Before for Passed<'_> {
             held(&self.door.made).remove(&old);
         }
         let touched = self.seen(merged).map_or_else(|_| self.made.touched.clone(), |(touched, _)| touched);
-        held(&self.door.made).insert(merged.place.commit.clone(), Made { touched, ..self.made.clone() });
+        let looked_at = self.door.looked_at(&self.passed_on, &merged.place);
+        held(&self.door.made).insert(merged.place.commit.clone(), Made { touched, looked_at, ..self.made.clone() });
     }
 }
 
@@ -960,7 +962,7 @@ impl Door<'_> {
         let mut waited = Vec::new();
         wait(&mut waited, WaitedOn::Types, self.now().saturating_sub(one.who.from_ms));
         let (chosen, none_owed) = one.who.chosen.clone();
-        Made { touched: one.touched.clone(), chosen, none_owed, waited, reader_ms: 0, unread: false, could_not_tell: vec![], tip: None }
+        Made { touched: one.touched.clone(), chosen, none_owed, waited, reader_ms: 0, unread: false, could_not_tell: vec![], tip: None, looked_at: None }
     }
 
     /// Those of a group that have passed, onto main as it is now. Who stood on one that is not in hears nothing yet. None:
@@ -984,7 +986,7 @@ impl Door<'_> {
             return Ok(Some(true));
         }
         let _ = self.parts_at(&some[0].merged.place.parent);
-        let passed: Vec<Passed> = some.iter().map(|one| Passed::new(self, &one.who.change, self.made_of(one), top.clone())).collect();
+        let passed: Vec<Passed> = some.iter().map(|one| Passed::new(self, &one.who.change, self.made_of(one), top.clone(), one.merged.place.clone())).collect();
         let all: Vec<(&Take, &Merged, &dyn Before)> = some.iter().zip(&passed).map(|(one, p)| (&one.who.take, &one.merged, p as &dyn Before)).collect();
         // Who waits behind a take-out or a road holds no place at the checks meanwhile: the one it waits for may need it.
         let stood = self.git.join_all(&all, gone, &|| drop(group.2.borrow_mut().take())).map_err(Fault);

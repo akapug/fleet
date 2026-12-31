@@ -11,7 +11,7 @@ use crate::render::esc;
 use crate::settings::ConsoleSettings;
 use crate::signed::{self, Column, SIGN_IN};
 use fleetd_infra::time::{age_hm, now_epoch as now, Zone};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -372,16 +372,7 @@ fn node_press(n: &Node) -> String {
 }
 
 /// Format seconds cleanly for wait KPIs: "18s", "1m50s", "3m", "1h12m".
-fn fmt_secs(s: f64) -> String {
-    let s = s.max(0.0).round() as u64;
-    if s < 60 { return format!("{s}s"); }
-    if s < 3600 {
-        let (m, rem) = (s / 60, s % 60);
-        return if rem == 0 { format!("{m}m") } else { format!("{m}m{rem}s") };
-    }
-    let (h, m) = (s / 3600, (s % 3600) / 60);
-    if m == 0 { format!("{h}h") } else { format!("{h}h{m}m") }
-}
+fn fmt_secs(s: f64) -> String { crate::land_flow::fmt_wait(s.max(0.0).round() as u64) }
 
 /// Format core-hours with 2 decimals when needed (e.g. 1.26, 0.48) or concise `nice` (e.g. 0.5).
 fn fmt_ch(v: f64) -> String {
@@ -776,6 +767,76 @@ fn stalled_text(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// What one box says of itself now, from box-kpis.json's entry for it and fab's row: the row and the picture for a project's home
+/// draw this one reading.
+struct Reading<'a> { state: &'a str, threads: Option<f64>, busy_pct: Option<f64>, effective_stale_s: Option<f64>, is_visited: bool, is_resting: bool, fresh_load_fallback: bool, is_stale: bool }
+
+fn reading<'a>(entry: Option<&'a BoxEntry>, node: Option<&Node<'a>>, stale_after_s: f64, whole_stale: bool, whole_age_s: Option<f64>, now_s: f64, doc_at: Option<f64>) -> Reading<'a> {
+    let state = entry.map(|e| e.state.as_str()).filter(|s| !s.is_empty()).or_else(|| node.map(|n| n.state)).unwrap_or("");
+    let threads = entry.and_then(|e| e.threads).or_else(|| node.and_then(Node::threads)).filter(|t| *t > 0.0);
+    let busy_pct = entry.and_then(|e| e.busy_pct).or_else(|| {
+        node.and_then(|n| fopt(&n.row["probe"], "measured_idle_pct").map(|idle| (100.0 - idle).clamp(0.0, 100.0)))
+    });
+    let entry_age = entry.and_then(|e| e.read_at.map(|at| (now_s - at).max(0.0)).or_else(|| e.stale_s.map(|s| whole_age_s.unwrap_or(0.0) + s)));
+    let node_age = node.and_then(|n| fopt(&n.row["probe"], "sampled_at").map(|sa| (now_s - sa).max(0.0))
+        .or_else(|| fopt(&n.row["probe"], "stale_s").map(|s| doc_at.map_or(s, |at| (now_s - at).max(0.0) + s))));
+    // A box known only to fab (or whose busy share comes from fab's live probe) uses fab's probe age, not the stale document's age.
+    let from_fab = entry.is_none() || (entry.and_then(|e| e.busy_pct).is_none() && busy_pct.is_some());
+    let box_stale_s = if from_fab { node_age } else { entry_age.or(node_age) };
+    let is_visited = state == "VISITED";
+    let is_resting = entry.and_then(|e| e.holds_back.as_deref()) == Some("resting")
+        || matches!(state, "SLEEPING" | "DOWN" | "MAINT")
+        || (entry.is_none() && node.is_some_and(|n| sopt(n.row, "off").is_some() || (!n.up() && !n.state.is_empty() && n.state != "VISITED")));
+    let doc_stale_applies = !from_fab && whole_stale;
+    let effective_stale_s = box_stale_s.or(if doc_stale_applies { whole_age_s } else { None });
+    let doc_age = doc_at.map(|at| (now_s - at).max(0.0));
+    let load_age = box_stale_s.or(doc_age);
+    // Non-build machines (like hub/local) often report fresh probe.load without measured_idle_pct; show their real load instead of "not read since 0s ago".
+    let fresh_load_fallback = entry.is_none()
+        && !is_resting
+        && !is_visited
+        && busy_pct.is_none()
+        && !load_age.is_some_and(|s| s > stale_after_s)
+        && node.and_then(Node::load).is_some();
+    let is_stale = !is_resting
+        && !is_visited
+        && !fresh_load_fallback
+        && (doc_stale_applies
+            || box_stale_s.is_some_and(|s| s > stale_after_s)
+            || busy_pct.is_none()
+            || (busy_pct.is_some() && box_stale_s.is_none())
+            || entry.and_then(|e| e.holds_back.as_deref()).is_some_and(|w| w.starts_with("not read")));
+    Reading { state, threads, busy_pct, effective_stale_s, is_visited, is_resting, fresh_load_fallback, is_stale }
+}
+
+/// The boxes of the picture for a project's home (http/picture.rs), as the Boxes tab lists them: the build boxes, then the other
+/// machines. In "busy" a box works at nine tenths of its threads or more; one that rests or was not read lately is "unknown".
+pub(crate) fn pictured(data: &PageData, settings: &ConsoleSettings, now_s: f64) -> Vec<Value> {
+    let doc = data.facts.get("document").unwrap_or(&Value::Null);
+    let nodes: Vec<Node> = arr_field(doc, "nodes").iter().map(Node::new).collect();
+    let kpis = box_kpis::load(settings).ok();
+    let whole = kpis.as_ref().map_or((box_kpis::DEFAULT_STALE_S, false, None), |k| (k.stale_after_s, k.is_stale(now_s), Some(k.age_s(now_s))));
+    let boxes: &[BoxEntry] = kpis.as_ref().map_or(&[], |k| &k.boxes);
+    let mut out: Vec<(Option<&BoxEntry>, Option<&Node>)> = boxes.iter().filter(|b| !b.host.is_empty())
+        .map(|b| (Some(b), nodes.iter().find(|n| n.name == b.host || sv(n.row, "also") == b.host))).collect();
+    out.extend(nodes.iter().filter(|n| !boxes.iter().any(|b| !b.host.is_empty() && (b.host == n.name || b.host == sv(n.row, "also")))).map(|n| (None, Some(n))));
+    out.into_iter().map(|(entry, node)| {
+        let r = reading(entry, node, whole.0, whole.1, whole.2, now_s, fopt(doc, "at"));
+        let d = entry.map(BoxEntry::merged_detail).unwrap_or_default();
+        let ram = |key: &str| node.and_then(|n| fopt(&n.row["ram"], key));
+        let (total, free) = (d.ram_total_gb.or_else(|| ram("total_gb")), d.ram_free_gb.or_else(|| ram("free_gb")));
+        let load = || Some((node?.load()? / r.threads? * 100.0).clamp(0.0, 100.0));
+        let busy = if r.is_visited || r.is_resting || r.is_stale { None } else { r.busy_pct.or_else(load).map(f64::round) };
+        // fab calls the computer Fleet runs on "local"; its own name stands beside that.
+        let local = node.is_some_and(|n| n.name == "local" || sv(n.row, "executor") == "local");
+        let host = entry.map(|e| e.host.as_str()).or_else(|| node.map(|n| if n.name == "local" && !sv(n.row, "also").is_empty() { sv(n.row, "also") } else { n.name })).unwrap_or("");
+        let role = node.and_then(|n| arr_field(n.row, "roles").first()?.as_str()).unwrap_or(if local { "hub" } else { "" });
+        let state = if !r.state.is_empty() && r.state != "SLEEPING" && is_down(r.state) { "down" } else if busy.is_none() { "unknown" } else if busy >= Some(90.0) { "busy" } else { "ok" };
+        json!({"name": host, "role": role, "state": state, "busy": busy, "threads": r.threads, "mem_total_gb": total, "mem_used_gb": total.zip(free).map(|(total, free)| ((total - free).max(0.0) * 10.0).round() / 10.0),
+            "jobs": d.jobs.or_else(|| uopt(&node?.row["running"], "jobs")), "read_at": r.effective_stale_s.map_or_else(|| fopt(doc, "at"), |s| Some(now_s - s))})
+    }).collect()
+}
+
 /// One box row: collapsed `<summary>` carries ONLY name, full-width thread bar + used %, and what holds it back.
 /// All details (reserved, admitted, load, PSI, temp, jobs, holds, buttons, 4-track charts) sit in `.box-detail`.
 #[allow(clippy::too_many_arguments)]
@@ -790,6 +851,7 @@ fn box_row(
     whole_stale: bool,
     whole_age_s: Option<f64>,
     now_s: f64,
+    doc_at: Option<f64>,
     queued_now: Option<u64>,
     build_box: bool,
     press: bool,
@@ -797,36 +859,7 @@ fn box_row(
     trials: &str,
     pack_node: Option<&Value>,
 ) -> (String, RowVerdict) {
-    let state = entry.map(|e| e.state.as_str()).filter(|s| !s.is_empty()).or_else(|| node.map(|n| n.state)).unwrap_or("");
-    let threads = entry.and_then(|e| e.threads).or_else(|| node.and_then(Node::threads)).filter(|t| *t > 0.0);
-    let busy_pct = entry.and_then(|e| e.busy_pct).or_else(|| {
-        node.and_then(|n| fopt(&n.row["probe"], "measured_idle_pct").map(|idle| (100.0 - idle).clamp(0.0, 100.0)))
-    });
-    let entry_age = entry.and_then(|e| e.stale_s.or_else(|| e.read_at.map(|at| (now_s - at).max(0.0))));
-    let node_age = node.and_then(|n| fopt(&n.row["probe"], "stale_s"));
-    // A box known only to fab (or whose busy share comes from fab's live probe) uses fab's probe age, not the stale document's age.
-    let from_fab = entry.is_none() || (entry.and_then(|e| e.busy_pct).is_none() && busy_pct.is_some());
-    let box_stale_s = if from_fab { node_age } else { entry_age.or(node_age) };
-    let is_visited = state == "VISITED";
-    let is_resting = entry.and_then(|e| e.holds_back.as_deref()) == Some("resting")
-        || matches!(state, "SLEEPING" | "DOWN" | "MAINT")
-        || (entry.is_none() && node.is_some_and(|n| sopt(n.row, "off").is_some() || (!n.up() && !n.state.is_empty() && n.state != "VISITED")));
-    let doc_stale_applies = !from_fab && whole_stale;
-    let effective_stale_s = box_stale_s.or(if doc_stale_applies { whole_age_s } else { None });
-    // Non-build machines (like hub/local) often report fresh probe.load without measured_idle_pct; show their real load instead of "not read since 0s ago".
-    let fresh_load_fallback = entry.is_none()
-        && !is_resting
-        && !is_visited
-        && busy_pct.is_none()
-        && !box_stale_s.is_some_and(|s| s > stale_after_s)
-        && node.and_then(Node::load).is_some();
-    let is_stale = !is_resting
-        && !is_visited
-        && !fresh_load_fallback
-        && (doc_stale_applies
-            || box_stale_s.is_some_and(|s| s > stale_after_s)
-            || busy_pct.is_none()
-            || entry.and_then(|e| e.holds_back.as_deref()).is_some_and(|w| w.starts_with("not read")));
+    let Reading { state, threads, busy_pct, effective_stale_s, is_visited, is_resting, fresh_load_fallback, is_stale } = reading(entry, node, stale_after_s, whole_stale, whole_age_s, now_s, doc_at);
 
     let d: BoxDetail = entry.map(BoxEntry::merged_detail).unwrap_or_default();
     let threads_tag = threads.map_or_else(String::new, |t| format!(" <small>of {}t</small>", nice(t)));
@@ -906,6 +939,10 @@ fn box_row(
     }
     if let Some(t) = d.temp_c { fact("Temperature", format!("{} °C", nice(t))); }
     if let Some(n) = node {
+        // fab's own words for each drive (its drive_wear), the ones `fab node status` prints.
+        for d in arr_field(&n.row["drive_wear"], "drives") {
+            fact("Drive", format!("{} <small>{}</small>: {}", esc(sv(d, "name")), esc(sv(d, "model")), esc(signed::said(!view.signed_in, d, &["said"]).unwrap_or_default())));
+        }
         let cards = arr_field(n.row, "gpu_cards");
         if !cards.is_empty() {
             let gpu = cards.iter().map(|c| format!("<span title=\"{}\">{}% busy <small>{} of {} GB memory</small></span>",
@@ -919,6 +956,7 @@ fn box_row(
             if !srv.is_empty() {
                 fact("Serving", srv.into_iter().map(|s| esc(&s)).collect::<Vec<_>>().join(" · "));
             }
+            if let Some(clock) = clock_line(pn, now_s) { fact("Clock", clock); }
         }
     }
     let src_age = match (entry.and_then(|e| e.busy_source.as_deref()), effective_stale_s) {
@@ -1000,8 +1038,13 @@ fn trial_lines(trials: &BTreeMap<(String, String), CardTrial>, n: &Node, zone: &
 fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, String>, kpis: &Result<std::sync::Arc<BoxKpis>, LoadErr>, settings: &ConsoleSettings, press: bool, bookings: Bookings) -> String {
     let zone = owner_zone(settings);
     let now_s = now();
+    let doc_at = fopt(doc, "at");
     let nodes: Vec<Node> = arr_field(doc, "nodes").iter().map(Node::new).collect();
     let mut out = kpi_strip(kpis, now_s);
+    // fabd's own computer where it is no box of fab's: its drives have no row to stand in.
+    for d in arr_field(&doc["drive_wear"], "drives") {
+        let _ = write!(out, "<p class=\"sub\">This computer, drive {}: {}</p>", esc(sv(d, "name")), esc(signed::said(!view.signed_in, d, &["said"]).unwrap_or_default()));
+    }
 
     if sv(doc, "basis") == "snapshot" {
         let _ = write!(out, "<p class=\"notice warn\">Not live: these are the last utilization snapshot's numbers, {} old. fab did not answer: {}</p>", esc(&age(fopt(doc, "at"))), esc(sv(doc, "why")));
@@ -1038,6 +1081,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
     let mut rows_html = String::new();
     let mut other_html = String::new();
     let mut verdicts: Vec<RowVerdict> = Vec::new();
+    let mut drawn: Vec<String> = Vec::new();
     let has_kpi_boxes = kpis.as_ref().is_ok_and(|k| !k.boxes.is_empty());
     if let Ok(k) = kpis {
         for entry in &k.boxes {
@@ -1047,7 +1091,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
             if view.hide.iter().any(|h| h == &entry.host) { continue; }
             let matched = nodes.iter().find(|n| n.name == entry.host || sv(n.row, "also") == entry.host);
             let lines = matched.map(|n| trial_lines(&trials, n, &zone, at)).unwrap_or_default();
-            let (html, v) = box_row(&entry.host, Some(entry), matched, &nodes, view, hist_ctx, stale_after_s, whole_stale, whole_age_s, now_s, queued_now, true, press, &zone, &lines, find_pack(&entry.host));
+            let (html, v) = box_row(&entry.host, Some(entry), matched, &nodes, view, hist_ctx, stale_after_s, whole_stale, whole_age_s, now_s, doc_at, queued_now, true, press, &zone, &lines, find_pack(&entry.host));
             rows_html.push_str(&html);
             verdicts.push(v);
         }
@@ -1057,9 +1101,13 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
         all_names.push(n.name.to_owned());
         if view.hide.iter().any(|h| h == n.name) { continue; }
         let lines = trial_lines(&trials, &n, &zone, at);
+        // fab calls the computer Fleet runs on `local`; there it can have a name of its own and the role `hub`.
+        let hub = || pack_nodes.iter().find(|p| n.name == "local" && sv(p, "role") == "hub");
+        let pack = find_pack(n.name).or_else(|| find_pack(sv(n.row, "also"))).or_else(hub);
+        drawn.extend(pack.map(|p| sv(p, "host").to_owned()));
         // Only a machine the document DID list boxes and left out is not one of them. With no document
         // at all every machine is drawn here, build boxes among them, so none is told it is not a box.
-        let (html, v) = box_row(n.name, None, Some(&n), &nodes, view, hist_ctx, stale_after_s, whole_stale, whole_age_s, now_s, queued_now, !has_kpi_boxes, press, &zone, &lines, find_pack(n.name).or_else(|| find_pack(sv(n.row, "also"))));
+        let (html, v) = box_row(n.name, None, Some(&n), &nodes, view, hist_ctx, stale_after_s, whole_stale, whole_age_s, now_s, doc_at, queued_now, !has_kpi_boxes, press, &zone, &lines, pack);
         if has_kpi_boxes {
             other_html.push_str(&html);
         } else {
@@ -1086,7 +1134,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
     }
     if view.signed_in {
         if let Some(pv) = &pack_vitals {
-            let fab_names: BTreeSet<String> = all_names.iter().cloned().collect();
+            let fab_names: BTreeSet<String> = all_names.iter().cloned().chain(drawn).collect();
             out.push_str(&services_panel(pv, &fab_names));
         }
     }
@@ -1242,6 +1290,22 @@ fn read_pack_vitals(settings: &ConsoleSettings) -> Option<Value> {
     serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object)
 }
 
+/// A clock is read with the temperatures, every few minutes.
+const CLOCK_STALE_S: f64 = 1800.0;
+
+/// The highest clock a machine allows now against what it should, in the words its reader wrote. For 15 days the hub stood
+/// at half its clock and no page showed it.
+fn clock_line(node: &Value, now_s: f64) -> Option<String> {
+    let clock = &node["clock"];
+    let text = sopt(clock, "text").map(str::trim).filter(|t| !t.is_empty())?;
+    let text = esc(&text.chars().take(160).collect::<String>());
+    Some(match fopt(clock, "at").map(|at| (now_s - at).max(0.0)) {
+        Some(old) if old <= CLOCK_STALE_S => text,
+        Some(old) => format!("<em>not read since {} ago</em>, then: {text}", age_hm(old)),
+        None => format!("<em>no time of reading</em>: {text}"),
+    })
+}
+
 fn serving_workloads(node: &Value) -> Vec<String> {
     arr_field(node, "workloads").iter().filter_map(|w| {
         let (kind, name, status) = (sv(w, "kind"), sv(w, "name"), sv(w, "status"));
@@ -1349,9 +1413,9 @@ fn services_panel(pv: &Value, fab_names: &BTreeSet<String>) -> String {
         for n in &others {
             let reach = match n.get("reachable").and_then(Value::as_bool) { Some(true) => "up", Some(false) => "unreachable", None => "not read" };
             let ram = match (sopt(n, "ram_free"), fopt(n, "ram_gb")) { (Some(f), Some(t)) => format!("{f} / {}G", nice(t)), (_, Some(t)) => format!("{}G", nice(t)), _ => "not read".into() };
-            let w = serving_workloads(n).join(", ");
+            let w = esc(&serving_workloads(n).join(", ")) + &clock_line(n, now()).map_or_else(String::new, |c| format!("<br><small>Clock: {c}</small>"));
             let _ = write!(rows, "<tr><td><code>{}</code></td><td>{}</td><td>{reach}</td><td>{}</td><td>{}</td></tr>",
-                esc(sv(n, "host")), esc(sv(n, "role")), esc(&ram), esc(&w));
+                esc(sv(n, "host")), esc(sv(n, "role")), esc(&ram), w);
         }
         let _ = write!(body, "<h3>Other machines ({})</h3><div class=\"scroll\"><table class=\"cols\"><thead><tr><th>Machine</th><th>Role</th><th>Reachable</th><th>Memory</th><th>Workloads</th></tr></thead><tbody>{rows}</tbody></table></div>", others.len());
     }
@@ -1384,4 +1448,37 @@ fn services_panel(pv: &Value, fab_names: &BTreeSet<String>) -> String {
         let _ = write!(body, "<h3>Placement audit</h3><p class=\"sub\"><b>{ok}</b> of <b>{tot}</b> placed well &middot; <b>{mov}</b> movable now.</p>");
     }
     if body.is_empty() { String::new() } else { format!("<details class=\"quiet\"><summary>Other machines &amp; services</summary>{body}</details>") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_machine_probe_keeps_its_sample_time() {
+        let sampled = 1000.0;
+        let data = PageData::ready(Vec::new(), Map::from_iter([("document".into(), json!({
+            "at": 1010.0, "basis": "fab", "nodes": [{"host":"box-a", "state":"UP", "online_cpus":8,
+            "probe":{"sampled_at":sampled, "stale_s":10.0, "measured_idle_pct":5.0}}]
+        }))]));
+        let settings = ConsoleSettings { node_history_dir: std::env::temp_dir().join(format!("fleet-machine-stamp-no-kpis-{}", std::process::id())).to_string_lossy().into_owned(), ..Default::default() };
+        let first = pictured(&data, &settings, 1010.0);
+        let later = pictured(&data, &settings, 1311.0);
+        assert_eq!(first[0]["read_at"].as_f64(), Some(sampled));
+        assert_eq!(first[0]["state"], "busy");
+        assert_eq!(later[0]["read_at"].as_f64(), Some(sampled));
+        assert_eq!(later[0]["state"], "unknown");
+        assert!(later[0]["busy"].is_null());
+        let load_only = PageData::ready(Vec::new(), Map::from_iter([("document".into(), json!({
+            "at": 1010.0, "basis": "fab", "nodes": [{"host":"box-b", "state":"UP", "online_cpus":8,
+            "probe":{"load":8.0}}]
+        }))]));
+        let fresh = pictured(&load_only, &settings, 1010.0);
+        assert_eq!(fresh[0]["read_at"].as_f64(), Some(1010.0));
+        assert_eq!(fresh[0]["state"], "busy");
+        let aged = pictured(&load_only, &settings, 1311.0);
+        assert_eq!(aged[0]["read_at"].as_f64(), Some(1010.0));
+        assert_eq!(aged[0]["state"], "unknown");
+        assert!(aged[0]["busy"].is_null());
+    }
 }

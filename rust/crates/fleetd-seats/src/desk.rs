@@ -65,7 +65,7 @@ const READERS: [&str; 11] = ["grep", "egrep", "fgrep", "rg", "cat", "head", "tai
 /// A harness starts its tool servers beside itself, in its own session, within this many clock ticks (a minute); what
 /// starts later there is a turn's work.
 const SERVERS_TICKS: u64 = 60 * 100;
-const SHELLS: [&str; 6] = ["sh", "bash", "dash", "zsh", "fish", "ksh"];
+pub(crate) const SHELLS: [&str; 6] = ["sh", "bash", "dash", "zsh", "fish", "ksh"];
 /// Git, builds and editors: they work on the folder they stand in, whatever their words say.
 const WORKERS: [&str; 32] = ["git", "cargo", "rustc", "rustfmt", "rust-analyzer", "make", "ninja", "cmake", "cc", "cc1", "gcc", "g++", "clang", "ld", "go", "gopls", "pnpm", "yarn", "bun",
     "tsc", "gradle", "mvn", "java", "pytest", "vi", "vim", "nvim", "nano", "emacs", "hx", "code", "patch"];

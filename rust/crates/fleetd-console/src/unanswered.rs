@@ -3,11 +3,11 @@
 //! Shared between the stack's routes layer (`fleetd-front`) and the console so both read one count
 //! without rereading unchanged bytes.
 
-use crate::backing::open_read;
+use crate::backing::{open_read, whole_tail_lines};
 use crate::byte_cache::ByteCache;
 use crate::render::clip;
 use fleetd_infra::fs::{fadvise_dontneed_range, COLD_FADVISE_BYTES};
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{AppendDelta, FileStamp};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -87,14 +87,9 @@ impl TailRows {
 }
 
 struct TailCacheEntry {
-    dev: u64,
-    ino: u64,
+    /// The one workspace stamp ([`FileStamp`]): dev, ino, len, mtime and ctime all carried.
+    stamp: FileStamp,
     offset: u64,
-    file_len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
     tail_probe: Vec<u8>,
     cap: u64,
     skip_until_nl: bool,
@@ -127,11 +122,6 @@ fn evict_tail(path: &Path) {
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         guard.remove(path);
     }
-}
-
-/// The one workspace stamp ([`FileStamp`]): dev, ino, len, mtime and ctime all carried.
-fn tail_meta_stamp(meta: &std::fs::Metadata) -> FileStamp {
-    FileStamp::from_meta(meta)
 }
 
 /// Whether a `hooks-unanswered.jsonl` `event` names a CLI verb (`fleet ...` or `fab ...`), not a hook.
@@ -171,20 +161,18 @@ struct ParsedTailChunk {
 }
 
 fn parse_tail_chunk(buf: &[u8], seek_off: u64, skip_first_line: bool) -> ParsedTailChunk {
-    let (slice, base_off) = if skip_first_line {
-        match buf.iter().position(|&b| b == b'\n') {
-            Some(nl) => (&buf[nl + 1..], seek_off.saturating_add(nl as u64).saturating_add(1)),
-            None => {
-                return ParsedTailChunk {
-                    rows: TailRows::default(),
-                    next_offset: seek_off.saturating_add(buf.len() as u64),
-                    skip_until_nl: true,
-                };
-            }
-        }
-    } else {
-        (buf, seek_off)
-    };
+    // A chunk that starts mid-line and holds no newline is wholly torn: nothing commits and the
+    // next chunk still skips to the first newline.
+    if skip_first_line && !buf.contains(&b'\n') {
+        return ParsedTailChunk {
+            rows: TailRows::default(),
+            next_offset: seek_off.saturating_add(buf.len() as u64),
+            skip_until_nl: true,
+        };
+    }
+    // `whole_tail_lines` is the torn-first-line rule; `base_off` is where the kept slice starts.
+    let slice = whole_tail_lines(buf, skip_first_line);
+    let base_off = seek_off.saturating_add((buf.len() - slice.len()) as u64);
 
     let mut rows = TailRows::default();
     let push_line = |rows: &mut TailRows, raw: &[u8], line_start: u64, is_trailing: bool| {
@@ -233,8 +221,7 @@ fn probe_slice(buf: &[u8], read_start: u64, next_offset: u64) -> Vec<u8> {
 }
 
 struct AppendCandidate {
-    dev: u64,
-    ino: u64,
+    stamp: FileStamp,
     offset: u64,
     tail_probe: Vec<u8>,
     skip_until_nl: bool,
@@ -260,35 +247,25 @@ fn read_cached_tail<R>(
             Err(e) => Err(format!("{}: {e}", path.display())),
         };
     }
-    let sstamp = tail_meta_stamp(&smeta);
+    let sstamp = FileStamp::from_meta(&smeta);
 
     let candidate = {
         let mut guard = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-        let is_hit = guard.peek(&key).is_some_and(|e| {
-            e.dev == sstamp.dev
-                && e.ino == sstamp.ino
-                && e.file_len == sstamp.len
-                && e.mtime == sstamp.mtime
-                && e.mtime_nsec == sstamp.mtime_nsec
-                && e.ctime == sstamp.ctime
-                && e.ctime_nsec == sstamp.ctime_nsec
-                && e.cap == cap
-        });
+        let is_hit = guard.peek(&key).is_some_and(|e| e.stamp == sstamp && e.cap == cap);
         if is_hit {
             if let Some(entry) = guard.get(&key) {
-                return Ok(visit(&entry.rows, entry.file_len));
+                return Ok(visit(&entry.rows, entry.stamp.len));
             }
         }
         guard.peek(&key).and_then(|e| {
-            if e.dev == sstamp.dev
-                && e.ino == sstamp.ino
+            if e.stamp.dev == sstamp.dev
+                && e.stamp.ino == sstamp.ino
                 && e.cap == cap
-                && sstamp.len > e.file_len
+                && sstamp.len > e.stamp.len
                                 && sstamp.len.saturating_sub(e.offset) <= cap
             {
                 Some(AppendCandidate {
-                    dev: e.dev,
-                    ino: e.ino,
+                    stamp: e.stamp,
                     offset: e.offset,
                     tail_probe: e.tail_probe.clone(),
                     skip_until_nl: e.skip_until_nl,
@@ -317,51 +294,43 @@ fn read_cached_tail<R>(
             return Err(format!("{}: {e}", path.display()));
         }
     };
-    let fstamp = tail_meta_stamp(&fmeta);
+    let fstamp = FileStamp::from_meta(&fmeta);
 
     if let Some(cand) = candidate {
         let probe_len = cand.tail_probe.len() as u64;
-        if fstamp.dev == cand.dev
-            && fstamp.ino == cand.ino
+        if fstamp.dev == cand.stamp.dev
+            && fstamp.ino == cand.stamp.ino
             && fstamp.len >= cand.offset
             && fstamp.len.saturating_sub(cand.offset) <= cap
             && cand.offset >= probe_len
         {
-            let read_start = cand.offset - probe_len;
-            let to_read = fstamp.len - read_start;
-            let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
-            let read_ok = (read_start == 0 || file.seek(SeekFrom::Start(read_start)).is_ok())
-                && (&file).take(to_read).read_to_end(&mut buf).is_ok();
-            if read_ok
-                && buf.len() as u64 >= probe_len
-                && &buf[..probe_len as usize] == cand.tail_probe.as_slice()
-                && read_start.saturating_add(buf.len() as u64) == fstamp.len
+            // The shared overlap-verified delta read: it re-proves the probe at `offset`, reads only
+            // the appended bytes and confirms the file held still through the read. Anything it
+            // cannot prove falls through to the bounded tail re-read below.
+            if let Ok(AppendDelta::Delta { buf, probe_len, stamp: after_stamp, .. }) =
+                fleetd_infra::filecache::read_append_delta_retry(path, cand.stamp, cand.offset, &cand.tail_probe)
             {
+                let read_start = cand.offset - probe_len as u64;
                 if buf.len() as u64 >= COLD_FADVISE_BYTES {
                     fadvise_dontneed_range(&file, read_start, buf.len() as u64);
                 }
-                let delta = &buf[probe_len as usize..];
-                let chunk = parse_tail_chunk(delta, cand.offset, cand.skip_until_nl);
+                let chunk = parse_tail_chunk(&buf[probe_len..], cand.offset, cand.skip_until_nl);
                 let new_probe = probe_slice(&buf, read_start, chunk.next_offset);
 
                 let mut guard = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
                 let same_entry = guard.peek(&key).is_some_and(|e| {
-                    e.dev == fstamp.dev && e.ino == fstamp.ino && e.offset == cand.offset && e.cap == cap
+                    e.stamp.dev == fstamp.dev && e.stamp.ino == fstamp.ino && e.offset == cand.offset && e.cap == cap
                 });
                 if same_entry {
                     let mut out = None;
                     guard.update_in_place(&key, |entry| {
                         entry.rows.append_from(chunk.rows);
-                        entry.rows.trim_to_cap(fstamp.len, cap);
+                        entry.rows.trim_to_cap(after_stamp.len, cap);
                         entry.offset = chunk.next_offset;
-                        entry.file_len = fstamp.len;
-                        entry.ctime = fstamp.ctime;
-                        entry.ctime_nsec = fstamp.ctime_nsec;
-                        entry.mtime = fstamp.mtime;
-                        entry.mtime_nsec = fstamp.mtime_nsec;
+                        entry.stamp = after_stamp;
                         entry.tail_probe = new_probe;
                         entry.skip_until_nl = chunk.skip_until_nl;
-                        out = Some(visit(&entry.rows, entry.file_len));
+                        out = Some(visit(&entry.rows, entry.stamp.len));
                         entry.approx_bytes(path)
                     });
                     return Ok(out.expect("entry checked above"));
@@ -390,14 +359,8 @@ fn read_cached_tail<R>(
     if actual_end == fstamp.len {
         let tail_probe = probe_slice(&buf, start, chunk.next_offset);
         let entry = TailCacheEntry {
-            dev: fstamp.dev,
-            ino: fstamp.ino,
+            stamp: fstamp,
             offset: chunk.next_offset,
-            file_len: fstamp.len,
-            mtime: fstamp.mtime,
-            mtime_nsec: fstamp.mtime_nsec,
-            ctime: fstamp.ctime,
-            ctime_nsec: fstamp.ctime_nsec,
             tail_probe,
             cap,
             skip_until_nl: chunk.skip_until_nl,

@@ -258,6 +258,20 @@ const ROLE_LEAD = /(?:^|[^\p{L}\p{N}_-])(?:an|its|their|each|no|one|every|any|wh
 const BY_LEAD = /(?:^|[^\p{L}\p{N}_-])by\s*$/iu;
 const OF_OBJECT = /\bof\s+(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+|my\s+|your\s+|its\s+)?$/iu;
 const OF_AFTER = /^\s+of\s/iu;
+/** One of the other roles a site account goes by, joined to `owner` in a list of accounts. */
+const ROLE_ACCOUNT = "(?:member|guest|visitor|editor|viewer|admin)";
+/** `and`, a comma or a slash: what joins the two roles of a list. */
+const ROLE_JOIN = PY_S + "*(?:and|,|" + "/" + ")" + PY_S + "*";
+/** `owner` stands right after a ROLE (`member and owner`), or right before one (`owner and member`). */
+const ROLE_BEFORE_OWNER = new RegExp(ROLE_ACCOUNT + ROLE_JOIN + "$", "iu");
+const ROLE_AFTER_OWNER = new RegExp("^" + ROLE_JOIN + ROLE_ACCOUNT + "(?![\\p{L}\\p{N}_])", "iu");
+const ROLE_COLON = new RegExp("^" + LABEL_SEP + "*:", "u");
+function joinedRoleList(lead: string, tail: string): boolean {
+  const head = tail.slice(0, SPEECH_SPAN);
+  if (ROLE_BEFORE_OWNER.test(lead)) return ROLE_COLON.test(head);
+  const joined = ROLE_AFTER_OWNER.exec(head);
+  return joined !== null && ROLE_COLON.test(head.slice(joined[0].length));
+}
 const TO_HIM = /(?:^|[^\p{L}\p{N}_-])(?:for|(?<!according )to|waits? on|waiting on|(?:tell|told|telling|ask|asks|asked|asking|show|shows|showed|write|wrote|answer|answers|answered|remind|reminded))\s*$/iu;
 const QUOTE_BEFORE_HIM = /\x00\d+\x00/;
 /** `owner some-seat`: the seat that holds the thing, by its name. */
@@ -481,6 +495,7 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
       let negated = (bareSubject && prior.length > 0 && before.has(prior[prior.length - 1].toLowerCase())) ||
         (phraseRe !== null && phraseRe.test(lead));
       const tail = undated.slice(m.index + m[0].length);
+      if (!negated && bareSubject && !QUOTE_BEFORE_HIM.test(lead) && joinedRoleList(lead, tail)) negated = true;
       if (!negated && after.size > 0 && !new RegExp("^" + PY_S + "*['’]s(?!" + W + ")", "u").test(tail)) {
         const nxt = new RegExp("^" + PY_S + "*([" + W + "][\\p{L}\\p{N}_.-]*)", "u").exec(tail);
         negated = nxt !== null && after.has(nxt[1].toLowerCase());

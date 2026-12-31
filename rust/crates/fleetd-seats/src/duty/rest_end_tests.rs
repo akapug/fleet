@@ -113,6 +113,18 @@ impl Estate {
     fn entry(&self) -> Value { Value::Object(Door::new(&self.global).held().unwrap())[SEAT].clone() }
     fn rows(&self) -> Vec<(String, String, String)> { self.rows.lock().unwrap().clone() }
     fn writes(&self) -> Vec<String> { self.pty.lock().unwrap().writes.clone() }
+
+    /// A rest a hand set for `until`, as `fleet seat rest SEAT --until T --because W` writes it (role `owner`, the setter's
+    /// name on the record).
+    fn rest_until_hand(&self, by: &str, until: f64, because: &str) {
+        let now = record::now_epoch();
+        rest::mark(&self.global, SEAT, because, by, "owner", Some(until), now).unwrap();
+    }
+
+    /// The rest-over row(s) this estate's seat_tell posted to `SEAT`.
+    fn rest_over_rows(&self) -> Vec<(String, String)> {
+        self.rows().into_iter().filter(|(to, text, _)| to == SEAT && text.starts_with("[ACT] your rest is over")).map(|(_, text, key)| (text, key)).collect()
+    }
 }
 
 /// The wall door's seams with no lane, no ticket and no waker; its own pages go nowhere.
@@ -402,4 +414,48 @@ fn a_stopped_agent_that_does_not_rest_is_named_stopped_with_the_command_that_sta
     put("retired", json!("?"));
     let text = e.end(&[]).1;
     assert!(text.contains("UNKNOWN") && !text.contains("is stopped"), "{text}");
+}
+
+#[test]
+fn a_rest_ended_by_another_agent_before_its_time_puts_one_row_into_its_inbox() {
+    let e = Estate::new(Some(CLAUDE_BOX));
+    let now = record::now_epoch();
+    let until = now + 3600.0;
+    e.rest_until_hand("lead-a", until, "resting for the review");
+    // Another agent ends the rest before its written time.
+    let (rc, text) = e.seat_as("worker-a", true, &["rest", SEAT, "--end", "--because", "the P0 order"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("rest ended"), "{text}");
+    let rows = e.rest_over_rows();
+    assert_eq!(rows.len(), 1, "exactly one row into the seat's inbox: {:?}", e.rows());
+    let (row, key) = &rows[0];
+    assert!(row.contains("your rest is over"), "{row}");
+    assert!(row.contains("worker-a"), "{row}");
+    assert!(row.contains("the P0 order"), "{row}");
+    assert!(key.contains("rest-over"), "{key}");
+}
+
+#[test]
+fn a_rest_ended_at_its_written_time_puts_no_row() {
+    let e = Estate::new(Some(CLAUDE_BOX));
+    // The rest's written time is already past: ending it now is ending it AT its time, so the agent already knows.
+    let now = record::now_epoch();
+    let until = now - 60.0;
+    e.rest_until_hand("lead-a", until, "resting for the review");
+    let (rc, text) = e.seat_as("worker-a", true, &["rest", SEAT, "--end"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(e.rest_over_rows().is_empty(), "no row at its written time: {:?}", e.rows());
+}
+
+#[test]
+fn an_owner_pause_is_not_woken_by_the_row() {
+    let e = Estate::new(Some(CLAUDE_BOX));
+    // The owner's own pause (by an owner name, role owner), ended by the owner's own hand: the seat that rests on the
+    // owner's word is never woken by this row.
+    let now = record::now_epoch();
+    let until = now + 3600.0;
+    e.rest_until_hand("owner", until, "the owner's own pause");
+    let (rc, text) = e.seat_as("owner", true, &["rest", SEAT, "--end", "--because", "the owner ended it"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(e.rest_over_rows().is_empty(), "an agent that rests on the owner's own word is not woken by this: {:?}", e.rows());
 }

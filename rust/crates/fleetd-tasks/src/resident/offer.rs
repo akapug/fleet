@@ -52,6 +52,8 @@ pub struct Rules {
     /// headless helper panes, git tips, and the land record at most once per pass instead of once per row.
     grants: OnceLock<Result<super::lanefill::GrantTaskIndex, String>>,
     lane_cache: Mutex<super::lanefill::StandingLaneCache>,
+    tier_words: Vec<String>,
+    brief_cache: Mutex<crate::brief::PassCache>,
 }
 
 impl Rules {
@@ -71,6 +73,8 @@ impl Rules {
             records_dir: None,
             grants: OnceLock::new(),
             lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
+            tier_words: crate::brief::tier_brief_words(v),
+            brief_cache: Mutex::new(crate::brief::PassCache::default()),
         })
     }
 
@@ -101,6 +105,8 @@ impl Rules {
             records_dir: None,
             grants: OnceLock::new(),
             lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
+            tier_words: crate::brief::tier_brief_words(v),
+            brief_cache: Mutex::new(crate::brief::PassCache::default()),
         }
     }
 
@@ -305,6 +311,9 @@ impl Rules {
         }) {
             return Some("it waits on another item".to_owned());
         }
+        if let Some(hold) = crate::brief::no_cure_hold(self.global.as_deref(), row) {
+            return Some(hold.why());
+        }
         if is_upkeep(row) && self.global.as_deref().is_some_and(|g| crate::health::quiet(g, crate::verbs::tagged_project(row).unwrap_or(""), now)) {
             return Some("it is upkeep, and nothing else is left of its project".to_owned());
         }
@@ -322,7 +331,7 @@ impl Rules {
         })
     }
 
-    /// Why `seat` may not take `row`, None when it may. `stance` None: its family and mode did not read.
+    /// Why `seat` may not take `row`, None when it may.
     pub fn refusal(&self, seat: &str, stance: Option<&Stance>, id: &str, row: &Map<String, Value>) -> Option<String> {
         let strong = stance.is_some_and(|s| [&s.pool, &s.family].iter().any(|f| {
             f.as_deref().is_some_and(|f| self.strong.iter().any(|w| w.trim().eq_ignore_ascii_case(f)))
@@ -331,6 +340,12 @@ impl Rules {
             .filter(|r| !(strong && *r == crate::places::NEEDS_STRONG)).map(str::to_owned).collect();
         if let Some(why) = shape_refusal_of(seat, id, &refs, &self.strong) {
             return Some(why);
+        }
+        if let (Some(family), Some(global)) = (stance.and_then(|s| s.family.as_deref()), self.global.as_deref()) {
+            let mut cache = self.brief_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hold) = crate::brief::takes_away_hold_cached(global, row, Some(family), &self.tier_words, &mut cache) {
+                return Some(format!("{id} is not offered to {seat}: {hold}"));
+            }
         }
         (stance.is_some_and(|s| self.advisory(s)) && !fleetd_bones::seat_passes::lifecycle::read_only_row(row))
             .then(|| format!("{seat} is advisory only now (codex=SIP), and {id} is not read-only work"))
@@ -736,6 +751,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_2_or_3_seat_is_refused_a_row_whose_act_takes_away_until_a_lead_says_may() {
+        let dir = std::env::temp_dir().join(format!("g5-offer-takes-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rules::of_values(&Map::new(), None).with_global(&dir);
+        let row = |comments: Value| {
+            let mut m = json!({"id": "task/25482", "title": "Superseded branches and work folders go", "next": "count them again", "refs": [], "criteria": ["gone"]});
+            m["comments"] = comments;
+            m.as_object().unwrap().clone()
+        };
+        let why = r.refusal("worker-q", Some(&of("qwen4", "BURN")), "task/25482", &row(json!([]))).unwrap();
+        assert!(why.contains("task/25482") && why.contains("takes away folders, branches, files or data"), "{why}");
+        assert_eq!(r.refusal("lead-c", Some(&of("claude", "BURN")), "task/25482", &row(json!([]))), None, "a tier 1 seat may take it");
+        assert_eq!(r.refusal("worker-q", None, "task/25482", &row(json!([]))), None, "a stance that did not read refuses nothing here");
+        let may = json!([{"by": "owner", "at": 1.0, "text": "may-delete: yes"}]);
+        assert_eq!(r.refusal("worker-q", Some(&of("qwen4", "BURN")), "task/25482", &row(may)), None, "the owner's word lets it through");
+        let plain = json!({"id": "task/9", "title": "Fix the gate", "next": "fab test -p fleetd-tasks", "refs": [], "criteria": ["done"]}).as_object().unwrap().clone();
+        assert_eq!(r.refusal("worker-q", Some(&of("qwen4", "BURN")), "task/9", &plain), None, "an ordinary row is refused nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn why_not_offer_holds_row_with_standing_live_lane_of_owner() {
         let dir = std::env::temp_dir().join(format!("g5-offer-standing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -744,13 +781,13 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demomc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demonc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -774,7 +811,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demomc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demonc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -784,8 +821,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);

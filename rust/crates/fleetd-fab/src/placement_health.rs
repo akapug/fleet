@@ -34,6 +34,7 @@ pub const BOOKED_FROM_KEY: &str = "booked_from";
 pub const HOLDER_PRINCIPAL_KEY: &str = "holder_principal";
 /// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
 pub const BOOKED_BY_KEY: &str = "booked_by";
+pub const HOLDER_INFERRED_KEY: &str = "holder_inferred";
 /// `booking.ci_backlog_yield_s`'s shipped default: a booking yields once fab work it could make room for has queued this long.
 pub const DEFAULT_CI_BACKLOG_YIELD_S: u64 = 300;
 /// `booking.ci_backlog_check_s`'s shipped default: how often the backlog is read between full sweeps.
@@ -45,6 +46,9 @@ pub const CI_BACKLOG_NEW_ASK: &str = "ask";
 /// A booking made under `booking.ci_backlog_new=ask` (`extra`): the queue it was told of, when it yields unless its holder
 /// acts first, whom it told and the notice's delivery state, as `IDLE_WARNED_KEY`'s.
 pub const CI_BACKLOG_ASK_KEY: &str = "ci_backlog_ask";
+/// How long a holder's word that something runs (`fab book HOST touch --why WHAT`, which stores `touched` and `touchwhy`)
+/// backs its booking: a quiet run (one processor of a node) loads no node enough to show, and only its holder knows of it.
+pub(crate) const TOUCH_BACKS_S: u64 = 12 * 3600;
 /// Under this load past fab's own jobs a held node's holder counts as doing nothing on it (hold_has_backing).
 const IDLE_MAX_LOAD_PCT: f64 = 10.0;
 /// A node whose load is past this share of its threads is named: more runs there than it has threads for.
@@ -228,9 +232,22 @@ fn is_running_job_live(job: &JobRecord, snap: &StoreSnapshot, engine: &JobEngine
     job.current_attempt_id.as_deref().and_then(|aid| engine.executor_attempt_alive(aid))
 }
 
-fn extra_backing_alive(extra: &BTreeMap<String, Value>) -> bool {
+fn extra_backing_alive(extra: &BTreeMap<String, Value>, now_ms: u64) -> bool {
     extra.get("work_active").and_then(Value::as_bool) == Some(true)
         || extra_u32(extra, "pid").is_some_and(pid_alive)
+        || touch_backs(extra, now_ms)
+}
+
+/// Whether the holder said within `TOUCH_BACKS_S` what runs. A touch without words, with no readable time or with one still
+/// to come says nothing. Only a booking's own seat can touch it (JobEngine::book_node_action).
+pub(crate) fn touch_backs(extra: &BTreeMap<String, Value>, now_ms: u64) -> bool {
+    extra.get("touchwhy").and_then(Value::as_str).is_some_and(|why| !why.trim().is_empty())
+        && extra.get("touched").and_then(Value::as_u64).and_then(|at| (now_ms / 1000).checked_sub(at)).is_some_and(|age| age < TOUCH_BACKS_S)
+}
+
+/// What the holder of a quiet run types to keep its booking: the warning and its finding both name it.
+pub(crate) fn touch_words(host: &str, book_id: &str) -> String {
+    format!("fab book {host} touch --id {book_id} --why \"what runs\" (keeps it {} h, then say it again)", TOUCH_BACKS_S / 3600)
 }
 
 pub(crate) fn purpose_names_cards(purpose: &str) -> bool { !crate::store::purpose_cards(purpose).is_empty() }
@@ -245,10 +262,10 @@ fn load_pct_outside_fab(snap: &StoreSnapshot, node: &NodeRecord) -> Option<f64> 
 }
 
 /// Placement decides which jobs draw on a booking. Only legacy rows without an id rely on the owner alone.
-fn hold_has_backing(global: Option<&Path>, snap: &StoreSnapshot, b: &NodeBooking) -> bool {
+fn hold_has_backing(global: Option<&Path>, snap: &StoreSnapshot, b: &NodeBooking, now_ms: u64) -> bool {
     let host = b.host.as_str();
     let busy = snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= IDLE_MAX_LOAD_PCT);
-    busy || purpose_names_cards(b.purpose()) || extra_backing_alive(&b.extra) || snap.jobs.values().any(|j| {
+    busy || purpose_names_cards(b.purpose()) || extra_backing_alive(&b.extra, now_ms) || snap.jobs.values().any(|j| {
         matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)
             && (j.assigned_host.as_deref() == Some(host) || j.pin_host.as_deref() == Some(host))
             && if b.book_id().is_some() { crate::engine::job_draws_booking_in(global, b, j) } else { crate::seat_lineage::same_seat(global, &j.submitted_by, &b.owner) }
@@ -327,7 +344,7 @@ fn check_hold_without_work(global: Option<&Path>, snap: &StoreSnapshot, cfg: &Pl
         let age_ms = now_ms.saturating_sub(b.active_since_ms.unwrap_or(b.created_ms));
         let warned_s = b.extra.get(IDLE_WARNED_KEY).and_then(|w| w.get("at")).and_then(Value::as_u64);
         if age_ms < grace_ms { continue; }
-        if hold_has_backing(global, snap, b) {
+        if hold_has_backing(global, snap, b, now_ms) {
             if warned_s.is_some() { rearm.push((host.clone(), b.key())); }
             continue;
         }
@@ -347,8 +364,8 @@ fn check_hold_without_work(global: Option<&Path>, snap: &StoreSnapshot, cfg: &Pl
             if let Some(m) = details.as_object_mut() { m.insert("warning".to_owned(), warning.clone()); }
             out.push(Candidate::with_cause(
                 "hold_without_work", format!("placement_health:hold_without_work:booking_warn:{host}:{book_id}"), host.clone(),
-                format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless work loads {host} outside fab or its purpose names its cards (cards=CARD)",
-                    b.owner, b.reason, age_ms / 1000, to.join(", ")),
+                format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless its holder says what runs, {}, work loads {host} outside fab or its purpose names its cards (cards=CARD)",
+                    b.owner, b.reason, age_ms / 1000, to.join(", "), touch_words(host, &book_id)),
                 details, CureAction::WarnBooking { host: host.clone(), book_id, warning },
             ));
         }
@@ -409,7 +426,7 @@ fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &
         };
         let why = ci_backlog_why(cfg, host, &queued);
         // Idle cores given away are the booking doing its work: its own record says when.
-        let used = extra_backing_alive(&b.extra) || snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= IDLE_MAX_LOAD_PCT);
+        let used = extra_backing_alive(&b.extra, now_ms) || snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= IDLE_MAX_LOAD_PCT);
         out.push(Candidate::with_cause(
             CI_BACKLOG_SENSOR, format!("placement_health:{CI_BACKLOG_SENSOR}:{host}:{book_id}"), host.clone(),
             format!("booking {book_id} on {host} held by {} yields {held} to {} fab jobs queued past {}s (oldest {oldest_s}s): {}; told {}",
@@ -430,8 +447,7 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
         CureAction::None => (false, None),
         CureAction::ReleaseBooking { host, book_id } => {
             let why = format!("placement_health: hold_without_work after {}s", details.get("age_s").and_then(Value::as_u64).unwrap_or(0));
-            if engine.release_booking(host, Some(book_id), "fabd/placement_health", Some(&why), Some("hold_without_work")).ok().and_then(|r| r.get("released").and_then(Value::as_bool)) == Some(true) {
-                engine.ring_dispatch();
+            if engine.release_idle_booking(host, book_id, &why, now_ms).unwrap_or(false) {
                 return (true, Some("released_booking".to_owned()));
             }
             (false, None)

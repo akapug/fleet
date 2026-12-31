@@ -6,7 +6,7 @@
 //   _clean's `-[A-Za-z]*n[A-Za-z]*` fullmatch: `[A-Za-z]` is ASCII on both sides, and the fullmatch is anchored at both
 //   ends (`^(?:...)$(?![\s\S])`), which is what `re.fullmatch` means. Named `_CLEAN_DRY_RUN` so
 //   tests.parity.regex_parity can hold it.
-import type { Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
+import type { Facts, Host, Json, RungDescriptor, ShellCommand, ShellReadWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "shared-checkout",
@@ -34,6 +34,8 @@ export const descriptor: RungDescriptor = {
     "env",
     "path.realpath",
     "path.stat",
+    "shell.parse",
+    "setting:chat.join_temporary_roots",
   ],
 };
 
@@ -604,6 +606,8 @@ export function judge(facts: Facts, host: Host): Verdict {
   };
   const room = handRoom(facts, host, sharedTop);
   if (room !== null && room.kind === "refuse") return room;
+  const rooms = roomsTaken(facts, host);
+  if (rooms !== null) return rooms;
   const address = remoteAddress(facts, host, sharedTop);
   if (address !== null && address.kind === "refuse") return address;
   let unsure = address !== null;
@@ -1124,6 +1128,134 @@ function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | 
   return note;
 }
 
+/** What a script calls to take a folder away or move it. Single files (`os.remove`, `unlink`) are left out: no folder goes by them. */
+const SCRIPT_TAKES = /\b(?:rmtree|remove_tree|shutil\.move|os\.rename|os\.removedirs|renameSync|rm(?:dir)?Sync|rm_rf?)\s*[(,]|\.(?:rename|rm)\(|["']rm["']\s*,\s*["']-\w*[rR]/;
+/** The same in a shell's words, and what hands words to a shell: both must stand in the script. */
+const SCRIPT_SAYS = /\brm\s+-\w*[rR]|\bmv\s|-delete\b/;
+const SCRIPT_RUNS = /\b(?:subprocess|popen|system|exec\w*|spawn\w*|qx|sh)\s*[.(`"'{]/;
+const SCRIPT_RUNNERS = /^(?:python[\d.]*|node|bun|deno|perl|ruby)$/;
+/** A call that could take rooms away, by its words alone: read before any fact, as `WORKTREE_ADD` is. */
+const TAKES = new RegExp("\\brm\\b|\\bmv\\b|-delete\\b|" + SCRIPT_TAKES.source);
+/** The end of a path that takes in more than one room of a `<repo>-wt` folder, in a script's text: the folder itself, its `seats` (the
+ * homes of agents), a pattern over the rooms in either, or a room whose name the script puts in. */
+const ROOMS_SAID = /-wt(?:(?:\/(?:seats\/?)?)?(?=["'`\s);|&]|$)|\/(?:seats\/)?(?:[^\s"'`\/;|&){]*[*?[][^\s"'`};|&)]*|\$?\{\w+\}(?=["'`])))/g;
+/** The most characters of a path that are read before its `-wt`. */
+const PATH_MOST = 512;
+/** What prints the names of a folder's rooms for another command to take. */
+const LISTERS: readonly string[] = ["ls", "find", "fd", "fdfind", "du", "echo", "printf", "stat", "readlink", "realpath", "basename", "tree"];
+
+/** The rooms folder of which `said` takes in more than one room, or null: the folder itself, its `seats`, and with `open` a room whose
+ * name matches that (a pattern, or a name the shell puts in). None: a path into one named room, a folder that is itself a work tree
+ * (it holds a `.git`), one in a scratch folder, one whose beginning the shell has yet to settle. */
+function manyRooms(host: Host, said: string, cwd: string | null, open: RegExp | null): string | null {
+  const path = said.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, () => String(host.fact("env", "HOME") ?? "/~"));
+  if (/^[$`{]/.test(path) || (cwd === null && !path.startsWith("/"))) return null;
+  const parts = segments(path, cwd ?? "/");
+  const top = parts.findIndex((p) => p.endsWith("-wt"));
+  if (top < 0) return null;
+  const at = parts[top + 1] === "seats" ? top + 2 : top + 1;
+  if (at < parts.length && !(open !== null && open.test(parts[at]))) return null;
+  const folder = "/" + parts.slice(0, top + 1).join("/");
+  const scratch = [host.fact("setting", "chat.join_temporary_roots"), host.fact("env", "TMPDIR"), host.fact("env", "CLAUDE_CODE_TMPDIR")].flat();
+  if (scratch.some((s) => typeof s === "string" && /^\/[^/]/.test(s) && folder.startsWith(s.replace(/\/+$/, "") + "/"))) return null;
+  return host.fact("path.stat", folder + "/.git").exists ? null : folder;
+}
+const PATTERN = /[*?[]/;
+const PATTERN_OR_NAME = /[*?[$`{]/;
+
+/** The first answer that is not null. */
+function firstOf<T>(items: readonly T[], read: (item: T) => string | null): string | null {
+  for (const item of items) {
+    const found = read(item);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** The words of `command` that it deletes with all they hold, or moves: `rm -r`, `mv` (not its goal), and where a `find` that deletes starts. */
+function wordsTaken(command: ShellCommand): readonly ShellReadWord[] {
+  const { program, args } = command;
+  if (program === "find" || program === "fd" || program === "fdfind") {
+    const does = args.map((w) => w.text);
+    const runs = does.findIndex((t) => /^-(?:exec|execdir|ok|okdir|x|X)$|^--exec(?:-batch)?$/.test(t));
+    if (!does.includes("-delete") && !(runs >= 0 && /\b(?:rm|mv)\b|rmtree/.test(does.slice(runs + 1).join(" ")))) return [];
+    if (program !== "find") return args.slice(0, runs < 0 ? args.length : runs).filter((w) => !w.text.startsWith("-"));
+    const from = args.findIndex((w) => !/^-(?:[HLP]|O\d*)$/.test(w.text));
+    const to = args.findIndex((w, i) => i >= from && /^[-(!]/.test(w.text));
+    const starts = args.slice(from, to < 0 ? args.length : to);
+    return starts.length > 0 ? starts : [{ text: ".", dynamic: false, glob: false, literal_prefix: null, split: false }];
+  }
+  if (program !== "rm" && program !== "mv") return [];
+  const named: ShellReadWord[] = [];
+  let whole = program === "mv";
+  let into = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const text = args[i].text;
+    if (text === "--") {
+      named.push(...args.slice(i + 1));
+      break;
+    }
+    if (args[i].dynamic || !text.startsWith("-") || text === "-") named.push(args[i]);
+    else if (program === "rm") whole = whole || (text.startsWith("--") ? longPrefix(text, "--recursive", 5) : /[rR]/.test(text));
+    else if (/^-[^-]*t$/.test(text) || text === "--target-directory") {
+      into = true;
+      i += 1;
+    } else if (/^-[^-]*t.|^--target-directory=/.test(text)) into = true;
+  }
+  return !whole ? [] : program === "mv" && !into ? named.slice(0, -1) : named;
+}
+
+function roomsNamed(facts: Facts, host: Host): string | null {
+  const said = facts.command;
+  if (said === null || !TAKES.test(said) || !(/-wt(?![\w.-])/.test(said) || /-wt(?:\/seats)?\/?$/.test(facts.cwd ?? "") ||
+      (said.includes("..") && /-wt\//.test(facts.cwd ?? "")))) return null;
+  const read = host.fact("shell.parse");
+  const { commands } = read;
+  const inText = (text: string): string | null => firstOf([...text.matchAll(ROOMS_SAID)], (m) => {
+    const before = /[^\s"'`=,()|;&]*$/.exec(text.slice(Math.max(0, m.index - PATH_MOST), m.index))?.[0] ?? "";
+    return manyRooms(host, before + m[0], facts.cwd, PATTERN_OR_NAME);
+  });
+  const many = (w: ShellReadWord, c: ShellCommand, each = false): string | null =>
+    firstOf(c.cwds?.length ? c.cwds : [c.cwd], (cwd) =>
+      manyRooms(host, w.text, cwd, each ? PATTERN_OR_NAME : w.glob || w.literal_prefix !== null ? PATTERN : null)) ?? (w.dynamic ? inText(w.text) : null);
+  const here: ShellReadWord = { text: ".", dynamic: false, glob: false, literal_prefix: null, split: false };
+  // What a command prints, and what a variable was given, of a rooms folder's names.
+  const printed = (): string | null => firstOf(commands.filter((c) => LISTERS.includes(c.program)), (c) => {
+    const words = c.args.filter((w) => !w.text.startsWith("-"));
+    return firstOf(words.length > 0 || c.program !== "ls" ? words : [here], (w) => many(w, c));
+  });
+  const kept = (): string | null => firstOf(read.assigned.filter((w) => /[`(*]/.test(w.text)), (w) => inText(w.text));
+  const given = (w: ShellReadWord): string | null => (!w.dynamic ? null : /[`(]/.test(w.text) ? printed() : kept());
+  for (const [k, c] of commands.entries()) {
+    const taken = wordsTaken(c);
+    const fed = c.wrapped.includes("xargs") && (c.program === "rm" || c.program === "mv");
+    const loops = read.loop_bodies.filter((b) => b.first <= k && k < b.end);
+    // A loop over names written out takes each room by its name; any other is given them.
+    const open = fed || loops.some((b) => b.items === null || b.items.some((w) => w.dynamic || w.glob));
+    const found = firstOf(taken, (w) => many(w, c, open) ?? (w.split ? given(w) : null)) ??
+      (fed ? printed() ?? kept() : !taken.some((w) => w.dynamic || w.literal_prefix !== null) ? null
+        : firstOf(loops, (b) => (b.items === null ? printed() ?? kept() : firstOf(b.items, (w) => many(w, commands[b.first]) ?? given(w)))));
+    if (found !== null) return found;
+  }
+  // A script this call writes and then runs is read as one it runs.
+  const written = commands.filter((c, k) => c.stdin_body !== null && c.redirects.some(([op, to]) => op.startsWith(">") &&
+    commands.slice(k + 1).some((next) => SCRIPT_RUNNERS.test(next.program) && next.args.some((w) => w.text === to.text))));
+  return firstOf([...read.scripts.map(([, text]) => text), ...written.map((c) => c.stdin_body?.[0] ?? "")], (text) =>
+    SCRIPT_TAKES.test(text) || (SCRIPT_SAYS.test(text) && SCRIPT_RUNS.test(text)) ? inText(text) : null);
+}
+
+function roomsTaken(facts: Facts, host: Host): Verdict | null {
+  const rooms = roomsNamed(facts, host);
+  return rooms === null ? null : {
+    kind: "refuse",
+    reason:
+      "This would take away rooms in " + rooms + " that nobody has read: every work folder there may hold an agent's unsaved work, " +
+      "and the homes of agents stand among them (12-30, 3:14 PM PT: a script took 1,117 folders and the rooms of 22 agents in 58 " +
+      "seconds). For one room: `fab work release LANE`. For all that are finished: `fab work gc` lists them, `fab work gc --apply` " +
+      "takes them. Both read a room before they take it. Inside one room, name it: `rm -rf " + rooms + "/LANE/target` goes through.",
+  };
+}
+
 /** A call that could change a remote's address. Read before any fact, as `WORKTREE_ADD` is. */
 const ADDRESS_WORDS = /\bremote\b|insteadof|\burl\./i;
 const REMOTE_EDITS: readonly string[] = ["add", "set-url", "rename", "remove", "rm"];
@@ -1201,13 +1333,18 @@ function remoteAddress(facts: Facts, host: Host, sharedTop: (at: string) => stri
         unsure = unsure || !there || asked.open || held === null;
         continue;
       }
+      const cdClause = call.places.length > 1 || place !== call.at
+        ? " A `cd` before it that fails leaves you here: write `cd LANE && git status`, or `git -C <the folder it prints> status`."
+        : "";
       return {
         kind: "refuse",
         reason:
           "`git " + call.verb + "` would change a remote's address in " + top + "/.git/config, which every work folder of " + top +
           " shares: the next push from any of them would go there (12-30: for nine minutes fleet's origin was another " +
           "repository's address, one push away from private code in the wrong place). Work on another repository in ITS " +
-          "checkout: `fab work claim LANE --repo /path/of/that/repository`.",
+          "checkout: `fab work claim LANE --repo /path/of/that/repository`. A turned address of THIS checkout is put back by " +
+          "`fab work repair-remote`, which reads the record that holds the address it had and writes it back without taking " +
+          "an address from the caller." + cdClause,
       };
     }
   }

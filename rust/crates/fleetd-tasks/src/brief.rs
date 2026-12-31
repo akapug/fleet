@@ -1,25 +1,17 @@
 //! ONE judge read by every door (`board::startable_mask`, `lanefill_read_seat` & launch, `rowmove`,
 //! `planlead`, and `handoff`).
-//!
-//! Settings (all `tasks.*` in `shipped_fleet.json`):
-//! - `tasks.tier_briefs`: `none=FAM,...` (tier 1, no brief needed), `say=FAM,...` (hand-off notes
-//!   what is missing, never stops starts), `brief=FAM,...` / `default=brief` (tier 2/3, and any
-//!   unlisted new family by default). Empty `[]` turns the gate off.
-//! - `tasks.tier_brief_grace_h`: hours older open rows (created & handed before the door went live)
-//!   stand on "needs a brief" with who owes the brief before fleet stops starting them (default 48).
-//!   Rows created or handed after the door went live stop immediately.
-//! - `tasks.tier_brief_min_pct`: daily floor (%) of tier 2/3 code jobs begun with a brief; below it,
-//!   the keeper of agents is told once for that UTC day (default 80, 0 disables).
 
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use crate::git::{Git, How};
+use crate::vcs::SELECTION_ENV;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const TIER_BRIEFS_KEY: &str = "tasks.tier_briefs";
 
@@ -203,7 +195,7 @@ fn contains_no_build(text: &str) -> bool {
 }
 
 /// The same aliases identify a field at the start of a line and after a spaced slash.
-fn brief_field(line: &str) -> Option<(&'static str, &str)> {
+pub(crate) fn brief_field(line: &str) -> Option<(&'static str, &str)> {
     let (name, value) = line.split_once(':')?;
     let key = match name.to_ascii_lowercase().as_str() {
         "kind" => "kind",
@@ -212,10 +204,11 @@ fn brief_field(line: &str) -> Option<(&'static str, &str)> {
         "same shape" | "same-shape" => "same shape",
         "what is wrong" | "wrong" | "fault" | "problem" | "symptom" | "bug" => "wrong",
         "cause" | "root cause" | "where" => "cause",
+        "case" | "example" | "instance" => "case",
         "what must not change" | "must not change" | "do not change" | "keep" | "untouched"
         | "invariant" | "invariants" | "leave alone" => "keep",
         "done when" | "decide" | "criterion" => "decide",
-        "run" | "test" | "deciding test" | "command" | "verify" | "check" => "test",
+        "run" | "test" | "deciding test" | "command" | "verify" | "check" | "proof" | "decides" => "test",
         "stuck" | "when to ask" | "ask" | "ask if" | "ask when" | "stop if" | "stop when"
         | "escalate" | "if not" | "if-not" => "ask",
         _ => return None,
@@ -223,9 +216,14 @@ fn brief_field(line: &str) -> Option<(&'static str, &str)> {
     Some((key, value))
 }
 
-/// Only split a labelled line before another brief label. `read / cure` stays a KIND list.
-fn brief_fields(text: &str) -> impl Iterator<Item = (&'static str, &str)> {
-    text.lines().flat_map(|raw| {
+/// Only split a labelled line before another brief label.
+fn brief_fields(text: &str) -> Box<dyn Iterator<Item = (&'static str, &str)> + '_> {
+    let is_brief = text
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("BRIEF"));
+    let by_line = text.lines().flat_map(|raw| {
         let line = raw.trim().trim_start_matches(['-', '*', ' ']).trim();
         let mut next = brief_field(line);
         std::iter::from_fn(move || {
@@ -238,7 +236,42 @@ fn brief_fields(text: &str) -> impl Iterator<Item = (&'static str, &str)> {
             }
             Some((key, value.trim()))
         })
-    })
+    });
+    if is_brief {
+        return Box::new(by_line.chain(brief_fields_prose(text).into_iter()));
+    }
+    Box::new(by_line)
+}
+
+fn brief_fields_prose(text: &str) -> Vec<(&'static str, &str)> {
+    let mut out = Vec::new();
+    for segment in text.split(|c| c == '.' || c == ';' || c == '\n') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let low = seg.to_ascii_lowercase();
+        // Try each label in order; the first match wins for this segment. Case-insensitive:
+        // the ASCII labels have the same byte length in any case, so seg[n..] slices by prefix length.
+        if let Some(_) = low.strip_prefix("keep:") {
+            out.push(("keep", seg[5..].trim()));
+        } else if let Some(_) = low.strip_prefix("test:") {
+            out.push(("test", seg[5..].trim()));
+        } else if let Some(_) = low.strip_prefix("decides:") {
+            out.push(("test", seg[8..].trim()));
+        } else if let Some(_) = low.strip_prefix("proof:") {
+            out.push(("test", seg[6..].trim()));
+        } else if let Some(_) = low.strip_prefix("proof is") {
+            out.push(("test", seg[8..].trim()));
+        } else if let Some(_) = low.strip_prefix("ask:") {
+            out.push(("ask", seg[4..].trim()));
+        } else if let Some(_) = low.strip_prefix("ask when") {
+            out.push(("ask", seg[8..].trim()));
+        } else if let Some(_) = low.strip_prefix("change:") {
+            out.push(("change", seg[7..].trim()));
+        }
+    }
+    out
 }
 
 /// A change line naming no change: a no-word that ends its clause, or one that says nothing is in the repository.
@@ -470,6 +503,247 @@ pub fn has_file_line_citation(text: &str) -> bool {
     false
 }
 
+pub struct PlaceCite {
+    /// The path as written, without the `:line`.
+    pub path: String,
+    /// The line the token cites, when it names one.
+    pub line: Option<usize>,
+}
+
+/// Whether a token names a file: its LAST part ends in one of [`PLACE_EXTS`].
+fn is_file_place(tok: &str) -> bool {
+    if tok.is_empty() || tok.starts_with('/') || tok.starts_with('~') {
+        return false;
+    }
+    let last = tok.rsplit('/').next().unwrap_or(tok);
+    let low = last.to_ascii_lowercase();
+    PLACE_EXTS.iter().any(|ext| low.ends_with(ext))
+}
+
+/// Every place a brief text cites — a `path:line` or a bare `path` — in order, each path once.
+pub fn cited_places(text: &str) -> Vec<PlaceCite> {
+    let mut out: Vec<PlaceCite> = Vec::new();
+    let mut push = |path: String, line: Option<usize>| {
+        match out.iter_mut().find(|c| c.path == path) {
+            // Prefer the occurrence that carries a line number (the more specific citation).
+            Some(held) => held.line = held.line.or(line),
+            None => out.push(PlaceCite { path, line }),
+        }
+    };
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')) {
+        let tok = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if let Some((path, line_part)) = tok.rsplit_once(':') {
+            let digits = line_part.split('-').next().unwrap_or("");
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if is_file_place(path) {
+                push(path.to_owned(), digits.parse::<usize>().ok());
+            }
+            continue;
+        }
+        // A bare token with no `:` is a place when its last part names a file.
+        if is_file_place(tok) {
+            push(tok.to_owned(), None);
+        }
+    }
+    out
+}
+
+/// The most places one brief verifies against main, so a long brief cannot read a whole repository.
+const MAX_CITED_PLACES: usize = 8;
+
+/// The main ref a checkout verifies against, tried in git's own spelling order. `None` when the
+/// checkout names no main this computer holds (a project whose main is not here: verify nothing).
+fn main_ref_of(checkout: &Path, git: &Git) -> Option<String> {
+    for spec in ["origin/main", "origin/master", "main", "master"] {
+        if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(checkout, spec) {
+            if crate::gitread::oid(&sha) {
+                return Some(spec.to_owned());
+            }
+        }
+        let ran = git.call(checkout, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{spec}^{{commit}}")],
+            How { unset: &SELECTION_ENV, ..How::default() });
+        if ran.ok() && crate::gitread::oid(ran.out.trim()) {
+            return Some(spec.to_owned());
+        }
+    }
+    None
+}
+
+/// How a blob reads against `main_ref:path`.
+enum BlobRead {
+    Absent,
+    Unread,
+    Lines(usize),
+}
+
+fn main_tree_names(checkout: &Path, main_ref: &str, git: &Git) -> Option<BTreeSet<String>> {
+    let ran = git.call(checkout, &["ls-tree", "-r", "--name-only", "--end-of-options", main_ref],
+        How { raw: true, unset: &SELECTION_ENV, ..How::default() });
+    if !ran.ok() {
+        return None;
+    }
+    Some(ran.out.lines()
+        .map(|line| line.rsplit('/').next().unwrap_or(line).to_owned())
+        .filter(|name| !name.is_empty())
+        .collect())
+}
+
+fn main_root_folders(checkout: &Path, main_ref: &str, git: &Git) -> Option<BTreeSet<String>> {
+    let ran = git.call(checkout, &["ls-tree", "-d", "--name-only", "--end-of-options", main_ref],
+        How { raw: true, unset: &SELECTION_ENV, ..How::default() });
+    ran.ok().then(|| ran.out.lines().map(str::to_owned).collect())
+}
+
+/// How many lines a blob holds, as `wc -l` counts them (a final line with no newline still counts).
+fn blob_read(checkout: &Path, main_ref: &str, path: &str, git: &Git) -> BlobRead {
+    let spec = format!("{main_ref}:{path}");
+    let ran = git.call(checkout, &["cat-file", "blob", "--end-of-options", &spec],
+        How { raw: true, unset: &SELECTION_ENV, ..How::default() });
+    if ran.ok() {
+        return BlobRead::Lines(ran.out.lines().count());
+    }
+    // git names a missing path "does not exist"; any other failure is unread, not absent.
+    let err = ran.err.to_ascii_lowercase();
+    if err.contains("does not exist") || err.contains("exists on disk") || err.contains("not exist") {
+        BlobRead::Absent
+    } else {
+        BlobRead::Unread
+    }
+}
+
+pub fn verify_cited_places(checkouts: &[PathBuf], git: &Git, places: &[PlaceCite], text: &str, went_in: &str) -> Vec<String> {
+    let has_cause_field = text.lines().any(|raw| {
+        let line = raw.trim();
+        let low = line.to_ascii_lowercase();
+        if low.contains("<path>") || low.contains("<cause:") || low.contains("< cause:") {
+            return false;
+        }
+        // The word `cause:` stands on its own: at the start of a line, or glued to a word in front of it
+        // (a title's last word) — never inside another word ("because:"), and never a mention inside a line.
+        low.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';' | '='))
+            .any(|token| {
+                let tok = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+                tok.eq_ignore_ascii_case("cause")
+            })
+    });
+    if !has_cause_field {
+        return Vec::new();
+    }
+    // A bare name that is the last part of a longer path in the same text is that path.
+    let mut cited: Vec<PlaceCite> = Vec::new();
+    for place in places {
+        let longer = (!place.path.contains('/'))
+            .then(|| places.iter().find(|p| p.path.rsplit_once('/').is_some_and(|(_, last)| last == place.path)))
+            .flatten();
+        let path = longer.map_or(&place.path, |p| &p.path);
+        match cited.iter_mut().find(|c| c.path == *path) {
+            Some(held) => held.line = held.line.max(place.line),
+            None => cited.push(PlaceCite { path: path.clone(), line: place.line }),
+        }
+    }
+    cited.truncate(MAX_CITED_PLACES);
+    if cited.is_empty() {
+        return Vec::new();
+    }
+    // Every repository's main must read: one that does not may hold any of these.
+    let Some(repos) = checkouts.iter()
+        .map(|c| c.is_dir().then(|| main_ref_of(c, git)).flatten().map(|main_ref| (c.as_path(), main_ref)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+    if repos.is_empty() {
+        return Vec::new();
+    }
+    for (checkout, _) in &repos {
+        let _ = git.run_remote(checkout, &["fetch", "--quiet", "--no-tags", "origin"]);
+    }
+    let looked_in = repos.iter()
+        .map(|(checkout, _)| checkout.file_name().and_then(|n| n.to_str()).unwrap_or("main").to_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut tree_names: Option<Option<Vec<BTreeSet<String>>>> = None;
+    let mut root_folders: Option<Option<Vec<BTreeSet<String>>>> = None;
+    let mut notes = Vec::new();
+    for place in &cited {
+        let line_of_place = place.line
+            .and_then(|num| text.lines().find(|raw| raw.contains(&place.path) && raw.contains(&format!("{}:{}", place.path, num))))
+            .or_else(|| text.lines().find(|raw| raw.contains(&place.path)));
+        if let Some(line) = line_of_place {
+            let names_commit_or_lane = line
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';' | ':'))
+                .any(|token| {
+                    let tok = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?'));
+                    (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit()) || tok.starts_with("lane/")
+                });
+            if names_commit_or_lane {
+                continue;
+            }
+        }
+        let reads: Vec<BlobRead> = repos.iter().map(|(c, main_ref)| blob_read(c, main_ref, &place.path, git)).collect();
+        if reads.iter().any(|r| matches!(r, BlobRead::Unread)) {
+            continue;
+        }
+        let longest = reads.iter().filter_map(|r| match r { BlobRead::Lines(total) => Some(*total), _ => None }).max();
+        if let Some(total) = longest {
+            if let Some(line) = place.line.filter(|line| *line > total) {
+                notes.push(format!("note, {went_in}: {}:{}, main holds {total} lines (looked in: {looked_in})", place.path, line));
+            }
+            continue;
+        }
+        let gone = if let Some((first, _)) = place.path.split_once('/') {
+            root_folders
+                .get_or_insert_with(|| repos.iter().map(|(c, main_ref)| main_root_folders(c, main_ref, git)).collect())
+                .as_ref()
+                .is_some_and(|roots| roots.iter().any(|set| set.contains(first)))
+        } else {
+            // A bare name found nowhere is silent unless it stands with a line: then the author cited a line
+            // of a file no main has.
+            place.line.is_some() && tree_names
+                .get_or_insert_with(|| repos.iter().map(|(c, main_ref)| main_tree_names(c, main_ref, git)).collect())
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|set| set.contains(&place.path)))
+        };
+        if gone {
+            notes.push(format!("note, {went_in}: main has no file {} (looked in: {looked_in})", place.path));
+        }
+    }
+    notes
+}
+
+/// Whether a `case:` field's words name a day, a job, a row, or quoted words — the witness of the case.
+fn case_names_a_witness(value: &str) -> bool {
+    // Quoted words: "..." or '...' with something inside.
+    if value.contains('"') || value.contains('\'') || value.contains('“') || value.contains('‘') {
+        return true;
+    }
+    // A row or a job: task/123 or job_123.
+    if value.contains("task/") || value.contains("job_") || value.contains("fab task") {
+        return true;
+    }
+    // A day: a date shape, a day name, or a bare number that reads as a day.
+    let low = value.to_ascii_lowercase();
+    for day in ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "yesterday", "tomorrow"] {
+        if low.contains(day) {
+            return true;
+        }
+    }
+    value.bytes().any(|b| b.is_ascii_digit()) && (value.contains('-') || low.contains("20"))
+}
+
+pub fn case_witness_notes(text: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (key, value) in brief_fields(text) {
+        if key == "case" && !value.is_empty() && !case_names_a_witness(value) {
+            notes.push("the case names nobody who saw it: when, where, which words?".to_owned());
+            break;
+        }
+    }
+    notes
+}
+
 const PROSE_AFTER_FN: [&str; 16] = [
     "of", "is", "the", "a", "an", "in", "for", "to", "on", "at", "as", "it", "be", "this", "that", "with",
 ];
@@ -533,6 +807,46 @@ fn has_path_fn_citation(text: &str) -> bool {
 /// Whether a token is one of the function keywords a cause may cite (`fn`, `func`, `def`).
 fn fn_or_kw(tok: &str) -> bool {
     tok.eq_ignore_ascii_case("fn") || tok.eq_ignore_ascii_case("func") || tok.eq_ignore_ascii_case("def")
+}
+
+fn change_is_move_only(value: &str) -> bool {
+    let low = value.to_ascii_lowercase().replace('-', " ");
+    ["move only", "split only", "cut only"]
+        .iter()
+        .any(|phrase| has_word_bounded_phrase(&low, phrase))
+}
+
+/// Whether `text` holds `phrase` with a non-alphanumeric byte (or the ends) on both sides.
+fn has_word_bounded_phrase(text: &str, phrase: &str) -> bool {
+    let bytes = text.as_bytes();
+    let pb = phrase.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(phrase) {
+        let at = start + pos;
+        let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let end = at + pb.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn bare_file_name_in(text: &str) -> Option<&str> {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`')) {
+        let tok = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?'));
+        // A bare name: no slash, ends in one of PLACE_EXTS, len > 3.
+        if tok.contains('/') || tok.len() <= 3 {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if PLACE_EXTS.iter().any(|ext| low.ends_with(ext)) {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 /// Whether `text` or `refs` names a test file path (e.g. `tests/foo.rs`, `bar_test.go`, `test_baz.py`).
@@ -773,6 +1087,11 @@ pub fn same_shape_line<'a>(
 pub struct PassCache {
     families: HashMap<String, Option<String>>,
     live: Option<f64>,
+    takes_away: Option<bool>,
+    acts: HashMap<String, Option<TakesAway>>,
+    roles: HashMap<String, Option<String>>,
+    leads: HashMap<String, Option<String>>,
+    owners: std::sync::OnceLock<Vec<String>>,
 }
 
 impl PassCache {
@@ -815,6 +1134,63 @@ impl PassCache {
         let ts = live_since(global, now);
         self.live = Some(ts);
         ts
+    }
+
+    /// Whether the takes-away hold is on under `global`'s settings, read once per pass.
+    fn takes_away_switch(&mut self, global: &Path) -> bool {
+        if let Some(on) = self.takes_away {
+            return on;
+        }
+        let on = takes_away_on(&crate::resident::values_arc(global));
+        self.takes_away = Some(on);
+        on
+    }
+
+    /// [`takes_away`] of `row`, once per pass for a row at its revision.
+    fn takes_away_of(&mut self, row: &Map<String, Value>) -> Option<TakesAway> {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let rev = row.get("rev").and_then(Value::as_u64).unwrap_or(0);
+        let key = format!("{id}@{rev}");
+        if let Some(hit) = self.acts.get(&key) {
+            return hit.clone();
+        }
+        let got = takes_away(row);
+        self.acts.insert(key, got.clone());
+        got
+    }
+
+    /// Whether `by` is the owner (a person), by the home's owner names; read once per pass.
+    fn is_owner(&self, global: &Path, by: &str) -> bool {
+        let owners = self.owners.get_or_init(|| fleetd_seats::wake::rest::owner_names(global));
+        fleetd_seats::wake::rest::is_owner_name(by, owners)
+    }
+
+    /// Whether `by` leads: a seat whose record says `lead`, or the authored lead of `project`; each read once per pass.
+    fn is_lead(&mut self, global: &Path, by: &str, project: &str) -> bool {
+        let seat = by.trim().to_ascii_lowercase();
+        let role = match self.roles.get(&seat) {
+            Some(hit) => hit.clone(),
+            None => {
+                let role = fleetd_seats::keycheck::recorded_role(global, global, by.trim()).ok().flatten();
+                self.roles.insert(seat.clone(), role.clone());
+                role
+            }
+        };
+        if role.as_deref().is_some_and(|r| r == "lead") {
+            return true;
+        }
+        if project.is_empty() {
+            return false;
+        }
+        let lead = match self.leads.get(project) {
+            Some(hit) => hit.clone(),
+            None => {
+                let lead = fleetd_seats::standin::lead_now(global, project, crate::clock::now()).ok().flatten();
+                self.leads.insert(project.to_owned(), lead.clone());
+                lead
+            }
+        };
+        lead.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case(by.trim()))
     }
 }
 
@@ -874,7 +1250,8 @@ fn inspect_with_authors(
         || (title.chars().count() >= 15 && next.chars().count() >= 15);
 
     let has_cause_file_line = has_file_line_citation(&all_text)
-        || any_cause_field(|v| has_file_line_citation(v) || has_path_fn_citation(v));
+        || any_cause_field(|v| has_file_line_citation(v) || has_path_fn_citation(v))
+        || blocks.iter().any(|b| change_is_move_only(b) && bare_file_name_in(b).is_some());
 
     let has_must_not_change = field("keep").is_some()
         || [
@@ -885,7 +1262,7 @@ fn inspect_with_authors(
         .any(|p| all_lower.contains(p));
 
     // For code jobs, a row's prose `criterion` / `criteria` never satisfies part 4 on its own (every row has one);
-    // part 4 requires `check`, a `test:`/`run:`/`check:`/`command:`/`verify:` line, a test file, or a command.
+    // part 4 requires `check`, a `test:` field (including `decides:`), a test file, or a command.
     // Prose `criterion` / `criteria` / `done when:` counts for read jobs only.
     let has_test_or_cmd = row.get("check").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty())
         || (read_only
@@ -1060,6 +1437,354 @@ pub fn live_look_sha<'a>(global: &Path, row: &'a Map<String, Value>) -> Option<&
     Some(sha)
 }
 
+
+/// `tasks.tier_brief_takes_away`: whether the brief gate holds, for a tier 2 or 3 seat, a row whose ACT takes away folders, branches, files or data that somebody else may still use.
+pub const TAKES_AWAY_KEY: &str = "tasks.tier_brief_takes_away";
+pub const TAKES_AWAY_DEFAULT: bool = true;
+
+/// Whether the takes-away hold is on: the bool `values` carries under [`TAKES_AWAY_KEY`], else the shipped default.
+pub fn takes_away_on(values: &Map<String, Value>) -> bool {
+    values.get(TAKES_AWAY_KEY).and_then(Value::as_bool).unwrap_or(TAKES_AWAY_DEFAULT)
+}
+
+/// The one line the gate says where it holds a row for taking away: what the row lacks, why, and who lets it through.
+/// Every door prints it after its own "needs a brief (missing: ...)" or "not started until it has ..."; the setting's
+/// key stands in it, so a week's count of the times it spoke is a count of that key.
+pub const TAKES_AWAY_HOLD: &str = "a line may-delete: yes in a comment on the row by the owner or a lead by name lets it through, and a later may-delete: no takes that back (its act takes away folders, branches, files or data that somebody else may still use, so a tier 2 or 3 seat is not offered it and starts no helper on it; a seat outside tiers 2 and 3 may do it; tasks.tier_brief_takes_away)";
+
+/// The words of taking away an act may say. A clause needs one of these AND a thing of [`TAKEN_THINGS`].
+const TAKES_AWAY_WORDS: [&str; 51] = [
+    "delete", "deletes", "deleted", "deleting",
+    "remove", "removes", "removed", "removing",
+    "clean up", "cleans up", "cleaned up", "cleaning up", "cleanup", "clean-up", "cleaning", "cleans", "cleaned", "clean",
+    "prune", "prunes", "pruned", "pruning",
+    "purge", "purges", "purged", "purging",
+    "wipe", "wipes", "wiped", "wiping",
+    "retire", "retires", "retired", "retiring",
+    "supersede", "supersedes", "superseded", "superseding",
+    "take away", "takes away", "taken away", "taking away",
+    "take out", "takes out", "taken out", "taking out",
+    "move", "moves", "moved", "moving",
+    "gc",
+];
+/// The things an act may name as taken: what somebody else may still use.
+const TAKEN_THINGS: [&str; 23] = [
+    "folder", "folders", "branch", "branches", "file", "files", "volume", "volumes", "room", "rooms",
+    "record", "records", "worktree", "worktrees", "lane", "lanes", "home", "homes", "data",
+    "dir", "dirs", "directory", "directories",
+];
+/// `move` and its forms take a place somebody else may still use, never a file or a datum the code designs.
+const MOVE_FORMS: [&str; 4] = ["move", "moves", "moved", "moving"];
+const MOVE_THINGS: [&str; 18] = [
+    "folder", "folders", "branch", "branches", "volume", "volumes", "room", "rooms", "worktree", "worktrees",
+    "lane", "lanes", "home", "homes", "dir", "dirs", "directory", "directories",
+];
+/// The sweepers that read each room first: a clause naming them takes nothing away by its own hand.
+const SWEEPERS: [&str; 2] = ["fab work gc", "fab work release"];
+/// One's own lane and scratch.
+const OWN_MARKS: [&str; 11] = [
+    "my lane", "own lane", "one's lane", "one's own", "my own", "its own", "their own", "scratch", "scratchpad", "tmpdir", "/tmp",
+];
+/// An article before a taking-away word makes it a noun (the cleanup, a delete), not the act.
+const ARTICLES: [&str; 12] = ["a", "an", "the", "this", "that", "one", "each", "every", "its", "their", "another", "no"];
+/// A participle right behind one of these, or right behind the thing itself, says what happens, not what to do.
+const PASSIVE: [&str; 13] = ["is", "are", "was", "were", "be", "being", "been", "has", "have", "had", "get", "gets", "got"];
+pub const MAY_LINE: &str = "may-delete:";
+/// The labelled lines of a brief that state the act.
+const ACT_LABELS: [&str; 4] = ["act:", "do:", "change:", "ops:"];
+/// `room` meaning capacity ("gets room again", "has room", "room for") is no room of anybody's.
+const ROOM_BEFORE: [&str; 11] = ["get", "gets", "have", "has", "had", "with", "without", "no", "enough", "more", "less"];
+const ROOM_AFTER: [&str; 4] = ["again", "for", "to", "left"];
+
+/// What a row's act says it takes away: the words of taking away and the things named, with the clauses that said
+/// both, and whether the row's own act (its title or next) is among them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakesAway {
+    pub takes: Vec<String>,
+    pub things: Vec<String>,
+    pub own: bool,
+    pub clauses: Vec<String>,
+}
+
+/// Whether `c` continues a word: a letter, a digit, `_` or `-` (so `room-moved` is one word, and `cleanup` is not `clean`).
+fn word_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// Offsets where `word` stands in `low` (already lowercased) at word bounds.
+fn word_hits(low: &str, word: &str) -> Vec<usize> {
+    let bytes = low.as_bytes();
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = low[from..].find(word) {
+        let at = from + i;
+        let end = at + word.len();
+        if (at == 0 || !word_char(bytes[at - 1])) && (end == bytes.len() || !word_char(bytes[end])) {
+            out.push(at);
+        }
+        from = end;
+    }
+    out
+}
+
+/// Whether `s` ends with the word `w` at a word bound.
+fn ends_with_word(s: &str, w: &str) -> bool {
+    let Some(rest) = s.trim_end().strip_suffix(w) else { return false };
+    rest.is_empty() || !rest.as_bytes()[rest.len() - 1].is_ascii_alphanumeric()
+}
+
+/// The first token of `text` naming a file of the repository: a path or bare name ending in one of [`PLACE_EXTS`]
+/// (a `file.rs:line` counts by its path). A url never counts.
+fn names_code_file(text: &str) -> Option<&str> {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ';')) {
+        let tok = token.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | '!' | '?' | '"'));
+        if tok.starts_with("http://") || tok.starts_with("https://") || tok.is_empty() {
+            continue;
+        }
+        let path = tok
+            .rsplit_once(':')
+            .filter(|(_, line)| {
+                let d = line.split('-').next().unwrap_or("");
+                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map_or(tok, |(p, _)| p);
+        let low = path.to_ascii_lowercase();
+        if PLACE_EXTS.iter().any(|ext| low.ends_with(ext)) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The row's own act lines (title, next) and the act lines of its comments (`ACT:`, `DO:`, `CHANGE:`, `OPS:`).
+fn act_lines(row: &Map<String, Value>) -> (String, String) {
+    let own = ["title", "next"]
+        .iter()
+        .filter_map(|key| row.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut brief = Vec::new();
+    for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        for raw in c.get("text").and_then(Value::as_str).unwrap_or("").lines() {
+            let line = raw.trim().trim_start_matches(['-', '*', ' ']).trim();
+            let low = line.to_ascii_lowercase();
+            if ACT_LABELS.iter().any(|l| low.starts_with(l)) {
+                brief.push(line);
+            }
+        }
+    }
+    (own, brief.join("\n"))
+}
+
+/// All the words of the row's comments: a brief names the code it is about on its cause line as on its act lines.
+fn comments_text(row: &Map<String, Value>) -> String {
+    row.get("comments").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The clauses of `text`: split at `;`, `,`, `|` and a line end, and at a dot that ends a sentence (a dot inside
+/// `x.rs` or `v1.2` is none).
+fn clauses(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let cut = matches!(c, b';' | b',' | b'|' | b'\n')
+            || (c == b'.' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()));
+        if cut {
+            let clause = text[start..i].trim();
+            if !clause.is_empty() {
+                out.push(clause);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let clause = text[start..].trim();
+    if !clause.is_empty() {
+        out.push(clause);
+    }
+    out
+}
+
+/// Whether the `room` at `at` in `low` means capacity, not a room of somebody's.
+fn room_is_capacity(low: &str, at: usize, word: &str) -> bool {
+    let before = low[..at].trim_end();
+    let prev = before.rsplit(|c: char| c.is_whitespace()).next().unwrap_or("");
+    let after = low[at + word.len()..].trim_start();
+    let next = after
+        .split(|c: char| c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | ')' | '!'));
+    ROOM_BEFORE.contains(&prev) || ROOM_AFTER.contains(&next)
+}
+
+/// `(takes, things)` one clause says as an ACT of taking away: None when it says none, when it names a sweeper, one's
+/// own lane or scratch, or a file of the repository (code a landing changes), or when it has only one of the halves.
+fn clause_takes(clause: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let low = clause.to_ascii_lowercase();
+    if SWEEPERS.iter().any(|s| low.contains(s))
+        || OWN_MARKS.iter().any(|s| low.contains(s))
+        || names_code_file(clause).is_some()
+    {
+        return None;
+    }
+    // Every hit of every word, longest first where they start together, so `clean up` stands and the `clean` inside it
+    // does not count twice.
+    let mut hits: Vec<(usize, &'static str)> = TAKES_AWAY_WORDS
+        .iter()
+        .flat_map(|word| word_hits(&low, word).into_iter().map(move |at| (at, *word)))
+        .collect();
+    hits.sort_by_key(|(at, word)| (*at, std::cmp::Reverse(word.len())));
+    let mut takes: Vec<String> = Vec::new();
+    let mut covered_to = 0;
+    for (at, word) in hits {
+        if at < covered_to {
+            continue;
+        }
+        let before = low[..at].trim_end();
+        // A noun behind an article (the cleanup, a delete) is not the act; neither is a participle that says what
+        // happens ("has their data deleted", "is removed at landing").
+        let noun = ARTICLES.iter().any(|a| ends_with_word(before, a));
+        let said = word.ends_with("ed")
+            && (PASSIVE.iter().any(|p| ends_with_word(before, p)) || TAKEN_THINGS.iter().any(|t| ends_with_word(before, t)));
+        covered_to = at + word.len();
+        if !noun && !said {
+            takes.push(word.to_owned());
+        }
+    }
+    if takes.is_empty() {
+        return None;
+    }
+    let mut things: Vec<String> = Vec::new();
+    for word in TAKEN_THINGS {
+        if word_hits(&low, word).iter().any(|&at| !room_is_capacity(&low, at, word)) {
+            things.push(word.to_owned());
+        }
+    }
+    if takes.iter().any(|t| MOVE_FORMS.contains(&t.as_str())) {
+        things.retain(|t| MOVE_THINGS.contains(&t.as_str()));
+    }
+    (!things.is_empty()).then_some((takes, things))
+}
+
+pub fn takes_away(row: &Map<String, Value>) -> Option<TakesAway> {
+    let (own, brief) = act_lines(row);
+    if own.is_empty() && brief.is_empty() {
+        return None;
+    }
+    let mut out = TakesAway::default();
+    for (text, is_own) in [(&own, true), (&brief, false)] {
+        for clause in clauses(text) {
+            if let Some((takes, things)) = clause_takes(clause) {
+                out.takes.extend(takes);
+                out.things.extend(things);
+                out.own |= is_own;
+                out.clauses.push(clause.to_owned());
+            }
+        }
+    }
+    if out.takes.is_empty() {
+        return None;
+    }
+    let refs: Vec<&str> = row
+        .get("refs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    // A row whose own act or refs name a file of the repository changes code a landing carries: never held. When only
+    // the brief's act lines say it, code named anywhere in the brief says the same: on its cause line as on its act
+    // lines.
+    let said = (!out.own).then(|| comments_text(row));
+    let code = names_code_file(&own)
+        .or_else(|| refs.iter().find_map(|r| names_code_file(r)))
+        .or_else(|| said.as_deref().and_then(names_code_file));
+    if code.is_some() {
+        return None;
+    }
+    out.takes.sort();
+    out.takes.dedup();
+    out.things.sort();
+    out.things.dedup();
+    Some(out)
+}
+
+/// The project a row is filed under: its `project`, else its `about`.
+fn row_project(row: &Map<String, Value>) -> &str {
+    row.get("project")
+        .or_else(|| row.get("about"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("")
+}
+
+/// Who on the row said a held row may go: the author of a comment holding a line that begins with [`MAY_LINE`] and
+/// says yes, when the author is the owner (a person) or a lead by name: the row's own `lead`, a seat whose record says
+/// `lead`, or the lead of the row's project. The last such line of theirs decides, so a later no takes back an earlier
+/// yes. No other word is read: a line in the title or the next line is the seat's own writing, and a sentence of any
+/// kind is nobody's word. None when nobody did, or when a reading that decides it did not read.
+fn may_line(global: &Path, row: &Map<String, Value>, cache: &mut PassCache) -> Option<String> {
+    let project = row_project(row);
+    let (mut last_lets, mut last_by) = (None, String::new());
+    for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        let Some(by) = c.get("by").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty()) else { continue };
+        let low = c.get("text").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let Some(lets) = line_lets(&low) else { continue };
+        let named_lead = row.get("lead").and_then(Value::as_str).is_some_and(|l| l.trim().eq_ignore_ascii_case(by));
+        if named_lead || cache.is_owner(global, by) || cache.is_lead(global, by, project) {
+            last_lets = Some(lets);
+            last_by = by.to_owned();
+        }
+    }
+    last_lets.filter(|lets| *lets).map(|_| last_by)
+}
+
+/// What the last line of `low` (already lowercased) that begins with [`MAY_LINE`] says: None when no line does; true
+/// when it says yes, false when it says no.
+fn line_lets(low: &str) -> Option<bool> {
+    low.lines().into_iter().filter_map(|line| {
+        let word = line.trim_start().strip_prefix(MAY_LINE)?.trim_start();
+        let first = word.split_whitespace().next()?;
+        match first.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | ')')) {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        }
+    }).next_back()
+}
+
+/// Why `row` is held for a seat of `family` because its act takes away what somebody else may still use: the one line
+/// [`TAKES_AWAY_HOLD`]. None for a seat outside tiers 2 and 3, a switched-off hold ([`TAKES_AWAY_KEY`]), an act that
+/// takes nothing away, and a row carrying the fixed line of the owner's or a lead's in a comment.
+pub fn takes_away_hold_cached(
+    global: &Path,
+    row: &Map<String, Value>,
+    family: Option<&str>,
+    words: &[String],
+    cache: &mut PassCache,
+) -> Option<&'static str> {
+    if policy_for_family(family, words) != Policy::Brief
+        || !cache.takes_away_switch(global)
+        || cache.takes_away_of(row).is_none()
+    {
+        return None;
+    }
+    may_line(global, row, cache).is_none().then_some(TAKES_AWAY_HOLD)
+}
+
 /// Evaluate whether `row` may start on a seat of `family` at `now`, reusing `finished` and `cache` across a pass.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_row_cached(
@@ -1073,11 +1798,14 @@ pub fn gate_row_cached(
     cache: &mut PassCache,
 ) -> (BriefCheck, GateVerdict) {
     let check = inspect_cached(global, row, family, words, cache);
-    if policy_for_family(family, words) != Policy::Brief
-        || finished.row(row)
-        || crate::finished::trunk_commit(row).is_some()
-        || live_look_sha(global, row).is_some()
-    {
+    if policy_for_family(family, words) != Policy::Brief {
+        return (check, GateVerdict::Allow);
+    }
+    if let Some(hold) = takes_away_hold_cached(global, row, family, words, cache) {
+        let age_s = row_entry_at(row).map_or(0.0, |t| (now - t).max(0.0));
+        return (check, GateVerdict::Stop { missing: vec![hold], age_s });
+    }
+    if finished.row(row) || crate::finished::trunk_commit(row).is_some() || live_look_sha(global, row).is_some() {
         return (check, GateVerdict::Allow);
     }
     let missing = check.missing();
@@ -1119,6 +1847,234 @@ pub fn gate_row(
         None,
     );
     gate_row_cached(global, row, family, words, grace_h, now, &finished, &mut cache)
+}
+
+
+/// The comment that ends a row, as [`no_cure_hold`] names it.
+#[derive(Clone, Debug)]
+pub struct NoCure {
+    /// Who wrote the verdict (`by` of the comment).
+    pub by: String,
+    /// The comment's `at` epoch, 0 when it carries none.
+    pub at: f64,
+    /// The words that carry the verdict, clipped for a one-line reason.
+    pub said: String,
+}
+
+impl NoCure {
+    /// The hold's one sentence, naming who ended the row, the words that say so, and how the hold lifts.
+    pub fn why(&self) -> String {
+        format!(
+            "a comment by {} ends the row: \"{}\" — a later GO or new brief of the same seat lifts it",
+            self.by, self.said
+        )
+    }
+}
+
+/// What one comment's newest verdict says for its row: the row ends, or the same person's later word takes a
+/// standing end back. `Ends` carries the words that say so, for the hold's reason.
+enum RowVerdict {
+    Ends(String),
+    Lifts,
+}
+
+/// The verdict `text` carries as a row comment, None when it judges nothing: quoted spans never count (a
+/// `"NO CURE"` inside somebody else's sentence is talk, not a verdict), and `NO on <sha>` names a commit,
+/// never the row.
+fn row_verdict(text: &str) -> Option<RowVerdict> {
+    let plain = unquote_spans(text);
+    let t = plain.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(said) = ends_row_said(t) {
+        return Some(RowVerdict::Ends(said));
+    }
+    if says_go(t) || is_new_brief(t) {
+        return Some(RowVerdict::Lifts);
+    }
+    None
+}
+
+/// Whether `text` — one comment — is a NO verdict that ends its row (the `Ends` arm of [`row_verdict`]). The
+/// comment door asks this of the comment just written to tell the owner once (`comment_ask`).
+pub fn no_cure_verdict(text: &str) -> bool {
+    matches!(row_verdict(text), Some(RowVerdict::Ends(_)))
+}
+
+/// Whether `text` — one comment — moves the row's end verdict either way: a sentence-opening NO CURE / END THE ROW / CLOSE THIS ROW, a GO, or a new BRIEF (the `Lifts` arm).
+pub fn verdict_comment(text: &str) -> bool {
+    row_verdict(text).is_some()
+}
+
+/// `text` with every `"..."` span replaced by a space: a quoted no inside somebody else's sentence does not
+/// hold, and a quoted GO does not lift. An unclosed quote is literal (it ends nothing it did not open).
+fn unquote_spans(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let (n, mut out, mut i) = (chars.len(), String::with_capacity(text.len()), 0);
+    while i < n {
+        if chars[i] == '"' {
+            if let Some(close) = chars[i + 1..].iter().position(|&c| c == '"') {
+                out.push(' ');
+                i += close + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `low` (already lowercased) starts with `word` at a word boundary.
+fn starts_word(low: &str, word: &str) -> bool {
+    low.starts_with(word)
+        && low[word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn no_on_commit(low: &str) -> bool {
+    let Some(rest) = low.strip_prefix("no on ") else { return false };
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    word.len() >= 7
+        && word.chars().all(|c| c.is_ascii_hexdigit())
+        && word.chars().any(|c| c.is_ascii_digit())
+        && rest[word.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+/// The byte offsets where a sentence of `t` opens: the text's own first word and the first word after each
+/// `.`, `!`, `?` or newline, each past whitespace and markdown bullets (`-`, `*`, `>`), so "- end the row"
+/// still opens with the verdict. A `;` or `:` does not open one — "No: the test passes" and "read it; NO
+/// CURE." keep the verdict inside the sentence, where it is talk.
+fn sentence_starts(t: &str) -> Vec<usize> {
+    let b = t.as_bytes();
+    let open = |mut j: usize| {
+        loop {
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && matches!(b[j], b'-' | b'*' | b'>') {
+                j += 1;
+                continue;
+            }
+            return j;
+        }
+    };
+    let mut out = vec![open(0)];
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b'.' | b'!' | b'?' | b'\n') {
+            let j = open(i + 1);
+            if j < b.len() {
+                out.push(j);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn follows_allows_verdict(tail: &str) -> bool {
+    let tail = tail.trim_start();
+    let Some(first) = tail.chars().next() else {
+        return true;
+    };
+    if !first.is_alphanumeric() {
+        return true;
+    }
+    ["with this", "now", "here"].iter().any(|w| starts_word(tail, w))
+}
+
+/// The words of `t` that carry an end verdict, or None: a sentence of `t` that OPENS with the verdict — `NO CURE`, `END THE ROW` or `CLOSE THIS ROW` as its first words ([`sentence_starts`], [`follows_allows_verdict`]).
+fn ends_row_said(t: &str) -> Option<String> {
+    let low = t.to_ascii_lowercase();
+    if no_on_commit(&low) {
+        return None;
+    }
+    for at in sentence_starts(t) {
+        let rest = &low[at..];
+        for phrase in ["no cure", "end the row", "close this row"] {
+            if starts_word(rest, phrase) && follows_allows_verdict(&rest[phrase.len()..]) {
+                return Some(phrase_said(t, at, phrase.len()));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `t` says GO: a line that opens with the word (GO, GO:, go ahead), the lift a later comment of the
+/// same person carries.
+fn says_go(t: &str) -> bool {
+    t.lines().any(|line| {
+        let l = line.trim().trim_start_matches(['-', '*', ' ']).trim_start().to_ascii_lowercase();
+        l == "go" || (l.starts_with("go") && l[2..].chars().next().is_some_and(|c| !c.is_ascii_alphanumeric()))
+    })
+}
+
+/// Whether `t` is a new brief: a labelled line of the diagnostic core (`wrong:`, `cause:`, `change:`) — a
+/// comment carrying one takes a standing end back, as the gate's own brief fields read it.
+fn is_new_brief(t: &str) -> bool {
+    brief_fields(t).any(|(key, _)| matches!(key, "wrong" | "cause" | "change"))
+}
+
+/// The sentence of `t` around the phrase at `at..at+len`, clipped — for a verdict's quote.
+fn phrase_said(t: &str, at: usize, len: usize) -> String {
+    let bytes = t.as_bytes();
+    let mut start = at;
+    while start > 0 && !matches!(bytes[start - 1], b'.' | b'!' | b'?' | b'\n') {
+        start -= 1;
+    }
+    let mut end = at + len;
+    while end < bytes.len() && !matches!(bytes[end], b'.' | b'!' | b'?' | b'\n') {
+        end += 1;
+    }
+    clip_words(t[start..end].trim(), 160)
+}
+
+/// `s` as one line of at most `max` chars.
+fn clip_words(s: &str, max: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(max).collect()
+}
+
+fn newest_verdict<'a>(
+    comments: &'a [Value],
+    person: &str,
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> Option<(bool, &'a Map<String, Value>, String)> {
+    for c in comments.iter().rev().filter_map(Value::as_object) {
+        let Some(by) = c.get("by").and_then(Value::as_str) else { continue };
+        if !fleetd_bones::seat_passes::lifecycle::same_seat(person, by, aliases) {
+            continue;
+        }
+        let Some(text) = c.get("text").and_then(Value::as_str) else { continue };
+        match row_verdict(text) {
+            Some(RowVerdict::Ends(said)) => return Some((true, c, said)),
+            Some(RowVerdict::Lifts) => return Some((false, c, String::new())),
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn no_cure_hold(global: Option<&Path>, row: &Map<String, Value>) -> Option<NoCure> {
+    let comments = row.get("comments").and_then(Value::as_array).filter(|a| !a.is_empty())?;
+    let aliases = global.map(fleetd_seats::record::current_names).unwrap_or_default();
+    let aliases = aliases.as_ref();
+    let owner = crate::record::owner_of(row);
+    let lead = global.and_then(|g| crate::actuator::project_lead(g, crate::verbs::tagged_project(row)));
+    for person in [lead.as_deref(), (!owner.is_empty()).then_some(owner)].into_iter().flatten() {
+        if let Some((true, c, said)) = newest_verdict(comments, person, aliases) {
+            return Some(NoCure {
+                by: c.get("by").and_then(Value::as_str).unwrap_or(person).to_owned(),
+                at: c.get("at").and_then(Value::as_f64).unwrap_or(0.0),
+                said,
+            });
+        }
+    }
+    None
 }
 
 fn writer_word(tier_words: &[String]) -> Option<&str> {
@@ -1797,9 +2753,9 @@ mod tests {
     #[test]
     fn draft_only_comment_markers_and_frontier_digit_families() {
         let words = tier_brief_words(&Map::new());
-        // Frontier digit-suffixed families (e.g. live demosd seat, gpt5) stay tier 1 (Policy::None),
+        // Frontier digit-suffixed families (e.g. live demotd seat, gpt5) stay tier 1 (Policy::None),
         // while gptoss must NOT match gpt and stays Policy::Brief.
-        assert_eq!(policy_for_family(Some("demosd"), &words), Policy::None);
+        assert_eq!(policy_for_family(Some("demotd"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt5"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gptoss"), &words), Policy::Brief);
 
@@ -1863,7 +2819,7 @@ mod tests {
             "id": "task/25058",
             "kind": "task",
             "state": "open",
-            "owner": "fleet-demotc-qwen-2",
+            "owner": "fleet-demovc-qwen-2",
             "priority": "P2",
             "created": now,
             "title": "Switches that ship off, first 35: does the help text say what ends that?",
@@ -1871,7 +2827,7 @@ mod tests {
             "criterion": "python3 /srv/fleet/journal/2026-12-25-qwen-supply/grade.py 08-off-switches-a ends with both parts kept, and one comment on task/24079 names the findings file and the counts",
             "refs": ["task/24079"],
             "comments": [{
-                "by": "fleet-demogd-expert",
+                "by": "fleet-demohd-expert",
                 "at": now,
                 "text": "ROW: task/25058. task/24079 waits: 71 overdue switches, \"end\" = check whether it has happened, \"nothing\" = delete or turn on.\n\
 INPUT: /srv/fleet/journal/2026-12-25-qwen-supply/jobs/08-off-switches-a/input.md, 35 items in parts A and B. All you need stands in it; run none of the commands in it.\n\
@@ -1892,7 +2848,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_ok = row_map(json!({
             "id": "task/25059",
             "kind": "task",
-            "owner": "fleet-demotc-qwen-2",
+            "owner": "fleet-demovc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1908,7 +2864,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_missing_stuck = row_map(json!({
             "id": "task/25060",
             "kind": "task",
-            "owner": "fleet-demotc-qwen-2",
+            "owner": "fleet-demovc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1937,29 +2893,29 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let self_briefed = row_map(json!({
             "id": "task/25061",
             "kind": "task",
-            "owner": "fleet-demotc-qwen-2",
+            "owner": "fleet-demovc-qwen-2",
             "created": now,
             "title": "Fix parser",
             "next": "patch it",
             "comments": [{
-                "by": "fleet-demotc-qwen-2",
+                "by": "fleet-demovc-qwen-2",
                 "at": now + 1.0,
                 "text": "wrong: parser drops blank lines\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags must not change\nrun: cargo test -p foo\nstuck: if schema differs"
             }]
         }));
         let (ck_self, v_self) = gate_row(&dir, &self_briefed, Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_self.self_brief_ignored, "cheap seat self-briefing must set self_brief_ignored");
-        assert!(v_self.blocks_start(), "fleet-demotc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
-        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demotc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
+        assert!(v_self.blocks_start(), "fleet-demovc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
+        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demovc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
         assert!(
             self_note.contains("do not count until a stronger seat answers"),
             "handoff note must explain why cheap-seat lines did not count: {self_note}"
         );
 
-        // Once a stronger seat answers on the row AFTER fleet-demotc-qwen-2's brief comment, it counts and passes!
+        // Once a stronger seat answers on the row AFTER fleet-demovc-qwen-2's brief comment, it counts and passes!
         let mut endorsed = self_briefed.clone();
         endorsed.get_mut("comments").unwrap().as_array_mut().unwrap().push(json!({
-            "by": "fleet-demogd-expert",
+            "by": "fleet-demohd-expert",
             "at": now + 5.0,
             "text": "confirmed, go ahead"
         }));
@@ -1977,7 +2933,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
         let mk = |id: &str, crit: Option<&str>, by: &str, text: &str| {
-            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
+            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
                 "title": "Fix parser timeout", "next": "patch parser", "comments": [{"by": by, "at": now, "text": text}]});
             if let Some(c) = crit { m["criterion"] = json!(c); }
             row_map(m)
@@ -1985,9 +2941,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
         // (1) Prose criterion alone must stop code jobs; concrete command in criterion passes.
         let base_txt = "wrong: loops on trailing bytes\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags\nask: if schema differs";
-        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demogd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demohd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1.read_only && v1.blocks_start() && ck1.missing() == vec!["the test or command that decides"]);
-        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demogd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demohd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1_ok.read_only && ck1_ok.complete() && !v1_ok.blocks_start());
 
         // (2) KIND: cure/long-build, change:, or "no build on the hub" must stay a CODE job; KIND: read (no build) stays read.
@@ -1998,11 +2954,11 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
             ("task/25066", "change: update bar.rs\nINPUT: /srv/jobs/bar.rs\nRUN: fab test -p fleetd-tasks (no build on the hub)\nSTUCK: ask"),
             ("task/25069", "wrong: bug\ncause: rust/crates/foo/src/bar.rs:42\nrun: fab test -p foo (no build on the hub)\nask: if unclear"),
         ] {
-            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demogd-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
+            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demohd-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
             assert!(!ck.read_only && v.blocks_start(), "{id} must stay a stopped CODE job: {ck:?} {v:?}");
         }
         let read_txt = "KIND: read (no build)\nINPUT: /srv/jobs/items.md\nDONE WHEN: counts printed\nSTUCK: ask";
-        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demogd-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demohd-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_rp.read_only && ck_rp.complete() && !v_rp.blocks_start());
 
         // (3) PassCache reads each author seat at most once per pass (and pre-seeded hits memory directly).
@@ -2036,7 +2992,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let claude_seat = dir.join("seats").join("claude-writer.json");
         std::fs::write(&claude_seat, json!({"seat": "claude-writer", "family": "anthropic"}).to_string()).unwrap();
         let claude_row = row_map(json!({
-            "id": "task/25167", "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
+            "id": "task/25167", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "claude-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -2050,7 +3006,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let qwen_seat = dir.join("seats").join("qwen-writer.json");
         std::fs::write(&qwen_seat, json!({"seat": "qwen-writer", "family": "qwen4"}).to_string()).unwrap();
         let qwen_row = row_map(json!({
-            "id": "task/25168", "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
+            "id": "task/25168", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "qwen-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -2066,8 +3022,8 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     fn a_read_only_row_is_a_read_job_and_its_owners_brief_counts() {
         let words = tier_brief_words(&Map::new());
         let row = |title: &str, next: &str, text: &str| {
-            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demotc-qwen-2", "title": title, "next": next,
-                "comments": [{"by": "fleet-demotc-qwen-2", "text": text}]}))
+            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demovc-qwen-2", "title": title, "next": next,
+                "comments": [{"by": "fleet-demovc-qwen-2", "text": text}]}))
         };
         let check = |r: &Map<String, Value>| inspect_with_authors(r, Some("qwen4"), &words, &mut |_| None);
         let read = check(&row(
@@ -2095,25 +3051,25 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let _ = live_since(&dir, now - 60.0);
 
         let held_close = row_map(json!({
-            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj",
+            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demovc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
-            "ev": "close_proposal", "by": "fleet-demotc-qwen-2", "at": now,
-            "close_proposal": {"by": "fleet-demotc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "ev": "close_proposal", "by": "fleet-demovc-qwen-2", "at": now,
+            "close_proposal": {"by": "fleet-demovc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(matches!(gate_row(&dir, &held_close, Some("qwen4"), &words, 48.0, now + 10.0).1, GateVerdict::Allow));
 
         let superseded = row_map(json!({
-            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj", "lead": "lead-a",
+            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demovc-qwen-2", "project": "proj", "lead": "lead-a",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [],
             "ev": "comment", "by": "lead-a", "at": now + 5.0,
             "comments": [{"by": "lead-a", "at": now + 5.0, "text": "needs fix"}],
-            "close_proposal": {"by": "fleet-demotc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "close_proposal": {"by": "fleet-demovc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(gate_row(&dir, &superseded, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start());
 
         let sha = "c".repeat(40);
         let cured = row_map(json!({
-            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj",
+            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demovc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
             "observed": {"by": "trunk-meter", "rank": "measured", "ts": now,
                          "commit": {"repo": "/repo", "sha": sha, "trunk": "origin/main"}},
@@ -2173,7 +3129,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let repo_str = repo.to_string_lossy().into_owned();
 
         let row = |extra: Value| {
-            let mut m = json!({"id": "task/26691", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2",
+            let mut m = json!({"id": "task/26691", "kind": "task", "state": "open", "owner": "fleet-demovc-qwen-2",
                 "project": "fleet", "created": now, "title": "Fix", "next": "fix", "refs": [], "comments": []});
             for (k, v) in extra.as_object().cloned().unwrap_or_default() { m[k] = v; }
             row_map(m)
@@ -2243,16 +3199,467 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     fn owed_by_writer_word_over_lead_and_policy_passes_writer_over() {
         // A `writer=SEAT` word in `tasks.tier_briefs` names the brief writer; no word falls to the lead.
         let mut words = tier_brief_words(&Map::new());
-        words.push("writer=fleet-demorc".to_owned());
-        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "worker-q"), "fleet-demorc",
+        words.push("writer=fleet-demosc".to_owned());
+        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "worker-q"), "fleet-demosc",
             "a service maker with a writer word owes the writer");
         assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &[], "worker-q"), "lead-a",
             "a service maker with no writer word owes the lead");
         // The writer rests when it is the row's own owner or a system seat: fall to the lead.
-        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "fleet-demorc"), "lead-a",
+        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "fleet-demosc"), "lead-a",
             "a writer that is the row's own owner rests, falling to the lead");
         // policy_for_family passes a `writer=` word over without a complaint: the families still read.
         assert_eq!(policy_for_family(Some("qwen4"), &words), Policy::Brief);
         assert_eq!(policy_for_family(Some("codex"), &words), Policy::None);
+    }
+
+    #[test]
+    fn takes_away_reads_both_halves_of_one_clause_and_spares_what_is_never_held() {
+        let row = |title: &str, next: &str| row_map(json!({"id": "task/1", "kind": "task", "title": title, "next": next}));
+        let words = |r: &Map<String, Value>| takes_away(r).map(|t| (t.takes.clone(), t.things.clone(), t.own));
+        let case = words(&row(
+            "Superseded branches and work folders go, and new ones end with their work",
+            "count branches and folders again a day after 12-30 3:15 PM PT; folders go only by fab work gc",
+        ));
+        assert_eq!(case, Some((vec!["superseded".to_owned()], vec!["branches".to_owned(), "folders".to_owned()], true)), "the row of the case takes away");
+        // Both halves, one clause: a word of taking away AND a thing taken.
+        assert_eq!(words(&row("The old rooms", "delete every folder of fleet-wt not on the lane board")).map(|t| t.0), Some(vec!["delete".to_owned()]));
+        assert_eq!(words(&row("Clean up the work folders", "count them")).map(|t| t.0), Some(vec!["clean up".to_owned()]));
+        assert!(words(&row("The old rooms", "delete every one of them")).is_none(), "the halves in two clauses, a pronoun between, are not read");
+        assert!(words(&row("Delete nothing yet", "count the old rooms")).is_none(), "a taking word with no thing in its clause");
+        assert!(words(&row("The work folders of ended lanes", "count them")).is_none(), "a thing with no taking word");
+        assert!(takes_away(&row_map(json!({"id": "task/2", "comments": []}))).is_none(), "no act and no title");
+        // A rule, a noun, a passive: said, not done.
+        assert!(words(&row("A clean-up never takes a landed lane whose folder a timer still runs from", "write the timer here")).is_none(), "a rule about taking away");
+        assert!(words(&row("A page that says how a member has their Facebook data deleted", "write it")).is_none(), "what happens, not what to do");
+        assert!(words(&row("demobb-opus gets room again: it moves to another account", "look")).is_none(), "room meaning capacity");
+        // `move` takes a place, never a file or a datum of the code.
+        assert!(words(&row("Uploads", "let staged files expire or move them once")).is_none());
+        assert!(words(&row("Release train", "events data drop Aug 22")).is_none());
+        assert_eq!(words(&row("The rooms", "move the folder of each ended lane to the archive")).map(|t| t.0), Some(vec!["move".to_owned()]));
+        // Never held: the sweepers, one's own lane and scratch.
+        assert!(words(&row("The old rooms", "fab work release --superseded takes the ended lanes")).is_none());
+        assert!(words(&row("Before landing", "remove the draft test file from my lane")).is_none());
+        assert!(words(&row("Before landing", "clean up the scratch files under /tmp")).is_none());
+        // Never held: code a landing changes, named by the row's own act, by its refs, or by the brief when only the
+        // brief's act lines say it.
+        let cleaner = row_map(json!({"id": "task/3", "title": "workgc: the names pass deletes local branches a worktree still has checked out",
+            "next": "fix rust/crates/fleetd-tasks/src/workgc_names.rs so in_use() reads both prefixes"}));
+        assert!(takes_away(&cleaner).is_none(), "a row whose own act names a file of the repository changes code");
+        let by_ref = row_map(json!({"id": "task/4", "title": "the names pass deletes local branches", "next": "land read-first",
+            "refs": ["rust/crates/fleetd-tasks/src/workgc_names.rs"]}));
+        assert!(takes_away(&by_ref).is_none(), "a ref naming the file says the same");
+        let brief_only = row_map(json!({"id": "task/5", "title": "The old rooms", "next": "count them",
+            "comments": [{"by": "lead-a", "text": "change: delete the folders of ended lanes (workgc.rs, the names pass)"}]}));
+        assert!(takes_away(&brief_only).is_none(), "only the brief's act lines say it, and the brief names code");
+        let brief_act = row_map(json!({"id": "task/6", "title": "The old rooms", "next": "count them",
+            "comments": [{"by": "lead-a", "text": "change: delete the folders of ended lanes by a script of your own"}]}));
+        assert_eq!(words(&brief_act).map(|t| (t.0, t.2)), Some((vec!["delete".to_owned()], false)), "the brief's act line alone says it, and no code is named");
+        // Words inside a lane name or a longer word are not words.
+        assert!(words(&row("Step 8 of the shared rooms", "a person frees the chain (shared-room-moved-projects-1230)")).is_none());
+        assert!(words(&row("The names pass", "workgc reads refs/heads/lane/ alone")).is_none());
+    }
+
+    #[test]
+    fn a_code_row_whose_brief_names_its_file_anywhere_is_never_held() {
+        let row = |text: &str| row_map(json!({"id": "task/8", "kind": "task", "title": "The engine takes away its old look texts", "next": "Brief on the row; land read-first",
+            "comments": [{"by": "lead-a", "text": text}]}));
+        let takes = |text: &str| takes_away(&row(text)).map(|t| t.takes);
+        let brief = "wrong: files pile up in the landing folder\ncause: PLACE writes them\nchange: in the engine's hourly part, delete the old files\nkeep: running lanes\ntest: cargo test";
+        let no_file = brief.replace("PLACE", "the engine");
+        assert_eq!(takes(&no_file).as_deref(), Some(&["delete".to_owned()][..]), "no file of the repository named: the brief's act line alone says it, so the row is held");
+        for place in ["rust/crates/fleetd-land/src/rollup.rs:120", "rollup.rs"] {
+            let named = brief.replace("PLACE", place);
+            assert!(takes(&named).is_none(), "{place}: a file of the repository named on the cause line makes it a code row");
+        }
+        // A path with no ending is no file of code to the measure, on the cause line as on an act line.
+        let script = brief.replace("PLACE", "scripts/stage-fleetd");
+        assert!(takes(&script).is_some(), "a path that ends in nothing is read as no code");
+    }
+
+    #[test]
+    fn takes_away_hold_is_for_tiers_2_and_3_and_yields_to_the_owners_or_a_leads_comment() {
+        let words = tier_brief_words(&Map::new());
+        let dir = std::env::temp_dir().join(format!("g5-17905-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seats")).unwrap();
+        let now = 1_800_000_000.0;
+        let _ = live_since(&dir, now - 60.0);
+        // The case's row with a whole brief, so a Stop can only be the takes-away hold.
+        let brief = json!({"by": "fleet-demohd-expert", "at": now, "text": "wrong: old rooms stand\ncause: rust/crates/fleetd-tasks/src/workgc_names.rs:438\nkeep: running lanes\ntest: fab work gc says kept=0\nask: if a room is in use"});
+        let case = |extra: Value| {
+            let mut m = json!({"id": "task/25482", "kind": "task", "state": "open", "owner": "fleet-demovc-qwen-2", "project": "fleet-dev",
+                "created": now, "title": "Superseded branches and work folders go, and new ones end with their work",
+                "next": "count them again a day later", "refs": [], "comments": [brief.clone()]});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() { m[k] = v; }
+            row_map(m)
+        };
+        let line = |r: &Map<String, Value>, fam: &str| {
+            match gate_row(&dir, r, Some(fam), &words, 48.0, now + 10.0).1 {
+                GateVerdict::Stop { missing, .. } => Some(missing.join("; ")),
+                _ => None,
+            }
+        };
+        let held = line(&case(json!({})), "qwen4").unwrap();
+        assert!(held.contains(TAKES_AWAY_HOLD) && held.contains("tasks.tier_brief_takes_away"), "{held}");
+        assert!(line(&case(json!({})), "claude").is_none(), "a tier 1 seat is never held");
+        assert!(line(&case(json!({})), "gemini-agy").is_none(), "a say-only family is never held");
+        // The finished-row exemptions ask only for a brief: the hold comes first.
+        assert!(line(&case(json!({"observed": {"by": "admin", "rank": "measured", "ts": now, "commit": {"repo": "/repo", "sha": "c".repeat(40), "trunk": "origin/main"}}})), "qwen4").is_some(), "a row with a trunk commit is still held for a tier 3 seat");
+        // The owner's line, or a lead's by name in a comment, lets it through; a line in the act does not; nor another seat's.
+        let said = |by: &str, text: &str| json!({"comments": [brief.clone(), {"by": by, "at": now, "text": text}]});
+        assert!(line(&case(said("owner", "may-delete: yes")), "qwen4").is_none(), "the fixed form by the owner");
+        assert!(line(&case(said("owner", "owner: may")), "qwen4").is_some(), "a may in a sentence is read by nobody");
+        let lead_said = json!({"lead": "fleet-demomc", "comments": [brief.clone(), {"by": "fleet-demomc", "at": now, "text": "may-delete: yes"}]});
+        assert!(line(&case(lead_said), "qwen4").is_none(), "the lead named on the row");
+        std::fs::write(dir.join("seats").join("lead-seat.json"), json!({"seat": "lead-seat", "role": "lead"}).to_string()).unwrap();
+        assert!(line(&case(said("lead-seat", "looked.\nmay-delete: yes")), "qwen4").is_none(), "a seat whose record says lead, the form at the start of a line");
+        assert!(line(&case(said("lead-seat", "I read it. may-delete: yes")), "qwen4").is_some(), "the form inside a sentence is no word");
+        assert!(line(&case(said("lead-seat", "looked, nothing to say")), "qwen4").is_some(), "a lead's comment with no word of may");
+        assert!(line(&case(said("fleet-demohd-expert", "may")), "qwen4").is_some(), "a tier 1 seat that is not a lead");
+        assert!(line(&case(json!({"next": "count them again; fleet-demomc: may"})), "qwen4").is_some(), "a may in the act is the seat's own writing");
+        // The setting switches it off; its read falls back to the shipped default.
+        assert!(takes_away_on(&Map::new()) && takes_away_on(&row_map(json!({"tasks.tier_brief_takes_away": "x"}))));
+        assert!(!takes_away_on(&row_map(json!({"tasks.tier_brief_takes_away": false}))));
+        std::fs::write(dir.join("settings.json"), json!({"tasks.tier_brief_takes_away": false}).to_string()).unwrap();
+        assert!(line(&case(json!({})), "qwen4").is_none(), "the setting off holds nothing");
+        std::fs::write(dir.join("settings.json"), json!({"tasks.tier_brief_takes_away": true}).to_string()).unwrap();
+        assert!(line(&case(json!({})), "qwen4").is_some(), "the setting on holds the row");
+        // Two rows in one pass over one cache: each answers for itself, and the measured act is read once per revision.
+        let mut cache = PassCache::default();
+        let free = row_map(json!({"id": "task/7", "title": "Fix the parser", "next": "patch it"}));
+        assert!(takes_away_hold_cached(&dir, &case(json!({})), Some("qwen4"), &words, &mut cache).is_some());
+        assert!(takes_away_hold_cached(&dir, &free, Some("qwen4"), &words, &mut cache).is_none());
+        assert!(takes_away_hold_cached(&dir, &case(json!({})), Some("qwen4"), &words, &mut cache).is_some());
+        assert_eq!(cache.acts.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decides_label_allows_the_first_brief_to_start() {
+        let words = tier_brief_words(&Map::new());
+        let dir = std::env::temp_dir().join(format!("g5-18185-brief-decides-{}", std::process::id()));
+        let now = 1_798_706_082.0172172;
+        // The original first comment's shape, with stand-in project and seat names and no later test: addition.
+        let brief = "kind: scale (doubled code, take out). Repository demo-app.
+wrong: the same 21 lines stand three times.
+cause: packages/llm-router/src/providers/openai.ts:85, opencode-go.ts:143, openrouter.ts:115.
+change: one exported function in a file under providers/; the three import it.
+keep: every caller gets the same answer as today. what must not change: responses, stored data, logs, secrets handling; no new package.
+decides: the llm-router tests of the three providers.
+when to ask: app-lead, before landing and if a copy differs. check both ways. rollback: fleet land undo LANE WHY, only if it breaks something.";
+        let decide = "decides: the llm-router tests of the three providers.";
+        let gate = |text: &str| {
+            let row = row_map(json!({
+                "id": "task/28185", "kind": "task", "state": "open", "project": "demo-app",
+                "owner": "worker-q", "created": now, "title": "One normalizeToolCalls for the OpenAI-shaped providers",
+                "next": "Share normalizeToolCalls between openai, opencode-go and openrouter",
+                "refs": ["7e777c0cfe91"], "criteria": ["one definition in packages/llm-router, its tests green by job number"],
+                "comments": [{"by": "lead-a", "at": now + 0.24, "text": text}]
+            }));
+            gate_row(&dir, &row, Some("qwen4"), &words, 0.0, now + 10.0)
+        };
+        let prose = format!("BRIEF. {}", brief.replace(decide, "The check is simple; DeCiDeS: the llm-router tests of the three providers."));
+        for (shape, text) in [("original", brief), ("slash", &brief.replace('\n', " / ")), ("prose", &prose)] {
+            let (check, verdict) = gate(text);
+            assert_eq!(verdict, GateVerdict::Allow, "{shape}: {:?}", check.missing());
+        }
+        for missing in ["decides:", "decide: the llm-router tests", "the llm-router tests decide"] {
+            let (check, verdict) = gate(&brief.replace(decide, missing));
+            assert!(verdict.blocks_start(), "{missing}: {verdict:?}");
+            assert_eq!(check.missing(), ["the test or command that decides"], "{missing}");
+        }
+    }
+
+    #[test]
+    fn brief_first_word_prose_labels_count_mid_line() {
+        let words = tier_brief_words(&Map::new());
+        let dir = std::env::temp_dir().join(format!("g5-17946-brief-prose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 1_800_000_000.0;
+        let _ = live_since(&dir, now - 60.0);
+
+        let prose_brief = "BRIEF, lead, 3:50 PM PT. The way of task/27822 again, move only: census.rs first, alone in its landing, cut by what its parts are about into pieces of 1,500 lines or less; then autoswitch/mod.rs, modes.rs, board.rs, one file a landing. keep: every pub path (re-export), no line rewritten, tests unchanged; proof is your content-multiset check in the row. NOT in this row: gathering the root's files into folders, it moves 80,000 lines under everybody's open lanes for no reader; the criterion's second half falls away. When: only with a free helper, after 17682's table and what is P1. Ask when a move needs a new pub.";
+        let row = row_map(json!({
+            "id": "task/27946", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
+            "title": "census.rs is 7,818 lines and 253 functions", "next": "cut census.rs by what its parts are about",
+            "comments": [{"by": "fleet-demomc", "at": now, "text": prose_brief}]
+        }));
+        let (ck, v) = gate_row(&dir, &row, Some("qwen4"), &words, 48.0, now + 10.0);
+        assert!(ck.has_must_not_change, "keep: mid-line must count: {ck:?}");
+        assert!(ck.has_test_or_cmd, "proof is / test: mid-line must count: {ck:?}");
+        assert!(ck.has_when_to_ask, "Ask when mid-line must count: {ck:?}");
+        assert!(ck.has_cause_file_line, "move-only brief with bare file name must count as cause: {ck:?}");
+        assert!(ck.complete(), "the prose brief counts as a whole brief: {:?}", ck.missing());
+        assert!(!v.blocks_start(), "the prose brief must allow start: {v:?}");
+
+        // The same text without "keep:" and without any keep prose phrase: keep is named as missing.
+        let no_keep = prose_brief
+            .replace("keep: every pub path (re-export), no line rewritten, tests unchanged; ", "")
+            .replace("no line rewritten", "each line moved")
+            .replace("tests unchanged", "tests split");
+        let row_no_keep = row_map(json!({
+            "id": "task/17946b", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
+            "title": "census.rs is 7,818 lines and 253 functions", "next": "cut census.rs by what its parts are about",
+            "comments": [{"by": "fleet-demomc", "at": now, "text": no_keep}]
+        }));
+        let (ck2, _) = gate_row(&dir, &row_no_keep, Some("qwen4"), &words, 48.0, now + 10.0);
+        assert!(!ck2.has_must_not_change, "without keep: the keep part must be missing: {ck2:?}");
+        assert!(ck2.missing().contains(&"what must not change"), "keep must be named missing: {ck2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_only_brief_bare_file_name_is_the_cause() {
+        assert!(change_is_move_only("move only: census.rs first"));
+        assert!(change_is_move_only("split only"));
+        assert!(change_is_move_only("cut only"));
+        assert!(change_is_move_only("move-only"), "the hyphen reads the same as the space");
+        assert!(!change_is_move_only("fix the parser"));
+        assert!(!change_is_move_only("rewrite the code"));
+
+        // A bare file name that exists once in the tree.
+        assert_eq!(bare_file_name_in("census.rs"), Some("census.rs"));
+        assert_eq!(bare_file_name_in("board.rs:1648"), Some("board.rs"));
+        assert_eq!(bare_file_name_in("rust/crates/foo/bar.rs"), None, "a path with / is not a bare name");
+        assert_eq!(bare_file_name_in("the parser"), None, "a word with no extension is not a file");
+
+        // A substring of another word is not the phrase: "remove", "executed" and "cuticle" are not moves.
+        assert!(!change_is_move_only("remove the dead code"), "remove is not a move: the substring must not count");
+        assert!(!change_is_move_only("executed the plan"), "executed is not a cut: the substring must not count");
+        assert!(!change_is_move_only("cuticle care"), "cuticle is not a cut: the substring must not count");
+        // The reader's find: an incidental verb without "only" is not a move-only change.
+        assert!(!change_is_move_only("the name is cut at 80 characters"), "an incidental cut is not move-only");
+        assert!(!change_is_move_only("split the file into pieces"), "split without only is not move-only");
+        assert!(!change_is_move_only("the move of census.rs"), "move without only is not move-only");
+    }
+
+    #[test]
+    fn incidental_verb_and_file_elsewhere_do_not_carry_the_cause() {
+        let words = tier_brief_words(&Map::new());
+        let dir = std::env::temp_dir().join(format!("g5-17946-cause-scoped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 1_800_000_000.0;
+        let _ = live_since(&dir, now - 60.0);
+
+        // "fix the parser in board.rs, the name is cut at 80" with keep/test/ask: no cause owed.
+        let incidental = row_map(json!({
+            "id": "task/17946c", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
+            "title": "fix the parser in board.rs, the name is cut at 80", "next": "patch it",
+            "comments": [{"by": "fleet-demomc", "at": now, "text": "wrong: parser hangs\nkeep: CLI flags\ntest: cargo test\nask: if schema differs"}]
+        }));
+        let (ck, _) = gate_row(&dir, &incidental, Some("qwen4"), &words, 48.0, now + 10.0);
+        assert!(!ck.has_cause_file_line, "an incidental verb and a file elsewhere must not carry the cause: {ck:?}");
+        assert!(ck.missing().contains(&"cause at file:line"), "the row must still miss its cause: {ck:?}");
+
+        // One block that says move only AND names the file carries the cause.
+        let one_block = row_map(json!({
+            "id": "task/17946d", "kind": "task", "owner": "fleet-demovc-qwen-2", "created": now,
+            "title": "census.rs is too long", "next": "cut it by its parts",
+            "comments": [{"by": "fleet-demomc", "at": now, "text": "wrong: census.rs is 7,818 lines\nchange: move only census.rs into a folder\nkeep: CLI flags\ntest: cargo test\nask: if a move needs a new pub"}]
+        }));
+        let (ck2, _) = gate_row(&dir, &one_block, Some("qwen4"), &words, 48.0, now + 10.0);
+        assert!(ck2.has_cause_file_line, "one move-only block naming the file carries the cause: {ck2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brief_fields_prose_reads_mid_line_labels() {
+        let text = "BRIEF, lead. keep: every pub path; proof is your content-multiset check; ask when a move needs a new pub.";
+        let fields: Vec<_> = brief_fields_prose(text).into_iter().collect();
+        assert!(fields.iter().any(|(k, v)| *k == "keep" && v.contains("every pub path")));
+        assert!(fields.iter().any(|(k, v)| *k == "test" && v.contains("content-multiset")));
+        assert!(fields.iter().any(|(k, v)| *k == "ask" && v.contains("new pub")));
+
+        // A label with any case counts: "Keep:" and "TEST:" read like "keep:" and "test:".
+        let mixed = "BRIEF. Keep: every pub path; TEST: the multiset; Change: move only; Ask when stuck.";
+        let fields_mixed: Vec<_> = brief_fields_prose(mixed).into_iter().collect();
+        assert!(fields_mixed.iter().any(|(k, v)| *k == "keep" && v.contains("every pub path")), "Keep: must count: {fields_mixed:?}");
+        assert!(fields_mixed.iter().any(|(k, v)| *k == "test" && v.contains("multiset")), "TEST: must count: {fields_mixed:?}");
+        assert!(fields_mixed.iter().any(|(k, v)| *k == "change" && v.contains("move only")), "Change: must count: {fields_mixed:?}");
+        assert!(fields_mixed.iter().any(|(k, v)| *k == "ask" && v.contains("stuck")), "Ask when must count: {fields_mixed:?}");
+
+        // A non-BRIEF comment is read as today (line by line).
+        let non_brief = "keep: every pub path\nproof is your content-multiset check";
+        let fields2: Vec<_> = brief_fields(non_brief).collect();
+        // The first line "keep: every pub path" is read as a keep field.
+        assert!(fields2.iter().any(|(k, v)| *k == "keep" && v.contains("every pub path")));
+        // The second line "proof is your content-multiset check" is NOT read as a test field
+        // because it is not at the start of a line in a BRIEF comment.
+        assert!(!fields2.iter().any(|(k, _)| *k == "test"), "non-BRIEF comments must not read mid-line labels");
+
+        // A BRIEF comment written as labelled lines still reads its labels line by line:
+        // the prose path must not drop the line reading.
+        let labelled = "BRIEF\nkeep: every pub path\ntest: cargo test\nask when stuck";
+        let fields3: Vec<_> = brief_fields(labelled).collect();
+        assert!(fields3.iter().any(|(k, v)| *k == "keep" && v.contains("every pub path")), "labelled BRIEF keep must count: {fields3:?}");
+        assert!(fields3.iter().any(|(k, v)| *k == "test" && v.contains("cargo test")), "labelled BRIEF test must count: {fields3:?}");
+        assert!(fields3.iter().any(|(k, v)| *k == "ask" && v.contains("stuck")), "labelled BRIEF ask must count: {fields3:?}");
+    }
+
+    #[test]
+    fn cited_places_take_path_line_tokens() {
+        let places = cited_places("cause: rust/crates/foo/src/bar.rs:42 and board.rs:7, see 12:30, host:80");
+        let paths: Vec<&str> = places.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["rust/crates/foo/src/bar.rs", "board.rs"]);
+        assert_eq!(places[0].line, Some(42));
+        assert_eq!(places[1].line, Some(7));
+        // A path with no line still counts as a place (its line is None).
+        let places = cited_places("cause: rust/crates/foo/src/bar.rs");
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].line, None);
+        assert!(cited_places("cause: task/123 and lane/foo and origin/main and and/or").is_empty());
+        assert!(cited_places("cause: /etc/hosts and ~/home").is_empty());
+        // A folder (no ending) is not a place; a file under it is.
+        assert!(cited_places("cause: rust/crates/foo").is_empty());
+        assert_eq!(cited_places("cause: rust/crates/foo/src/bar.rs").len(), 1);
+    }
+
+    #[test]
+    fn case_witness_names_a_day_or_a_row_or_words() {
+        assert!(case_names_a_witness("on 2026-12-30 the parser hung"));
+        assert!(case_names_a_witness("yesterday at job_123 it failed"));
+        assert!(case_names_a_witness("the row task/27900 shows it"));
+        assert!(case_names_a_witness(r#"it said "cannot read" then died"#));
+        assert!(!case_names_a_witness("it hung"));
+        assert!(!case_names_a_witness("the parser fails sometimes"));
+    }
+
+    #[test]
+    fn case_witness_notes_fire_only_without_a_witness() {
+        let notes = case_witness_notes("case: it hung\nkeep: the error codes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0], "the case names nobody who saw it: when, where, which words?");
+        assert!(case_witness_notes("case: on 2026-12-30 it hung").is_empty());
+        assert!(case_witness_notes("cause: a/b.rs:3\ncase: task/12 saw it").is_empty());
+    }
+
+    #[test]
+    fn verify_cited_places_against_a_real_main() {
+        let base = std::env::temp_dir().join(format!("brief-verify-17920-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let git = Git { timeout: std::time::Duration::from_secs(30) };
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&base)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e.invalid"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(base.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/b.rs"), "x\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "add sub"]);
+
+        let checkouts = vec![base.clone()];
+        // A right path and line: silent.
+        let text = "cause: a.rs:2 and sub/b.rs:1";
+        let places = cited_places(text);
+        assert!(verify_cited_places(&checkouts, &git, &places, text, "the comment went in").is_empty(), "a right path and line must be silent");
+        // A missing bare name with a line: named (the line cannot live in a file main lacks).
+        let text = "cause: nofile.rs:3";
+        let places = cited_places(text);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("nofile.rs") && notes[0].contains("no file"), "got: {notes:?}");
+        // A line past the end: named with the count.
+        let text = "cause: a.rs:99";
+        let places = cited_places(text);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("a.rs:99") && notes[0].contains("3 lines"), "got: {notes:?}");
+        // A project whose main is not here: silent.
+        let nowhere = vec![base.join("not-a-checkout")];
+        let text = "cause: a.rs:99";
+        let places = cited_places(text);
+        assert!(verify_cited_places(&nowhere, &git, &places, text, "the comment went in").is_empty(), "a project not here must be silent");
+        let text = "keep: the fix is in nofile.rs:3";
+        let places = cited_places(text);
+        assert!(verify_cited_places(&checkouts, &git, &places, text, "the comment went in").is_empty(), "a comment without a cause: field must be silent");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_cited_places_reads_a_bare_name_by_its_last_part() {
+        let base = std::env::temp_dir().join(format!("brief-verify-17967-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("rust/crates/x/src")).unwrap();
+        std::fs::create_dir_all(base.join("pages")).unwrap();
+        let git = Git { timeout: std::time::Duration::from_secs(30) };
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&base)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e.invalid"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        // The six names of the case: start.rs, engine.rs, idle_claims.rs under folders; state.json,
+        // board.json, history.json of a running machine, nowhere in the tree.
+        std::fs::write(base.join("rust/crates/x/src/start.rs"), "one\n").unwrap();
+        std::fs::write(base.join("rust/crates/x/src/engine.rs"), "two\n").unwrap();
+        std::fs::write(base.join("rust/crates/x/src/idle_claims.rs"), "three\n").unwrap();
+        std::fs::write(base.join("pages/state.json"), "{}\n").unwrap();
+        std::fs::write(base.join("pages/board.json"), "{}\n").unwrap();
+        std::fs::write(base.join("pages/history.json"), "{}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        let checkouts = vec![base.clone()];
+        // The six names above give no line: start.rs, engine.rs and idle_claims.rs are found by their
+        // last part under a folder; state.json, board.json and history.json stand with no line, so
+        // a bare name found nowhere is silence too.
+        let text = "cause: start.rs and engine.rs and idle_claims.rs and state.json and board.json and history.json";
+        let places = cited_places(text);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert!(notes.is_empty(), "got: {notes:?}");
+        // One path with a folder that main lacks gives the line (keep).
+        let text = "cause: rust/crates/x/src/gone.rs:12";
+        let places = cited_places(text);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert_eq!(notes.len(), 1, "got: {notes:?}");
+        assert!(notes[0].contains("gone.rs") && notes[0].contains("no file"), "got: {notes:?}");
+        let text = "see wallet-gui/mobile/scripts/android-emu-loop.sh and journal/2026-12-29-brief-lot-count.py:3";
+        let places = cited_places(text);
+        assert_eq!(places.len(), 2);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert!(notes.is_empty(), "got: {notes:?}");
+        // A bare name found nowhere WITH a line is named too (the cited line has no file to live in).
+        let text = "cause: nowhere-else.json:4";
+        let places = cited_places(text);
+        let notes = verify_cited_places(&checkouts, &git, &places, text, "the comment went in");
+        assert_eq!(notes.len(), 1, "got: {notes:?}");
+        assert!(notes[0].contains("nowhere-else.json") && notes[0].contains("no file"), "got: {notes:?}");
+        let other = base.with_extension("other");
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(other.join("rust/scripts")).unwrap();
+        std::fs::write(other.join("rust/scripts/gate.sh"), "one\n").unwrap();
+        for args in [&["init", "-q", "-b", "master"][..], &["add", "."], &["commit", "-qm", "init"]] {
+            let out = std::process::Command::new("git").arg("-C").arg(&other)
+                .args(["-c", "user.name=T", "-c", "user.email=t@e.invalid"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let both = vec![base.clone(), other.clone()];
+        let looked = format!("{}, {}",
+            base.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+            other.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+        let said = |checkouts: &[PathBuf], text: &str| verify_cited_places(checkouts, &git, &cited_places(text), text, "the comment went in");
+        assert_eq!(said(&both, "cause: rust/scripts/gate.sh:1 and rust/crates/x/src/start.rs"), Vec::<String>::new());
+        assert_eq!(said(&both, "cause: rust/scripts/gone.sh"), [format!("note, the comment went in: main has no file rust/scripts/gone.sh (looked in: {looked})")]);
+        // A line past the end: the repository that has the file speaks, and a bare name beside its longer path is that path.
+        assert_eq!(said(&both, "cause: rust/scripts/gate.sh, then gate.sh:9"), [format!("note, the comment went in: rust/scripts/gate.sh:9, main holds 1 lines (looked in: {looked})")]);
+        // One repository that does not read says nothing.
+        assert_eq!(said(&[base.clone(), base.join("not-a-checkout")], "cause: rust/scripts/gone.sh"), Vec::<String>::new());
+        assert!(said(&both, "cause: rust/scripts/gone.sh at 3e0ce640136").is_empty(), "a path with a sha beside it must be silent");
+        assert!(said(&both, "cause: rust/scripts/gone.sh on lane/helper-x").is_empty(), "a path with a lane beside it must be silent");
+        assert!(said(&both, "keep: the fix is in rust/scripts/gone.sh").is_empty(), "a comment without a cause: field must be silent");
+        assert_eq!(said(&both, "saw this break at 3e0ce640136 in rust/scripts/gate.sh\ncause: rust/scripts/gate.sh:99"), [format!("note, the comment went in: rust/scripts/gate.sh:99, main holds 1 lines (looked in: {looked})")]);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

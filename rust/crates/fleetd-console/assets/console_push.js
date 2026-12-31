@@ -20,6 +20,8 @@ if (worker) ready().catch((err) => console.error("push worker:", err));
 if (!key) return;
 // The worker cannot read the page: leave it the key its "shown" is sent with.
 globalThis.caches?.open("fleet-push").then((c) => c.put("/push-page-key", new Response(key))).catch(() => {});
+// The page opened: the worker says now what it kept of "shown" while the console could not be reached (only where a worker can be: an insecure page has none, and to ask for one there is a script error).
+if (worker) ready().then((reg) => reg.active?.postMessage("fleet-push:page-open")).catch(() => {});
 // The message whose press opened this page, once: the phone dropped its words with the press.
 let told;
 const stand = () => { if (told && !told.isConnected) document.querySelector("main").before(told); };

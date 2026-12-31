@@ -95,6 +95,7 @@ pub fn cli(
     (loops, healing): (&Loops, Option<&heal::Fold>),
     words: &[String],
     by: Option<&str>,
+    cwd: Option<&str>,
 ) -> CliAnswer {
     let (verb, args) = match words.split_first() {
         Some((v, a)) => (v.as_str(), a),
@@ -102,7 +103,7 @@ pub fn cli(
     };
     match verb {
         "q" if asks_help(args) => CliAnswer { lines: lines(USAGE), ..CliAnswer::default() },
-        "q" => q(shared, kernel, regs, (loops, healing), args),
+        "q" => q(shared, kernel, regs, (loops, healing), args, cwd),
         "jobs" if asks_help(args) => CliAnswer { lines: lines(JOBS_USAGE), ..CliAnswer::default() },
         "jobs" => jobs(shared, kernel, regs, keeper, args),
         "heal" => heal_verb(loops, args, words, by),
@@ -127,6 +128,7 @@ fn q(
     regs: &[Registration],
     (loops, healing): (&Loops, Option<&heal::Fold>),
     args: &[String],
+    cwd: Option<&str>,
 ) -> CliAnswer {
     let Some((name, rest)) = args.split_first() else {
         return CliAnswer {
@@ -142,7 +144,7 @@ fn q(
         "clock" => clock(shared, rest),
         "loops" => return loops_section(shared, regs, loops, rest),
         "heal" => return heal_section(shared, kernel, regs, (loops, healing), rest),
-        _ => return projection(shared, name, rest),
+        _ => return projection(shared, name, rest, cwd),
     };
     CliAnswer {
         lines: out,
@@ -228,7 +230,7 @@ fn listing(shared: &Shared) -> Vec<String> {
     out
 }
 
-fn projection(shared: &Shared, name: &str, args: &[String]) -> CliAnswer {
+fn projection(shared: &Shared, name: &str, args: &[String], cwd: Option<&str>) -> CliAnswer {
     let id = format!("q:{name}");
     let mounted = hold(&shared.book).jobs.get(&id).is_some_and(|j| j.mounted);
     if !mounted {
@@ -249,7 +251,7 @@ fn projection(shared: &Shared, name: &str, args: &[String]) -> CliAnswer {
             ..CliAnswer::default()
         };
     };
-    match cell.and_then(|c| hold(&c).answer(args)) {
+    match cell.and_then(|c| hold(&c).answer_at(args, cwd)) {
         Some(Ok(lines)) => CliAnswer {
             lines,
             ..CliAnswer::default()
@@ -673,6 +675,24 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             out.push(line);
         }
     }
+    if let Some(job) = flag(args, "--releases") {
+        let root = shared.live.root();
+        let lines = crate::clock::read_release_lines(root, job, crate::clock::RELEASE_LINES_KEEP);
+        out.push(format!("releases: {} kept call-window lines for {job} (last {} per job)", lines.len(), crate::clock::RELEASE_LINES_KEEP));
+        for l in &lines {
+            let release = if l.release.is_empty() { "unknown".to_string() } else { l.release.clone() };
+            out.push(format!(
+                "{:<40} release {release}  first {:.1}ms  mean of calls 2-11 {:.1}ms  at {}",
+                l.job,
+                l.first_ms,
+                l.mean_ms,
+                crate::kernel::clock_hm(Some(l.at))
+            ));
+        }
+        if lines.is_empty() {
+            out.push(format!("releases: no call-window line yet for {job}: the eleventh call of a release ends the window"));
+        }
+    }
     out
 }
 
@@ -872,35 +892,200 @@ fn parse_schedule_period_s(sched: &str) -> Option<f64> {
     None
 }
 
-/// Each loaded timer unit's last trigger timestamp (epoch seconds), from the shared census's named-units
-/// `show` (goal/12): `Id,LastTriggerUSec` blocks memoized per unit set per window; `Id=`/`Names=` aliases
-/// share one block, so each unit's block is read once.
-fn loaded_timer_last_runs(units: &[String], timeout: Duration) -> Result<BTreeMap<String, f64>, String> {
+/// Repeating cadence and last trigger read straight from a loaded systemd `.timer` unit's `systemctl --user show` block, so `jobs-silent` and `fleet jobs` use the unit's own period instead of a second number kept in `ledger/duty5.jsonl`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TimerFacts {
+    last_run_s: Option<f64>,
+    period_s: Option<f64>,
+    schedule: Option<String>,
+}
+
+/// Parse a systemd human-formatted timespan (as printed by `systemctl show` in `TimersMonotonic`,
+/// e.g. `5min`, `1h`, `2min 30s`, `500ms`) into seconds. Returns `None` on empty, `0`, `infinity`,
+/// or any unrecognized token.
+fn parse_systemd_span_s(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("infinity") || s == "0" {
+        return None;
+    }
+    let mut total = 0.0f64;
+    let mut any = false;
+    for tok in s.split_whitespace() {
+        let num_end = tok
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(tok.len());
+        if num_end == 0 {
+            return None;
+        }
+        let val: f64 = tok[..num_end].parse().ok()?;
+        let mult = match tok[num_end..].to_ascii_lowercase().as_str() {
+            "y" | "year" | "years" => 365.25 * SEC_PER_DAY,
+            "month" | "months" => 30.4375 * SEC_PER_DAY,
+            "w" | "week" | "weeks" => 7.0 * SEC_PER_DAY,
+            "d" | "day" | "days" => SEC_PER_DAY,
+            "h" | "hr" | "hour" | "hours" => SEC_PER_HOUR,
+            "min" | "m" => SEC_PER_MIN,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "ms" | "msec" => 1e-3,
+            "us" | "usec" | "µs" => 1e-6,
+            _ => return None,
+        };
+        total += val * mult;
+        any = true;
+    }
+    (any && total > 0.0).then_some(total)
+}
+
+/// Extract the value of `key=` inside a systemd `{ key=val ; ... }` property block.
+fn systemd_braced_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    let start = line.find(&prefix)? + prefix.len();
+    let rest = &line[start..];
+    let end = rest.find([';', '}']).unwrap_or(rest.len());
+    let val = rest[..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+/// Parse a systemd `OnCalendar=` expression into its repeating period in seconds and a concise
+/// display string (`at HH:MM` for daily `*-*-* HH:MM:SS`, else `on <expr>`).
+fn parse_systemd_calendar_period(expr: &str) -> (Option<f64>, String) {
+    let trimmed = expr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let shortcut = match lower.as_str() {
+        "minutely" => Some(SEC_PER_MIN),
+        "hourly" => Some(SEC_PER_HOUR),
+        "daily" => Some(SEC_PER_DAY),
+        "weekly" => Some(7.0 * SEC_PER_DAY),
+        "monthly" => Some(30.4375 * SEC_PER_DAY),
+        "yearly" | "annually" => Some(365.25 * SEC_PER_DAY),
+        _ => None,
+    };
+    if let Some(p) = shortcut {
+        return (Some(p), format!("on {trimmed}"));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let (has_dow, date_time) = match parts.as_slice() {
+        [dow, d, t] if !dow.contains('-') && !dow.contains(':') => (true, (*d, *t)),
+        [d, t] => (false, (*d, *t)),
+        _ => return (None, format!("on {trimmed}")),
+    };
+    let (date, time) = date_time;
+    if has_dow {
+        return (Some(7.0 * SEC_PER_DAY), format!("on {trimmed}"));
+    }
+    if date != "*-*-*" {
+        return (None, format!("on {trimmed}"));
+    }
+    let hms: Vec<&str> = time.split(':').collect();
+    if hms.len() < 2 {
+        return (None, format!("on {trimmed}"));
+    }
+    let step_of = |field: &str| -> Option<f64> {
+        let (_, step) = field.split_once('/')?;
+        step.parse::<f64>().ok().filter(|v| *v > 0.0)
+    };
+    let is_num = |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit());
+    let (h, m) = (hms[0], hms[1]);
+    if h == "*" {
+        if m == "*" {
+            return (Some(SEC_PER_MIN), format!("on {trimmed}"));
+        }
+        if let Some(step) = step_of(m) {
+            return (Some(step * SEC_PER_MIN), format!("on {trimmed}"));
+        }
+        if is_num(m) {
+            return (Some(SEC_PER_HOUR), format!("on {trimmed}"));
+        }
+    } else if let Some(step) = step_of(h) {
+        return (Some(step * SEC_PER_HOUR), format!("on {trimmed}"));
+    } else if is_num(h) && is_num(m) {
+        return (Some(SEC_PER_DAY), format!("at {h}:{m}"));
+    }
+    (None, format!("on {trimmed}"))
+}
+
+/// Parse one `systemctl --user show` block for a `.timer` unit (`Id,LastTriggerUSec,TimersMonotonic,TimersCalendar`).
+fn parse_timer_block(block: &str) -> Option<(String, TimerFacts)> {
+    let mut id: Option<String> = None;
+    let mut last_run_s: Option<f64> = None;
+    let mut best_period: Option<(f64, String)> = None;
+    for line in block.lines() {
+        if let Some(v) = line.strip_prefix("Id=") {
+            id = v.trim().strip_suffix(".timer").map(str::to_owned);
+        } else if let Some(v) = line.strip_prefix("LastTriggerUSec=") {
+            let trimmed = v.trim();
+            if let Ok(ts) = trimmed.strip_prefix('@').unwrap_or(trimmed).parse::<f64>() {
+                if ts > 0.0 {
+                    last_run_s = Some(ts);
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("TimersMonotonic=") {
+            // Only repeating triggers (`OnUnitActiveUSec`, `OnUnitInactiveUSec`) define a period;
+            // one-shot `OnBootUSec` / `OnStartupUSec` / `OnActiveUSec` lines are ignored.
+            let repeating = systemd_braced_field(v, "OnUnitActiveUSec")
+                .or_else(|| systemd_braced_field(v, "OnUnitInactiveUSec"));
+            if let Some(span) = repeating {
+                if let Some(p) = parse_systemd_span_s(span) {
+                    if best_period.as_ref().is_none_or(|(cur, _)| p < *cur) {
+                        best_period = Some((p, format!("every {span}")));
+                    }
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("TimersCalendar=") {
+            if let Some(expr) = systemd_braced_field(v, "OnCalendar") {
+                let (period, label) = parse_systemd_calendar_period(expr);
+                if let Some(p) = period {
+                    if best_period.as_ref().is_none_or(|(cur, _)| p < *cur) {
+                        best_period = Some((p, label));
+                    }
+                }
+            }
+        }
+    }
+    let unit = id?;
+    let (period_s, schedule) = match best_period {
+        Some((p, s)) => (Some(p), Some(s)),
+        None => (None, None),
+    };
+    Some((unit, TimerFacts { last_run_s, period_s, schedule }))
+}
+
+/// Resolve a systemd timer job's display schedule and silence period: the loaded timer unit's own
+/// repeating cadence always wins over the ledger/setting fallback so no second number can drift.
+fn resolve_unit_timer_schedule(facts: Option<&TimerFacts>, fallback_sched: String) -> (String, Option<f64>) {
+    let sched = facts
+        .and_then(|f| f.schedule.clone())
+        .unwrap_or_else(|| fallback_sched.clone());
+    let period = facts
+        .and_then(|f| f.period_s)
+        .or_else(|| parse_schedule_period_s(&fallback_sched));
+    (sched, period)
+}
+
+/// Each loaded timer unit's last trigger timestamp and repeating period, from one memoized
+/// `systemctl --user show` call (`goal/12`): `Id,LastTriggerUSec,TimersMonotonic,TimersCalendar`
+/// blocks memoized per unit set per window; `Id=`/`Names=` aliases share one block.
+fn loaded_timer_facts(units: &[String], timeout: Duration) -> Result<BTreeMap<String, TimerFacts>, String> {
     if units.is_empty() {
         return Ok(BTreeMap::new());
     }
     let timers: Vec<String> = units.iter().map(|u| format!("{u}.timer")).collect();
-    let blocks = fleetd_infra::unit_census::user_unit_show_named(&timers, "Id,LastTriggerUSec", timeout)
-        .map_err(|e| format!("{e}: timer last runs are UNKNOWN"))?;
-    let prop = |block: &str, key: &str| -> Option<String> {
-        let want = format!("{key}=");
-        block.lines().filter_map(|l| l.strip_prefix(&want)).next_back().map(|v| v.trim().to_owned())
-    };
-    let mut runs = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for block in blocks.values() {
-        if !seen.insert(block.as_str()) {
-            continue;
-        }
-        let id = prop(block, "Id").and_then(|v| v.strip_suffix(".timer").map(str::to_owned));
-        let last = prop(block, "LastTriggerUSec").and_then(|v| {
-            v.strip_prefix('@').unwrap_or(v.as_str()).parse::<f64>().ok().filter(|t| *t > 0.0)
-        });
-        if let (Some(u), Some(ts)) = (id, last) {
-            runs.insert(u, ts);
+    let blocks = fleetd_infra::unit_census::user_unit_show_named(
+        &timers,
+        "Id,LastTriggerUSec,TimersMonotonic,TimersCalendar",
+        timeout,
+    )
+    .map_err(|e| format!("{e}: timer last runs are UNKNOWN"))?;
+    let mut facts_by_unit = BTreeMap::new();
+    for (key, block) in &blocks {
+        if let Some((unit, facts)) = parse_timer_block(block) {
+            if let Some(alias) = key.strip_suffix(".timer") {
+                facts_by_unit.insert(alias.to_owned(), facts.clone());
+            }
+            facts_by_unit.insert(unit, facts);
         }
     }
-    Ok(runs)
+    Ok(facts_by_unit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,14 +1137,14 @@ fn collect_jobs(
 ) -> (Vec<Value>, Option<String>) {
     let settings = shared.live.now();
     let units = loaded_units();
-    let (timer_last, show_err) = match &units {
+    let (timer_facts, show_err) = match &units {
         Ok(u) => {
             let loaded: Vec<String> = regs
                 .iter()
                 .filter(|r| r.is_unit_timer())
                 .filter_map(|r| r.unit.as_ref().filter(|n| u.get(*n).is_some_and(|st| st != "not-loaded" && st != "unknown")).cloned())
                 .collect();
-            match loaded_timer_last_runs(&loaded, crate::settings::UNITS_READ_TIMEOUT) {
+            match loaded_timer_facts(&loaded, crate::settings::UNITS_READ_TIMEOUT) {
                 Ok(m) => (m, None),
                 Err(e) => (BTreeMap::new(), Some(e)),
             }
@@ -981,9 +1166,9 @@ fn collect_jobs(
                 Err(_) => "unknown".into(),
             };
             let is_loaded = state != "not-loaded" && state != "unknown";
-            let sched = schedule(shared, r);
-            let p = parse_schedule_period_s(&sched);
-            let last_run = timer_last.get(&unit).copied();
+            let facts = timer_facts.get(&unit);
+            let (sched, p) = resolve_unit_timer_schedule(facts, schedule(shared, r));
+            let last_run = facts.and_then(|f| f.last_run_s);
             (sched, state, is_loaded, u64::from(last_run.is_some()), 0usize, None, None, p, last_run, None, 0u64, 0u64, 0u64)
         } else if let Some(name) = r.id.strip_prefix("timer:kernel:remedy:").filter(|n| kernel.has_remedy(n)) {
             let (st, runs, last_at) = match ran.get(name) {
@@ -1439,5 +1624,82 @@ mod tests {
         assert_eq!(got.checked, 2);
         assert_eq!(got.grey, 1);
         assert_eq!(got.units_err.as_deref(), Some("systemctl refused"));
+    }
+
+    #[test]
+    fn unit_timer_period_comes_from_unit_and_silences_at_three_periods() {
+        let block = "\
+Id=fleet-dev-release-follow.timer
+TimersMonotonic={ OnUnitActiveUSec=5min ; next_elapse=2d 19h 54min 38.945273s }
+TimersMonotonic={ OnBootUSec=15min ; next_elapse=15min }
+LastTriggerUSec=@1798665684
+";
+        let (unit, facts) = super::parse_timer_block(block).expect("timer block parses");
+        assert_eq!(unit, "fleet-dev-release-follow");
+        assert_eq!(facts.last_run_s, Some(1_798_665_684.0));
+        assert_eq!(facts.period_s, Some(300.0));
+        assert_eq!(facts.schedule.as_deref(), Some("every 5min"));
+
+        // Even when the ledger fallback still claims "every 60s", the timer's own 300s governs.
+        let (sched, period) = super::resolve_unit_timer_schedule(Some(&facts), "every 60s".into());
+        assert_eq!(sched, "every 5min");
+        assert_eq!(period, Some(300.0));
+
+        let last = facts.last_run_s.unwrap();
+        // 355s age on a 300s unit is healthy (not red); 901s (> 3 * 300s = 15 min) is red.
+        let (beat_355, why_355) = super::evaluate_job_beat(
+            "release_follow", true, Some(true), false, Some(last), None, None, period, 0, 0, None, last + 355.0, "duty 7",
+        );
+        assert_ne!(beat_355, "red", "355s age on 300s timer must not ring: {why_355:?}");
+        assert!(why_355.is_none());
+
+        let (beat_900, why_900) = super::evaluate_job_beat(
+            "release_follow", true, Some(true), false, Some(last), None, None, period, 0, 0, None, last + 900.0, "duty 7",
+        );
+        assert_ne!(beat_900, "red", "exactly 3 periods (900s) is not yet over 3 periods: {why_900:?}");
+
+        let (beat_901, why_901) = super::evaluate_job_beat(
+            "release_follow", true, Some(true), false, Some(last), None, None, period, 0, 0, None, last + 901.0, "duty 7",
+        );
+        assert_eq!(beat_901, "red");
+        assert!(
+            why_901.as_deref().is_some_and(|w| w.contains("> 3 periods of 300s")),
+            "expected > 3 periods of 300s, got {why_901:?}"
+        );
+    }
+
+    #[test]
+    fn parse_timer_block_handles_calendar_compound_spans_and_oneshot_boot() {
+        let daily = "\
+Id=fleet-upstream-watch.timer
+TimersCalendar={ OnCalendar=*-*-* 05:52:00 ; next_elapse=@1798725120 }
+LastTriggerUSec=@1798638751
+";
+        let (u, f) = super::parse_timer_block(daily).unwrap();
+        assert_eq!(u, "fleet-upstream-watch");
+        assert_eq!(f.period_s, Some(86_400.0));
+        assert_eq!(f.schedule.as_deref(), Some("at 05:52"));
+
+        let compound = "\
+Id=example.timer
+TimersMonotonic={ OnUnitInactiveUSec=1h 30min ; next_elapse=1h }
+TimersMonotonic={ OnUnitActiveUSec=2min 30s ; next_elapse=2min }
+";
+        let (_, fc) = super::parse_timer_block(compound).unwrap();
+        assert_eq!(fc.period_s, Some(150.0));
+        assert_eq!(fc.schedule.as_deref(), Some("every 2min 30s"));
+
+        let boot_only = "\
+Id=oneshot.timer
+TimersMonotonic={ OnBootUSec=15min ; next_elapse=15min }
+";
+        let (_, fb) = super::parse_timer_block(boot_only).unwrap();
+        assert_eq!(fb.period_s, None, "one-shot OnBootUSec must not become a repeating period");
+        let (sched, p) = super::resolve_unit_timer_schedule(Some(&fb), "every 10min".into());
+        assert_eq!(sched, "every 10min");
+        assert_eq!(p, Some(600.0));
+
+        assert_eq!(super::parse_systemd_calendar_period("*-*-* *:0/15:00").0, Some(900.0));
+        assert_eq!(super::parse_systemd_calendar_period("hourly").0, Some(3600.0));
     }
 }

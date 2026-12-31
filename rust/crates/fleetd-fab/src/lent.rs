@@ -38,10 +38,16 @@ const REPLY_CAP: usize = 256 << 10;
 /// Under this, and under crate::fit::LEAST_KB of memory, a machine starts no ordinary job, so it is refused at the door and not left idle.
 const LEAST_DISK_FREE_KB: u64 = 10 << 20;
 
-/// What is asked of a machine before anything is changed there: what fab needs, then what its plan is made of.
-pub(crate) const LOOK_SH: &str = concat!(include_str!("lent_check.sh"), include_str!("lent_look.sh"), "say checked yes\n");
+/// What is asked of a machine before anything is changed there: what fab needs, then what its plan is made of. Between them,
+/// the one overlay ask (`$A`): whether this machine may lay a layer over a shared folder, asked by the very text the node's
+/// probe asks (crate::requirements::JOB_ASKS_SH), and said as `layer` so `fab node add` can name it before the machine joins.
+/// It refuses nothing: a machine that cannot still joins, and builds in warm folders as it does today.
+pub(crate) const LOOK_SH: &str = concat!(include_str!("lent_check.sh"), include_str!("ask_overlay.sh"), r#"say layer "$A"
+"#, include_str!("drive_wear_smart.sh"), include_str!("drive_wear.sh"), include_str!("lent_look.sh"), "say checked yes\n");
 const SETUP_SH: &str = include_str!("lent_setup.sh");
 const LEAVE_SH: &str = include_str!("lent_leave.sh");
+/// What root runs once so SATA drives' wear can be read (lent_setup.sh), whole: the reading inside it is the one above.
+fn wear_timer() -> String { include_str!("drive_wear_timer.sh").replace("__SMART__\n", include_str!("drive_wear_smart.sh")) }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Leaving { pub why: String, pub since_ms: u64, #[serde(default)] pub now: bool }
@@ -335,14 +341,41 @@ fn word<'a>(params: &'a Value, key: &str) -> Result<&'a str, FabError> {
 
 /// Refuse what may not be asked at all, before anyone logs in anywhere.
 fn may_join(cfg: &FabConfig, snap: &StoreSnapshot, params: &Value) -> Result<Vec<String>, FabError> {
+    use crate::server::RpcDispatcher;
     let name = valid_name(word(params, "node")?)?;
     if snap.nodes.contains_key(name) || cfg.node_contact.has_row(name) || cfg.node_contact.lent(name).is_some() {
         return Err(FabError::new(ErrorCode::Conflict, format!("fab has a machine called {name} already (fab node status {name})")));
     }
     let projects: Vec<String> = params.get("projects").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect();
     if projects.is_empty() { return Err(bad("name the project this machine is for: --project P")); }
-    if let Some(p) = projects.iter().find(|p| !snap.projects.contains_key(*p)) { return Err(bad(format!("fab has no project called {p}"))); }
-    Ok(projects)
+    // Named by id or by name, as every door that takes `project` does; the machine's row keeps the id, which jobs carry.
+    let mut ids: Vec<String> = Vec::new();
+    for p in &projects {
+        match RpcDispatcher::find_project(snap, p) {
+            Ok(Some(id)) if !ids.iter().any(|own| own == id) => ids.push(id.to_owned()),
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(bad(format!("fab has no project called {p} (it has {})", names_near(snap, p)))),
+            Err(both) => return Err(bad(format!("{} projects are called {p}, so give --project one of their ids, {}", both.len(), both.join(" or ")))),
+        }
+    }
+    Ok(ids)
+}
+
+/// The names a refused `--project` could have meant, those that share its spelling first. A long-lived fab holds hundreds.
+fn names_near(snap: &StoreSnapshot, asked: &str) -> String {
+    const SAID: usize = 40;
+    let mut names: Vec<&str> = snap.projects.iter().map(|(id, p)| p.extra.get("display_name").and_then(Value::as_str).unwrap_or(id)).collect();
+    let asked = asked.to_lowercase();
+    let near = |n: &str| { let n = n.to_lowercase(); n.contains(&asked) || asked.contains(&n) };
+    names.sort_by_cached_key(|n| (!near(n), (*n).to_owned()));
+    names.dedup();
+    let more = names.len().saturating_sub(SAID);
+    names.truncate(SAID);
+    match (names.is_empty(), more) {
+        (true, _) => "none yet".to_owned(),
+        (false, 0) => names.join(", "),
+        (false, more) => format!("{} and {more} more", names.join(", ")),
+    }
 }
 
 /// `node.join`: the three steps of `fab node add`, asked in order by the client, which runs what it is handed over the person's own ssh.
@@ -384,6 +417,9 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
                 commands.push(ram_command(&format!("{}/{}/{}", facts.one("home"), folder(name), ram_at(plan)), plan.ram_folder_gb, facts.one("uid")));
             }
             if !swap_text.is_empty() { commands.push(swap_command(&swap_text)); }
+            // Root's part for SATA drives, which tell their wear to nobody else; only where this login may be root.
+            let wear = if settings.is_some() && facts.one("sata") == "yes" && !facts.one("root").is_empty() { wear_timer() } else { String::new() };
+            if !wear.is_empty() { commands.push("an hourly root timer (fab-drive-wear) that writes what its SATA drives say of their wear to /run/fab-drive-wear".to_owned()); }
             // Said in full before the yes, whoever runs them.
             if !commands.is_empty() { fit_doc[if facts.one("root").is_empty() { "for_its_administrator" } else { "runs_as_root" }] = json!(commands); }
             if params.get("preview").and_then(Value::as_bool) == Some(true) {
@@ -401,7 +437,7 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
             let fetch = if facts.fetches(boxed) { "1" } else { "0" };
             Ok(json!({ "ok": true, "tag": tag,
                 "setup_sh": with_vars(SETUP_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("KEY", &public), ("FETCH_BWRAP", fetch),
-                    ("RAM_GB", &settings.as_ref().map_or(0, |s| s.ram_folder_gb).to_string()), ("RAM_AT", settings.as_ref().map_or("", ram_at)), ("ROOT_BY", facts.one("root")), ("SWAP_TEXT", &swap_text), SWAP_FILE, SWAP_NOW, ("WORK_AT", &settings.as_mut().and_then(|s| s.work_at.take()).unwrap_or_default())]),
+                    ("RAM_GB", &settings.as_ref().map_or(0, |s| s.ram_folder_gb).to_string()), ("RAM_AT", settings.as_ref().map_or("", ram_at)), ("ROOT_BY", facts.one("root")), ("SWAP_TEXT", &swap_text), SWAP_FILE, SWAP_NOW, ("WEAR_TIMER", &wear), ("WORK_AT", &settings.as_mut().and_then(|s| s.work_at.take()).unwrap_or_default())]),
                 "fit": fit_doc,
                 "leave_sh": with_vars(LEAVE_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("SLICE", ""), SWAP_FILE, SWAP_NOW]) }))
         }
@@ -621,7 +657,7 @@ mod tests {
         let theirs = "ssh-ed25519 AAAAtheirs me@laptop\nssh-ed25519 AAAAx fab-lent-rented-00aab\n";
         std::fs::write(&keys, theirs).unwrap();
         let vars = [("FOLDER", "fab-lent-rented"), ("TAG", "fab-lent-rented-00aa"), ("KEY", "ssh-ed25519 AAAAours"), ("FETCH_BWRAP", "0"), ("RAM_GB", "0"), ("ROOT_BY", "self"), ("WORK_AT", other.to_str().unwrap()), ("SLICE", ""),
-            ("SWAP_TEXT", &swap_text("fab-lent-rented")), ("SWAP_FILE", swap_file.to_str().unwrap()), ("SWAP_NOW", swap_now.to_str().unwrap())];
+            ("SWAP_TEXT", &swap_text("fab-lent-rented")), ("WEAR_TIMER", ""), ("SWAP_FILE", swap_file.to_str().unwrap()), ("SWAP_NOW", swap_now.to_str().unwrap())];
         let said = sh(home, &with_vars(SETUP_SH, &vars));
         assert!(said.contains("ready=yes") && said.contains("said=vm.swappiness 10"), "{said}");
         assert_eq!(std::fs::read_to_string(swap_now).unwrap(), "10\n");
@@ -714,5 +750,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(at.join("marker")).unwrap(), "keep");
         assert!(!at.join("key").exists() && !at.join("known_hosts").exists());
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn a_join_takes_a_project_by_name_or_id_and_keeps_the_id() {
+        let mut snap = StoreSnapshot::new("test", 1, "test".into());
+        for (id, shown) in [("prj_1", "shop"), ("prj_2", "atlas"), ("prj_3", "twice"), ("prj_4", "twice")] {
+            snap.projects.insert(id.into(), serde_json::from_value(json!({"name": id, "description": "", "created_ms": 0, "display_name": shown})).unwrap());
+        }
+        let cfg = FabConfig { data_dir: fresh("by-name"), ..FabConfig::default() };
+        let ask = |projects: &[&str]| may_join(&cfg, &snap, &json!({ "node": "old-pc", "projects": projects }));
+        assert_eq!(ask(&["shop", "prj_2", "prj_1"]).map_err(|e| e.message), Ok(vec!["prj_1".to_owned(), "prj_2".to_owned()]));
+        let two = ask(&["twice"]).unwrap_err().message;
+        assert!(two.contains("prj_3") && two.contains("prj_4"), "{two}");
+        let none = ask(&["shoq"]).unwrap_err().message;
+        assert!(none.contains("no project called shoq") && none.contains("atlas, shop, twice"), "{none}");
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn the_look_asks_the_one_overlay_question_the_probe_asks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh("overlay");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // The look over ssh, in a shell of its own: the programs of this box but its bubblewrap (some have a real one), and the
+        // one this test gives it.
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for tool in std::fs::read_dir("/usr/bin").unwrap().map(|e| e.unwrap()).filter(|e| e.file_name() != "bwrap") {
+            std::os::unix::fs::symlink(tool.path(), tools.join(tool.file_name())).unwrap();
+        }
+        let look = |bwrap: &str| {
+            let bin = dir.join("bin");
+            let _ = std::fs::remove_dir_all(&bin);
+            std::fs::create_dir_all(&bin).unwrap();
+            if !bwrap.is_empty() {
+                std::fs::write(bin.join("bwrap"), format!("#!/bin/sh\n{bwrap}\n")).unwrap();
+                std::fs::set_permissions(bin.join("bwrap"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script = with_vars(LOOK_SH, &[("FOLDER", "fab-lent-rented")]);
+            let out = fleetd_infra::child::bounded(Command::new("bash").arg("-s").env("HOME", &home).env("PATH", format!("{}:{}", bin.display(), tools.display())), Some(script.as_bytes()), Duration::from_secs(120)).unwrap();
+            assert!(out.ok(), "the look did not end clean ({}): {}\n{}", out.code().map_or(-1, i32::from), out.err_text(), out.out_text());
+            out.out_text()
+        };
+        // ONE SOURCE: the look's ask and the probe's ask are the same text, so a machine asked at one place is asked the same at the other.
+        assert!(crate::requirements::JOB_ASKS_SH.contains(include_str!("ask_overlay.sh")), "the probe asks another text");
+        // A bubblewrap under 0.10, or a kernel with no overlay module: the ask fails there, and the machine says so.
+        let bare = look(r#"echo 'bwrap: Unknown option --overlay-src' >&2; exit 1"#);
+        let facts = Facts::read(&bare);
+        assert_eq!(facts.one("layer"), "-", "a machine that knows no overlay says so: {bare}");
+        assert_eq!(facts.one("checked"), "yes", "the look ran to its end: {bare}");
+        // The ask adds no word of its own: a box that cannot lay a layer is taken or refused by what the look already said.
+        // The same box with the sandbox jobs run in (job.sandbox bwrap), and then with none asked of it, says the same: the
+        // overlay is judged nowhere in the look, so it refuses the machine no more than it did before (it still builds in
+        // warm folders as today).
+        let boxed = facts.wrong(true);
+        let unboxed = facts.wrong(false);
+        assert_eq!(boxed.len(), unboxed.len() + 1, "the sandbox ask, and no more, is what this box is judged on: {boxed:?}");
+        assert!(unboxed.iter().all(|w| boxed.contains(w)), "the overlay adds no word of its own: {unboxed:?}");
+        // One that can: it says so, and no note follows it.
+        let able = Facts::read(&look("exit 0"));
+        assert_eq!(able.one("layer"), "bwrap", "a machine that can lay a layer says so");
+        assert_eq!(able.one("checked"), "yes");
+        // No bubblewrap at all: asked, and it answers `-`, never a yes.
+        assert_eq!(Facts::read(&look("")).one("layer"), "-", "a machine with no bubblewrap is asked, and says so");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

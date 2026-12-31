@@ -61,6 +61,76 @@ fn roots(var: impl Fn(&str) -> Option<PathBuf>) -> Result<(PathBuf, PathBuf), St
     Ok((root, global))
 }
 
+/// Only serve checks the register, once, before even loading settings. Ordinary root lookups (including
+/// the ones made by running duties) must not scan seats or change meaning when a record changes.
+pub(crate) fn startup_roots() -> Result<(PathBuf, PathBuf), String> {
+    checked_roots(env_var, |why| eprintln!("fleetd: start: {why}"))
+}
+
+fn checked_roots(var: impl Fn(&str) -> Option<PathBuf>, mut warn: impl FnMut(String)) -> Result<(PathBuf, PathBuf), String> {
+    let (root, global) = roots(var)?;
+    // Accept an owner's link naming an existing routed estate, not a link below it, nor a redirect
+    // for first creation. The usual no-links and private-mode checks still apply to the actual root.
+    let linked = global.parent().filter(|home| {
+        root != global && root.is_dir()
+            && fs::symlink_metadata(home).is_ok_and(|m| m.is_symlink() && m.uid() == fleetd_infra::peer::effective_uid())
+            && home.parent().is_some_and(|p| fs::canonicalize(p).is_ok_and(|real| real == p))
+    });
+    let (root, global) = if let Some(home) = linked {
+        let home = fs::canonicalize(home).map_err(|e| format!("{}: {e}", global.display()))?;
+        let actual = home.join("_global");
+        (actual.join(DEFAULT_ROOT_DIR), actual)
+    } else {
+        (root, global)
+    };
+    let estate = home_from_global(&global).map(|h| h.join("_global")).unwrap_or_else(|| global.clone());
+    if let Ok(own) = fs::canonicalize(&estate) {
+        check_seats(&root, &own, &mut warn)?;
+        if root != global {
+            check_seats(&global, &own, &mut warn)?;
+        }
+    }
+    Ok((root, global))
+}
+
+fn check_seats(state: &Path, own: &Path, warn: &mut impl FnMut(String)) -> Result<(), String> {
+    use fleetd_seats::record::{read_dir_names, record_read};
+    let names = match read_dir_names(&state.join("seats")) {
+        Ok(names) => names,
+        Err(e) => {
+            warn(format!("cannot check seat records: {e}"));
+            return Ok(());
+        }
+    };
+    for seat in names {
+        let record = match record_read(state, &seat) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(e) => {
+                warn(format!("cannot check seat {seat}: {e}"));
+                continue;
+            }
+        };
+        let Some(path) = record.get("directory").and_then(|v| v.as_str()).map(Path::new).filter(|p| p.is_absolute()) else { continue };
+        let directory = fleetd_infra::gcmounts::lenient_realpath(path);
+        let Some(other) = directory.ancestors().find(|p| p.ends_with("_global")) else { continue };
+        if other == own {
+            continue;
+        }
+        for source in [other.join(DEFAULT_ROOT_DIR), other.to_path_buf()] {
+            match record_read(&source, &seat) {
+                Ok(Some(_)) => return Err(format!(
+                    "refusing a copy of {}: seat {seat} still points there; for an empty trial run t=$(mktemp -d) && env -i HOME=\"$t\" FLEET_HOME=\"$t/.fleet\" ./fleetd",
+                    other.display()
+                )),
+                Err(e) => warn(format!("cannot check seat {seat}: {e}")),
+                Ok(None) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A routed global directory names the estate, even when the front's state path was set explicitly. Staging can use
 /// the service directory as its global directory as well. An arbitrary explicit root names no estate by itself.
 pub(crate) fn home_from_global(global: &Path) -> Option<&Path> {
@@ -122,17 +192,159 @@ pub fn lay_shared_state(global: &Path, state_root: &Path) -> Vec<String> {
     }
     split
 }
+/// `chat.rooms_in_ram` only selects placement for a fresh routed estate (default: disk).
+/// Keep existing rooms and links, including dangling RAM links: `lay_private_chat` recreates
+/// their targets and boot restore replays the journal. Never adopt or erase migration leftovers.
+pub fn lay_chat_bus(global: &Path, state_root: &Path, chat_dir_rel: &str, rooms_in_ram: bool) -> Result<Option<String>, String> {
+    lay_chat_bus_with(
+        global,
+        state_root,
+        chat_dir_rel,
+        rooms_in_ram,
+        fleetd_infra::peer::effective_uid(),
+        Path::new(fleetd_chat::rotate_flush::LIVE_BUS),
+        fleetd_chat::rotate_flush::probe_ram_bus,
+    )
+}
 
-pub fn lay_private_chat(global: &Path, state_root: &Path) -> Vec<String> {
+/// Testable implementation of [`lay_chat_bus`] with injectable uid, RAM bus prefix, and host probe.
+pub fn lay_chat_bus_with(
+    global: &Path,
+    state_root: &Path,
+    chat_dir_rel: &str,
+    rooms_in_ram: bool,
+    me: u32,
+    live_bus: &Path,
+    probe: impl FnOnce() -> fleetd_chat::rotate_flush::RamBusEligibility,
+) -> Result<Option<String>, String> {
+    use fleetd_chat::rotate_flush::{estate_ram_bus_path_against, RamBusEligibility};
+    use std::os::unix::fs::PermissionsExt;
+
+    if global == state_root {
+        return Ok(None);
+    }
+    let chat_dir_rel = chat_dir_rel.trim_end_matches('/');
+    let chat_path = state_root.join(chat_dir_rel);
+    if let Some(name) = chat_path.file_name().and_then(|name| name.to_str()) {
+        let leftover = chat_path.with_file_name(format!(".{name}.from-ram"));
+        if fs::symlink_metadata(&leftover).is_ok() {
+            return Ok(Some(format!("chat: left possible migration data untouched at {}", leftover.display())));
+        }
+    }
+    if !rooms_in_ram {
+        return Ok(None);
+    }
+
+    match fs::symlink_metadata(&chat_path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+        Ok(meta) if meta.is_dir() => {
+            return Ok(match probe() {
+                RamBusEligibility::StayOnDisk { reason } => {
+                    Some(format!("chat rooms stay on disk ({}): {reason}", chat_path.display()))
+                }
+                RamBusEligibility::UseRam { .. } => None,
+            });
+        }
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Ok(Some(format!(
+                "chat rooms stay on disk ({}): could not inspect chat path: {e}",
+                chat_path.display()
+            )));
+        }
+    }
+    Ok(match probe() {
+        RamBusEligibility::StayOnDisk { reason } => {
+            Some(format!("chat rooms stay on disk ({}): {reason}", chat_path.display()))
+        }
+        RamBusEligibility::UseRam { shm_avail_bytes, total_ram_bytes } => {
+            let target = estate_ram_bus_path_against(state_root, chat_dir_rel, me, live_bus);
+            match DirBuilder::new().mode(0o700).create(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(&target) {
+                        Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == me => {
+                            if m.mode() & 0o077 != 0 {
+                                if let Err(e) = fs::set_permissions(&target, fs::Permissions::from_mode(0o700)) {
+                                    return Ok(Some(format!(
+                                        "chat rooms stay on disk ({}): {} could not be made private (0700): {e}",
+                                        chat_path.display(),
+                                        target.display()
+                                    )));
+                                }
+                            }
+                        }
+                        Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
+                            return Ok(Some(format!(
+                                "chat rooms stay on disk ({}): {} is not a directory",
+                                chat_path.display(),
+                                target.display()
+                            )));
+                        }
+                        Ok(m) => {
+                            return Ok(Some(format!(
+                                "chat rooms stay on disk ({}): {} belongs to uid {}, not {me}",
+                                chat_path.display(),
+                                target.display(),
+                                m.uid()
+                            )));
+                        }
+                        Err(e) => {
+                            return Ok(Some(format!(
+                                "chat rooms stay on disk ({}): could not inspect {}: {e}",
+                                chat_path.display(),
+                                target.display()
+                            )));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Ok(Some(format!(
+                        "chat rooms stay on disk ({}): could not create {}: {e}",
+                        chat_path.display(),
+                        target.display()
+                    )));
+                }
+            }
+            if let Some(parent) = chat_path.parent() {
+                if let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(parent) {
+                    return Ok(Some(format!(
+                        "chat rooms stay on disk ({}): could not create parent {}: {e}",
+                        chat_path.display(),
+                        parent.display()
+                    )));
+                }
+            }
+            match std::os::unix::fs::symlink(&target, &chat_path) {
+                Ok(()) => Some(format!(
+                    "chat rooms in RAM: {} -> {} ({} MiB free on {}, {} MiB RAM)",
+                    chat_path.display(),
+                    target.display(),
+                    shm_avail_bytes >> 20,
+                    live_bus.parent().unwrap_or_else(|| Path::new("/")).display(),
+                    total_ram_bytes >> 20,
+                )),
+                Err(e) => Some(format!(
+                    "chat rooms stay on disk ({}): could not link to {}: {e}",
+                    chat_path.display(),
+                    target.display()
+                )),
+            }
+        }
+    })
+}
+
+pub fn lay_private_chat(global: &Path, state_root: &Path, chat_dir_rel: &str) -> Vec<String> {
     let mut notes = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut targets = vec![global.join("chat")];
-    let link = state_root.join("chat");
+    let link = state_root.join(chat_dir_rel);
     if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
         if let Ok(to) = fs::read_link(&link) {
-            targets.push(if to.is_absolute() { to } else { state_root.join(to) });
+            targets.push(if to.is_absolute() { to } else { link.parent().unwrap_or(state_root).join(to) });
         }
-    } else if state_root != global {
+    } else if state_root != global || chat_dir_rel != "chat" {
         targets.push(link);
     }
     let me = fleetd_infra::peer::effective_uid();
@@ -185,6 +397,25 @@ pub fn prepare(state_root: &Path) -> Result<PathBuf, String> {
         }
     }
     Ok(run.join(SOCKET_REL[1]))
+}
+
+/// Lay `socket` a second time, in a folder that holds nothing else ([`fleetd_seats::recipe::BOX_SOCKET`]): `run/` itself also
+/// holds the web tokens, and an agent whose project is walled off is given this folder in its place. Asked after every
+/// bind, for a new socket is a new file; a running agent's box holds the folder, so it finds the new one there.
+pub fn lay_box_socket(state_root: &Path, socket: &Path) -> Result<(), String> {
+    let second = state_root.join(fleetd_seats::recipe::BOX_SOCKET);
+    let fail = |e: io::Error| format!("{}: {e}", second.display());
+    let dir = second.parent().unwrap_or(state_root);
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(fail(e)),
+        _ => check_private(dir)?,
+    }
+    let fresh = second.with_extension("new");
+    let _ = fs::remove_file(&fresh);
+    fs::hard_link(socket, &fresh).and_then(|()| fs::rename(&fresh, &second)).map_err(fail)?;
+    // A rename onto the same file does nothing, and leaves the first name.
+    let _ = fs::remove_file(&fresh);
+    Ok(())
 }
 
 /// A listener the service manager passed for exactly this path, or None when none was passed. The activation words are
@@ -328,15 +559,15 @@ mod tests {
         fs::set_permissions(global.join("chat"), fs::Permissions::from_mode(0o775)).unwrap();
         fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(&rooms, root.join("chat")).unwrap();
-        let notes = lay_private_chat(&global, &root);
+        let notes = lay_private_chat(&global, &root, "chat");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&global.join("chat")), 0o700, "{notes:?}");
         assert_eq!(mode(&rooms), 0o700, "the rooms a dangling chat link names are made private: {notes:?}");
         assert!(notes.iter().any(|n| n.contains("0775") && n.contains("0700")), "a tightened dir is named: {notes:?}");
         fs::set_permissions(&rooms, fs::Permissions::from_mode(0o755)).unwrap();
-        lay_private_chat(&global, &root);
+        lay_private_chat(&global, &root, "chat");
         assert_eq!(mode(&rooms), 0o700, "rooms remade 0755 are tightened");
-        assert!(lay_private_chat(&global, &root).is_empty(), "a private store is left alone and says nothing");
+        assert!(lay_private_chat(&global, &root, "chat").is_empty(), "a private store is left alone and says nothing");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -422,6 +653,65 @@ mod tests {
     }
 
     #[test]
+    fn startup_accepts_empty_linked_and_moved_homes_and_logs_unreadable_records() {
+        let base = private_dir("g5-copy-check");
+        let home = base.join(".fleet");
+        let resolve = |fleet: &Path, notes: &mut Vec<String>| checked_roots(|key| match key {
+            "HOME" => Some(base.clone()),
+            "FLEET_HOME" => Some(fleet.to_path_buf()),
+            _ => None,
+        }, |note| notes.push(note));
+        let mut notes = Vec::new();
+        let (root, global) = resolve(&home, &mut notes).unwrap();
+        assert!(!home.exists(), "the empty trial needs no prior setup");
+        let seat = global.join("seats/alice");
+        fs::create_dir_all(&seat).unwrap();
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::create_dir(root.join("seats")).unwrap();
+        let record = root.join("seats/alice.json");
+        fs::write(&record, serde_json::json!({"directory": seat}).to_string()).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        for name in [&home, &alias] {
+            let (state, estate) = resolve(name, &mut notes).unwrap();
+            assert_eq!(estate, global);
+            assert_eq!(state, root);
+            check_private(&state).unwrap();
+        }
+        let moved = base.join("moved");
+        fs::rename(&home, &moved).unwrap();
+        let (state, _) = resolve(&moved, &mut notes).unwrap();
+        check_private(&state).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        fs::write(state.join("seats/alice.json"), b"{").unwrap();
+        resolve(&moved, &mut notes).unwrap();
+        assert!(notes.iter().any(|s| s.contains("alice") && s.contains("unreadable")), "{notes:?}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn startup_needs_a_matching_foreign_record_even_through_a_directory_link() {
+        let base = private_dir("g5-copy-other");
+        let other = base.join("original/_global");
+        let target = other.join("seats/alice");
+        let own = base.join("trial/_global");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(own.join("seats")).unwrap();
+        let alias = own.join("seats/alice");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        fs::write(own.join("seats/alice.json"), serde_json::json!({"directory": alias}).to_string()).unwrap();
+        let resolve = || checked_roots(|k| (k == "FLEET_HOME").then(|| base.join("trial")), |_| {});
+        fs::write(other.join("seats/bob.json"), "{}").unwrap();
+        resolve().unwrap();
+        let original = other.join("seats/alice.json");
+        fs::write(&original, "{").unwrap();
+        resolve().unwrap();
+        fs::write(original, "{}").unwrap();
+        assert!(resolve().unwrap_err().contains("alice"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_root_others_can_read_is_refused() {
         let dir = private_dir("g5open");
         assert!(check_private(&dir).is_ok());
@@ -481,5 +771,178 @@ mod tests {
         let _ = prepare(&root).unwrap();
         assert_eq!(fs::read_link(run.join("fleetd-seat.sock")).unwrap(), std::path::PathBuf::from("elsewhere.sock"), "an existing alias is never retargeted");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn lay_chat_bus_links_fresh_estate_into_ram_and_leaves_existing_hub_link_alone() {
+        use fleetd_chat::rotate_flush::{estate_ram_bus_path_against, is_ram_bus_against, RamBusEligibility::UseRam};
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-ram-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        let ok = || UseRam { shm_avail_bytes: 1024 << 20, total_ram_bytes: 8192 << 20 };
+        fs::create_dir_all(&shm).unwrap();
+        let (g1, r1) = (base.join("e1/_global"), base.join("e1/_global/fleetd-front"));
+        fs::create_dir_all(&r1).unwrap();
+        let note = lay_chat_bus_with(&g1, &r1, "chat", true, me, &live_bus, ok).unwrap().unwrap();
+        assert!(note.contains("chat rooms in RAM"), "{note}");
+        let expected = estate_ram_bus_path_against(&r1, "chat", me, &live_bus);
+        assert_eq!(fs::read_link(r1.join("chat")).unwrap(), expected);
+        assert_eq!(fs::metadata(&expected).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(is_ram_bus_against(&r1.join("chat"), &live_bus));
+        // Second estate gets distinct path; dangling link after reboot stays untouched & target recreates; hub link untouched.
+        let (g2, r2) = (base.join("e2/_global"), base.join("e2/_global/fleetd-front"));
+        fs::create_dir_all(&r2).unwrap();
+        let _ = lay_chat_bus_with(&g2, &r2, "chat", true, me, &live_bus, ok).unwrap().unwrap();
+        assert_ne!(fs::read_link(r2.join("chat")).unwrap(), expected);
+        fs::remove_dir_all(&expected).unwrap();
+        assert_eq!(lay_chat_bus_with(&g1, &r1, "chat", true, me, &live_bus, || panic!("reprobed")).unwrap(), None);
+        let _ = lay_private_chat(&g1, &r1, "chat");
+        assert!(expected.is_dir());
+        let (hg, hr) = (base.join("hub/_global"), base.join("hub/_global/fleetd-front"));
+        fs::create_dir_all(&hr).unwrap();
+        std::os::unix::fs::symlink(&live_bus, hr.join("chat")).unwrap();
+        assert_eq!(lay_chat_bus_with(&hg, &hr, "chat", true, me, &live_bus, || panic!("hub")).unwrap(), None);
+        assert_eq!(fs::read_link(hr.join("chat")).unwrap(), live_bus);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lay_chat_bus_keeps_low_ram_or_macos_on_disk_and_says_why() {
+        use fleetd_chat::rotate_flush::{estate_ram_bus_path_against, RamBusEligibility::{StayOnDisk, UseRam}};
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-disk-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        let (global, root) = (base.join("low/_global"), base.join("low/_global/fleetd-front"));
+        fs::create_dir_all(&shm).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let low = lay_chat_bus_with(&global, &root, "chat", true, me, &live_bus, || StayOnDisk { reason: "total RAM is 1024 MiB".into() }).unwrap().unwrap();
+        assert!(low.contains("chat rooms stay on disk") && low.contains("1024 MiB"), "{low}");
+        let _ = lay_private_chat(&global, &root, "chat");
+        assert!(!fs::symlink_metadata(root.join("chat")).unwrap().file_type().is_symlink());
+        let mac = lay_chat_bus_with(&global, &root, "chat", true, me, &live_bus, || StayOnDisk { reason: "macOS has no /dev/shm".into() }).unwrap().unwrap();
+        assert!(mac.contains("chat rooms stay on disk") && mac.contains("macOS"), "{mac}");
+        // Single-root FLEETD_STATE_ROOT stays on disk; non-dir at target falls back to disk loudly.
+        assert_eq!(lay_chat_bus_with(&global, &global, "chat", true, me, &live_bus, || UseRam { shm_avail_bytes: 1 << 30, total_ram_bytes: 8 << 30 }).unwrap(), None);
+        let (hg, hr) = (base.join("h/_global"), base.join("h/_global/fleetd-front"));
+        fs::create_dir_all(&hr).unwrap();
+        fs::write(estate_ram_bus_path_against(&hr, "chat", me, &live_bus), b"x").unwrap();
+        let fb = lay_chat_bus_with(&hg, &hr, "chat", true, me, &live_bus, || UseRam { shm_avail_bytes: 1 << 30, total_ram_bytes: 8 << 30 }).unwrap().unwrap();
+        assert!(fb.contains("chat rooms stay on disk") && fb.contains("not a directory"), "{fb}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // danger: lost-data: fresh estates must stay on disk when chat.rooms_in_ram is false.
+    #[test]
+    fn lay_chat_bus_off_keeps_fresh_estate_on_disk() {
+        use fleetd_chat::rotate_flush::estate_ram_bus_path_against;
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-off-fresh-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        let (global, root) = (base.join("e/_global"), base.join("e/_global/fleetd-front"));
+        fs::create_dir_all(&shm).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(lay_chat_bus_with(&global, &root, "chat", false, me, &live_bus, || panic!("must not probe RAM when rooms_in_ram is false")).unwrap(), None);
+        assert!(fs::symlink_metadata(root.join("chat")).is_err(), "no symlink created when rooms_in_ram is false");
+        let ram_target = estate_ram_bus_path_against(&root, "chat", me, &live_bus);
+        assert!(!ram_target.exists(), "no RAM dir created when rooms_in_ram is false");
+        let _ = lay_private_chat(&global, &root, "chat");
+        let meta = fs::symlink_metadata(root.join("chat")).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "fresh estate chat dir must live on disk");
+        let marker = root.join(".chat.from-ram.verified");
+        fs::write(&marker, b"unrelated file\0").unwrap();
+        assert_eq!(lay_chat_bus(&global, &root, "chat", false).unwrap(), None);
+        assert_eq!(fs::read(marker).unwrap(), b"unrelated file\0");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // danger: lost-data: switching off RAM must not touch an existing link or its siblings.
+    #[test]
+    fn lay_chat_bus_off_keeps_existing_ram_and_unrelated_files() {
+        use fleetd_chat::rotate_flush::{estate_ram_bus_path_against, RamBusEligibility::UseRam};
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-off-mig-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        let (global, root) = (base.join("e/_global"), base.join("e/_global/fleetd-front"));
+        fs::create_dir_all(&shm).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let ok = || UseRam { shm_avail_bytes: 1024 << 20, total_ram_bytes: 8192 << 20 };
+        let _ = lay_chat_bus_with(&global, &root, "chat", true, me, &live_bus, ok).unwrap().unwrap();
+        let ram_dir = estate_ram_bus_path_against(&root, "chat", me, &live_bus);
+        let sibling = root.join(".chat.from-ram");
+        fs::write(&sibling, b"unrelated").unwrap();
+        fs::write(ram_dir.join("ordinary"), b"live").unwrap();
+        let note = lay_chat_bus_with(&global, &root, "chat", false, me, &live_bus, || panic!("no probe")).unwrap().unwrap();
+        assert_eq!(fs::read(&sibling).unwrap(), b"unrelated");
+        assert!(note.contains(".chat.from-ram"), "{note}");
+        assert_eq!(fs::read_link(root.join("chat")).unwrap(), ram_dir);
+        assert_eq!(fs::read(ram_dir.join("ordinary")).unwrap(), b"live");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lay_chat_bus_off_leaves_hand_placed_hub_symlink_untouched() {
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-off-hub-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        fs::create_dir_all(&live_bus).unwrap();
+        fs::write(live_bus.join("ops.jsonl"), b"{\"id\":\"000000000041\",\"ts\":\"2026-12-31T01:00:00Z\",\"from\":\"h\",\"text\":\"hub\"}\n").unwrap();
+        let (hg, hr) = (base.join("hub/_global"), base.join("hub/_global/fleetd-front"));
+        fs::create_dir_all(&hr).unwrap();
+        std::os::unix::fs::symlink(&live_bus, hr.join("chat")).unwrap();
+        assert_eq!(lay_chat_bus_with(&hg, &hr, "chat", false, me, &live_bus, || panic!("hub must not probe")).unwrap(), None);
+        assert!(fs::symlink_metadata(hr.join("chat")).unwrap().file_type().is_symlink(), "hub symlink must remain a symlink");
+        assert_eq!(fs::read_link(hr.join("chat")).unwrap(), live_bus);
+        assert!(live_bus.join("ops.jsonl").exists(), "hub RAM dir untouched");
+        // Another operator-placed symlink to a custom directory also stays untouched.
+        let custom = base.join("custom-chat");
+        fs::create_dir_all(&custom).unwrap();
+        let (cg, cr) = (base.join("cust/_global"), base.join("cust/_global/fleetd-front"));
+        fs::create_dir_all(&cr).unwrap();
+        std::os::unix::fs::symlink(&custom, cr.join("chat")).unwrap();
+        assert_eq!(lay_chat_bus_with(&cg, &cr, "chat", false, me, &live_bus, || panic!("custom must not probe")).unwrap(), None);
+        assert_eq!(fs::read_link(cr.join("chat")).unwrap(), custom);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // danger: lost-data: boot restore needs the original link even when RAM placement is now off.
+    #[test]
+    fn lay_chat_bus_off_recovers_dangling_auto_ram_symlink_from_journal() {
+        use fleetd_chat::rotate_flush::{estate_ram_bus_path_against, log_flush, RamBusEligibility::UseRam};
+        let base = std::env::temp_dir().join(format!("g5-chat-bus-off-dang-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let (shm, me) = (base.join("shm"), fleetd_infra::peer::effective_uid());
+        let live_bus = shm.join("fleet-chat");
+        let (global, root) = (base.join("e/_global"), base.join("e/_global/fleetd-front"));
+        fs::create_dir_all(&shm).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let ok = || UseRam { shm_avail_bytes: 1024 << 20, total_ram_bytes: 8192 << 20 };
+        let _ = lay_chat_bus_with(&global, &root, "chat", true, me, &live_bus, ok).unwrap().unwrap();
+        let ram_dir = estate_ram_bus_path_against(&root, "chat", me, &live_bus);
+        let ts = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::format_utc_seconds).unwrap();
+        let row = format!("{}\n", serde_json::json!({"id": "000000000051", "ts": ts, "from": "a", "text": "journaled before reboot"}));
+        fs::write(ram_dir.join("ops.jsonl"), &row).unwrap();
+        let store = fleetd_chat::ChatStore::new(root.join("chat"), &root).with_settings_root(&global);
+        log_flush(&store, None, None).unwrap();
+        // Simulate reboot: tmpfs wiped, leaving dangling per-estate symlink.
+        fs::remove_dir_all(&ram_dir).unwrap();
+        assert!(!ram_dir.exists() && fs::symlink_metadata(root.join("chat")).unwrap().file_type().is_symlink());
+
+        let staging = root.join(".chat.from-ram");
+        let marker = root.join(".chat.from-ram.verified");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("ordinary"), b"only copy").unwrap();
+        fs::write(&marker, b"verified\n").unwrap();
+        let note = lay_chat_bus_with(&global, &root, "chat", false, me, &live_bus, || panic!("no probe")).unwrap().unwrap();
+        assert_eq!(fs::read_link(root.join("chat")).unwrap(), ram_dir);
+        assert!(note.contains(".chat.from-ram"), "{note}");
+        assert!(!ram_dir.exists());
+        let _ = lay_private_chat(&global, &root, "chat");
+        assert!(fleetd_chat::rotate_flush::is_ram_bus_against(&root.join("chat"), &live_bus));
+        let report = fleetd_chat::rotate_flush::ensure_boot_restored(&store).unwrap().unwrap();
+        assert_eq!(report.rows_restored, 1);
+        assert_eq!(fs::read(&marker).unwrap(), b"verified\n");
+        assert_eq!(fs::read(staging.join("ordinary")).unwrap(), b"only copy");
+        let got = fs::read_to_string(root.join("chat/ops.jsonl")).unwrap();
+        assert!(got.contains("journaled before reboot"), "got: {got}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

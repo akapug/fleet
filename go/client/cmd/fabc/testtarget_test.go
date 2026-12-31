@@ -264,6 +264,9 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 		return file
 	}
 	write(repo, "spec/requests/x_spec.rb", "RSpec.describe do\nend\n", 0o644)
+	write(repo, "package.json", `{"name":"app","devDependencies":{"vitest":"^3"}}`, 0o644)
+	write(repo, "test/routes/a.test.ts", "test('a', () => {})\n", 0o644)
+	write(repo, "test/routes/b.test.ts", "test('b', () => {})\n", 0o644)
 	addProgram(t, repo, "bin/run.sh", "#!/bin/sh\necho hi\n")
 	input := write(t.TempDir(), "ctx1/run.sh", "#!/bin/sh\n", 0o755)
 	other := "/bin/sh"
@@ -275,6 +278,11 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 	}{
 		{"a file of the tree with no exec bit", []string{"--", "spec/requests/x_spec.rb"}, false, "not a program"},
 		{"the same file by its own path", []string{"--", "./spec/requests/x_spec.rb"}, false, "bundle exec rspec spec/requests/x_spec.rb"},
+		{"a .test.ts file after --", []string{"--", "test/routes/a.test.ts"}, false, "fab test"},
+		{"two .test.ts files after --", []string{"--", "test/routes/a.test.ts", "test/routes/b.test.ts"}, false, "fab test"},
+		{"a value with a space before -- is quoted", []string{"--input", "dir with space", "--", "test/routes/a.test.ts"}, false, `"dir with space"`},
+		{"a flag word after -- leaves no line", []string{"--", "test/routes/a.test.ts", "--env", "MSG=hi there"}, false, "not a program"},
+		{"an executable script with the bit", []string{"--", "./bin/run.sh"}, true, ""},
 		{"an executable script of the tree", []string{"--", "bin/run.sh"}, true, ""},
 		{"a first word that names a folder", []string{"--", "spec"}, true, ""},
 		{"a bare word that shares a name with a file here", []string{"--", "f.txt"}, true, ""},
@@ -303,6 +311,39 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 			if tc.refusal != "" && (!strings.Contains(said, tc.refusal) || submits != 0) {
 				t.Fatalf("the refusal does not say %q, or a job was spent: %s", tc.refusal, said)
 			}
+			if tc.name == "a .test.ts file after --" || tc.name == "two .test.ts files after --" ||
+				tc.name == "a value with a space before -- is quoted" {
+				line := readyLineOf(said)
+				if !strings.HasPrefix(line, "fab test ") {
+					t.Fatalf("the ready line does not begin with the verb: %q", line)
+				}
+				if strings.Contains(line, " -- ") {
+					t.Fatalf("the ready line kept the -- it was told to drop: %q", line)
+				}
+				for _, want := range []string{"--quiet", "--detach", "--no-supersede"} {
+					if !strings.Contains(line, want) {
+						t.Fatalf("the ready line drops the flag %s: %q", want, line)
+					}
+				}
+				if tc.name == "a .test.ts file after --" {
+					if !strings.HasSuffix(line, "test/routes/a.test.ts") {
+						t.Fatalf("the ready line does not end with the file: %q", line)
+					}
+				} else if tc.name == "two .test.ts files after --" &&
+					!strings.Contains(line, "test/routes/a.test.ts test/routes/b.test.ts") {
+					t.Fatalf("the ready line does not hold both files in order: %q", line)
+				} else if tc.name == "a value with a space before -- is quoted" &&
+					!strings.Contains(line, `"dir with space"`) {
+					t.Fatalf("the ready line does not hold the quoted value: %q", line)
+				}
+				pasted, _ := captureStderr(t, strings.Fields(line)[1:])
+				if strings.Contains(pasted, "unknown argument") {
+					t.Fatalf("the line offered as the call that works is itself refused: %s", pasted)
+				}
+			}
+			if tc.name == "a flag word after -- leaves no line" && strings.Contains(said, "ready to copy") {
+				t.Fatalf("a line that cannot run was offered: %s", said)
+			}
 			if tc.name == "a word under --input" {
 				if !strings.Contains(said, "$FAB_INPUT_DIR/run.sh") {
 					t.Fatalf("the acceptance does not name the form that works on a node: %s", said)
@@ -313,4 +354,57 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSlippedFlagBeforeASecondSeparatorIsNamed(t *testing.T) {
+	repo := makeGitRepo(t)
+	scratch := t.TempDir()
+	own := filepath.Join(scratch, "run.sh")
+	if err := os.WriteFile(own, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := &canned{t: t, jobID: "job_slip", project: "proj_env"}
+	setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op == "input.check" {
+			return map[string]any{"ok": true, "held": true, "chunk_bytes": 1 << 20}
+		}
+		return c.handle(op, fields)
+	})
+	said, code := captureStderr(t, []string{"test", "--repo", repo, "--quiet", "--detach", "--no-supersede", "--",
+		"ref", "f288341f", "--patch", own, "--", "bash", "-c", "cargo test"})
+	if code == 0 {
+		t.Fatalf("the slipped flag was spent: exit 0\n%s", said)
+	}
+	if !strings.Contains(said, "ref has a space") {
+		t.Fatalf("the slip is not named: %s", said)
+	}
+	if !strings.Contains(said, "fab test --ref f288341f --patch "+own+" -- bash -c 'cargo test'") {
+		t.Fatalf("the corrected line is not given whole: %s", said)
+	}
+	if strings.Contains(said, "is a file of this machine") {
+		t.Fatalf("the hub-only file's refusal stands first: %s", said)
+	}
+	for _, words := range [][]string{{"patch", "-p1"}, {"patch", "-p1", "<", "x"}, {"ref", "f288341f"},
+		{"docker", "run", "--rm", "IMG", "cargo", "test", "--", "--nocapture"}} {
+		said, _ = captureStderr(t, append([]string{"test", "--repo", repo, "--quiet", "--detach", "--no-supersede", "--"}, words...))
+		if strings.Contains(said, "has a space") {
+			t.Fatalf("%q: a real program of a flag's name was told it slipped: %s", words, said)
+		}
+	}
+}
+
+// readyLineOf pulls the ready-to-copy line out of a refusal: the line after "ready to copy:".
+func readyLineOf(said string) string {
+	const mark = "ready to copy:"
+	i := strings.Index(said, mark)
+	if i < 0 {
+		return ""
+	}
+	rest := said[i+len(mark):]
+	// The line stands on the next line, indented: skip the break and its indent, then take that line whole.
+	rest = strings.TrimLeft(rest, " \t\n")
+	if j := strings.IndexByte(rest, '\n'); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.TrimSpace(rest)
 }

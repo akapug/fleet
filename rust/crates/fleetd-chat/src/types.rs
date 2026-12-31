@@ -60,6 +60,21 @@ impl ChatRow {
     pub fn new(ts: impl Into<String>, from: impl Into<String>, text: impl Into<String>) -> Self {
         Self { ts: ts.into(), from: from.into(), text: Some(text.into()), ..Self::default() }
     }
+
+    /// Durability only, never authority. These are producer fields, not a
+    /// search of text, quoted replies, a helper's label, or operation keys.
+    /// Dispatch kinds are build/review, not risk labels. Untagged agent orders batch too.
+    pub(crate) fn immediate_ack(&self, settings: &crate::settings::Settings) -> bool {
+        let origin = self.origin.as_deref().unwrap_or_default();
+        crate::needs_act::owner_message_origin(origin)
+            || origin == "voice-front"
+            || self.foreign.as_ref().is_some_and(|source| !source.is_null())
+            || self.extra.contains_key("relay_owner")
+            || self.extra.contains_key(crate::ownerproof::FIELD)
+            || self.from.eq_ignore_ascii_case(crate::owner_cards::OWNER)
+            || crate::needs_act::owner_names(settings).contains(&self.from.to_lowercase())
+    }
+
     pub fn is_reply(&self) -> bool {
         !non_empty(self.react.as_deref()) && (non_empty(self.reply_to.as_deref()) || non_empty(self.rts.as_deref()))
     }

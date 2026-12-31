@@ -1077,7 +1077,7 @@ impl Shop for Boxes {
             return Err(Fault(format!("listing the tests at {}: job {} ended {:?} with {} tests", place.commit, said.job, said.answer, rows.len())));
         }
         self.note_listed(&place.tree, &said.runner);
-        Ok(rows.into_iter().map(|r| Listed { test: r.test, reads: r.reads, danger: r.danger }).collect())
+        Ok(rows.into_iter().map(|r| Listed { test: r.test, reads: r.reads, danger: r.danger, door: r.door }).collect())
     }
     fn round_parts(&self, place: &Place, wall_ms: u64, round_ms: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         let parts = (self.jobs.project)().tests_parts.clone();
@@ -1295,7 +1295,7 @@ impl Shop for Boxes {
             }
             for r in rows {
                 if seen_listed.insert(r.test.clone()) {
-                    combined.push(Listed { test: r.test, reads: r.reads, danger: r.danger });
+                    combined.push(Listed { test: r.test, reads: r.reads, danger: r.danger, door: r.door });
                 }
             }
         }

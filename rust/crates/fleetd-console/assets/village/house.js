@@ -236,10 +236,28 @@ function rng(seed) {
   };
 }
 
+// Headless-safe canvas factory shared with residents.js so Node unit tests never need DOM.
+export function makeCanvas(w, h) {
+  if (typeof document !== 'undefined' && document.createElement) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return c;
+  }
+  const noop = () => {};
+  return {
+    width: w, height: h,
+    getContext: () => ({
+      clearRect: noop, fillRect: noop, beginPath: noop, closePath: noop, moveTo: noop,
+      lineTo: noop, arcTo: noop, arc: noop, fill: noop, stroke: noop, fillText: noop,
+      createRadialGradient: () => ({ addColorStop: noop }),
+      fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '', globalAlpha: 1,
+    }),
+  };
+}
+
 // One smoke puff billboard sprite drawn procedurally (no texture file).
 function makeSmokeTexture() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 64;
+  const c = makeCanvas(64, 64);
   const ctx = c.getContext('2d');
   const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
   g.addColorStop(0, 'rgba(220,210,200,0.9)');
@@ -430,8 +448,7 @@ export function buildHouse(house) {
 
 // Procedural text label as a sprite (canvas texture, system font, no downloads).
 export function makeLabel(text, isHub) {
-  const c = document.createElement('canvas');
-  c.width = 256; c.height = 64;
+  const c = makeCanvas(256, 64);
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, 256, 64);
   ctx.fillStyle = isHub ? 'rgba(40,28,18,0.82)' : 'rgba(40,28,18,0.62)';
@@ -449,6 +466,79 @@ export function makeLabel(text, isHub) {
   sp.scale.set(2.2, 0.55, 1);
   sp.renderOrder = 10;
   return sp;
+}
+
+// Resting-occupant badge mounted over the house front door ("40 resting") so resting agents
+// live inside the house (with lit windows + a clear door count) instead of crowding the doorstep.
+function makeDoorBadge(restingCount) {
+  const c = makeCanvas(220, 64);
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 220, 64);
+  ctx.fillStyle = 'rgba(26,34,54,0.92)';
+  roundRect(ctx, 8, 10, 204, 44, 20);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(231,196,120,0.85)';
+  ctx.lineWidth = 2.5;
+  roundRect(ctx, 8, 10, 204, 44, 20);
+  ctx.stroke();
+  ctx.font = '700 22px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffe7a3';
+  ctx.fillText(`${restingCount} at rest`, 110, 33);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sp = new THREE.Sprite(mat);
+  sp.scale.set(1.55, 0.45, 1);
+  sp.renderOrder = 12;
+  sp.userData.doorBadge = true;
+  sp.userData.restingCount = restingCount;
+  sp.userData.text = `${restingCount} at rest`;
+  return sp;
+}
+
+// Update a house's lit windows and resting-agent door badge. Disposes prior badge cleanly.
+export function updateHouseOccupancy(group, restingCount, activeCount, needsHelpCount) {
+  if (!group || !group.userData) return;
+  const ud = group.userData;
+  const resting = Math.max(0, Number(restingCount) || 0);
+  const active = Math.max(0, Number(activeCount) || 0);
+  const help = Math.max(0, Number(needsHelpCount) || 0);
+  ud.restingCount = resting;
+  ud.activeCount = active;
+  ud.needsHelpCount = help;
+
+  // Lit windows: warm amber glow whenever resting residents are home (or box is alive & busy);
+  // softer lamp when reachable and empty; dark when unreachable.
+  if (ud.winMat) {
+    if (ud.alive === false) {
+      ud.winMat.color.setHex(WINDOW_DARK);
+    } else if (resting > 0) {
+      ud.winMat.color.setHex(0xffd98a);
+    } else if (active > 0 || help > 0) {
+      ud.winMat.color.setHex(WINDOW_LIT);
+    } else {
+      ud.winMat.color.setHex(0x6e5a42);
+    }
+  }
+
+  const prev = ud.doorBadge;
+  if (prev && prev.userData && prev.userData.restingCount === resting && resting > 0) return;
+  if (prev) {
+    group.remove(prev);
+    if (prev.material && prev.material.map && prev.material.map.dispose) prev.material.map.dispose();
+    if (prev.material && prev.material.dispose) prev.material.dispose();
+    ud.doorBadge = null;
+  }
+  if (resting > 0) {
+    const badge = makeDoorBadge(resting);
+    const fz = ud.frontZ || (ud.chassis ? 2.4 : 1.4);
+    const fy = Math.min(ud.maxWallH ? ud.maxWallH * 0.72 : 1.4, 2.0);
+    badge.position.set(0, fy, fz + 0.25);
+    group.add(badge);
+    ud.doorBadge = badge;
+  }
 }
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();

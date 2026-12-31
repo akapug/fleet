@@ -862,12 +862,19 @@ pub struct Landed {
     /// without it passes over it, and can read the log after a way back.
     #[serde(default, skip_serializing_if = "none_of_it")]
     pub reader_ms: u64,
+    /// Where the secrets look was made for this change when it was put on a newer main after its checks (`waited` holds
+    /// `swap`). The scan reads only the lines the change ADDS (`git diff parent commit`); the same change on a newer main
+    /// adds no other line, so a pass at `place` counts for the secrets check of this landing. Absent when that place is the
+    /// landed place itself, or the swap could alter the added lines (a merge with a real conflict cure): then the landed
+    /// commit needs its own look, as today. One field and no new word of `waited`: a program without it reads the row as today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<Place>,
 }
 
 impl Landed {
     /// A landing of which nothing is named or counted: no test, no wait, nothing taken out and nothing unread.
     pub fn plain(change: ChangeId, author: String, place: Place, asked_at_ms: u64) -> Self {
-        Self { change, author, place, touched: Touched::default(), chosen: vec![], none_owed: None, asked_at_ms, waited: vec![], undoes: None, unread: false, lines: None, reader_ms: 0 }
+        Self { change, author, place, touched: Touched::default(), chosen: vec![], none_owed: None, asked_at_ms, waited: vec![], undoes: None, unread: false, lines: None, reader_ms: 0, looked_at: None }
     }
 }
 

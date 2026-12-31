@@ -34,6 +34,8 @@ pub(crate) struct FrontConfig {
     pub assistant_name: String,
     pub timeout_s: f64,
     pub wait_s: f64,
+    /// A turn goes to the model with one tool (`one_loop`, `console.voice_one_loop`), not through the look-ups.
+    pub one_loop: bool,
     /// Default starting tone before the owner changes it by word (persisted in `<state>/voice-calls/tone`).
     pub tone: Tone,
 }
@@ -97,6 +99,7 @@ impl FrontConfig {
             assistant_name,
             timeout_s: num("console.voice_front_timeout_s", DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S),
             wait_s: DEFAULT_WAIT_S,
+            one_loop: settings.foreign("console.voice_one_loop").and_then(|v| v.as_bool()).unwrap_or(false),
             tone: Tone::default(),
         }
     }

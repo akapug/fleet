@@ -15,9 +15,9 @@
 //! label and, once the foreground is a proven shell, sends the launch line into that pane.
 
 use super::{
-    claude_box, claude_box_live, dedupe_panes, failed, line_file, orca, run_capped, shlex_quote, sleep_short,
+    as_paste, bracketed, claude_box, claude_box_live, dedupe_panes, failed, line_file, orca, run_capped, shlex_quote, sleep_short,
     state_root_word, stderr_or, which, Draft, DraftState, HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
-    TYPED_LINE_MAX,
+    SUBMIT_TAIL_LINES, TYPED_LINE_MAX,
 };
 use fleetd_infra::crypto::base64_decode;
 use serde_json::Value;
@@ -199,6 +199,17 @@ impl Herdr {
         }
     }
 
+    /// `text` as it is, then its Enter.
+    fn keys(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
+        if !text.is_empty() {
+            self.call_ok(&["pane", "send-text", handle, text], None)?;
+        }
+        if enter {
+            self.call_ok(&["pane", "send-keys", handle, "Enter"], None)?;
+        }
+        Ok(())
+    }
+
     /// Herdr 0.9.5 `pane process-info`. Typing requires an idle shell. A program pid is returned
     /// only so `stop_in_place` can end that program and leave the pane.
     fn foreground(&self, pane_id: &str) -> Result<Foreground, HostError> {
@@ -282,7 +293,8 @@ impl Herdr {
             cmd = Self::in_cwd(format!("/bin/sh {}", shlex_quote(&file.to_string_lossy())), start, pane.cwd.as_deref());
             kept = Some(file);
         }
-        if let Err(e) = self.send(&pane.handle, &cmd, true) {
+        // Into the shell that was just proven, so by keys.
+        if let Err(e) = self.keys(&pane.handle, &cmd, true) {
             if let Some(file) = kept {
                 let _ = std::fs::remove_file(file);
             }
@@ -666,13 +678,16 @@ impl PaneHost for Herdr {
     }
 
     fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
-        if !text.is_empty() {
-            self.call_ok(&["pane", "send-text", handle, text], None)?;
+        if as_paste(self, handle, text, enter)? {
+            return self.keys(handle, &bracketed(text), enter);
         }
-        if enter {
-            self.call_ok(&["pane", "send-keys", handle, "Enter"], None)?;
-        }
-        Ok(())
+        self.keys(handle, text, enter)
+    }
+
+    fn pastes(&self, handle: &str) -> Result<bool, HostError> {
+        let reply = self.call_json(&["pane", "get", handle], None)?;
+        let pane = reply.get("pane").ok_or_else(|| HostError::unreadable(format!("herdr pane get did not name pane {handle}")))?;
+        Ok(non_empty_str(pane, "agent").as_deref() == Some("opencode") || orca::opencode_box(&self.tail(handle, SUBMIT_TAIL_LINES)?))
     }
 
     fn stop(&self, handle: &str) -> Result<(), HostError> {

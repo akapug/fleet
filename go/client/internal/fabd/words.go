@@ -111,6 +111,11 @@ func OrDash(row map[string]any, name string) string {
 	return "-"
 }
 
+// NoLayerWords is the one sentence a machine that can mount no layer over a shared folder is told: `fab nodes` says it of a
+// node whose probe read no sandbox, and `fab node add` says it of a machine whose own look said the same (`layer`, the very
+// overlay ask of rust/crates/fleetd-fab/src/ask_overlay.sh). ONE SOURCE, for both.
+const NoLayerWords = "lays no shared folder, each job writes its whole build and packages there: it needs bubblewrap 0.10 or newer and the kernel's overlay module"
+
 // NoLayerLine is what a node says that can mount no layer over a shared folder (`sandbox` in its capabilities,
 // read by the probe with an overlay of its own); "" where it can, or was not read.
 func NoLayerLine(row map[string]any) string {
@@ -118,7 +123,7 @@ func NoLayerLine(row map[string]any) string {
 	if said, read := able["sandbox"].([]any); !read || len(said) > 0 {
 		return ""
 	}
-	return "lays no shared folder, each job writes its whole build and packages there: it needs bubblewrap 0.10 or newer and the kernel's overlay module"
+	return NoLayerWords
 }
 
 func VolumeWord(volume map[string]any) string {

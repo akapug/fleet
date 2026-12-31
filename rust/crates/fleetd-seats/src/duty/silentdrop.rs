@@ -276,7 +276,7 @@ fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], poster: &DropPoster
     let quiet = flags.contains("--quiet");
     if !dry {
         for seat in &seats {
-            if let Some(denied) = may_act(duty, call, "silent-drop", seat) {
+            if let Some(denied) = may_act(duty, call, "silent-drop", seat, false) {
                 return denied;
             }
         }

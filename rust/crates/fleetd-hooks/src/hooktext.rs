@@ -2,10 +2,6 @@
 //! 512 sessions, backed on disk at `<hooktext.taught_dir>/<pk_slug(session)>.json`
 //! (`{"v": 1, "session": ..., "kinds": [...]}`) so a resident restart does not re-teach an open
 //! context while a SessionStart/PreCompact boundary (`forget`) clears both disk and memory.
-//!
-//! Also enforces the non-truncating line-length budget receipts (300 chars for Stop lines,
-//! 200 chars for posture lines): a line past its budget is always delivered whole, and emits a
-//! `hooktext.over-budget` receipt (`record_event` -> `.state/hook-events.jsonl`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -321,6 +317,72 @@ pub fn parse_over_budget_event(name: &str) -> Option<(&str, &str)> {
     (!kind.is_empty() && !detail.is_empty()).then_some((kind, detail))
 }
 
+/// File beside `hook-events.jsonl` under the hooks' state root that remembers which `hooktext.over-budget` receipts were written today: `{"v": 1, "day": <UTC day number>, "said": ["<kind>:<detail>",...]}`.
+pub fn over_budget_said_path(state_root: &Path) -> PathBuf {
+    state_root.join(".state").join("hooktext-over-budget.json")
+}
+
+const SAID_VERSION: i64 = 1;
+
+/// The UTC day `now_epoch` falls in, as days since the epoch (floor): the key of the once-a-day receipt.
+fn utc_day(now_epoch: f64) -> i64 {
+    (now_epoch.floor() as i64).div_euclid(86_400)
+}
+
+/// The keys the once-a-day file holds for `today`; empty when it is missing, of another day, or does not read (nothing is
+/// remembered then, so the receipt is written: fail visible).
+fn said_on(state_root: &Path, today: i64) -> BTreeSet<String> {
+    let Ok(bytes) = read_regular(&over_budget_said_path(state_root)) else {
+        return BTreeSet::new();
+    };
+    let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) else {
+        return BTreeSet::new();
+    };
+    if doc.get("v").and_then(Value::as_i64) != Some(SAID_VERSION)
+        || doc.get("day").and_then(Value::as_i64) != Some(today)
+    {
+        return BTreeSet::new();
+    }
+    doc.get("said")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Has the `hooktext.over-budget` receipt of `(kind, detail)` been written already on the UTC day of `now_epoch`? Keyed by
+/// kind and detail and by nothing else: one text is one complaint, whatever seat or session said it, and another excess
+/// (`10 chars past ...`, another kind) is written the first day it appears.
+pub fn over_budget_said_today(state_root: &Path, kind: &str, detail: &str, now_epoch: f64) -> bool {
+    said_on(state_root, utc_day(now_epoch)).contains(&format!("{kind}:{detail}"))
+}
+
+/// Remember that the `hooktext.over-budget` receipt of `(kind, detail)` was written on the UTC day of `now_epoch`. A file
+/// of another day is replaced whole, so the file never holds more than one day's keys. A write that fails remembers
+/// nothing, and the next prompt writes the receipt again (fail visible). The caller holds the ledger's lock.
+pub fn mark_over_budget_said(state_root: &Path, kind: &str, detail: &str, now_epoch: f64) {
+    if kind.is_empty() || detail.is_empty() {
+        return;
+    }
+    let today = utc_day(now_epoch);
+    let mut keys = said_on(state_root, today);
+    keys.insert(format!("{kind}:{detail}"));
+    let path = over_budget_said_path(state_root);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let body = format!("{}\n", json!({"v": SAID_VERSION, "day": today, "said": keys}));
+    let _ = replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o600 });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +447,81 @@ mod tests {
         assert_eq!(cached_count_for(&root, &settings, None), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const T0: f64 = 1_798_588_800.0;
+    const AWAY: &str = "61 chars past posture line budget";
+
+    #[test]
+    fn over_budget_receipt_of_one_kind_and_detail_is_written_once_a_utc_day() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-hooktext-once-a-day-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = over_budget_said_path(&root);
+        assert!(path.ends_with(".state/hooktext-over-budget.json"), "{}", path.display());
+        assert!(!path.exists(), "nothing is written by a look: {}", path.display());
+
+        // Never written: due. The same day, from any seat or session: written. Another excess, another kind: due.
+        assert!(!over_budget_said_today(&root, "away", AWAY, T0), "never written");
+        mark_over_budget_said(&root, "away", AWAY, T0);
+        assert!(over_budget_said_today(&root, "away", AWAY, T0), "written at T0");
+        assert!(over_budget_said_today(&root, "away", AWAY, T0 + 3_600.0), "the same day an hour later");
+        assert!(over_budget_said_today(&root, "away", AWAY, T0 + 86_399.0), "the last second of the day");
+        assert!(!over_budget_said_today(&root, "away", "10 chars past posture line budget", T0), "another excess is its own complaint");
+        assert!(!over_budget_said_today(&root, "inbox", AWAY, T0), "another kind is its own complaint");
+
+        // The next day: due again, and the file keeps one day's keys only.
+        assert!(!over_budget_said_today(&root, "away", AWAY, T0 + 86_400.0), "the next day");
+        mark_over_budget_said(&root, "away", "10 chars past posture line budget", T0 + 3_600.0);
+        let read = |key: &str| serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()[key].clone();
+        assert_eq!(read("said").as_array().map(Vec::len), Some(2), "two excesses said today: {}", read("said"));
+        mark_over_budget_said(&root, "away", AWAY, T0 + 86_400.0);
+        assert_eq!(read("day").as_i64(), Some(20_818), "the new day");
+        assert_eq!(read("said"), json!(["away:61 chars past posture line budget"]), "yesterday's keys are gone");
+
+        // A file that does not read remembers nothing: the receipt is written (fail visible).
+        fs::write(&path, b"{not json").unwrap();
+        assert!(!over_budget_said_today(&root, "away", AWAY, T0 + 86_400.0), "an unreadable file says not written");
+        mark_over_budget_said(&root, "away", AWAY, T0 + 86_400.0);
+        assert!(over_budget_said_today(&root, "away", AWAY, T0 + 86_400.0), "and is replaced by one that reads");
+        // An empty kind or detail is no key: nothing is written.
+        let before = fs::read(&path).unwrap();
+        mark_over_budget_said(&root, "", AWAY, T0 + 86_400.0);
+        mark_over_budget_said(&root, "away", "", T0 + 86_400.0);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!over_budget_said_today(&root, "", "", T0 + 86_400.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn over_measures_exactly_the_budget_as_within_and_one_char_more_as_past() {
+        let settings = BTreeMap::new();
+        assert_eq!(posture_line_chars(&settings), 200);
+        assert_eq!(stop_line_chars(&settings), 300);
+        assert_eq!(over(&"a".repeat(200), posture_line_chars(&settings)), 0, "exactly 200 is within");
+        assert_eq!(over(&"a".repeat(201), posture_line_chars(&settings)), 1, "201 is one past");
+        assert_eq!(over(&"a".repeat(300), stop_line_chars(&settings)), 0, "a Stop line of exactly 300 is within");
+        assert_eq!(over(&"a".repeat(301), stop_line_chars(&settings)), 1, "301 is one past");
+        assert_eq!(over("short\nand the longest line is still short\n", 200), 0, "the longest line is measured");
+        let accents = format!("short\n{}", "\u{00e9}".repeat(201));
+        assert_eq!(over(&accents, 200), 1, "characters, not bytes: 201 chars are 603 bytes");
+        assert_eq!(over("", 200), 0);
+        // The receipt name carries (kind, detail) and parses back; a 0 excess builds none.
+        let past = over(&"b".repeat(261), posture_line_chars(&settings));
+        assert_eq!(past, 61);
+        let effect = over_budget_effect("away", past, POSTURE_LINE_LABEL).expect("a receipt past the budget");
+        let named = effect.args.get("name").and_then(Value::as_str).unwrap();
+        assert_eq!(named, over_budget_event_name("away", past, POSTURE_LINE_LABEL));
+        assert_eq!(named, "hooktext.over-budget:away:61 chars past posture line budget");
+        assert_eq!(parse_over_budget_event(named), Some(("away", "61 chars past posture line budget")));
+        assert!(over_budget_effect("away", 0, POSTURE_LINE_LABEL).is_none(), "within budget builds no receipt");
+        assert!(over_budget_effect("", 1, POSTURE_LINE_LABEL).is_none());
+        assert_eq!(parse_over_budget_event("ping"), None);
+        assert_eq!(parse_over_budget_event("hooktext.over-budget:away:"), None);
     }
 }

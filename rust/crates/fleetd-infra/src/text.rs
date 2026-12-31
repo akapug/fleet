@@ -1190,8 +1190,27 @@ pub fn pk_slug(s: &str, cap: usize) -> String {
     }
 }
 
+/// The most characters of a room, lane or agent that its file name keeps.
+const SLUG_CAP: usize = 60;
+
 pub fn slug(s: &str) -> String {
     let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
-    let out: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
-    if out.is_empty() { "default".into() } else { out }
+    let out = out.trim_matches('-').to_lowercase();
+    if out.len() <= SLUG_CAP { return if out.is_empty() { "default".into() } else { out }; }
+    match person_lane(&out) {
+        Some((agent, key)) => format!("{}--{key}", &agent[..agent.len().min(SLUG_CAP + "dm-".len() + "-01234567".len())]),
+        None => out[..SLUG_CAP].to_owned(),
+    }
+}
+
+/// A person's key as it ends a file name: up to 16 letters of his id, and 12 hex digits of the hash of the whole id.
+pub fn is_person_key(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(head, hash)| (1..=16).contains(&head.len()) && head.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// `dm-AGENT--KEY`, the lane an agent keeps with one person who is not the owner, as the agent's own lane and his key. An
+/// agent's own lane ends in 8 hex digits and never reads as one.
+pub fn person_lane(room: &str) -> Option<(&str, &str)> {
+    room.rsplit_once("--").filter(|(agent, key)| agent.len() > 3 && agent.starts_with("dm-") && is_person_key(key))
 }

@@ -49,6 +49,12 @@ func TestRunAgreementPublishCarriesTheSignedRecord(t *testing.T) {
 	if seen["record"] != `{"v":1}` || !strings.HasPrefix(seen["signature"].(string), "-----BEGIN SSH SIGNATURE-----") {
 		t.Fatalf("agreement fields = %v", seen)
 	}
+	if code := run([]string{"agreement", "publish", "--file", file, "--repo-id", "repo_override"}); code != 0 {
+		t.Fatalf("fab agreement publish --repo-id exit = %d", code)
+	}
+	if seen["repo"] != "repo_override" {
+		t.Fatalf("agreement --repo-id fields = %v", seen)
+	}
 }
 
 func TestAgreementPublishRefusalNamesFormat(t *testing.T) {

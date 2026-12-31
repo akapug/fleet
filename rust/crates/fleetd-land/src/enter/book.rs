@@ -94,6 +94,7 @@ pub struct Book {
     pub reads: Vec<(Oid, String, String, u64, bool)>,
     /// Every no said of a commit, with its row's number.
     pub nos: Vec<(u64, words::No)>,
+    pub not_mine: Vec<words::NotMine>,
     /// Every `--read-first` ask, in log order (sticks to the lane and to any tip containing the commit).
     pub read_firsts: Vec<StickyReadFirst>,
     /// Newest log seq of a non-undo, non-by-hand landing per branch.
@@ -219,6 +220,9 @@ impl Book {
                 Event::Beat { did, .. } => {
                     if let Some(no) = words::no(did) {
                         self.nos.push((e.seq, no));
+                    }
+                    if let Some(nm) = words::not_mine(did) {
+                        self.not_mine.push(nm);
                     }
                     if let Some(rf) = words::read_first_asked(did) {
                         if !self.has_read_first(&rf.branch, &rf.tip, rf.undo.as_ref()) {
@@ -604,6 +608,7 @@ mod tests {
                     none_owed: None,
                     reader_ms: 0,
                     lines: None,
+                    looked_at: None,
                 }),
             ));
             seq += 1;
@@ -653,6 +658,7 @@ mod tests {
                     none_owed: None,
                     reader_ms: 0,
                     lines: None,
+                    looked_at: None,
                 }),
             )
         };

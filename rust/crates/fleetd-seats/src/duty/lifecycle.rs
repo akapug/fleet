@@ -193,7 +193,7 @@ fn freeze_words(rest: &[String], verb: &str) -> Result<(String, BTreeMap<String,
 
 pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (seat, flags) = match freeze_words(rest, "freeze") { Ok(got) => got, Err(answer) => return answer };
-    if let Some(denied) = may_act(duty, call, "freeze", &seat) { return denied; }
+    if let Some(denied) = may_act(duty, call, "freeze", &seat, false) { return denied; }
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let Some(until_word) = flags.get("--until") else {
         return CliAnswer::refuse(2, format!("fleet seat freeze: --until T is required (an ISO-8601 UTC instant or NNs/NNm/NNh/NNd)\n{}", crate::freezer::USAGE));
@@ -245,7 +245,7 @@ pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
 
 pub(super) fn seat_thaw(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (seat, flags) = match freeze_words(rest, "thaw") { Ok(got) => got, Err(answer) => return answer };
-    if let Some(denied) = may_act(duty, call, "thaw", &seat) { return denied; }
+    if let Some(denied) = may_act(duty, call, "thaw", &seat, false) { return denied; }
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let _fence = match duty.chat_dir.as_deref().map(|c| record::enter_custody(c, &seat)).transpose() { Ok(f) => f, Err(e) => return CliAnswer::refuse(1, format!("fleet seat thaw: {e}")) };
     let (as_json, by) = (flags.contains_key("--json"), call.caller_text("name"));
@@ -286,7 +286,7 @@ pub(super) fn seat_archive(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
     if !unarchive && because.is_empty() {
         return CliAnswer::refuse(2, format!("fleet seat archive: --because \"<the owner's words>\" is required: an archive records WHY the owner set the seat aside\n{ARCHIVE_USAGE}"));
     }
-    if let Some(denied) = may_act(duty, call, "archive", seat) {
+    if let Some(denied) = may_act(duty, call, "archive", seat, false) {
         return denied;
     }
     let by = call.caller_text("name").unwrap_or("owner");
@@ -428,6 +428,31 @@ fn take_back_wall_door(duty: &SeatsDuty, seat: &str, was: &crate::wake::rest::Re
         Err(err) => notes.push(format!("fleet seat rest: {seat} was NOT told that the wall door's notice no longer applies ({err}); its rest ended all the same")),
     }
     (lines, notes)
+}
+
+pub struct RestOverRow {
+    pub text: String,
+    pub key: String,
+}
+
+fn rest_over_row(duty: &SeatsDuty, seat: &str, was: &crate::wake::rest::RestRecord, by: &str, why: Option<&str>, now: f64) -> Option<RestOverRow> {
+    let until = was.until?;
+    if now >= until {
+        return None; // ended at or after its written time: the agent already knows or is woken as today
+    }
+    if was.by == crate::walldoor::BY {
+        return None; // the wall door's own rest: its notice is taken back by `take_back_wall_door`, no second row here
+    }
+    let owners = crate::wake::rest::owner_names(&duty.global_dir);
+    if crate::wake::rest::is_owner_name(&was.by, &owners) && was.role.as_deref() == Some("owner") {
+        return None; // an agent that rests on the owner's own word is not woken by this
+    }
+    let zone = crate::lifecycle::owner_zone(&duty.global_dir);
+    let when = zone.clock_12h(now as i64);
+    let abbr = zone.abbr_at(now as i64);
+    let why = why.map(str::trim).filter(|w| !w.is_empty()).unwrap_or("no reason was given");
+    let text = format!("[ACT] your rest is over since {when} {abbr} ({by}: {why}).");
+    Some(RestOverRow { text, key: format!("bones/rest-over/{seat}@{}/ended", was.at as i64) })
 }
 
 /// WHO RELAYS THE OWNER'S WORD OVER HIS OWN PAUSE ([`crate::wake::rest::undo_refusal`], which asks for its record): the lead of
@@ -580,6 +605,12 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
                 lines.extend(walled);
                 hand_wall_to_door(duty, "fleet seat rest", seat, &rec, &mut lines, &mut notes);
             }
+            let handed = wall && read_setting(&duty.global_dir, crate::walldoor::HAND_KEY) != Some(json!(false))
+                && crate::walldoor::Door::new(&duty.global_dir).held().is_some_and(|held| held.contains_key(seat));
+            if let Some(at) = rec.until {
+                let at = crate::wake::rest::epoch_ts(at);
+                lines.push(if handed { format!("Fleet starts it at {at}.") } else { format!("nobody starts it at {at}: say it again with --wall, if a limit is the reason, and Fleet starts it then.") });
+            }
             let owner_pause = crate::wake::rest::is_owner_name(by, &crate::wake::rest::owner_names(&duty.global_dir)) && role == "owner" && rec.kind.is_none();
             if until.is_none() && ends.is_none() && !owner_pause && !wall {
                 lines.push(format!("fleet seat rest: {seat} rests with no end; what ends it? Say it in the same words: `fleet seat rest {seat} --ends TEXT` (or `--until T`)."));
@@ -712,7 +743,7 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     if because.is_empty() {
         return usage("--because TEXT is required: a close records why the seat was set down");
     }
-    if let Some(denied) = may_act(duty, call, "close", seat) {
+    if let Some(denied) = may_act(duty, call, "close", seat, false) {
         return denied;
     }
     let record = match duty.register().get_map(seat) {
@@ -2293,6 +2324,15 @@ impl SeatsDuty {
             } else if let Err(err) = crate::walldoor::Door::new(&self.global_dir).release(seat, was.at, &format!("{by} ended its rest early"), now) {
                 // A hand's wall rest ([`crate::walldoor::Door::adopt`]) is let go the moment a hand ends it, as the door's own is.
                 notes.push(format!("fleet seat rest: the wall door may still hold {seat} ({err}); its own tick releases it at its date"));
+            }
+            if let Some(row) = rest_over_row(self, seat, was, by, wall_why, now) {
+                match &self.seat_tell {
+                    Some(tell) => match tell(seat, &row.text, &row.key) {
+                        Ok(()) => lines.push(format!("{seat} is told its rest is over")),
+                        Err(err) => notes.push(format!("fleet seat rest: {seat} was NOT told its rest is over ({err}); its rest ended all the same")),
+                    },
+                    None => notes.push(format!("fleet seat rest: no chat door is bound here, so {seat} was NOT told its rest is over; its rest ended all the same")),
+                }
             }
         }
         Ok(RestEndOutcome::Done(Box::new(RestEnded { was, lines, notes })))

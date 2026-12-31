@@ -107,7 +107,7 @@ impl Rooms for ChatRooms {
             let mut rooms = crate::wake::scan_rooms(&self.store, &primary, seat, home, hint);
             // Wake pins the lane independently of the listing. Do not read through a linked dm/ or admit
             // a foreign lane via a primary name or a plain dm-*.jsonl shadow.
-            rooms.retain(|r| !slug(r).starts_with(DM_PREFIX) || (r == &lane
+            rooms.retain(|r| !slug(r).starts_with(DM_PREFIX) || (crate::store::agent_lane(r) == lane
                 && std::fs::symlink_metadata(self.store.chat_dir.join("dm")).is_ok_and(|m| m.is_dir())));
             rooms
         };

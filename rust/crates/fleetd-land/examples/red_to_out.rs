@@ -109,6 +109,7 @@ impl Toy {
             unread: false, none_owed: None,
             reader_ms: 0,
             lines: None,
+            looked_at: None,
         };
         if let Some(c) = undoes {
             main.out_at.insert(c, n);
@@ -214,7 +215,7 @@ impl Run for Toy {
 impl Shop for Toy {
     fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> {
         self.sleeps(40_000, &self.ends);
-        Ok(["bad", "good"].map(|n| Listed { test: test(n), reads: None, danger: false }).into())
+        Ok(["bad", "good"].map(|n| Listed { test: test(n), reads: None, danger: false, door: false }).into())
     }
 }
 impl Trees for Toy {

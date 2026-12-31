@@ -912,7 +912,7 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     // A HELPER'S PAGE FIRST: its exact last line says what the pane is, whatever the chat it covers still shows above.
     if crate::cliprompt::has_helper_page_tail(tail, prompts) {
         if let Some(page) = crate::cliprompt::asking(tail, prompts).filter(|p| p.helper_page()) {
-            return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, page)));
+            return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, page, &serde_json::Map::new(), "")));
         }
     }
     if settings.agy_signin {
@@ -948,7 +948,9 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     // question in the window is then a remnant of one already answered or dead, still inside the scrollback window —
     // so only a pane that is none of those reads blocked at the question it still shows.
     if let Some(prompt) = crate::cliprompt::asking(tail, prompts) {
-        return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, prompt)));
+        // No record is read here, so a seat's own sign-in page is not named: the seat list and the start do (crate::gather
+        // `blocked_at`, crate::duty::start), and they read the record.
+        return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, prompt, &serde_json::Map::new(), "")));
     }
     // THE TOP OF THE BOX AND NOTHING UNDER IT: the deciding row is a rule with the session's name in it, so the input
     // box is there and its prompt was not yet drawn when the look was taken. That look says nothing: it begins a
@@ -1677,6 +1679,34 @@ impl ApiState {
             accounts,
         }
     }
+
+    fn refusal_count_in_window(&self, seat: &str, now: f64, main: Option<&str>, span_s: f64) -> (i64, Option<f64>) {
+        let floor = now - span_s;
+        let mut count = 0i64;
+        let mut last = f64::NEG_INFINITY;
+        let mut newest = f64::NEG_INFINITY;
+        if let Some(rows) = self.seats.get(seat) {
+            for r in rows {
+                let in_session = r.at >= floor && main.is_none_or(|m| r.session.as_deref() == Some(m));
+                // A request that went through ENDS the burst: the seat was refused, got its answer, and was
+                // refused again. Only retries of one turn (nothing between) collapse into one refusal.
+                if in_session && !r.failed {
+                    last = f64::NEG_INFINITY;
+                    continue;
+                }
+                let kept = in_session && !r.held && r.sign.as_deref().is_some_and(|s| refusal_of(s).is_some());
+                if !kept {
+                    continue;
+                }
+                newest = r.at;
+                if r.at - last >= REFUSAL_REPEAT_S {
+                    count += 1;
+                }
+                last = r.at;
+            }
+        }
+        (count, (newest.is_finite()).then_some(newest))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1716,6 +1746,10 @@ pub struct ApiSettings {
 const API_ERRORS_BAR: i64 = 3;
 /// Seconds a seat may keep sending with no request going through before its api sensor fires.
 const API_NO_SUCCESS_S: f64 = 600.0;
+const REFUSAL_BROKEN_AFTER_S: f64 = 180.0;
+const REFUSAL_BROKEN_COUNT: i64 = 3;
+const REFUSAL_REPEAT_S: f64 = 300.0;
+const REFUSAL_BROKEN_WINDOW_S: f64 = 3600.0;
 
 impl ApiSettings {
     /// The settings as `get` answers each key; a key it does not answer keeps the shipped default.
@@ -1873,7 +1907,7 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
     let mut bar = settings.api_errors;
     let refusal = if count > 0 { run.sign.as_deref().and_then(refusal_of) } else { None };
     let over = count > 0 && run.sign.as_deref().is_some_and(oversize_of);
-    if refusal.is_some() || over { bar = 1; }
+    if over { bar = 1; }
     let quiet_s = settings.api_no_success_s;
     let first = run.trying_since;
     let last = run.trying_last;
@@ -1882,6 +1916,19 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         _ => false,
     };
     let mut streak = count as i64 >= bar;
+    let refusal_broken = refusal.is_some().then(|| {
+        let held_s = first.map_or(f64::INFINITY, |f| now - f);
+        // `run.last_ok` is the success that ENDED the trailing failures (health.rs `run`), so it never says
+        // whether a request went through INSIDE this run: the age alone is the grace rule.
+        let older_than_grace = held_s >= REFUSAL_BROKEN_AFTER_S;
+        // A refusal inside REFUSAL_REPEAT_S of the one before it is the seat retrying one refused turn, not
+        // three refusals of its own: they count once, so a burst of retries cannot page at once.
+        let third_in_hour = state.refusal_count_in_window(seat, now, main, REFUSAL_BROKEN_WINDOW_S).0 >= REFUSAL_BROKEN_COUNT && run.last_ok.is_some();
+        older_than_grace || third_in_hour
+    });
+    if let Some(broken) = refusal_broken {
+        streak = broken;
+    }
     let overload = count > 0 && run.sign.as_deref().is_some_and(is_upstream_overload);
     let mut overload_held: Option<i64> = None;
     let mut healed_by_post = false;
@@ -1918,7 +1965,20 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         format!("{count} consecutive failed request(s)")
     };
     if let Some(code) = &refusal {
-        words = format!("content refusal ({code}): the provider refused the seat's context; retrying it cannot pass. {words}");
+        let since_hm = first.map_or_else(|| "?".to_owned(), clock_hm);
+        let held_min = ((now - first.unwrap_or(now)) / 60.0) as i64;
+        // The count arm's own word: it names the refusals of the hour and their newest, never this run's age
+        // when a later request answered it.
+        let (n, newest) = state.refusal_count_in_window(seat, now, main, REFUSAL_BROKEN_WINDOW_S);
+        // What FIRED says itself: the third-in-the-hour arm names how often the refusals came and when the
+        // newest was; the grace arm names how long this one has stood with no request gone through.
+        let stood = if n >= REFUSAL_BROKEN_COUNT {
+            let when = newest.map_or_else(|| "?".to_owned(), clock_hm);
+            format!("{n} refusals in the last hour, the newest {when}")
+        } else {
+            format!("a retry did not pass for {held_min} min")
+        };
+        words = format!("content refusal ({code}): the provider refused the seat's context; {stood} (since {since_hm}). {words}");
     } else if over {
         words = format!("request over its cap: fleet's proxy refused the seat's request for its size; retrying it cannot pass, a fold can. {words}");
     } else if count > 0 && run.sign.as_deref().and_then(|s| s.split_whitespace().nth(1)) == Some(CREDIT_CLASS) {

@@ -299,11 +299,27 @@ pub struct VersionCost {
     pub sha: String,
     pub span_s: u64,
     pub kinds: Kinds,
-    /// Its comparison with the version before it was made: once a version.
+    /// Baseline counts for kinds whose own calls in this version fell under `min_calls`, gathered from the version
+    /// before ([`CostByKind::gather`]). Kept apart from `kinds` so a rollback swap leaves `now` with its own counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gathered: Kinds,
+    /// The kinds of this version already named, so a kind stands for one line a version ([`CostByKind::compare`]).
+    pub judged: Vec<String>,
+    /// The one flag of the records written before `judged` stood in its place: it stands for every kind of the version
+    /// then running, so a kind named by an older release is not named a second time.
+    #[serde(default)]
     pub compared: bool,
     pid: u32,
     up_s: u64,
     mark: Kinds,
+}
+
+impl VersionCost {
+    /// What this version holds for `kind` when it stands as `before`: its gathered total when its own calls fell
+    /// under `min_calls`, else its own counts.
+    fn baseline(&self, kind: &str) -> Option<[u64; 2]> {
+        self.gathered.get(kind).or_else(|| self.kinds.get(kind)).copied()
+    }
 }
 
 /// Whether a version was read over at least half of `watch_sustain_s`.
@@ -314,6 +330,7 @@ fn whole(v: &VersionCost, s: &WatchSettings) -> bool { v.span_s * 2 >= s.sustain
 pub struct Dearer {
     pub sha: String,
     pub before: String,
+    pub kinds: Vec<String>,
     pub grew: String,
 }
 
@@ -327,16 +344,22 @@ pub struct CostByKind {
 }
 
 impl CostByKind {
-    /// Take one tick's reading of the front `sha` runs. -> what grew, once a version: when it has run `watch_sustain_s` past its
-    /// start-up, or when the next version is there first.
+    /// Take one tick's reading of the front `sha` runs. -> what grew: each kind the first time both versions hold its floor,
+    /// at any tick past `watch_sustain_s`, or when the next version comes.
     pub fn read(&mut self, sha: &str, r: &Sample, s: &WatchSettings) -> Option<Dearer> {
         let mut said = None;
         if self.now.sha != sha {
             said = self.compare(s);
             // A version that goes back finds its own counts; one that never ran past its start-up is no measure of the next.
-            if self.before.sha == sha { std::mem::swap(&mut self.before, &mut self.now); } else {
-                let ended = std::mem::replace(&mut self.now, VersionCost { sha: sha.to_owned(), ..VersionCost::default() });
-                if ended.span_s > 0 && (self.before.span_s == 0 || whole(&ended, s)) { self.before = ended; }
+            if self.before.sha == sha {
+                std::mem::swap(&mut self.before, &mut self.now);
+                self.now.gathered.clear();
+            } else {
+                let mut ended = std::mem::replace(&mut self.now, VersionCost { sha: sha.to_owned(), ..VersionCost::default() });
+                if ended.span_s > 0 && (self.before.span_s == 0 || whole(&ended, s)) {
+                    self.gather(&mut ended, s);
+                    self.before = ended;
+                }
             }
         }
         let v = &mut self.now;
@@ -354,25 +377,52 @@ impl CostByKind {
         said
     }
 
-    /// The kinds that cost over `watch_call_cost_x` times what they cost in the version before, and took more cores for it than
-    /// `watch_cost_min_cores` (`watch_cores_max` for a kind counted by the second), the largest first.
+    /// The kinds that cost over `watch_call_cost_x` times what they cost in the version before, and took more cores for
+    /// it than `watch_cost_min_cores` (`watch_cores_max` for a kind counted by the second), the largest first. A kind
+    /// that was judged clean is judged again on a later tick, for a call that grows dearer as its version runs.
     fn compare(&mut self, s: &WatchSettings) -> Option<Dearer> {
         let (was, is) = (&self.before, &self.now);
-        if s.cost.x <= 0.0 || is.compared || was.span_s == 0 || is.span_s == 0 { return None; }
-        let mut grew: Vec<(f64, String)> = is.kinds.iter().filter_map(|(kind, now)| {
-            let before = was.kinds.get(kind)?;
-            let (least, room, each_of) = if by_the_second(kind) { (1, s.cores_max, "a second") } else { (s.cost.min_calls.max(1), s.cost.min_cores, "a call") };
-            if room <= 0.0 || now[0].min(before[0]) < least || by_the_second(kind) && !(whole(was, s) && whole(is, s)) { return None; }
+        if s.cost.x <= 0.0 || (is.compared && is.judged.is_empty()) || was.span_s == 0 || is.span_s == 0 { return None; }
+        let mut grew: Vec<(f64, String)> = Vec::new();
+        let mut named: Vec<String> = Vec::new();
+        for (kind, now) in &is.kinds {
+            let second = by_the_second(kind);
+            let before = if second { was.kinds.get(kind).copied() } else { was.baseline(kind) };
+            let (least, room, each_of) = if second { (1, s.cores_max, "a second") } else { (s.cost.min_calls.max(1), s.cost.min_cores, "a call") };
+            // A kind the two sides have not both answered enough of is no measure yet: it is judged on a later tick, or
+            // when the next version comes and has gathered what one version could not hold ([`CostByKind::gather`]).
+            let Some(before) = before else { continue };
             let each = |n: &[u64; 2]| n[1] as f64 / 1e6 / n[0] as f64;
-            let (a, b) = (each(before), each(now));
+            if room <= 0.0 || is.judged.iter().any(|j| j == kind) || now[0].min(before[0]) < least || second && !(whole(was, s) && whole(is, s)) { continue; }
+            let (a, b) = (each(&before), each(now));
             let cores = (b - a) * now[0] as f64 / is.span_s as f64;
-            let over = if by_the_second(kind) { format!(", read over {} s and {} s", was.span_s, is.span_s) } else { String::new() };
-            (b > a * s.cost.x && cores >= room).then(|| (cores, format!("{kind} {a:.4} -> {b:.4} core seconds {each_of} ({cores:.2} cores more{over})")))
-        }).collect();
+            let over = if second { format!(", read over {} s and {} s", was.span_s, is.span_s) } else { String::new() };
+            if b > a * s.cost.x && cores >= room {
+                grew.push((cores, format!("{kind} {a:.4} -> {b:.4} core seconds {each_of} ({cores:.2} cores more{over})")));
+                named.push(kind.clone());
+            }
+        }
         grew.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let said = grew.into_iter().map(|(_, l)| l).reduce(|a, b| format!("{a}, {b}")).map(|grew| Dearer { sha: is.sha.clone(), before: was.sha.clone(), grew });
-        self.now.compared = true;
+        let said = grew.into_iter().map(|(_, l)| l).reduce(|a, b| format!("{a}, {b}"))
+            .map(|grew| Dearer { sha: is.sha.clone(), before: was.sha.clone(), kinds: named.clone(), grew });
+        self.now.judged.extend(named);
         said
+    }
+
+    /// A kind of call too thin to be judged in one version (fewer than `watch_cost_min_calls`, including 0, and not one
+    /// counted by the second) keeps the counts of the version before added to its own in `gathered`, so such a call
+    /// gathers over versions and is judged when it has held its floor while `kinds` stays strictly this version's own.
+    fn gather(&mut self, ended: &mut VersionCost, s: &WatchSettings) {
+        ended.gathered.clear();
+        if self.before.span_s == 0 { return; }
+        let least = s.cost.min_calls.max(1);
+        for kind in self.before.kinds.keys().chain(self.before.gathered.keys()) {
+            if by_the_second(kind) || ended.gathered.contains_key(kind) { continue; }
+            let own = ended.kinds.get(kind).copied().unwrap_or([0, 0]);
+            if own[0] >= least { continue; }
+            let Some(before) = self.before.baseline(kind) else { continue };
+            ended.gathered.insert(kind.clone(), [own[0].saturating_add(before[0]), own[1].saturating_add(before[1])]);
+        }
     }
 
     /// Where the cores of `sha` went, the five dearest kinds first; None before it has run past its start-up.
@@ -1428,6 +1478,83 @@ mod tests {
             let named = c.read(SHA, &listed(1030, calls, 1_311_000), &s);
             assert_eq!(named.map(|d| (d.sha, d.grew)), names.then(|| (SHA.to_owned(), "task.list 0.1000 -> 1.3110 core seconds a call (0.07 cores more)".to_owned())), "{calls} calls");
         }
+    }
+
+    #[test]
+    fn a_call_made_a_few_times_a_minute_is_judged_when_both_sides_hold_the_floor() {
+        let s = WatchSettings { sustain_s: 300, cost: CostBars { min_calls: CostBars::MIN_CALLS, ..on().cost }, ..on() };
+        let listed = |up: u64, calls: u64, us_each: u64| Sample { pid: 7, up_s: Some(up), kinds: [("task.list".to_owned(), [calls, calls * us_each])].into(), ..Sample::default() };
+        let mut c = CostByKind::default();
+        // The version before PREV: 30 calls at half a core second each.
+        assert_eq!(c.read("the one before", &listed(430, 0, 500_000), &s), None);
+        assert_eq!(c.read("the one before", &listed(1_035, 30, 500_000), &s), None);
+        // PREV, 473 s: 14 calls, too thin to be judged on its own.
+        assert_eq!(c.read(PREV, &listed(1_035, 0, 500_000), &s), None);
+        assert_eq!(c.read(PREV, &listed(1_508, 14, 500_000), &s), None);
+        // The version now running, at its `sustain_s` of 300 s: 10 calls, under the floor on both sides.
+        assert_eq!(c.read(SHA, &listed(420, 0, 3_000_000), &s), None);
+        assert_eq!(c.read(SHA, &listed(720, 10, 3_000_000), &s), None);
+        // 615 s in it holds 20 calls at three seconds each, six times what the call cost before: both sides hold 20 now
+        // (PREV's 14 with the 30 of the one before it), so the kind is judged then, and named once.
+        let named = c.read(SHA, &listed(1_035, 20, 3_000_000), &s).expect("judged at 615 s, past the one comparison");
+        assert_eq!((named.sha.as_str(), named.before.as_str()), (SHA, PREV));
+        assert_eq!(named.grew, "task.list 0.5000 -> 3.0000 core seconds a call (0.08 cores more)");
+        // One line a kind a version: the tick past it says nothing more.
+        assert_eq!(c.read(SHA, &listed(1_065, 21, 3_000_000), &s), None);
+    }
+
+    #[test]
+    fn a_thin_kind_with_zero_calls_in_a_whole_version_keeps_the_prior_count() {
+        let s = WatchSettings { sustain_s: 300, cost: CostBars { min_calls: CostBars::MIN_CALLS, ..on().cost }, ..on() };
+        let at = |up: u64, pairs: &[(&str, u64, u64)]| Sample { pid: 7, up_s: Some(up), kinds: pairs.iter().map(|(k, n, us)| ((*k).to_owned(), [*n, n * us])).collect(), ..Sample::default() };
+        // A: 15 calls (< 20), B: whole with 0 calls of task.list, PREV: whole with 5 (15+5=20), SHA: 20 dearer calls.
+        let mut c = CostByKind::default();
+        for (v, p) in [("ver-a", &[("task.list", 15, 500_000), ("hook", 500, 1_000)][..]), ("ver-b", &[("hook", 500, 1_000)][..]), (PREV, &[("task.list", 5, 500_000), ("hook", 500, 1_000)][..])] {
+            let z: Vec<_> = p.iter().map(|(k, _, us)| (*k, 0, *us)).collect();
+            assert_eq!((c.read(v, &at(430, &z), &s), c.read(v, &at(730, p), &s)), (None, None));
+        }
+        assert_eq!(c.read(SHA, &at(430, &[("task.list", 0, 3_000_000), ("hook", 0, 1_000)]), &s), None);
+        let d = c.read(SHA, &at(730, &[("task.list", 20, 3_000_000), ("hook", 500, 1_000)]), &s).expect("ver-a's 15 calls survived zero-call ver-b and pooled with PREV's 5");
+        assert!(d.sha == SHA && d.before == PREV && d.grew.contains("task.list 0.5000 -> 3.0000"), "{d:?}");
+        // Direct 2-hop: A has 20 calls, PREV runs whole with 0 calls, SHA runs 20 dearer calls.
+        let mut c2 = CostByKind::default();
+        assert_eq!((c2.read("ver-a", &at(430, &[("task.list", 0, 500_000), ("hook", 0, 1_000)]), &s), c2.read("ver-a", &at(730, &[("task.list", 20, 500_000), ("hook", 500, 1_000)]), &s)), (None, None));
+        assert_eq!((c2.read(PREV, &at(430, &[("hook", 0, 1_000)]), &s), c2.read(PREV, &at(730, &[("hook", 500, 1_000)]), &s)), (None, None));
+        assert_eq!(c2.read(SHA, &at(430, &[("task.list", 0, 3_000_000), ("hook", 0, 1_000)]), &s), None);
+        let d2 = c2.read(SHA, &at(730, &[("task.list", 20, 3_000_000), ("hook", 500, 1_000)]), &s).expect("ver-a's 20 calls survived zero-call PREV");
+        assert!(d2.sha == SHA && d2.before == PREV && d2.grew.contains("task.list 0.5000 -> 3.0000"), "{d2:?}");
+    }
+
+    #[test]
+    fn a_rollback_after_gather_keeps_pure_single_version_counts_for_dearest_and_compare() {
+        let s = WatchSettings { sustain_s: 300, cost: CostBars { min_calls: CostBars::MIN_CALLS, ..on().cost }, ..on() };
+        let listed = |up: u64, calls: u64, us: u64| Sample { pid: 7, up_s: Some(up), kinds: [("task.list".to_owned(), [calls, calls * us])].into(), ..Sample::default() };
+        let mut c = CostByKind::default();
+        for (v, n, us) in [("ver-a", 100, 100_000), (PREV, 14, 2_000_000), (SHA, 20, 300_000)] {
+            assert_eq!((c.read(v, &listed(430, 0, us), &s), c.read(v, &listed(730, n, us), &s)), (None, None));
+        }
+        assert_eq!(c.read(PREV, &listed(430, 0, 2_000_000), &s), None);
+        assert_eq!(c.now.kinds["task.list"], [14, 28_000_000], "rollback must keep PREV's own counts");
+        assert_eq!(c.dearest(PREV).as_deref(), Some("task.list 0.09"), "dearest must not include ver-a's gathered CPU");
+        let d = c.read(PREV, &listed(460, 6, 2_000_000), &s).expect("PREV's 2.0 s/call vs SHA's 0.3 s/call must not be diluted by ver-a");
+        assert!(d.sha == PREV && d.before == SHA && d.grew.contains("task.list 0.3000 -> 2.0000 core seconds a call"), "{d:?}");
+    }
+
+    /// A `follow-state.json` written before the set of judged kinds was read still reads (it carries the one `compared`
+    /// flag), and the kinds of that version stand as named: the follower refuses its whole record at one that does not
+    /// read, and a kind is named once a version.
+    #[test]
+    fn a_record_with_the_one_compared_flag_still_reads_and_is_not_named_again() {
+        let s = WatchSettings { sustain_s: 300, cost: CostBars { min_calls: CostBars::MIN_CALLS, ..on().cost }, ..on() };
+        // The record as the release before this one wrote it: both sides hold 20 calls, the kind is three times dearer, and
+        // its one comparison was made (the flag), with no set of judged kinds in it.
+        let older = serde_json::json!({"before": {"sha": PREV, "span_s": 615, "kinds": {"task.list": [20, 10_000_000]}},
+            "now": {"sha": SHA, "span_s": 615, "kinds": {"task.list": [20, 60_000_000]}, "compared": true}});
+        let mut c: CostByKind = serde_json::from_value(older).expect("an old record reads");
+        assert_eq!(c.now.kinds["task.list"], [20, 60_000_000], "its counts are read");
+        // The kind is dearer, and stands as named by the flag: the tick past it says nothing more.
+        let read = |c: &mut CostByKind| c.read(SHA, &Sample { pid: 7, up_s: Some(1_095), kinds: [("task.list".to_owned(), [22, 66_000_000])].into(), ..Sample::default() }, &s);
+        assert_eq!(read(&mut c), None, "named once a version, by the flag it was made by");
     }
 
     /// The next version waits for a judged, clean sample of latency and of errors, not only for the clock.

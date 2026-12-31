@@ -1,5 +1,5 @@
 
-use super::git::{self, Repo};
+use super::git::{self, batch_step, BatchStep, Repo};
 use fleetd_infra::crypto::{sha1_hex, sha256_hex};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -295,34 +295,47 @@ impl<'a> Blob<'a> {
 }
 
 fn batch_blobs<'a>(
-    mut bytes: &'a [u8],
+    bytes: &'a [u8],
     want: BTreeSet<&'a str>,
 ) -> Result<BTreeMap<&'a str, Blob<'a>>, String> {
     let invalid = || "incomplete or malformed staged blob batch".to_owned();
     let mut found = BTreeMap::new();
+    let mut at = 0usize;
     for oid in want {
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .ok_or_else(invalid)?;
-        let header = std::str::from_utf8(&bytes[..end]).map_err(|_| invalid())?;
-        bytes = &bytes[end + 1..];
-        let rest = header
-            .strip_prefix(oid)
-            .and_then(|h| h.strip_prefix(' '))
-            .ok_or_else(invalid)?;
-        if rest == "missing" {
-            continue;
-        }
-        let (kind, size) = rest.split_once(' ').ok_or_else(invalid)?;
-        let size: usize = size.parse().map_err(|_| invalid())?;
-        let (body, tail) = bytes.split_at_checked(size).ok_or_else(invalid)?;
-        bytes = tail.strip_prefix(b"\n").ok_or_else(invalid)?;
-        if kind == "blob" {
-            found.insert(oid, Blob::new(body));
+        match batch_step(bytes, at).map_err(|_| invalid())? {
+            BatchStep::Record {
+                oid: field,
+                kind,
+                body,
+                next,
+            } => {
+                // The old read demanded a UTF-8 header line. The oid field must
+                // equal `oid` anyway, and a parsed size field is ASCII digits,
+                // so only `kind` still needs the check.
+                if field != oid.as_bytes() {
+                    return Err(invalid());
+                }
+                let kind = std::str::from_utf8(kind).map_err(|_| invalid())?;
+                if kind == "blob" {
+                    found.insert(oid, Blob::new(body));
+                }
+                at = next;
+            }
+            BatchStep::Line { head, next } => {
+                let line = std::str::from_utf8(head).map_err(|_| invalid())?;
+                let rest = line
+                    .strip_prefix(oid)
+                    .and_then(|h| h.strip_prefix(' '))
+                    .ok_or_else(invalid)?;
+                // Every other bare header line failed the old kind/size split.
+                if rest != "missing" {
+                    return Err(invalid());
+                }
+                at = next;
+            }
         }
     }
-    if !bytes.is_empty() {
+    if at != bytes.len() {
         return Err(invalid());
     }
     Ok(found)

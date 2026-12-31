@@ -5,9 +5,6 @@ use super::text::normalize_sentence;
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use std::path::{Path, PathBuf};
 
-/// The most words of one answer under the challenging tone.
-const CHALLENGING_WORDS: usize = 40;
-
 const GENTLE_RULES: &str = "\n\nTONE: GENTLE. The owner asked for it. Be slow to correct: first say what holds, then what does not.\n\
 One thing at a time: one point or one question in an answer, never both and never a list.";
 
@@ -18,7 +15,7 @@ const CHALLENGING_RULES: &str = "\n\nTONE: CHALLENGING. The owner asked for it: 
 - A better sentence gets one short line on what is clear now, then the next hard question; when nothing is weak any more, say so and stop asking.\n\
 - What he wants done (\"I want ...\", \"we should ...\") the lead has already when you answer: you write only the one question.\n\
 - His answer to such a question the lead gets too: again you write only the next short question, and no @ line.\n\
-- Forty words at most, one question at most. No number that he did not say.\n\
+- One question at most. No number that he did not say.\n\
 - An order goes out at once with its @ line, as always. Never ask \"are you sure\" and never argue about it.\n\
 - A question of fact gets its answer or its @look line, no challenge.\n\
 - When a look-up failed, or he is short or angry, drop all this for that answer: plain, helpful, no edge.";
@@ -28,14 +25,14 @@ const CHALLENGING_RULES: &str = "\n\nTONE: CHALLENGING. The owner asked for it: 
 const RESTS_NOTE: &str = "\n(For this answer drop the challenging tone: plain and helpful, no edge, no question that tests the owner.)";
 
 /// Stands after a wish of his: the program hands it on and says so, the model has only the question.
-const WISH_NOTE: &str = "\n(The lead has these words already. Write ONE short question, ten words at most and asking one thing, that makes the owner say it better, and nothing else: no other sentence, no @ line, no number that he did not say.)";
+const WISH_NOTE: &str = "\n(The lead has these words already. Write ONE question, asking one thing, that makes the owner say it better, and nothing else: no other sentence, no @ line, no number that he did not say.)";
 
-const PUT_OFF_NOTE: &str = "\n(The owner puts this off. Write ONE short dry question, ten words at most, that asks what stops him today, and nothing else: no @ line, no number that he did not say. You may name what he puts off if the talk or the sheet names it.)";
+const PUT_OFF_NOTE: &str = "\n(The owner puts this off. Write ONE dry question that asks what stops him today, and nothing else: no @ line, no number that he did not say. You may name what he puts off if the talk or the sheet names it.)";
 
 /// Stands after a second put-off right after a first: with no note here the challenging rules asked him again by themselves.
-const PUT_OFF_AGAIN_NOTE: &str = "\n(The owner puts this off again. Accept it in one short line: no question, no @ line, no number that he did not say.)";
+const PUT_OFF_AGAIN_NOTE: &str = "\n(The owner puts this off again. Accept it: no question, no @ line, no number that he did not say.)";
 
-const MUSING_NOTE: &str = "\n(Only a thought: nothing to do and nothing to look up. One dry line at most, then ONE short question back to the owner, no @ line, no number that he did not say.)";
+const MUSING_NOTE: &str = "\n(Only a thought: nothing to do and nothing to look up. One dry line, then ONE question back to the owner, no @ line, no number that he did not say.)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -138,11 +135,6 @@ impl Tone {
         } else {
             ""
         }
-    }
-
-    /// The most words of one answer, where the tone has a limit of its own.
-    pub(crate) fn most_words(self) -> Option<usize> {
-        (self == Self::Challenging).then_some(CHALLENGING_WORDS)
     }
 
     /// Under the challenging tone a "no", "stop", "drop it" or "I would rather not" is the end of it: these words, and no model is asked.

@@ -59,18 +59,22 @@ fn slice_a_nodes_energy_push_proof_and_services() {
     h.put(".cache/pack-vitals/vitals.json", &json!({
         "generated": "2026-12-30T12:00:00Z",
         "nodes": [
-            {"host": "box-alpha", "role": "build-primary", "reachable": true, "ram_gb": 128, "ram_free": "80G", "governance": {"required": ["disk-watch.timer"], "all_active": false, "timers": [{"unit": "disk-watch.timer", "active": false, "required": true, "status": "inactive"}]}, "workloads": [{"kind": "inference-service", "name": "llama-server-alpha", "status": "up"}]},
-            {"host": "hub-nonfab", "role": "hub", "reachable": true, "ram_gb": 64, "ram_free": "24G", "workloads": [{"kind": "service", "name": "relay-svc", "status": "up"}]}
+            {"host": "box-alpha", "role": "build-primary", "reachable": true, "ram_gb": 128, "ram_free": "80G", "clock": {"at": now - 60.0, "text": "at most 2.5 GHz, should be 3.4 <b>"}, "governance": {"required": ["disk-watch.timer"], "all_active": false, "timers": [{"unit": "disk-watch.timer", "active": false, "required": true, "status": "inactive"}]}, "workloads": [{"kind": "inference-service", "name": "llama-server-alpha", "status": "up"}]},
+            {"host": "laptop-nonfab", "role": "laptop", "reachable": true, "ram_gb": 64, "ram_free": "24G", "clock": {"at": now - 7200.0, "text": "at most 3.4 GHz"}, "workloads": [{"kind": "service", "name": "relay-svc", "status": "up"}]},
+            {"host": "hub-by-name", "role": "hub", "reachable": true, "clock": {"at": now - 60.0, "text": "at most 1.7 GHz"}}
         ],
         "ci_runners": {"repo": "org/repo", "runners": [{"name": "runner-alpha", "status": "online", "busy": true}]},
         "placement_audit": {"summary": {"total": 12, "ok": 11, "movable_now": 1}}
     }).to_string());
     let mut facts = Map::new();
-    facts.insert("document".into(), json!({"at": now, "basis": "fab", "nodes": [{"host": "box-alpha", "state": "UP", "online_cpus": 32, "budget_cores": 30.0, "free": {"cores": 10.0}, "running": {"jobs": 2, "claimed_cores": 20.0}, "probe": {"load": 10.0, "measured_idle_pct": 40.0}}], "queue": {"state": "ok", "queued": 0}}));
+    facts.insert("document".into(), json!({"at": now, "basis": "fab", "nodes": [{"host": "box-alpha", "state": "UP", "online_cpus": 32, "budget_cores": 30.0, "free": {"cores": 10.0}, "running": {"jobs": 2, "claimed_cores": 20.0}, "probe": {"load": 10.0, "measured_idle_pct": 40.0}}, {"host": "local", "state": "UP", "probe": {"load": 1.0}}], "queue": {"state": "ok", "queued": 0}}));
     let html = nodes_page::draw(&PageData { state: "ok".into(), facts, sources: vec![] }, &h.settings(), &Map::new(), false, true, None);
-    for needle in ["0.013", "8.95", "box-unpriced", "Land rung", "hub-nonfab", "disk-watch.timer", "runner-alpha", "llama-server-alpha"] {
+    for needle in ["0.013", "8.95", "box-unpriced", "Land rung", "laptop-nonfab", "disk-watch.timer", "runner-alpha", "llama-server-alpha",
+        "<dt>Clock</dt><dd>at most 2.5 GHz, should be 3.4 &lt;b&gt;</dd>", "Clock: <em>not read since 2h",
+        "<dt>Clock</dt><dd>at most 1.7 GHz</dd>"] {
         assert!(html.contains(needle), "missing {needle} in /nodes HTML");
     }
+    assert!(!html.contains("hub-by-name"), "the computer Fleet runs on stands there twice");
 }
 
 // danger: secret: signed-out visitors must not see private curated drive notes or contents from drive-map.toml.
@@ -80,7 +84,7 @@ fn slice_a_drives_smart_wear_map_cleaners_and_links() {
     h.put(".fleet/_global/settings.json", &json!({"vitals.devices": h.0.join("inventory/nodes.toml").to_string_lossy()}).to_string());
     h.put("inventory/nodes.toml", "");
     h.put("inventory/drive-map.toml", "[[machine]]\nhost = \"box-alpha\"\nnote = \"Secret curated note\"\n[[machine.drive]]\nmount = \"/mnt/vault\"\nrole = \"Cold model archive\"\nfence = \"Do not write builds\"\n[[machine.drive.contents]]\nclass = \"Model weights\"\ngb = 420.5\nowner = \"models\"\ncopy = \"only copy\"\ncleaner = \"none\"\n[[link]]\na = \"box-alpha\"\nb = \"box-beta\"\nspeed = \"10 GbE direct fiber\"\nrole = \"fast link\"\nmeasured = \"9.2 Gb/s\"\n");
-    h.put(".local/state/hw-vitals/box-alpha.json", &json!({"wear": {"S1": {"dev": "nvme0n1", "model": "NVME-PRO", "used": 82, "days": 45, "gb_day": 7800, "text": "45 days"}}, "nvme_slowed": {"warned": "nvme0", "summary": "nvme0 slowed itself 12 s/day"}, "ata": {"/dev/sda Reallocated_Sector_Ct": 3}, "ecc": {"summary": "ECC OK (0 CE, 0 UE)"}}).to_string());
+    h.put(".local/state/hw-vitals/box-alpha.json", &json!({"wear": {"S1": {"dev": "nvme0n1", "model": "NVME-PRO", "used": 82, "days": 45, "gb_day": 7800, "text": "45 days"}}, "nvme_slowed": {"warned": "nvme0", "summary": "nvme0 slowed itself 12 s/day"}, "ata": {"/dev/sda Reallocated_Sector_Ct": 3}, "ecc": {"summary": "ECC OK (0 CE, 0 UE)"}, "journal": {"text": "7.8 of 28.8 MB/s, loop6 5.4"}}).to_string());
     h.put(".local/state/drive-map-check/report.json", &json!({"counts": {"OVER": 1}, "rows": [{"host": "box-alpha", "class": "Model weights", "status": "KEPT", "cleaner": "none", "size_kb": 420000000}]}).to_string());
     h.put(".cache/fleet/vitals.json", &json!({"generated": "2026-12-30T12:00:00Z", "nodes": [{"host": "box-alpha", "drives": [{"kind": "nvme", "bytes": 2000000000000u64}], "disks": [{"mount": "/mnt/vault", "fs_type": "ext4", "used_pct": 85, "ro": true}]}, {"host": "box-beta", "drives": [], "disks": [{"mount": "/", "fs_type": "ext4", "used_pct": 40}]}]}).to_string());
     h.put(".cache/pack-vitals/cloud-gdrive_.json", &json!({"read": "2026-12-30T11:57:46Z", "about": {"total": 32989643800576u64, "used": 65232897384u64, "free": 32615644320198u64}}).to_string());
@@ -88,7 +92,7 @@ fn slice_a_drives_smart_wear_map_cleaners_and_links() {
     let page = page_by_key("drives").unwrap();
     let mut data = h.store().read_page(page, &Map::new());
     let html_in = pages_b1::draw(page, &data, &Map::new(), false, None);
-    for needle in ["45d", "82%", "nvme0 slowed itself 12 s/day", "ECC OK", "Reallocated_Sector_Ct", "FENCED", "Cold model archive", "Model weights", "KEPT", "10 GbE direct fiber", "gdrive", "SMART wear: not read"] {
+    for needle in ["45d", "82%", "nvme0 slowed itself 12 s/day", "ECC OK", "ext4 journal 7.8 of 28.8 MB/s", "Reallocated_Sector_Ct", "FENCED", "Cold model archive", "Model weights", "KEPT", "10 GbE direct fiber", "gdrive", "SMART wear: not read"] {
         assert!(html_in.contains(needle), "missing {needle} in /drives HTML");
     }
     assert!(!html_in.contains("<details open"), "/drives disclosures must start closed: {html_in}");

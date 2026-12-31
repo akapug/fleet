@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
@@ -27,6 +28,39 @@ const (
 	SnapshotExclude = ":(top,exclude,glob)**/" + ArtifactBase + "/**"
 	ExcludeLine     = ArtifactBase + "/"
 )
+
+// snapshotScratch is a new folder for a copied git index: in memory where /dev/shm has 200 MB free, else in TMPDIR.
+// A killed run leaves its folder in memory, so one of the same user older than a day goes on the way in.
+func snapshotScratch() (string, error) {
+	if dir := memoryScratch(200 << 20); dir != "" {
+		return dir, nil
+	}
+	return os.MkdirTemp("", "fabc-")
+}
+
+// memoryRoot holds files that live for one call; a test turns it elsewhere.
+var memoryRoot = "/dev/shm"
+
+// memoryScratch is a new folder in memory when it has need bytes free, else "".
+func memoryScratch(need int64) string {
+	shm := memoryRoot
+	if _, free, err := diskBytes(shm); err == nil && free >= need {
+		old, _ := filepath.Glob(shm + "/fabc-*")
+		for _, dir := range old {
+			fi, err := os.Lstat(dir)
+			if err != nil || !fi.IsDir() || time.Since(fi.ModTime()) < 24*time.Hour {
+				continue
+			}
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Getuid() {
+				os.RemoveAll(dir)
+			}
+		}
+		if dir, err := os.MkdirTemp(shm, "fabc-"); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
 
 // ExcludeArtifacts is client.py's exclude_artifacts: name ArtifactBase, at any depth, in the info/exclude of the
 // checkout base was made in, once. A moved base, no checkout or an unwritable file is left as it is: the
@@ -319,7 +353,7 @@ func snapshotDirty(repo string, at head, how ...Sending) (tip, tree string, err 
 // of the result when that tree is not HEAD's.
 func readFolder(repo string, at head, how ...Sending) (tip, tree string, err error) {
 	headSHA, gitdir := at.commit, at.gitdir
-	scratch, err := os.MkdirTemp("", "fabc-")
+	scratch, err := snapshotScratch()
 	if err != nil {
 		return "", "", err
 	}

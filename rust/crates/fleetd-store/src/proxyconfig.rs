@@ -3,6 +3,7 @@ use crate::settings::catalog;
 use crate::settings::products::Product;
 use crate::settings::val;
 use fleetd_infra::fs::{read_regular, replace_in_place, HeldDirectory, InPlaceError, ReplaceOptions};
+use fleetd_infra::seat_name::valid_model as upstream_model_shape;
 use serde_json::{Map, Value};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -197,13 +198,6 @@ fn identity_rows(value: Option<&YamlVal>) -> Option<&[YamlVal]> {
         None | Some(YamlVal::Null) => Some(&[]),
         Some(_) => None,
     }
-}
-
-fn upstream_model_shape(model: &str) -> bool {
-    let core = model.strip_suffix("[1m]").unwrap_or(model);
-    core.len() <= 100
-        && core.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 
 /// One `fleet secrets render-proxy` request: the seat folder (already judged: `<global>/seats/<seat>`, private, holding

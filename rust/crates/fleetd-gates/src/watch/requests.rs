@@ -1,7 +1,7 @@
 //! What comes back on a request that `fleet land enter` opened where people keep main (land/kept_main.rs). Once all of the
-//! customer's checks have ended and one is red, the seat that handed the lane in hears it, once for each commit that Fleet
-//! pushed. When a person of the repository writes on the request, it hears once who and where, never what. It cures on the same
-//! lane and enters again, and the request is updated.
+//! customer's checks have ended and one is red, the seat that handed the lane in hears it, once for each commit it handed over:
+//! the one Fleet pushed, and the one it had at the remote already. When a person of the repository writes on the request, it
+//! hears once who and where, never what. It cures on the same lane and enters again, and the request is updated.
 //!
 //! In `stand`'s round, once a minute: the books of what was handed over are read, and only where a request is still watched the
 //! forge is asked, one call for a repository. A request ends its watch when it is closed or merged, when somebody else pushed to it
@@ -159,7 +159,7 @@ fn words_line(ask: &Asked, new: &[&Word]) -> String {
 
 /// What one look at one request says, and what of it is written down. `words`: read in this look.
 fn heed(home: &Path, project: &str, ask: &Asked, shown: Shown, words: Option<Vec<Word>>, of: &mut Told, failed: &mut Vec<String>) {
-    if !shown.open || !ask.pushed.contains(&shown.head) {
+    if !shown.open || !ask.handed.contains(&shown.head) {
         of.ended = Some(ask.tip.clone());
         return;
     }
@@ -222,7 +222,7 @@ impl Watch {
             for (ask, shown) in asks.iter().zip(shown) {
                 let url = address(ask);
                 // Only of a request that changed since its words were read, and before the book is taken: the forge can be slow.
-                let moved = shown.open && ask.pushed.contains(&shown.head) && told.get(&url).and_then(|t| t.seen.as_ref()) != Some(&shown.updated);
+                let moved = shown.open && ask.handed.contains(&shown.head) && told.get(&url).and_then(|t| t.seen.as_ref()) != Some(&shown.updated);
                 let words = match (moved && unread.is_none()).then(|| github::words(conf.clone(), &repo, ask.number)) {
                     Some(Ok(words)) => Some(words),
                     Some(Err(Fault(why))) => {
@@ -394,6 +394,24 @@ mod tests {
         w.handed('f', true);
         w.shows("OPEN", 'f', "FAILURE");
         assert_eq!(w.looks(&mut watch), (vec![], 9), "after the lead nobody hears of red");
+    }
+
+    /// An author that pushed its own lane and then entered it: the remote held that tip already, so Fleet pushed nothing.
+    /// Its hand-over is handed over all the same, and its red reaches its author as any other's.
+    #[test]
+    fn a_tip_that_stood_at_the_remote_already_is_told_to_its_author() {
+        let mut w = World::new("stands");
+        let mut watch = w.watch();
+        w.handed('a', false);
+        w.shows("OPEN", 'a', "FAILURE");
+        let (said, calls) = w.looks(&mut watch);
+        let line = said.first().map_or(String::new(), |row| row["lines"][0].as_str().unwrap_or_default().to_owned());
+        assert!(said.len() == 1 && calls == 1 && said[0]["to"]["seat"] == "ann", "{said:?}");
+        assert!(["request 7 of lane/glim", "https://example.invalid/acme/shop/pull/7", "/work/glim", "fleet land enter"].iter().all(|word| line.contains(word)), "{line}");
+        // A commit that is in no row still ends the watch: a person pushed there.
+        w.shows("OPEN", 'e', "FAILURE");
+        assert_eq!(w.looks(&mut watch), (vec![], 2));
+        assert_eq!(w.looks(&mut watch), (vec![], 2));
     }
 
     fn wrote(id: u64, who: &str, association: &str, body: &str) -> Value {

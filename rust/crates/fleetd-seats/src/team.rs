@@ -1,6 +1,7 @@
 //! WHERE IT READS. The registry (`<global>/registry.json`, resolved through the front's file link via
 //! `fleetd_infra::fs::shared_target`, its `projects`) names each project's path; the authored file
-//! (`<global>/registry-authored.json`, else fab's `.fab/_global/registry-authored.json` beside a hub's `_global`) holds
+//! (`<global>/registry-authored.json`, else fab's `_global/registry-authored.json` beside a hub's `_global` — fab's home
+//! is `FAB_HOME` when the process names one, else the `.fab` beside the fleet home) holds
 //! each project's team under its key, or under `<key>/<sha1(path)[..8]>` for a re-registered path. An authored entry
 //! counts only at the project's current location. The recognized team roles are fixed
 //! (`Policy::of`: lead, builder, reviewer, checker).
@@ -185,14 +186,23 @@ pub fn room_of(global: &Path, key: &str) -> String {
 }
 
 /// The authored file this reader reads and [`write_team`] writes: the one beside the registry when it is there, else fab's
-/// beside a hub's `_global` (`<home>/.fab/_global/registry-authored.json`), else (no hub) the one beside the registry.
+/// beside a hub's `_global` (fab's home is `FAB_HOME` when the process names one, else the `.fab` beside the fleet home,
+/// [`fleetd_infra::fabhome::composed_in`] — the file the front writes, `fleetd_store::registry_bindings::registry_paths`),
+/// else (no hub) the one beside the registry.
 pub fn authored_path(global: &Path) -> std::path::PathBuf {
+    authored_path_in(global, &fleetd_infra::fabhome::process_env)
+}
+
+/// [`authored_path`], reading the environment through `env` (a test's own reader, so a test never touches the process env).
+pub(crate) fn authored_path_in(global: &Path, env: &dyn Fn(&str) -> Option<String>) -> std::path::PathBuf {
     let beside = global.join("registry-authored.json");
     if std::fs::symlink_metadata(&beside).is_ok() {
         return beside;
     }
-    let hub = (global.file_name().and_then(|n| n.to_str()) == Some("_global")).then(|| global.parent().and_then(Path::parent)).flatten();
-    hub.map_or(beside, |home| home.join(".fab/_global/registry-authored.json"))
+    let fleet_home = (global.file_name().and_then(|n| n.to_str()) == Some("_global")).then(|| global.parent()).flatten();
+    fleet_home.map_or_else(|| beside.clone(), |fleet_home| {
+        fleetd_infra::fabhome::composed_in(fleet_home, env).join("_global").join("registry-authored.json")
+    })
 }
 
 /// The authored file ([`authored_path`]); Ok(None) when it is not there.
@@ -1186,7 +1196,7 @@ mod agents_of_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("registry.json"),
-            json!({"version": 1, "projects": {"kettles-repo": {"name": "Kettles", "path": "/srv/kettles"}}}).to_string(),
+            json!({"version": 1, "projects": {"kettles-repo": {"name": "Kettles", "path": "/home/op/kettles"}}}).to_string(),
         )
         .unwrap();
         let rec = |p: &str| json!({"project": p}).as_object().cloned().unwrap();
@@ -1199,5 +1209,87 @@ mod agents_of_tests {
         assert_eq!(agents_of(&dir, "kettles-repo", &records).unwrap(), want);
         assert_eq!(agents_of(&dir, "Kettles", &records).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod authored_path_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// A test's own environment reader: the pairs it holds, nothing else. No test touches the process env.
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        /// A made home: `<tmp>/home/.fleet/_global` (the hub's global dir) and `<tmp>/fabhome/_global`.
+        fn new(tag: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!("g5-team-authored-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("home/.fleet/_global")).unwrap();
+            std::fs::create_dir_all(dir.join("fabhome/_global")).unwrap();
+            Scratch(dir)
+        }
+        fn global(&self) -> PathBuf { self.0.join("home/.fleet/_global") }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    /// No FAB_HOME: the path is byte for byte as today — the `.fab/_global` file beside the fleet home.
+    #[test]
+    fn authored_path_without_fab_home_is_the_fab_beside_the_fleet_home() {
+        let tmp = Scratch::new("no-fab-home");
+        let global = tmp.global();
+        let env = env_of(&[("HOME", &tmp.0.join("home").to_string_lossy())]);
+        assert_eq!(
+            authored_path_in(&global, &env),
+            tmp.0.join("home/.fab/_global/registry-authored.json"),
+        );
+        // An empty FAB_HOME is no pin: the same path.
+        let env = env_of(&[("HOME", &tmp.0.join("home").to_string_lossy()), ("FAB_HOME", "")]);
+        assert_eq!(
+            authored_path_in(&global, &env),
+            tmp.0.join("home/.fab/_global/registry-authored.json"),
+        );
+    }
+
+    /// FAB_HOME set: the file the front writes — FAB_HOME/_global — not the `.fab` beside the fleet home
+    /// (red before FAB_HOME was consulted: the old rule built `<home>/.fab/_global` whatever FAB_HOME said).
+    #[test]
+    fn authored_path_follows_fab_home_to_the_file_the_front_writes() {
+        let tmp = Scratch::new("fab-home-set");
+        let global = tmp.global();
+        let env = env_of(&[("FAB_HOME", &tmp.0.join("fabhome").to_string_lossy())]);
+        assert_eq!(
+            authored_path_in(&global, &env),
+            tmp.0.join("fabhome/_global/registry-authored.json"),
+        );
+    }
+
+    /// A file beside the registry still wins, over FAB_HOME too.
+    #[test]
+    fn authored_path_beside_the_registry_wins() {
+        let tmp = Scratch::new("beside-wins");
+        let global = tmp.global();
+        std::fs::write(global.join("registry-authored.json"), "{}").unwrap();
+        let env = env_of(&[("FAB_HOME", &tmp.0.join("fabhome").to_string_lossy())]);
+        assert_eq!(authored_path_in(&global, &env), global.join("registry-authored.json"));
+    }
+
+    /// No hub (the global is not named `_global`): the beside path as today, whatever FAB_HOME says.
+    #[test]
+    fn authored_path_off_a_hub_keeps_the_beside_path() {
+        let tmp = Scratch::new("no-hub");
+        let global = tmp.0.join("home/.fleet/settings");
+        std::fs::create_dir_all(&global).unwrap();
+        let env = env_of(&[("FAB_HOME", &tmp.0.join("fabhome").to_string_lossy())]);
+        assert_eq!(authored_path_in(&global, &env), global.join("registry-authored.json"));
     }
 }

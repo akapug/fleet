@@ -30,6 +30,7 @@ pub const NO_END_S: u64 = 253_402_300_799;
 
 /// The settings a drain and a return read, each with its default (`node.*`, live via config.set).
 pub const SETTINGS: &[(&str, &str)] = &[
+    (crate::engine::drive_wear::BAR, "a drive that would last fewer months than this at the last week's writes is told of, once (engine::drive_wear)"),
     ("node.drain_wait_s", "how long `fab node drain` waits for the node's running jobs to finish before it returns (the hold stays)"),
     ("node.drain_poll_s", "how often `fab node drain` and `fab node return` read the node while they wait"),
     ("node.drain_ttl_s", "how long a `fab node drain` hold lasts before it ends by itself (`fab node maintain`: never)"),
@@ -61,6 +62,7 @@ done"##;
 fn default_of(key: &str) -> Value {
     match key {
         "node.drain_wait_s" => json!(1800),
+        crate::engine::drive_wear::BAR => json!(crate::engine::drive_wear::BAR_DEFAULT),
         "node.drain_poll_s" => json!(30),
         "node.drain_ttl_s" => json!(4 * 3600),
         "node.red_hold_ttl_s" => json!(6 * 3600),
@@ -274,7 +276,7 @@ pub fn waits_out(global: Option<&Path>, snap: &StoreSnapshot, job: &JobRecord, n
             .and_then(|f| f["seat"].as_str()).filter(|s| !s.is_empty()).zip(served).is_some_and(|(made, serves)| !same(made, serves))
     };
     let booked = || snap.bookings.holding(host, now)
-        .find(|b| b.state == BookingState::Draining && b.is_whole() && others(b))
+        .find(|b| b.state == BookingState::Draining && b.is_whole() && !crate::engine::job_draws_booking_in(global, b, job) && others(b))
         .map(|b| format!("booked whole by {}: {}", b.owner, b.extra.get("whole").and_then(Value::as_str).unwrap_or_else(|| b.purpose())));
     hold.or_else(booked).map(|why| format!("{host} is held: {why}"))
 }

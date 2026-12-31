@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use fleetd_infra::gcmounts::realpath_text;
+use fleetd_infra::plural::plural;
 
 use crate::settings::Settings;
 
@@ -281,7 +282,7 @@ fn foreign_lane(ctx: &Ctx, cur: &Cursor) -> bool {
     let Ok(rows) = ctx.roster_rows() else { return false };
     let Some(name) = rows.keys().find(|s| seat_key(s) == cur.seat_key) else { return false };
     let store = fleetd_chat::ChatStore::new(&ctx.chat_dir, &ctx.global_dir);
-    !fleetd_chat::readop::own_dm_lanes(&store, name).iter().any(|own| slug(own) == cur.room)
+    !fleetd_chat::readop::own_dm_lanes(&store, name).iter().any(|own| slug(own) == fleetd_chat::store::agent_lane(&cur.room))
 }
 
 /// Seconds a roomless cursor must sit untouched before it is reaped as dead.
@@ -1938,10 +1939,6 @@ pub struct RunOut {
     pub errors: usize,
     /// (stream, why) for each stream that did not read; the others were still judged.
     pub failed: Vec<(String, String)>,
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }
 
 pub fn run(ctx: &Ctx, trash: &mut Trash, apply: bool) -> RunOut {

@@ -3,7 +3,7 @@ use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::settings::{file_values, value};
 use crate::stack_pass::look::{user_manager, Roots};
 use crate::Bones;
-use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_no_follow, replace_atomic, replace_unsynced, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson::dumps_value;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -78,6 +78,9 @@ const MEMORY_RING_MAX_BYTES: u64 = 2_097_152;
 const MEMORY_RING_TRIM_TO_PCT: u64 = 75;
 /// Seconds between CPU core-pressure samples.
 const CORES_SAMPLE_S: f64 = 5.0;
+/// The oldest the cores record gets under a load that stays the same: its reader (planner lanes.rs) takes it for
+/// [`MAX_GAP_S`], and a release's next front steps on from it.
+const CORES_KEEP_S: f64 = 30.0;
 /// Seconds between memory-ring samples.
 const MEMORY_SAMPLE_S: f64 = 10.0;
 
@@ -284,6 +287,7 @@ fn load(path: &Path) -> Option<Map<String, Value>> {
     match read_no_follow(path, STATE_MAX, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Map::new()),
         Err(_) => None,
+        Ok((bytes, _)) if bytes.iter().all(|b| *b == 0) => Some(Map::new()),
         Ok((bytes, _)) => match fleetd_infra::json::decode::<Value>(&bytes) {
             Ok(Value::Object(doc)) => Some(doc),
             _ => None,
@@ -343,12 +347,23 @@ pub fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
     name.and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".slice"))
 }
 
+/// What a cores record says apart from its numbers: a busy share known, a run over the bar, a run under it, the event.
+type CoresSaid = (bool, bool, bool, Option<&'static str>);
+
+struct CoresHeld {
+    state: Map<String, Value>,
+    wrote_at: f64,
+    said: CoresSaid,
+}
+
 pub struct Pressure {
     pub state_dir: PathBuf,
     pub roots: Roots,
     pub fleet: Option<PathBuf>,
     pub cores_sample_s: Option<f64>,
     pub memory_sample_s: Option<f64>,
+    /// The cores arm's step as this process holds it, and what the record on the disk says of it.
+    cores: Option<CoresHeld>,
     /// The ring's row count, known only from a trim's one read.
     ring_rows: Option<u64>,
     page: Option<u64>,
@@ -360,7 +375,7 @@ pub struct Pressure {
 impl Pressure {
     pub fn new(state_root: &Path, roots: Roots, fleet: Option<PathBuf>) -> Pressure {
         let page = page_size(Path::new("/proc"));
-        Pressure { state_dir: state_root.join(".state"), roots, fleet, cores_sample_s: None, memory_sample_s: None, ring_rows: None, page, cgroup2_cache: None, report: Map::new() }
+        Pressure { state_dir: state_root.join(".state"), roots, fleet, cores_sample_s: None, memory_sample_s: None, cores: None, ring_rows: None, page, cgroup2_cache: None, report: Map::new() }
     }
 
     // -- the cores arm ------------------------------------------------------------------------------------------------
@@ -379,16 +394,29 @@ impl Pressure {
             }
             Err(e) => return Err(e),
         };
-        let Some(mut state) = load(&path) else {
+        let (held, wrote) = match self.cores.take() {
+            Some(c) => (Some(c.state), Some((c.wrote_at, c.said))),
+            None => (load(&path), None),
+        };
+        let Some(mut state) = held else {
             // A torn record is UNKNOWN, never calm: write nothing back (that would erase an open emergency) and say so, so
             // the next look reads it again.
             self.report.insert("cores".into(), json!("pressure record does not read; nothing written back this look"));
             return Ok(None);
         };
         let event = cores_step(&mut state, host_cpu(&self.roots.proc), now, &s.cores);
-        let body = dumps_value(&Value::Object(state.clone()), None, true) + "\n";
-        replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| io::Error::other(e.to_string()))?;
+        let known = |key: &str| num(state.get(key)).is_some();
+        let said = (known("pct"), known("run_since"), known("clear_since"), event);
+        let wrote_at = match wrote {
+            Some((at, was)) if was == said && (0.0..CORES_KEEP_S).contains(&(now - at)) => at,
+            _ => {
+                let body = dumps_value(&Value::Object(state.clone()), None, true) + "\n";
+                replace_unsynced(&path, body.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| io::Error::other(e.to_string()))?;
+                now
+            }
+        };
         self.report.insert("cores".into(), json!({"pct": state.get("pct"), "event": event}));
+        self.cores = Some(CoresHeld { state, wrote_at, said });
         Ok(event)
     }
 
@@ -871,6 +899,71 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(saved["pct"], json!(25.0));
         assert_eq!(saved["pct_at"], json!(1_700_000_005.0));
+    }
+
+    fn cores_only() -> PressureSettings {
+        PressureSettings {
+            enabled: true,
+            cores: Knobs { enabled: true, busy: 80.0, sustain_s: 60.0, clear: 50.0, clear_s: 60.0 },
+            cores_sample_s: 5.0,
+            memory_sample_s: 10.0,
+            memory_top: 5,
+            memory_ring_h: 24.0,
+            memory_ring_max_bytes: 1 << 20,
+            memory_ring_trim_to_pct: 50,
+        }
+    }
+
+    #[test]
+    fn an_empty_record_is_not_known_and_starts_anew_while_a_torn_one_is_left() {
+        let dir = std::env::temp_dir().join(format!("g5-cores-empty-{}", std::process::id()));
+        for (left, anew) in [("", true), ("\0\0\0\0", true), ("{\"last\": {\"at\"", false)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join(".state").join(CORES_STATE);
+            std::fs::create_dir_all(dir.join("proc")).unwrap();
+            std::fs::create_dir_all(dir.join(".state")).unwrap();
+            std::fs::write(dir.join("proc/stat"), "cpu  100 0 0 900 0 0 0 0 0 0\n").unwrap();
+            std::fs::write(&path, left).unwrap();
+            let mut p = Pressure::new(&dir, Roots { proc: dir.join("proc"), sys: dir.join("sys") }, None);
+            assert_eq!(p.cores_tick(1_700_000_000.0, &cores_only()).unwrap(), None);
+            let now = std::fs::read_to_string(&path).unwrap();
+            let doc: Option<Value> = serde_json::from_str(&now).ok();
+            assert_eq!(doc.is_some_and(|d| d["last"]["busy"] == json!(100) && d.get("pct").is_none()), anew, "left {left:?}, then {now:?}");
+            assert!(anew || now == left, "a torn record is never written over: {now:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steady_load_writes_the_record_a_few_times_a_minute_and_a_change_at_once() {
+        let dir = std::env::temp_dir().join(format!("g5-cores-steady-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proc")).unwrap();
+        let path = dir.join(".state").join(CORES_STATE);
+        let mut p = Pressure::new(&dir, Roots { proc: dir.join("proc"), sys: dir.join("sys") }, None);
+        let (mut busy, mut idle, mut writes, mut was) = (0u64, 0u64, 0, None);
+        let mut look = |p: &mut Pressure, n: u64, share: u64| {
+            busy += share;
+            idle += 100 - share;
+            std::fs::write(dir.join("proc/stat"), format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n")).unwrap();
+            let at = 1_700_000_000.0 + 5.0 * n as f64;
+            p.cores_tick(at, &cores_only()).unwrap();
+            let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let stamp = doc["last"]["at"].as_f64();
+            let wrote = was != stamp;
+            writes += usize::from(wrote);
+            was = stamp;
+            assert!(at - stamp.unwrap() <= 30.0, "the record is {} s old", at - stamp.unwrap());
+            (wrote, writes, doc)
+        };
+        for n in 0..25 {
+            look(&mut p, n, 10 + n % 3);
+        }
+        let (_, steady, _) = look(&mut p, 25, 10);
+        assert!(steady <= 7, "{steady} writes in 26 looks of a steady load");
+        let (wrote, _, doc) = look(&mut p, 26, 95);
+        assert!(wrote && doc["pct"] == json!(95.0), "a load over the bar is written at once: {doc}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

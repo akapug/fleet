@@ -47,13 +47,23 @@ fn by_move(repo: &Path, chain: &[(String, String)], timeout_s: u64) -> Option<Ve
     forward.then_some(got)
 }
 
+/// What the moves of a chain brought.
+fn by_halves(repo: &Path, chain: &[(String, String)], timeout_s: u64) -> Vec<Vec<String>> {
+    if let [(old, new)] = chain {
+        return vec![brought(repo, old, new, timeout_s).into_iter().map(|c| c.0).collect()];
+    }
+    by_move(repo, chain, timeout_s).unwrap_or_else(|| {
+        let (left, right) = chain.split_at(chain.len() / 2);
+        [by_halves(repo, left, timeout_s), by_halves(repo, right, timeout_s)].concat()
+    })
+}
+
 /// What each move brought, by one git call for a run of moves that follow one another.
 pub fn moves_commits(repo: &Path, moves: &[(String, String)], timeout_s: u64) -> Vec<Vec<String>> {
     let (mut out, mut rest) = (Vec::with_capacity(moves.len()), moves);
     while !rest.is_empty() {
         let (chain, after) = rest.split_at(1 + rest.windows(2).take_while(|w| w[0].1 == w[1].0).count());
-        let each = || chain.iter().map(|(old, new)| brought(repo, old, new, timeout_s).into_iter().map(|c| c.0).collect()).collect();
-        out.extend(by_move(repo, chain, timeout_s).unwrap_or_else(each));
+        out.extend(by_halves(repo, chain, timeout_s));
         rest = after;
     }
     out

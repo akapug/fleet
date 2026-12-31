@@ -32,15 +32,25 @@ document.addEventListener("click", ev => {
   else { open.add(root.dataset.id); show(a); }
 });
 // A press puts the page's one line of answer beside the button; the draw that takes the card, or his next words, bring it back.
-const one = s => document.querySelector(s), said = one("#said");
+const one = (s, d = document) => d.querySelector(s), said = one("#said");
 for (const what of ["submit", "fleet:chat-drawn"]) document.addEventListener(what, () => {
   if (said && (what === "submit" ? said.closest(".card") : !one("#said"))) one("form.post")?.after(said);
 }, true);
-// A draw brings a message anew when its count of answers changed: its thread opens again as it was.
-document.addEventListener("fleet:chat-drawn", () => all("#rows a[data-thread]").forEach(a => {
-  const root = a.closest("article");
-  if (open.has(root.dataset.id) && !root.querySelector(".thread")) show(a);
-}));
+// A draw brings a message anew when its count of answers changed: its thread opens again as it was, and vote cards update in place.
+document.addEventListener("fleet:chat-drawn", ev => {
+  const pg = ev.detail;
+  if (pg) {
+    const v = one(".votes"), nv = one(".votes", pg);
+    if (nv) {
+      if (!v) one("#rows")?.before(nv);
+      else if (v.dataset.v !== nv.dataset.v) { v.replaceChildren(...nv.childNodes); v.dataset.v = nv.dataset.v; }
+    } else v?.remove();
+  }
+  all("#rows a[data-thread]").forEach(a => {
+    const root = a.closest("article");
+    if (open.has(root.dataset.id) && !root.querySelector(".thread")) show(a);
+  });
+});
 const at = () => {
   const id = location.hash.replace("#", ""), to = id && one('#rows [data-id="' + CSS.escape(id) + '"]');
   if (!to) return;

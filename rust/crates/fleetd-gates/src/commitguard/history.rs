@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::git::{Repo, GIT_TIMEOUT};
+use super::git::{batch_step, BatchStep, Repo, GIT_TIMEOUT};
 use super::hostpath;
 
 pub const TAG: &str = "[fab shared-history]";
@@ -101,26 +101,71 @@ fn read_proc(path: &str) -> Option<Vec<u8>> {
     fleetd_infra::fs::read_no_follow(Path::new(path), 1 << 20, false).ok().map(|r| r.0)
 }
 
-pub fn push_argv() -> Option<Vec<String>> {
-    let mut pid = std::os::unix::process::parent_id();
+/// What the ancestor walk found above this hook.
+enum PushWalk {
+    /// The argv of the git push (or `git hook run pre-push`) this hook runs under.
+    Push(Vec<String>),
+    /// The walk reached the top with no push above it: a commit's question, not a push's.
+    NoPush,
+    /// A `/proc` read failed or the walk is deeper than it reads: cannot say.
+    Unreadable,
+}
+
+fn push_walk() -> PushWalk {
+    push_walk_of(std::os::unix::process::parent_id(), &read_proc)
+}
+
+/// The ancestor walk over a `/proc` reader — a test hands a fake tree — starting at `pid`.
+fn push_walk_of(mut pid: u32, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> PushWalk {
+    let mut saw_pre_push = false;
     for _ in 0..ARGV_DEPTH {
-        let raw = read_proc(&format!("/proc/{pid}/cmdline"))?;
-        let status = String::from_utf8_lossy(&read_proc(&format!("/proc/{pid}/status"))?).into_owned();
-        let ppid: u32 = status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|v| v.trim().parse().ok())?;
+        let (Some(raw), Some(status)) = (read(&format!("/proc/{pid}/cmdline")), read(&format!("/proc/{pid}/status"))) else {
+            return PushWalk::Unreadable;
+        };
+        let status = String::from_utf8_lossy(&status).into_owned();
+        let Some(ppid) = status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|v| v.trim().parse::<u32>().ok()) else {
+            return PushWalk::Unreadable;
+        };
         let mut argv: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         if argv.last().is_some_and(String::is_empty) {
             argv.pop();
         }
         let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or("").to_owned()).unwrap_or_default();
         if prog == "git-push" || (prog == "git" && argv[1..].iter().any(|a| a == "push")) || hook_run(&argv) {
-            return Some(argv);
+            return PushWalk::Push(argv);
         }
+        // A pre-push hook above whose push argv the walk cannot see (exec -a, a renamed git): not NoPush.
+        saw_pre_push |= argv.iter().any(|a| Path::new(a).file_name().is_some_and(|n| n == "pre-push"));
         if ppid <= 1 {
-            return None;
+            return if saw_pre_push { PushWalk::Unreadable } else { PushWalk::NoPush };
         }
         pid = ppid;
     }
-    None
+    PushWalk::Unreadable
+}
+
+pub fn push_argv() -> Option<Vec<String>> {
+    match push_walk() {
+        PushWalk::Push(argv) => Some(argv),
+        _ => None,
+    }
+}
+
+/// The argv the ssh transport proof vets: the git push above this rung, or — when none runs above it (a
+/// commit's `--readers` question) — the plain `git push` of this repository, an empty command line, so the
+/// settings, the environment and `ssh -G` are asked exactly as at a push. None still means the walk could
+/// not be read.
+pub fn push_argv_or_plain() -> Option<Vec<String>> {
+    push_argv_or_plain_of(std::os::unix::process::parent_id(), &read_proc)
+}
+
+/// `push_argv_or_plain` over a `/proc` reader from `pid` — a test drives a fake process tree.
+pub(super) fn push_argv_or_plain_of(pid: u32, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Vec<String>> {
+    match push_walk_of(pid, read) {
+        PushWalk::Push(argv) => Some(argv),
+        PushWalk::NoPush => Some(vec!["git".into(), "push".into()]),
+        PushWalk::Unreadable => None,
+    }
 }
 
 fn subcommand(argv: &[String]) -> Option<usize> {
@@ -414,28 +459,23 @@ fn commit_message(raw: &[u8]) -> Option<&[u8]> {
 }
 
 /// Parse the raw cat-file batch by object length, never a delimiter inside a message.
-fn message_batch<'a>(shas: &'a [String], mut raw: &[u8]) -> Result<Option<&'a str>, String> {
+fn message_batch<'a>(shas: &'a [String], raw: &[u8]) -> Result<Option<&'a str>, String> {
     let unread = || "unreadable outgoing commit message".to_owned();
     let mut first = None;
+    let mut at = 0usize;
     for sha in shas {
-        let eol = raw.iter().position(|b| *b == b'\n').ok_or_else(unread)?;
-        let head = std::str::from_utf8(&raw[..eol]).map_err(|_| unread())?;
-        let mut fields = head.split(' ');
-        if fields.next() != Some(sha.as_str()) || fields.next() != Some("commit") {
+        let step = batch_step(raw, at).map_err(|_| unread())?;
+        let BatchStep::Record { oid, kind, body, next } = step else { return Err(unread()) };
+        if oid != sha.as_bytes() || kind != b"commit" {
             return Err(unread());
         }
-        let size: usize = fields.next().and_then(|s| s.parse().ok()).ok_or_else(unread)?;
-        raw = &raw[eol + 1..];
-        if fields.next().is_some() || raw.get(size) != Some(&b'\n') {
-            return Err(unread());
-        }
-        let body = commit_message(&raw[..size]).ok_or_else(unread)?;
-        if first.is_none() && body.split(|b| matches!(*b, b'\n' | b'\r')).any(|line| super::provenance::fleet_line(line, false)) {
+        let message = commit_message(body).ok_or_else(unread)?;
+        if first.is_none() && message.split(|b| matches!(*b, b'\n' | b'\r')).any(|line| super::provenance::fleet_line(line, false)) {
             first = Some(sha.as_str());
         }
-        raw = &raw[size + 1..];
+        at = next;
     }
-    if !raw.is_empty() {
+    if at != raw.len() {
         return Err(unread());
     }
     Ok(first)

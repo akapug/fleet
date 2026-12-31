@@ -144,7 +144,7 @@ impl SeatWalk for LiveWalk {
             fleetd_infra::assistant::bin_available(name, std::env::var_os("PATH").as_deref(), home)
                 || ASSISTANT_BIN_DIRS.iter().any(|dir| {
                     let dir = fleetd_infra::fs::configwrite::expand_path(dir.trim(), home);
-                    is_executable_file(&dir.join(name))
+                    fleetd_infra::assistant::is_executable_file(&dir.join(name))
                 })
         });
         let culture = Culture {
@@ -312,24 +312,6 @@ fn old_orca_daemon_seats_with_sessions(
     now: f64,
 ) -> Option<Value> {
     fleetd_seats::versionlag::old_daemon_report(&|key| settings.get(key).ok(), proc_root, records, harness_sessions_dir, now)
-}
-
-/// Whether `path` names an executable file, following links: a versioned install puts the real binary under a
-/// version directory and a symlink on PATH, and that link runs exactly like the file it names (the kernel follows it).
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 type WalkKey = (usize, PathBuf, Vec<String>, u64);
@@ -520,7 +502,7 @@ mod assistant_on_path_tests {
         executable(&real);
         symlink(&real, dir.0.join("astool")).unwrap();
         assert!(std::fs::metadata(dir.0.join("astool")).is_ok(), "control: the link resolves");
-        assert!(is_executable_file(&dir.0.join("astool")), "an executable symlink must read present, not absent");
+        assert!(fleetd_infra::assistant::is_executable_file(&dir.0.join("astool")), "an executable symlink must read present, not absent");
     }
 
     /// A directory named after the assistant, or a plain file without an execute bit, still reads absent.
@@ -528,13 +510,13 @@ mod assistant_on_path_tests {
     fn a_directory_or_non_executable_reads_absent() {
         let dir = Scratch::new("absent");
         std::fs::create_dir_all(dir.0.join("astool")).unwrap();
-        assert!(!is_executable_file(&dir.0.join("astool")), "a directory must read absent");
+        assert!(!fleetd_infra::assistant::is_executable_file(&dir.0.join("astool")), "a directory must read absent");
         let plain = dir.0.join("plain/astool");
         std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
         std::fs::write(&plain, "").unwrap();
-        assert!(!is_executable_file(&plain), "a non-executable file must read absent");
+        assert!(!fleetd_infra::assistant::is_executable_file(&plain), "a non-executable file must read absent");
         symlink(dir.0.join("missing"), dir.0.join("dangling")).unwrap();
-        assert!(!is_executable_file(&dir.0.join("dangling")), "a dangling link must read absent");
+        assert!(!fleetd_infra::assistant::is_executable_file(&dir.0.join("dangling")), "a dangling link must read absent");
     }
 
     struct CountingCachedWalk {

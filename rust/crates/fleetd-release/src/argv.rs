@@ -28,6 +28,37 @@ const USAGE: &str = "usage: fab release follow [status | --break-glass SHA --rea
   | export <sha> [--repo PATH] [--to BARE_REPO] [--check [--onto MAIN | --all-tracked] | --dry-run] [--names-file PATH] [--needles-file PATH] [--pull TEXT] [--json]\n\
   | door <subcommand> [options]";
 
+const DOOR_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "mint",
+    "ledger",
+    "promotion",
+    "deploy",
+    "hotfix",
+    "promote",
+    "rollback",
+    "hold",
+    "pin",
+    "unpin",
+    "seat-pin",
+    "seat-unpin",
+    "gc",
+    "drain-calls",
+    "restart-residents",
+    "hand-rollback",
+    "rollback-hold",
+    "install-units",
+    "gate-units",
+    "box-weight",
+    "point-current",
+    "seats",
+    "claude-changes",
+    "duties",
+    "host-files",
+    "native-route-plan",
+    "hooks",
+];
+
 const fn switch_flag(name: &'static str, repeat: Repeat) -> FlagSpec<'static> {
     FlagSpec { name, aliases: &[], arity: Arity::Switch, repeat }
 }
@@ -229,6 +260,9 @@ pub fn parse_release_argv_for(args: &[String], channel: &str) -> Result<ParsedRe
             parse_export_tree(&args[1..])
         }
         "door" => parse_door(&args[1..], channel),
+        other if DOOR_SUBCOMMANDS.contains(&other) => Err(ReleaseError::Usage(format!(
+            "`{other}` is a verb of `door`: type `fab release door {other}` (the group's own line: `fab release door` with no verb prints it)"
+        ))),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
     }
 }
@@ -623,5 +657,25 @@ mod tests {
             let err = parse_release_argv(&args(bad)).expect_err("must reject --onto outside --check alone");
             assert!(matches!(err, ReleaseError::Usage(ref msg) if msg == "--onto MAIN goes with --check alone"), "{bad:?} -> {err:?}");
         }
+    }
+
+    #[test]
+    fn a_door_verb_typed_without_door_names_the_right_line() {
+        for verb in DOOR_SUBCOMMANDS {
+            let err = parse_release_argv(&args(&[verb])).expect_err("a door verb typed without door must be refused");
+            match err {
+                ReleaseError::Usage(ref msg) => {
+                    assert!(msg.contains(&format!("`{verb}` is a verb of `door`")), "{verb}: {msg}");
+                    assert!(msg.contains("type `fab release door "), "{verb}: {msg}");
+                    assert!(!msg.contains("usage: fab release follow"), "{verb} answered the whole usage: {msg}");
+                }
+                other => panic!("expected Usage for {verb}, got {other:?}"),
+            }
+        }
+        // A word that is no door verb keeps the whole usage, and `door` itself still parses.
+        let err = parse_release_argv(&args(&["nosuchverb"])).expect_err("an unknown word must be refused");
+        assert!(matches!(err, ReleaseError::Usage(ref msg) if msg == USAGE), "{err:?}");
+        let door = parse_release_argv(&args(&["door", "promote", "a".repeat(40).as_str()])).expect("door promote parses");
+        assert!(matches!(door, ParsedReleaseCommand::DoorPromote { .. }), "{door:?}");
     }
 }

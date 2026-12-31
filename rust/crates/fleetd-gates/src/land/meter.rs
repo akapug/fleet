@@ -13,6 +13,7 @@ use super::shared::{
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use fleetd_infra::tail::StatKey;
+use fleetd_infra::release_estate::expand;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1089,15 +1090,6 @@ pub fn published(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(doc)) if fleetd_infra::json::py_eq_int(doc.get("v"), STATE_VERSION) && doc.get("report").is_some_and(Value::is_object) => Ok(Some(doc)),
         _ => Err(format!("{} does not read as a version {STATE_VERSION} land meter report", path.display())),
-    }
-}
-
-fn expand(raw: &str, global: &Path) -> PathBuf {
-    let fleet = global.parent().unwrap_or(global);
-    let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
-    match (text.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{}{rest}", home.to_string_lossy())),
-        _ => PathBuf::from(text),
     }
 }
 

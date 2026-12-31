@@ -842,7 +842,11 @@ fn reflog_time(head: &str) -> Option<i64> { head.rsplit(' ').nth(1)?.parse().ok(
 /// The lease a landing ended: its resource and its row in the book.
 type Ended = (String, crate::custody::Grant);
 
-/// The one live lease over a lane room when its work is over: the room stands on the leased lane, its HEAD is a commit made in it under this lease, main holds that commit and nobody took the landing out again, and it stood still for `work.gc_landed_idle_s`.
+/// Whether the land record names `tip` as this lane's landing: the record's own word, not the absence of one.
+fn names_the_landing(logs: &LandDoc, branch: &str, tip: &str) -> bool {
+    logs.lanes.get(branch).is_some_and(|tips| tips.contains(tip))
+}
+
 #[allow(clippy::too_many_arguments)] // the room's readings, each one gate
 fn ended_by_landing(room: &Path, admin: &Path, common: &Path, root: &Path, trunk: Option<&str>, grants: Option<&Grants>, gc: &GcGit, settings: &Settings, now_s: i64) -> Option<Ended> {
     let (branch, trunk) = (admin_branch(admin, settings)?, trunk?);
@@ -864,7 +868,8 @@ fn ended_by_landing(room: &Path, admin: &Path, common: &Path, root: &Path, trunk
         return None;
     }
     let logs = land_doc(settings);
-    (!logs.unreadable && !logs.out.contains(&tip) && on_trunk(gc, root, trunk, &tip) == Some(true)).then(|| (res, grant.clone()))
+    (!logs.unreadable && names_the_landing(&logs, &branch, &tip) && !logs.out.contains(&tip)
+        && on_trunk(gc, root, trunk, &tip) == Some(true)).then(|| (res, grant.clone()))
 }
 
 /// Take from the book the lease a landing ended, now that its room is gone. A row that changed since, or a room somebody

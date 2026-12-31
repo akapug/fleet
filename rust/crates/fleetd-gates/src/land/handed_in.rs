@@ -170,13 +170,15 @@ fn closed_task_rows(
     let mut notes = Vec::new();
     for (id, source) in ids {
         let place = source.place();
-        let reading = match tasks.and_then(|t| t.row_state(global, &id)) {
-            Some(res) => res,
-            None => {
-                let store = fallback.get_or_insert_with(|| fleetd_tasks::Tasks::open(global));
-                store.row_strict(&id).map(|row| classify_task_row(row.as_ref()))
+        let reading = never_ship::ask_until_answered(&never_ship::RealClock, || {
+            match tasks.and_then(|t| t.row_state(global, &id)) {
+                Some(res) => res,
+                None => {
+                    let store = fallback.get_or_insert_with(|| fleetd_tasks::Tasks::open(global));
+                    store.row_strict(&id).map(|row| classify_task_row(row.as_ref()))
+                }
             }
-        };
+        });
         match reading {
             Ok(TaskRowState::Open) => {}
             Ok(TaskRowState::Held { kind, time, by, why }) => {

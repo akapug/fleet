@@ -8,6 +8,7 @@
 //!   (3)  when the cure for a named pain is in the live release, the seats that named it are asked once to check in again.
 
 use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::keeperasks::push_ask;
 use crate::bodies::{num, on, text, words, Seams, Setting};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
@@ -564,29 +565,20 @@ pub fn extract_pains(r: &Report, known: &[String]) -> Vec<String> {
     slugs.into_iter().collect()
 }
 
-/// One ask a trouble's words offer [`Shared::trouble_keeper`], trimmed of the punctuation a check-in wraps it in;
-/// skipped when empty, an URL, or already asked.
-fn push_trouble_ask(asks: &mut Vec<String>, ask: &str) {
-    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
-    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
-        asks.push(ask.to_owned());
-    }
-}
-
 fn trouble_asks(blocker: Option<&str>, why: Option<&str>, pains: &[String]) -> Vec<String> {
     let text = [blocker, why].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let mut asks = Vec::new();
     for pain in pains {
-        push_trouble_ask(&mut asks, pain);
+        push_ask(&mut asks, pain);
     }
     for token in text.split_whitespace() {
         let token = token.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')));
         if token.contains('/') {
-            push_trouble_ask(&mut asks, token);
+            push_ask(&mut asks, token);
         }
     }
     for word in crate::realms::words(&text) {
-        push_trouble_ask(&mut asks, &word);
+        push_ask(&mut asks, &word);
     }
     asks
 }
@@ -1077,14 +1069,15 @@ pub fn owned_for_pain<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMa
     }).map(|(id, r)| (id.clone(), r["owner"].as_str().unwrap_or("").to_owned()))
 }
 
-/// [`owned_for_pain`] over only one project's rows: a pain is a word, and a row of another project that holds it is no
-/// row of this agent's, so its owner hears nothing of it. A seat with no project takes any, as before.
+/// [`owned_for_pain`] over only one project's rows: a pain is a word, and a row of another project that holds it is no row of this agent's, so its owner hears nothing of it.
 fn owned_for_pain_in(rows: &Union, slug: &str, project: Option<&str>) -> Option<(String, String)> {
     let Some(project) = project else { return owned_for_pain(rows, slug) };
     let ours: BTreeMap<String, &Map<String, Value>> = rows.iter()
         .filter(|(_, r)| r.get("project").and_then(Value::as_str) == Some(project))
         .map(|(id, r)| (id.clone(), std::borrow::Borrow::borrow(r))).collect();
-    owned_for_pain(&ours, slug)
+    let class_ref = format!("friction-cause:pain|{slug}");
+    owned_for_pain(&ours, slug).or_else(|| open_owned(rows).find(|(_, r)| has_ref(r, &class_ref))
+        .map(|(id, r)| (id.clone(), r["owner"].as_str().unwrap_or("").to_owned())))
 }
 
 pub fn owned_for_seat<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, seat: &str) -> Option<(String, String)> {
@@ -1901,9 +1894,9 @@ impl Shared {
             let open = self.open_rows(rows);
             let theirs = |r: &Map<String, Value>| ["owner", "by"].iter().any(|k| r.get(*k).and_then(Value::as_str) == Some(debtor));
             pains.iter().find_map(|p| {
-                let (fc_ref, mood_ref) = (format!("friction-cause:pain|{p}"), format!("mood:{p}"));
+                let mood_ref = format!("mood:{p}");
                 hold(&self.owned_cache).lookup(rows, Owned::Pain, &format!("\u{2}{debtor}\u{1}{p}"), || {
-                    open.iter().find(|(_, r)| theirs(r) && (has_ref(r, &fc_ref) || has_ref(r, &mood_ref)))
+                    open.iter().find(|(_, r)| theirs(r) && has_ref(r, &mood_ref))
                         .map(|(id, r)| (id.clone(), r.get("owner").and_then(Value::as_str).unwrap_or("").to_owned()))
                 })
             })

@@ -149,7 +149,9 @@ impl OpenCodeHome {
     pub(crate) const LOGIN_STORE: &'static str = "opencode.db";
 
     /// None for a seat that does not run OpenCode, or whose name is no folder name.
-    pub(crate) fn of(rec: &Map<String, Value>, config_home: Option<&str>, seat: &str, global_dir: &Path) -> Option<Self> {
+    /// The record's own `config_home` is no answer: it can name the folder above, and fleet writes its files into this one
+    /// (fleetd_seats::vendor_trust `opencode_config_dir`).
+    pub(crate) fn of(rec: &Map<String, Value>, seat: &str, global_dir: &Path) -> Option<Self> {
         if str_opt(rec, "harness") != Some("vendor-cli") || vendor_cli_word(rec) != Some("opencode") {
             return None;
         }
@@ -157,7 +159,7 @@ impl OpenCodeHome {
         fleetd_seats::record::seat_dir(&seats, seat).ok()?;
         let own = fleetd_seats::opencodestore::seat_folder(global_dir, &seats, seat).join("opencode");
         Some(Self {
-            config: launch_dir(rec, "OPENCODE_CONFIG_DIR").or_else(|| config_home.map(PathBuf::from)).unwrap_or_else(|| own.join("config")),
+            config: launch_dir(rec, "OPENCODE_CONFIG_DIR").unwrap_or_else(|| own.join("config")),
             data: launch_dir(rec, "XDG_DATA_HOME").unwrap_or_else(|| own.join("data")).join("opencode"),
         })
     }

@@ -27,7 +27,7 @@ const LOOK_MS: u64 = 100_000;
 const ROUND_MS: u64 = 200_000;
 
 fn land(n: usize, undoes: Option<ChangeId>) -> Landed {
-    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
+    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None }
 }
 
 impl Main {

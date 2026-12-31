@@ -138,6 +138,24 @@ fn a_job_superseded_before_its_launch_gives_its_claim_back() {
     assert_eq!(r.claimants(), BTreeSet::new(), "both jobs are over");
 }
 
+#[test]
+fn a_job_asked_with_a_work_kind_runs_beside_one_asked_without_it() {
+    let r = rig("work-kind-supersede", Vec::new());
+    r.run.hold_prepare.store(true, Ordering::SeqCst);
+    let plain = r.submit(json!({ "supersede_key": "branch" })).unwrap();
+    until("the first attempt prepares", || r.run.prepared.lock().unwrap().len() == 1);
+    let card = r.submit(json!({ "supersede_key": "branch", "work_kind_ask": "card" })).unwrap();
+    assert_eq!(r.job(&plain).unwrap().state, JobState::Dispatched, "the job asked without the word was cancelled by the one asked with it");
+    assert_eq!(r.job(&card).unwrap().state, JobState::Dispatched, "the job asked with the word was cancelled by the one asked without it");
+    assert_ne!(r.job(&plain).unwrap().extra.get(crate::job_kinds::WORD_KEY), r.job(&card).unwrap().extra.get(crate::job_kinds::WORD_KEY));
+    // Two alike still count once.
+    let again = r.submit(json!({ "supersede_key": "branch" })).unwrap();
+    assert_eq!(r.job(&plain).unwrap().state, JobState::Cancelled, "the same question asked twice was not superseded");
+    assert_ne!(again, plain);
+    r.run.hold_prepare.store(false, Ordering::SeqCst);
+    r.engine.join_attempts();
+}
+
 // Without it: a running job's cores are given to others as if they were free.
 #[test]
 fn an_attempt_that_ends_late_leaves_its_jobs_next_attempt_its_claim() {

@@ -122,7 +122,7 @@ fn ask_again(system_prefix: &str, talk: Vec<(String, String)>, prompt: String, c
     let mut events = Vec::new();
     let Some(_permit) = rt.gate.acquire(LlmPriority::LookupFollowup(my_seq), first_timeout) else { return events };
     let (endpoint, headers) = llm_request_target(cfg, LlmPriority::LookupFollowup(my_seq));
-    let body = talk_stream_body(&cfg.model, 140, behind_the_talk(system_prefix, talk, prompt));
+    let body = talk_stream_body(&cfg.model, TALK_MAX_TOKENS, behind_the_talk(system_prefix, talk, prompt));
     let mut parser = TalkStreamParser::new();
     let _ = stream_chat_completion(&rt.gate, &endpoint, &body, &headers, first_timeout, total_timeout, |delta| {
         parser.push(delta, &mut events);
@@ -139,11 +139,11 @@ pub(super) fn answers_herself(utterance: &str, system_prefix: &str, briefing_blo
     let prompt = format!(
         "{briefing_block}{sheet}\
          The owner said: \"{utterance}\"\n\
-         That is said to you, and no agent has to do anything about it. Answer him now yourself, in one or two short spoken sentences, from the talk and what stands above. \
+         That is said to you, and no agent has to do anything about it. Answer him now yourself, in spoken words, from the talk and what stands above. \
          No @ line, no question back, no offer, and no word of asking an agent, passing on, checking or looking."
     );
     let said = ask_again(system_prefix, talk, prompt, cfg, rt, my_seq).into_iter().filter_map(|ev| if let StreamEvent::Sentence(s) = ev { Some(s) } else { None });
-    said.filter(|s| says_it_herself(s)).take(2).collect::<Vec<_>>().join(" ")
+    said.filter(|s| says_it_herself(s)).collect::<Vec<_>>().join(" ")
 }
 
 /// A sentence that stands by itself: no question back, no offer, no word of asking, looking or coming back.
@@ -189,6 +189,11 @@ pub(super) fn recover_missing_lookup(
         }
     }
     out
+}
+
+/// The question the search would have if these look-ups led to it.
+pub(super) fn searched_question(his_words: &str, looks: &[LookCmd]) -> String {
+    looks.iter().find(|cmd| cmd.kind == LookKind::Find).map_or_else(|| search_for(his_words, looks).arg, |cmd| cmd.arg.clone())
 }
 
 /// The search for his whole question. `beside`: what a look-up named that his own words do not, as "that" means it.
@@ -276,7 +281,7 @@ pub(super) fn run_talk_lookup_rounds(
     let mut topic_label = String::new();
     let answer = |text: &str| {
         filler.take();
-        emit_returning_answer(store, cfg, rt, &digest.ask_id, utterance, text)
+        emit_returning_answer(store, cfg, rt, &digest.ask_id, text)
     };
     let say_held = |held: Vec<String>, records: &[LookResult], fresh: Option<&[LookResult]>, told: &[usize], topic: &str, spoken_log: &mut Vec<String>| {
         let kept: Vec<String> = held.into_iter().filter(|s| !promises_lookup_or_check(s)).collect();
@@ -523,7 +528,7 @@ fn find_out(
             fleetd_infra::dutyio::fold("voice-front", || {
                 let place = FindPlace::take(&rt.finding, wanted);
                 let _ = tell.send(place.map(|_place| {
-                    find::find(store, &rt.lookups, cfg, &rt.gate, &find::Ask { question, his_words, turn: my_seq, whole: find::WHOLE, wanted })
+                    find::find(store, &rt.lookups, cfg, &rt.gate, &find::Ask { question, his_words, turn: my_seq, whole: find::WHOLE, wanted, early: &rt.early })
                 }));
             });
         });

@@ -511,12 +511,20 @@ pub fn vendor_comm(record: &serde_json::Map<String, serde_json::Value>) -> Optio
     None
 }
 
-/// The program a pane's shell line runs last, as its word stands there. None when that word is not plain to read: the line
+/// `line` with its word number `at`, the program `agent`, written as the quoted `path`; every other byte stays. None where
+/// no place in the line's text changes that word alone.
+fn with_program(line: &str, at: usize, agent: &str, path: &str) -> Option<String> {
+    let mut wanted = split_words(line).ok()?;
+    *wanted.get_mut(at)? = path.to_owned();
+    line.match_indices(agent).map(|(from, _)| format!("{}{}{}", &line[..from], quote(path), &line[from + agent.len()..]))
+        .find(|new| split_words(new).is_ok_and(|words| words == wanted))
+}
+
+/// The program a pane's shell line runs last, as its word stands there, and the number of that word. None when that word is not plain to read: the line
 /// sets its own PATH, the word is a shell, a wrapper, a relative path or one the shell still expands, or the line has
 /// several commands and none of them is an `exec`. Read from the front: the agent comes before the seat's first turn, which
-/// is one quoted word and may be anything, a separator too. The word is only looked up, never rewritten, so it answers for
-/// the pane as far as the pane's shell has the same PATH.
-fn shell_line_program(line: &str) -> Option<String> {
+/// is one quoted word and may be anything, a separator too.
+fn shell_line_program(line: &str) -> Option<(usize, String)> {
     let words = split_words(line).ok()?;
     if words.iter().any(|w| w.starts_with("PATH=")) { return None; }
     let commands: Vec<&[String]> = words.split(|w| matches!(w.as_str(), "&&" | "||" | ";")).collect();
@@ -537,7 +545,8 @@ fn shell_line_program(line: &str) -> Option<String> {
             w => {
                 let plain = w.starts_with('/') || !w.contains('/');
                 let literal = !w.is_empty() && !w.contains(['$', '`', '~', ';', '&', '|', '(', '*', '?']);
-                return (plain && literal && !SHELL_COMMS.contains(&basename(w).as_str())).then(|| w.to_owned());
+                let index = words.iter().position(|each| std::ptr::eq(each, word))?;
+                return (plain && literal && !SHELL_COMMS.contains(&basename(w).as_str())).then(|| (index, w.to_owned()));
             }
         }
     }
@@ -1060,8 +1069,8 @@ impl Start {
         }
     }
 
-    /// Resolve the pane's argv[0] before it is created, and carry the result on the line. Orca and tmux can inherit a
-    /// different shell PATH than the service that checked the binary. Pin just this word so the pane runs the program
+    /// Resolve the pane's argv[0], and the agent a `sh -c LINE` start runs, before it is created, and carry both on the line. Orca and tmux can inherit a
+    /// different shell PATH than the service that checked the binary. Pin just these words so the pane runs the program
     /// checked here, without changing PATH for that program's children.
     pub(crate) fn pin_pane_program(&mut self, host_path: Option<&std::ffi::OsStr>) -> Result<(), String> {
         use std::ffi::{OsStr, OsString};
@@ -1084,10 +1093,8 @@ impl Start {
         let cwd = std::path::Path::new(&self.cwd);
         let env_home = std::env::var("HOME").ok();
         let home = self.env.get("HOME").cloned().or(env_home).filter(|h| h.starts_with('/'));
-        let local_bin = home.map(|h| format!("{h}/.local/bin"));
-        let found = |program: &str| executable_on_path(program, &path, cwd)
-            .or_else(|| local_bin.as_deref().filter(|_| !program.contains('/'))
-                .and_then(|dir| executable_on_path(program, OsStr::new(dir), cwd)))
+        let makers_home = home.as_deref().map(std::path::Path::new);
+        let found = |program: &str| executable_on_path_or_makers(program, &path, cwd, makers_home)
             .and_then(|path| path.into_os_string().into_string().ok())
             .ok_or_else(|| format!("{program:?} is not installed on this computer, or Fleet does not see it. If you installed it while Fleet was running, start fleetd again (or set its full path — configure the seat with its executable path); no session was started"));
         *program = found(program)?;
@@ -1096,8 +1103,9 @@ impl Start {
         if self.argv.len() < 3 || basename(&self.argv[0]) != "sh" || self.argv[1] != "-c" { return Ok(()); }
         if self.argv[2] == crate::proxytriple::TOKEN_EXEC {
             if let Some(agent) = self.argv.get_mut(4) { *agent = found(agent)?; }
-        } else if let Some(agent) = shell_line_program(&self.argv[2]) {
-            found(&agent)?;
+        } else if let Some((at, agent)) = shell_line_program(&self.argv[2]) {
+            let path = found(&agent)?;
+            if let Some(line) = with_program(&self.argv[2], at, &agent, &path).filter(|_| path != agent) { self.argv[2] = line; }
         }
         Ok(())
     }
@@ -1243,6 +1251,19 @@ pub fn executable_on_path(name: &str, path: &std::ffi::OsStr, cwd: &std::path::P
         return executable(&p).then_some(p);
     }
     std::env::split_paths(path).map(|dir| cwd.join(dir).join(name)).find(|p| executable(p))
+}
+
+pub fn maker_bin_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [".local/bin", ".opencode/bin"].iter().map(|dir| home.join(dir)).collect()
+}
+
+/// [`executable_on_path`] with the makers' own folders ([`maker_bin_dirs`] under `home`) as the fallback
+/// search, in order: PATH first, then each maker folder. `home` None searches PATH alone.
+pub fn executable_on_path_or_makers(name: &str, path: &std::ffi::OsStr, cwd: &std::path::Path, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    executable_on_path(name, path, cwd).or_else(|| {
+        if name.contains('/') { return None; }
+        home.into_iter().flat_map(maker_bin_dirs).find_map(|dir| executable_on_path(name, dir.as_os_str(), cwd))
+    })
 }
 
 pub fn norm(path: &str) -> Option<String> {
@@ -1398,6 +1419,21 @@ pub fn discover_git_mounts(fs: &dyn Fs, worktree: Option<&str>) -> (Vec<String>,
     (rw, ro)
 }
 
+/// Err where a lane's own config (`config.worktree` in `admin`, git's folder for it) says more than which files it checks out:
+/// a git that runs in the lane starts the programs a config names (`core.fsmonitor`, a filter), and an agent that was walled
+/// off can write it.
+pub fn plain_lane_config(admin: &std::path::Path) -> Result<(), String> {
+    let file = admin.join("config.worktree");
+    if std::fs::symlink_metadata(&file).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |m| m.is_file() && m.len() == 0) { return Ok(()); }
+    let out = std::process::Command::new("git").current_dir("/").args(["config", "--no-includes", "--name-only", "--list", "--file"]).arg(&file).output();
+    let out = out.ok().filter(|out| out.status.success() && !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()));
+    let said = out.map(|out| String::from_utf8_lossy(&out.stdout).to_lowercase()).ok_or_else(|| format!("{} does not read", file.display()))?;
+    match said.lines().find(|key| !matches!(*key, "core.sparsecheckout" | "core.sparsecheckoutcone" | "index.sparse")) {
+        Some(key) => Err(format!("{} sets {key}, which is no word of a lane's own: look at it, then take it out", file.display())),
+        None => Ok(()),
+    }
+}
+
 /// The `home` fields `try_build_bwrap_argv` reads (`sandbox.py` uses `getattr(home, name, None)`).
 #[derive(Debug, Clone, Default)]
 pub struct SandboxHome {
@@ -1431,6 +1467,24 @@ pub struct BwrapRequest {
     pub proxy_dir: Option<String>,
     /// The user's home (a read-only bind).
     pub user_home: Option<String>,
+    /// The two lists of an agent whose project is walled off (duty/projectbox.rs); None: every other sandbox.
+    pub boxed: Option<Listed>,
+}
+
+/// `<state root>/run/seat/fleetd.sock`: where the front lays its socket a second time, in a folder with nothing else, for an
+/// agent whose project is walled off.
+pub const BOX_SOCKET: &str = "run/seat/fleetd.sock";
+
+/// What is laid in for such an agent where any other sandbox lays the owner's whole home, his socket's folder and the
+/// repository's git folder.
+#[derive(Debug, Clone, Default)]
+pub struct Listed {
+    /// Read only, where it is there.
+    pub read: Vec<String>,
+    /// Read only, and no start without it.
+    pub shut: Vec<String>,
+    /// Writable, and no start without it.
+    pub write: Vec<String>,
 }
 
 type MountSpec = (u8, &'static str, Option<String>);
@@ -1604,6 +1658,16 @@ impl ProtectedRoots {
         Ok(())
     }
 
+    /// A path of [`Listed`] may stand inside a protected root, and is refused where it, or what it leads to, would lay one in whole.
+    fn check_listed(&self, fs: &dyn Fs, path: &str) -> Result<(), SandboxUnavailable> {
+        for cand in path_forms(fs, path) {
+            if let Some(root) = self.disjoint.iter().chain(&self.no_contain).find(|root| path_contains(&cand, root)) {
+                return Err(SandboxUnavailable(format!("refusing sandbox mount {path}: equals or contains protected root {root}")));
+            }
+        }
+        Ok(())
+    }
+
     fn check_socket(&self, fs: &dyn Fs, norm_path: &str) -> Result<(), SandboxUnavailable> {
         let refuse = |why: String| Err(SandboxUnavailable(format!("refusing sandbox socket mount {norm_path}: {why}")));
         for cand in path_forms(fs, norm_path) {
@@ -1644,7 +1708,10 @@ pub fn try_build_bwrap_argv(
         "--tmpfs".into(),
         "/tmp".into(),
     ];
+    if req.boxed.is_some() { cmd.push("--unshare-net".into()); }
     for sys_path in SYSTEM_PATHS {
+        // The host resolver socket would still answer requests across the network namespace.
+        if req.boxed.is_some() && *sys_path == "/run/systemd/resolve" { continue; }
         if fs.is_link(sys_path) {
             cmd.push("--symlink".into());
             cmd.push(fs.read_link(sys_path));
@@ -1659,7 +1726,10 @@ pub fn try_build_bwrap_argv(
     let protected = ProtectedRoots::from_request(fs, req);
     let mut mounts: Mounts = Mounts::new();
     if let Some(home) = req.user_home.as_deref().and_then(norm) {
-        add_mount(&mut mounts, &home, "--ro-bind-try", STAGE_RO, Some(&home));
+        match req.boxed {
+            Some(_) => add_mount(&mut mounts, &home, "--tmpfs", STAGE_TMPFS, None),
+            None => add_mount(&mut mounts, &home, "--ro-bind-try", STAGE_RO, Some(&home)),
+        }
     }
     if let Some(global_dir) = req.home.global_dir.as_deref().and_then(norm) {
         add_mount(&mut mounts, &global_dir, "--tmpfs", STAGE_TMPFS, None);
@@ -1691,7 +1761,7 @@ pub fn try_build_bwrap_argv(
         protected.check_writable(fs, "worktree", &wt, &[])?;
         add_mount(&mut mounts, &wt, "--bind", STAGE_RW, Some(&wt));
         chdir_wt = Some(wt.clone());
-        let (git_rw, git_ro) = discover_git_mounts(fs, Some(&wt));
+        let (git_rw, git_ro) = if req.boxed.is_some() { Default::default() } else { discover_git_mounts(fs, Some(&wt)) };
         for hooks in &git_ro {
             if let Some(n) = norm(hooks) {
                 git_ro_paths.extend(path_forms(fs, &n));
@@ -1703,7 +1773,7 @@ pub fn try_build_bwrap_argv(
             add_mount(&mut mounts, meta, "--bind", STAGE_RW, Some(meta));
         }
     }
-    if let Some(config_home) = req.config_home.as_deref().and_then(norm) {
+    if let Some(config_home) = req.config_home.as_deref().filter(|_| req.boxed.is_none()).and_then(norm) {
         protected.check_writable(fs, "config_home", &config_home, &git_ro_paths)?;
         add_mount(&mut mounts, &config_home, "--bind", STAGE_RW, Some(&config_home));
     }
@@ -1716,6 +1786,16 @@ pub fn try_build_bwrap_argv(
                 }
             }
         }
+    }
+
+    if let Some(listed) = &req.boxed {
+        for (paths, flag, stage) in [(&listed.write, "--bind", STAGE_RW), (&listed.read, "--ro-bind-try", STAGE_RO), (&listed.shut, "--ro-bind", STAGE_RO)] {
+            for path in paths.iter().filter_map(|p| norm(p)) {
+                protected.check_listed(fs, &path)?;
+                add_mount(&mut mounts, &path, flag, stage, Some(&path));
+            }
+        }
+        return Ok(finish(cmd, mounts, req, chdir_wt));
     }
 
     let sock_path = req
@@ -1787,7 +1867,7 @@ pub fn wrap_start_argv(
     req_common: &BwrapRequest,
     socket_for: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<String>, SandboxUnavailable> {
-    let mode = sandbox_mode(settings)?;
+    let mode = if req_common.boxed.is_some() { "bwrap".to_owned() } else { sandbox_mode(settings)? };
     let Some(bwrap_exe) = resolve_bwrap(&mode, platform, which)? else {
         return Ok(argv.to_vec());
     };
@@ -2250,7 +2330,18 @@ pub fn catalog(
         }
     }
     let installed = keyed(settings, VENDOR_BIN_KEY, &cli)?
-        .map(|word| fleetd_infra::fs::configwrite::expand_path(&word, Some(home.user_home)).display().to_string());
+        .map(|word| {
+            let expanded = fleetd_infra::fs::configwrite::expand_path(&word, Some(home.user_home));
+            let name = expanded.to_string_lossy().into_owned();
+            if expanded.is_absolute() || name.contains('/') {
+                return name;
+            }
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            executable_on_path_or_makers(&name, &path, &cwd, Some(home.user_home))
+                .map(|found| found.display().to_string())
+                .unwrap_or(name)
+        });
     let values: std::collections::BTreeMap<&str, Option<String>> = [
         ("model", Some(chosen.clone())),
         ("repo", text("repo")),
@@ -2390,17 +2481,7 @@ pub fn live_state(
     }
 }
 
-pub fn model_shape(model: &str) -> bool {
-    let Some(body) = model.strip_suffix("[1m]").or(Some(model)) else {
-        return false;
-    };
-    let bytes = body.as_bytes();
-    if bytes.is_empty() || bytes.len() > 100 { return false; }
-    if !bytes[0].is_ascii_alphanumeric() { return false; }
-    bytes[1..].iter().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-')
-    })
-}
+pub use fleetd_infra::seat_name::valid_model as model_shape;
 
 pub fn launch_model(args: &[String]) -> Option<String> {
     let mut args = args;

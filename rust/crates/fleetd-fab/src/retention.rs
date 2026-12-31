@@ -88,7 +88,7 @@ pub struct Pace {
 }
 
 impl Default for Pace {
-    fn default() -> Self { Self { sweep_s: 3600, round_s: 30, batch_rows: 100, outbox_min: 43_200, spec_text_days: 14, pack_after_s: 86_400, pack_files: 2000, clock_sync: true } }
+    fn default() -> Self { Self { sweep_s: 3600, round_s: 30, batch_rows: 100, outbox_min: 43_200, spec_text_days: 3, pack_after_s: 86_400, pack_files: 2000, clock_sync: true } }
 }
 
 /// Every setting read here, each live (server.rs reads_live).

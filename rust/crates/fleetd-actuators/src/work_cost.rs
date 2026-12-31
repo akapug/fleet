@@ -359,7 +359,7 @@ pub struct Facts {
     pub runs: Vec<Run>,
     pub reasons: Vec<Reason>,
     /// How many test programs each crate of main has now ([`suite_cost::programs_of`]).
-    pub programs: BTreeMap<String, u64>,
+    pub programs: BTreeMap<String, (u64, u64)>,
     pub speeds: Speeds,
     /// The tests that were red on main; None when no log says.
     pub main_reds: Option<usize>,
@@ -902,7 +902,7 @@ impl Live<'_> {
         if d.suites.contains_key(&d.project) {
             // Every manifest has a [package] line, so a grep that finds nothing is a failed read and never a count of 0.
             let manifests = git(&repo, &["grep", "-E", suite_cost::MANIFEST_LINES, "origin/main", "--", ":(glob)rust/crates/*/Cargo.toml"])?;
-            programs = suite_cost::programs_of(&manifests, &git(&repo, &["ls-tree", "-r", "--name-only", "origin/main", "rust/crates/"])?);
+            programs = suite_cost::programs_of(&manifests, &git(&repo, &["ls-tree", "-r", suite_cost::TREE_FORMAT, "origin/main", "rust/crates/"])?);
         }
         // The last week's scans, whichever window is read: both are then counted at the same speeds.
         let scan = |c: &Checked| Some(Run { suite: c.what.to_owned(), node: c.node.clone(), at: c.at, cpu_s: c.cpu_h? * HOUR });

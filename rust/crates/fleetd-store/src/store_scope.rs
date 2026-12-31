@@ -173,13 +173,33 @@ impl RegistryLens {
             Ok(s) => s,
             Err(why) => return Ok(unread_registry_claims_no_cwd(why)),
         };
-        let selected = scopes
-            .prefixes
-            .iter()
-            .find(|(p, _, _)| cwd == *p || cwd.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
-            .map(|(_, _, name)| name.clone());
+        let selected = holders(&scopes, &cwd).first().map(|name| (*name).to_owned());
         Ok(selected.or_else(|| scopes.unread.and_then(unread_registry_claims_no_cwd)))
     }
+
+    /// Every project that holds `cwd` as closely as the one [`Self::project_for_cwd`] takes, that one first: more than one
+    /// where projects are registered on one folder. An unusable cwd is in none; an unread registry is not "none".
+    pub(crate) fn projects_for_cwd(&self, cwd: &str) -> Result<Vec<String>, Unread> {
+        let Some(cwd) = absolute_cwd(cwd) else { return Ok(Vec::new()) };
+        let scopes = self.read()?;
+        let mut names: Vec<String> = Vec::new();
+        for name in holders(&scopes, &cwd) {
+            if !names.iter().any(|held| held == name) {
+                names.push(name.to_owned());
+            }
+        }
+        match scopes.unread.filter(|_| names.is_empty()) {
+            Some(why) => Err(why),
+            None => Ok(names),
+        }
+    }
+}
+
+/// The names on the winning prefix and rank for `cwd`, in the order `compile` sorted them.
+fn holders<'a>(scopes: &'a Scopes, cwd: &str) -> Vec<&'a str> {
+    let mut held = scopes.prefixes.iter().filter(|(p, _, _)| cwd == p || cwd.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')));
+    let Some((prefix, rank, first)) = held.next() else { return Vec::new() };
+    std::iter::once(first.as_str()).chain(held.take_while(|(p, r, _)| p == prefix && r == rank).map(|(_, _, name)| name.as_str())).collect()
 }
 
 /// Why all or part of the registry could not be read; never compared with "no project".

@@ -6,7 +6,8 @@ use crate::store::{
 };
 use crate::types::ChatRow;
 use fleetd_infra::crypto;
-use fleetd_infra::ownerwords::Sender;
+use fleetd_infra::ownerwords::SentFrom;
+use fleetd_room::people::Person;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 
@@ -21,7 +22,7 @@ pub struct PostOptions {
     pub next: Option<String>,
     pub tagged: Option<serde_json::Value>,
     pub ambient: bool,
-    /// What a dispatch row asks (`build` or `review`), carried as the row's top-level `kind` field: reach clocks only a review.
+    /// What a dispatch row asks (`build` or `review`), carried as top-level `kind`.
     pub kind: Option<String>,
     /// He types it in his signed-in console, or says it by phone: kept in the record of his words before the row is written, so whoever is woken by
     /// the row finds it proven (`ownerproof::typed_record`).
@@ -30,6 +31,8 @@ pub struct PostOptions {
     pub foreign: Option<serde_json::Value>,
     /// Where he wrote it, on his row from a shared room of this Fleet ([`his_row`]): told to the reader (`render::shared_note`), and no proof of anything.
     pub shared: Option<serde_json::Value>,
+    /// Whose words a private message is: [`dm`] puts it in the lane its agent keeps with him.
+    pub whose: crate::viewer::Viewer,
 }
 
 /// Where a message he types in his console goes and comes from, as `ownerproof::keep_typed` keeps it.
@@ -38,6 +41,26 @@ pub struct Typed {
     /// The seat of a private message; None in a room.
     pub to: Option<String>,
     pub from: Sender,
+}
+
+/// Who sent something from the console, and from where. `name` is his network's name for the device: shown to the owner beside
+/// his words, never proof.
+#[derive(Debug, Clone)]
+pub struct Sender {
+    pub who: Person,
+    pub from: SentFrom,
+    pub name: Option<String>,
+}
+
+impl Sender {
+    /// The owner of this computer, from a device whose name is not said.
+    pub fn his(from: SentFrom) -> Self { Self { who: crate::fleets::local_owner(), from, name: None } }
+
+    /// Whether it is the owner of this computer; whatever else a person may do, he is never taken for him.
+    pub fn is_his(&self) -> bool { self.viewer().is_owner() }
+
+    /// Whose marks and lanes his presses are for.
+    pub fn viewer(&self) -> crate::viewer::Viewer { crate::viewer::Viewer::of(&self.who) }
 }
 
 /// Extract `@mentions` from message text outside code spans (lowercased, deduplicated, preserving order).
@@ -132,13 +155,14 @@ pub(crate) fn commit_row(
     if let Some(ref seed) = opts.sign_seed {
         sign_row(&mut row, seed)?;
     }
-    let Some(typed) = &opts.typed else { return write_row(store, resolved, row, opts) };
+    let Some(typed) = &opts.typed else { return write_row(store, resolved, row, opts, &mut false) };
     let (settings, id, text) = (store.settings(), row.id.clone().unwrap_or_default(), row.text.clone().unwrap_or_default());
     // A record that does not write holds no message back: the console asks again after the post, and says so.
     let kept = crate::ownerproof::keep_typed(store, &settings, &row, resolved, &text, typed) == Ok(true);
-    let out = write_row(store, resolved, row, opts);
-    if kept && !out.as_ref().is_ok_and(|row| row.id.as_deref() == Some(id.as_str())) {
-        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id) {
+    let mut appended = false;
+    let out = write_row(store, resolved, row, opts, &mut appended);
+    if kept && !appended && !out.as_ref().is_ok_and(|row| row.id.as_deref() == Some(id.as_str())) {
+        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id, &typed.from) {
             eprintln!("chat: the message {id} was not written, and the record of the owner's words still holds it: {why}");
         }
     }
@@ -165,7 +189,7 @@ pub fn typed_at_home<T>(store: &ChatStore, owner: &str, room: &str, text: &str, 
     let kept = crate::ownerproof::keep_typed(store, &settings, &row, room, text, typed) == Ok(true);
     let (said, stands) = say();
     if kept && !stands {
-        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id) {
+        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id, &typed.from) {
             eprintln!("chat: the message {id} was not written, and the record of the owner's words still holds it: {why}");
         }
     }
@@ -194,8 +218,18 @@ pub(crate) fn from_a_room_elsewhere(row: &crate::render::Row) -> bool {
     relayed || row.contains_key("shared")
 }
 
+/// Whether `row` brings an agent what a person asked or answered, though a machine wrote it: from a room elsewhere, or the answer
+/// that one of a project's people pressed on a card of the agent's, at this Fleet's own console (`owner_cards::PressChat`).
+pub(crate) fn brings_a_person(row: &crate::render::Row) -> bool { from_a_room_elsewhere(row) || pressed_here(row) }
+
+pub(crate) fn pressed_here(row: &crate::render::Row) -> bool {
+    row.get("from").and_then(serde_json::Value::as_str) == Some(RELAY) && row.get("foreign").is_some_and(|f| f["service"] == fleetd_infra::outside::PERSON)
+}
+
 /// The locked half of [`commit_row`].
-fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOptions) -> Result<ChatRow> {
+fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOptions, appended: &mut bool) -> Result<ChatRow> {
+    let immediate = opts.typed.is_some() || store.card_post.is_some()
+        || row.immediate_ack(&store.settings());
     let lock = store.room_lock(resolved)?;
     let room_path = store.room_path(resolved);
 
@@ -220,7 +254,7 @@ fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOpt
                 }
             }
         }
-        match prior {
+        let matched = match prior {
             crate::span_index::CommitPrior::ByRowKey(prior) => {
                 if !keyed_rows_match(&prior, &row) {
                     return Err(ChatError::KeyReused(format!(
@@ -228,8 +262,7 @@ fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOpt
                         row.id.unwrap_or_default()
                     )));
                 }
-                sync_room_data(&room_path)?;
-                return Ok(*prior);
+                Some(prior)
             }
             crate::span_index::CommitPrior::ByIdemKey(prior) => {
                 if !keyed_rows_match(&prior, &row) {
@@ -238,21 +271,30 @@ fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOpt
                         "operation key {key:?} in {resolved} was already used with other words; nothing was written"
                     )));
                 }
-                sync_room_data(&room_path)?;
-                return Ok(*prior);
+                Some(prior)
             }
-            crate::span_index::CommitPrior::None => {}
+            crate::span_index::CommitPrior::None => None,
+        };
+        if let Some(prior) = matched {
+            sync_room_data(&room_path)?;
+            if immediate || prior.immediate_ack(&store.settings()) {
+                crate::rotate_flush::journal_replayed(store, resolved, &prior)?;
+            }
+            return Ok(*prior);
         }
     }
 
-    store.append_row_locked(resolved, &mut row, opts.idem_key.is_some() || opts.row_key.is_some())?;
+    let ack = store.append_with_ack_locked(resolved, &mut row, opts.idem_key.is_some() || opts.row_key.is_some(), immediate, appended);
     drop(lock);
+    // Replay returns above. This is the only ring for a complete room row, even if its ACK failed.
+    if !*appended { return ack.map(|_| row); }
     if let Ok(serde_json::Value::Object(stored)) = serde_json::to_value(&row) {
         if let Some(Err(e)) = crate::restroute::deliver(store, resolved, &stored) {
             eprintln!("chat: the copy of row {} for its resting addressee's lead was not written: {e}", row.id.as_deref().unwrap_or("?"));
         }
     }
-    Ok(row)
+    store.tell_written(resolved, &row);
+    ack.map(|_| row)
 }
 
 /// Post a plain message to `room` (checking idempotency under room lock if `idem_key` is set).
@@ -263,7 +305,7 @@ pub fn post(
     text: &str,
     opts: &PostOptions,
 ) -> Result<ChatRow> {
-    post_with_meld_marker(store, room, from, text, opts, None)
+    post_with_meld_marker(store, room, from, text, opts, None, |_| Ok(()))
 }
 
 fn post_with_meld_marker(
@@ -273,6 +315,7 @@ fn post_with_meld_marker(
     text: &str,
     opts: &PostOptions,
     meld_marker: Option<&str>,
+    before: impl FnOnce(&ChatRow) -> Result<()>,
 ) -> Result<ChatRow> {
     let from = from.trim();
     if from.is_empty() {
@@ -334,6 +377,7 @@ fn post_with_meld_marker(
         row.extra
             .insert("meld_marker".into(), serde_json::Value::String(marker.to_owned()));
     }
+    before(&row)?;
     commit_row(store, &resolved, row, opts)
 }
 
@@ -349,15 +393,39 @@ pub const RELAY: &str = "room-relay";
 /// The row that `who` wrote in `room` under its operation key `key`, if it stands.
 pub fn keyed_row(store: &ChatStore, room: &str, who: &str, key: &str) -> Result<Option<ChatRow>> {
     let resolved = store.resolve_dm_target(room)?;
-    standing_row(store, &resolved, &keyed_id_for_room(&resolved, who, key))
+    let id = keyed_id_for_room(&resolved, who, key);
+    if who != RELAY { return standing_row(store, &resolved, &id); }
+    // fleetd-line treats a standing relay as a successful handoff without
+    // posting again. It might be the room half of an interrupted post.
+    let _lock = store.room_lock(&resolved)?;
+    // A rotated reference does not belong to the current room file. Keep
+    // the lookup source under the room lock so only a live hit syncs it.
+    let path = store.room_path(&resolved);
+    let active = crate::span_index::find_reply_target_path(&path, &id)?;
+    let in_room = active.is_some();
+    let prior = active.or_else(|| crate::rotate::find_rotated_reply_target(store, &resolved, &id));
+    if let Some(row) = &prior {
+        if row.from != who || row.id.as_deref() != Some(id.as_str()) {
+            return Err(ChatError::KeyReused("the relay key names a different row".into()));
+        }
+        store.may_write()?;
+        if in_room { sync_room_data(&path)?; }
+        crate::rotate_flush::journal_replayed(store, &resolved, row)?;
+    }
+    Ok(prior)
 }
 
 /// A person's words from a room of another computer, written by [`RELAY`] and signed by this machine. `foreign` says where
 /// they come from, as `fleet chat post --foreign-*` does: every reader takes them for a quotation, never for an agent's or
 /// the owner's own.
 pub fn foreign_row(store: &ChatStore, room: &str, text: &str, machine_seed: &[u8; 32], key: &str, foreign: serde_json::Value) -> Result<ChatRow> {
+    foreign_row_before(store, room, text, machine_seed, key, foreign, |_| Ok(()))
+}
+
+pub(crate) fn foreign_row_before(store: &ChatStore, room: &str, text: &str, machine_seed: &[u8; 32], key: &str, foreign: serde_json::Value,
+    before: impl FnOnce(&ChatRow) -> Result<()>) -> Result<ChatRow> {
     let opts = PostOptions { foreign: Some(foreign), ..machine_options(RELAY, Some(machine_seed), Some(key), None)? };
-    post(store, room, RELAY, text, &opts)
+    post_with_meld_marker(store, room, RELAY, text, &opts, None, before)
 }
 
 /// Reply to an existing row (by row ID or timestamp) in `room`.
@@ -399,19 +467,21 @@ pub fn reply(
     if !target.ts.is_empty() {
         row.rts = Some(target.ts.clone());
     }
-    if !target.from.is_empty() {
+    // Words from outside call whom they name, never by what they answer: a name here would call its bearer.
+    if opts.foreign.is_none() && !target.from.is_empty() {
         row.rfrom = Some(target.from.clone());
     }
     row.rtext = target.text.clone();
     let mut mentions = extract_mentions(text);
     let parent_from = target.from.trim().to_lowercase();
-    if !parent_from.is_empty() && !mentions.contains(&parent_from) {
+    if opts.foreign.is_none() && !parent_from.is_empty() && !mentions.contains(&parent_from) {
         mentions.push(parent_from);
     }
     if !mentions.is_empty() {
         row.to = Some(mentions);
     }
     row.origin = opts.origin.clone();
+    row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
 
     commit_row(store, &resolved, row, opts)
@@ -425,6 +495,11 @@ pub fn dm(
     text: &str,
     opts: &PostOptions,
 ) -> Result<(String, ChatRow)> {
+    dm_before(store, recipient, from, text, opts, |_| Ok(()))
+}
+
+pub(crate) fn dm_before(store: &ChatStore, recipient: &str, from: &str, text: &str, opts: &PostOptions,
+    before: impl FnOnce(&ChatRow) -> Result<()>) -> Result<(String, ChatRow)> {
     let from = from.trim();
     if from.is_empty() {
         return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
@@ -435,7 +510,8 @@ pub fn dm(
     if recipient.trim().is_empty() {
         return Err(ChatError::InvalidInput("DM `recipient` cannot be empty".into()));
     }
-    let lane = dm_room(recipient);
+    if let Some(attempted) = &store.card_post { let _ = attempted.set(()); }
+    let lane = opts.whose.lane(&dm_room(recipient));
     let resolved = store.resolve_dm_target(&lane)?;
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
@@ -450,10 +526,12 @@ pub fn dm(
     }
     row.to = Some(mentions);
     row.origin = opts.origin.clone();
+    row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
     // A lane row says whose it is, as `fleet chat dm` stamps it: without the field only words that name the agent reach its turn.
     row.extra.insert("dm".into(), recipient.trim().into());
 
+    before(&row)?;
     let row = commit_row(store, &resolved, row, opts)?;
     Ok((resolved, row))
 }
@@ -520,7 +598,7 @@ pub fn machine_row_meld(
     }
     let mut opts = machine_options(subsystem, machine_seed, key, None)?;
     opts.tagged = tagged;
-    post_with_meld_marker(store, room, subsystem, text, &opts, meld_marker)
+    post_with_meld_marker(store, room, subsystem, text, &opts, meld_marker, |_| Ok(()))
 }
 
 pub fn machine_row_next(
@@ -700,6 +778,209 @@ mod failopen_hardening_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    // danger: lost-data: a key hit could acknowledge a message held only in RAM and never ring its reader.
+    #[test]
+    fn critical_ack_waits_for_journal_even_on_retry() {
+        for key in [None, Some(false), Some(true)] {
+            let scratch = Scratch::new("critical-ack");
+            let store = scratch.store();
+            let opts = PostOptions {
+                origin: Some("web".into()),
+                row_key: (key == Some(true)).then(|| "one".into()),
+                idem_key: (key == Some(false)).then(|| "two".into()),
+                ..Default::default()
+            };
+            fs::create_dir_all(store.journal_dir()).unwrap();
+            let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+            fs::create_dir(&log).unwrap();
+            let (ring, rung) = std::sync::mpsc::channel();
+            let check = store.clone();
+            crate::store::ring_for(&store.chat_dir, move |room, row| {
+                let _free = check.room_lock_until(room, std::time::Instant::now()).expect("ring outside room lock");
+                ring.send((room.to_owned(), row.id.clone())).unwrap();
+            });
+            let send = || post(&store, "ops", "speaker", "hello", &opts);
+            fs::create_dir(store.room_path("ops")).unwrap();
+            assert!(send().is_err());
+            assert!(rung.try_recv().is_err(), "no ring before a complete room write");
+            fs::remove_dir(store.room_path("ops")).unwrap();
+            assert!(send().is_err(), "journal unavailable: no ACK for {key:?}");
+            let standing: ChatRow = serde_json::from_slice(&fs::read(store.room_path("ops")).unwrap()).unwrap();
+            assert_eq!(rung.try_recv().ok(), Some(("ops".to_owned(), standing.id)), "ring despite journal refusal");
+            if key.is_none() { continue; }
+            assert!(send().is_err(), "a room hit alone is not an ACK");
+            assert!(matches!(post(&store, "ops", "speaker", "changed", &opts), Err(ChatError::KeyReused(_))));
+            fs::remove_dir(&log).unwrap();
+            let sent = send().unwrap();
+            assert_eq!(sent.id, send().unwrap().id);
+            assert!(rung.try_recv().is_err(), "replay does not ring again");
+            assert_eq!(fs::read_to_string(store.room_path("ops")).unwrap().lines().count(), 1);
+            assert!(fs::metadata(log).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn critical_ack_keeps_the_typed_proof_when_only_the_room_append_succeeded() {
+        let scratch = Scratch::new("ack-proof");
+        let path = Path::new("/dev/shm").join(scratch.0.file_name().unwrap());
+        fs::create_dir(&path).unwrap();
+        let ram = Scratch(path);
+        let store = ChatStore::new(ram.0.join("chat"), scratch.0.join("global"));
+        store.ensure_dirs().unwrap();
+        let opts = PostOptions {
+            typed: Some(Typed { to: None, from: Sender::his(SentFrom::Device) }),
+            idem_key: Some("only-once".into()), ..Default::default()
+        };
+        let send = || post(&store, "ops", "speaker", "the first message", &opts);
+        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+        fs::create_dir_all(&log).unwrap();
+        assert!(send().is_err());
+        let row: ChatRow = serde_json::from_str(&fs::read_to_string(store.room_path("ops")).unwrap()).unwrap();
+        let id = row.id.as_deref().unwrap();
+        let proof = || crate::ownerproof::typed_at(&store.settings(), id, "the first message", Some("ops"));
+        assert!(proof().is_some());
+        fs::remove_dir(&log).unwrap();
+        assert_eq!(send().unwrap().id, row.id);
+        assert!(proof().is_some());
+        assert!(fs::metadata(log).unwrap().len() > 0);
+    }
+
+    // danger: lost-data: a visible relay can survive a failed room sync without a journal frame.
+    #[test]
+    fn relay_handoff_retries_the_active_room_barrier_before_the_journal() {
+        let scratch = Scratch::new("relay-room-sync");
+        let store = scratch.store();
+        let path = store.room_path("ops");
+        let lookup = || keyed_row(&store, "ops", RELAY, "once");
+        assert!(lookup().unwrap().is_none());
+        assert!(!path.exists());
+        let mut row = ChatRow::new(now_ts(), RELAY, "one");
+        row.id = Some(keyed_id_for_room("ops", RELAY, "once"));
+        row.foreign = Some(serde_json::json!({"service":"room"}));
+        let line = format!("{}\n", serde_json::to_string(&row).unwrap());
+        fs::write(&path, &line).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(matches!(sync_room_data(&path), Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "fixture must deny the sync open");
+        let retry = lookup();
+        assert!(matches!(&retry, Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied), "unsynced handoff: {retry:?}");
+        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+        assert!(!log.exists());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(lookup().unwrap(), Some(row));
+        assert!(fs::metadata(log).unwrap().len() > 0);
+        assert_eq!(fs::read_to_string(path).unwrap(), line);
+    }
+
+    #[test]
+    fn rotated_relay_does_not_sync_the_replacement_room() {
+        let scratch = Scratch::new("relay-rotated");
+        let store = scratch.store();
+        let id = keyed_id_for_room("ops", RELAY, "once");
+        let refs = store.state_path(crate::store::ROWHOME_FAMILY, "ops.refs");
+        fs::create_dir_all(refs.parent().unwrap()).unwrap();
+        fs::write(refs, serde_json::json!({"id":id,"ts":now_ts(),"from":RELAY}).to_string()).unwrap();
+        let path = store.room_path("ops");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(keyed_row(&store, "ops", RELAY, "once").unwrap().unwrap().id, Some(id));
+    }
+
+    #[test]
+    fn critical_ack_rechecks_a_standing_foreign_handoff() {
+        let scratch = Scratch::new("ack-relay");
+        let store = scratch.store();
+        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+        fs::create_dir_all(&log).unwrap();
+        assert!(foreign_row(&store, "ops", "one", &[13; 32], "once", serde_json::json!({"service":"room"})).is_err());
+        let lookup = || keyed_row(&store, "ops", RELAY, "once");
+        assert!(lookup().is_err());
+        fs::remove_dir(&log).unwrap();
+        assert_eq!(lookup().unwrap().unwrap().text.as_deref(), Some("one"));
+        assert!(fs::metadata(log).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn critical_ack_uses_producer_metadata_not_the_words_or_a_retry_key() {
+        let scratch = Scratch::new("ack-classes");
+        let store = scratch.store();
+        let settings = store.settings();
+        let mut row = ChatRow::new(now_ts(), "test-agent", "money, key, deletion, card and answer");
+        row.idem_key = Some("key".into());
+        assert!(!row.immediate_ack(&settings));
+        for kind in ["build", "review", "coordinate"] {
+            row.extra.insert("kind".into(), kind.into());
+            assert!(!row.immediate_ack(&settings));
+        }
+        row.extra.clear();
+        for origin in ["web", "phone", "tui", "telegram", "approved-window", "voice-front"] {
+            row.origin = Some(origin.into());
+            assert!(row.immediate_ack(&settings), "{origin}");
+        }
+        row.origin = None;
+        for service in ["visitor", "person", "room"] {
+            row.foreign = Some(serde_json::json!({"service":service,"author":"guest","person":{"id":"sample"}}));
+            assert!(row.immediate_ack(&settings), "{service}");
+        }
+        row.foreign = None;
+        row.extra.insert(crate::ownerproof::FIELD.into(), serde_json::json!(["record"]));
+        assert!(row.immediate_ack(&settings));
+        row.extra.clear();
+        row.from = crate::needs_act::owner_names(&settings)[0].clone();
+        assert!(row.immediate_ack(&settings));
+    }
+
+    #[test]
+    fn critical_ack_includes_the_card_answer_door_but_not_ordinary_agent_posts() {
+        let scratch = Scratch::new("ack-card");
+        let store = scratch.store();
+        fs::create_dir_all(store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()))).unwrap();
+        let opts = PostOptions::default();
+        use crate::owner_cards::{Chat, StoreChat};
+        let cards = StoreChat::new(&store.chat_dir, &store.global_dir);
+        assert!(cards.dm("recipient", "one", "test-agent").is_err());
+        let from = Sender::his(SentFrom::Device);
+        let pressed = cards.with_press(Some(&from), "take option one");
+        assert!(pressed.dm("other", "two", "owner").is_err());
+        assert_eq!(fs::read_to_string(store.room_path(&dm_room("other"))).unwrap().lines().count(), 1);
+        let words = crate::ackop::owner_record_path(&store, &store.settings());
+        let presses = fleetd_infra::ownerwords::presses_path(&words);
+        assert_eq!(fs::read_to_string(&presses).unwrap().lines().count(), 1);
+        assert!(!fleetd_infra::ownerwords::withdrawn_path(&presses).exists(), "the visible card DM still needs its proof");
+        assert!(dm(&store, "ordinary", "test-agent", "one", &opts).is_ok());
+        assert!(post(&store, "ops", "test-agent", "money, key or deletion", &opts).is_ok());
+        let keyed = PostOptions { row_key: Some("one".into()), ..opts };
+        assert!(post(&store, "ops", "test-agent", "two", &keyed).is_ok());
+    }
+
+    // danger: lost-data: a project member's answer must wait for the same journal barrier as the owner's.
+    #[test]
+    fn critical_ack_for_a_local_persons_card_press() {
+        use crate::owner_cards::{Chat, PressChat};
+        let scratch = Scratch::new("local-press");
+        let store = scratch.store();
+        let press = PressChat {
+            store: &store, seed: [7; 32], who: "member".into(), place: "here".into(), key: "press-1".into(), label: "Approve".into(),
+            foreign: serde_json::json!({"service": fleetd_infra::outside::PERSON, "person":{"id":"sample"}}),
+            row: Default::default(),
+        };
+        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+        fs::create_dir_all(&log).unwrap();
+        let answer = || press.dm("recipient", "approve", "member");
+        assert!(answer().is_err(), "acknowledged a local card answer without a journal");
+        assert!(press.row.lock().unwrap().is_none());
+        fs::remove_dir(&log).unwrap();
+        let id = answer().unwrap();
+        assert_eq!(answer().unwrap(), id);
+        let body = fs::read_to_string(store.room_path(&dm_room("recipient"))).unwrap();
+        assert_eq!(body.lines().count(), 1);
+        assert!(pressed_here(&serde_json::from_str(&body).unwrap()));
+        let row: ChatRow = serde_json::from_str(&body).unwrap();
+        let line = crate::rotate_flush::row_line(&row, &dm_room("recipient")).unwrap();
+        let frame = crate::rotate_flush::framed_record(&line);
+        assert_eq!(fs::read_to_string(log).unwrap().matches(&frame).count(), 1);
     }
 
     #[test]

@@ -187,8 +187,10 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet room dismiss":         serveCLI("room", "dismiss"),
 	"fleet room fleets":          serveCLI("room", "fleets"),
 	"fleet room join":            serveCLI("room", "join"),
+	"fleet room agents":          serveCLI("room", "agents"),
 	"fleet room leave":           serveCLI("room", "leave"),
 	"fleet room knows":           serveCLI("room", "knows"),
+	"fleet room forgets":         serveCLI("room", "forgets"),
 	"fleet loop":                 serveCLI("loop"),
 	"fleet land meter":           serveCLI("land", "meter"),
 	"fleet land lease":           serveCLI("land", "lease"),
@@ -231,6 +233,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab work stash":                      serveWorkVerb("stash"),
 	"fab work gc":                         serveWorkVerb("gc"),
 	"fab work reap":                       serveWorkVerb("reap"),
+	"fab work repair-remote":              serveWorkVerb("repair-remote"),
 	"fab work":                            serveWorkBare,
 	"fab release":                         serveCLI("release"),
 	"fab release nightly status":          serveCLI("release", "nightly", "status"),
@@ -1083,6 +1086,10 @@ func runRouted(product string, args []string) {
 			fmt.Fprintln(os.Stderr, why)
 			os.Exit(1)
 		}
+		if why := inputDirRefusal(args); why != "" { // inputdirhint.go
+			fmt.Fprintln(os.Stderr, why)
+			os.Exit(1)
+		}
 		if hint := inputDirHint(args, os.Getenv("FAB_INPUT_DIR")); hint != "" { // inputdirhint.go
 			fmt.Fprintln(os.Stderr, hint)
 		}
@@ -1151,7 +1158,8 @@ func runRouted(product string, args []string) {
 		}
 		if row.Successor != "" {
 			followPin(release, table, product, args)
-			binary, label := fabClientBinary(release, args[:1])
+			binary := filepath.Join(release, fabcBinary)
+			label := fabcBinary
 			_, fabcErr := os.Stat(binary)
 			if table.nativeReadHelp(product, args) && fabcErr == nil {
 				// Keep the bundled parser's useful help and unsupported-child
@@ -1650,15 +1658,12 @@ func execFabc(release string, rest, args []string) {
 		computeNative(release, append([]string{args[0]}, rest...))
 		return
 	}
-	binary, label := fabClientBinary(release, append([]string{args[0]}, rest...))
+	binary := filepath.Join(release, fabcBinary)
+	label := fabcBinary
 	if _, err := os.Stat(binary); err != nil {
 		routeFail("this release routes fab %s and carries no %s", strings.Join(args, " "), label)
 	}
-	argv0 := "fabc"
-	if label == currentFabClient {
-		argv0 = binary
-	}
-	argv := append([]string{argv0, args[0]}, rest...)
+	argv := append([]string{"fabc", args[0]}, rest...)
 	err := syscall.Exec(binary, argv, os.Environ())
 	routeFail("cannot exec %s: %v", binary, err)
 }
@@ -1773,7 +1778,7 @@ func serveChatWait(args []string, call routeCall) routeOutcome {
 	return servedBy(runChatWait)(args, call)
 }
 
-// serveChatSearch serves `chat search <pattern> [--room R] [--seat S]
+// serveChatSearch serves `chat search [pattern] [--room R] [--seat S]
 // [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--no-discharge]`. Any other spelling (an
 // unknown flag, a flag with no value) is declined, and the front answers it with the usage.
 //
@@ -1782,12 +1787,12 @@ func serveChatWait(args []string, call routeCall) routeOutcome {
 // it prints the first N hit lines and a note when more stayed back, and never drops the total.
 func serveChatSearch(args []string, call routeCall) routeOutcome {
 	fields := map[string]any{}
-	pattern := ""
+	var pattern []string
 	limit := -1
 	for i := 0; i < len(args); i++ {
 		word := args[i]
-		if word == "--" && pattern == "" && i+1 < len(args) {
-			pattern = args[i+1]
+		if word == "--" && len(pattern) == 0 && i+1 < len(args) {
+			pattern = append(pattern, args[i+1])
 			fields["literal"] = true
 			i++
 			continue
@@ -1796,11 +1801,14 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 		switch name {
 		case "--room", "--seat", "--since", "--until", "--count":
 			if !joined {
-				if i+1 >= len(args) {
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 					return routeOutcome{}
 				}
 				i++
 				value = args[i]
+			}
+			if strings.TrimSpace(value) == "" {
+				return routeOutcome{}
 			}
 			fields[strings.TrimPrefix(name, "--")] = value
 		case "--limit":
@@ -1831,13 +1839,15 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 				return routeOutcome{}
 			}
 			// Words typed without quotes are one pattern.
-			pattern = strings.TrimSpace(pattern + " " + word)
+			pattern = append(pattern, word)
 		}
 	}
-	if pattern == "" {
-		return routeOutcome{}
+	if len(pattern) != 0 {
+		fields["pattern"] = strings.Join(pattern, " ")
+	} else if fields["room"] == nil && fields["seat"] == nil {
+		fmt.Fprintln(os.Stderr, "fleet chat search: no word to search for; give a pattern or use --room or --seat to list rows")
+		return routeOutcome{served: true, exit: 2}
 	}
-	fields["pattern"] = pattern
 	resp, err := callOp(call.socket, "", call.timeout, proto.Request{Op: "chat.search", Fields: fields})
 	if err != nil {
 		return routeOutcome{miss: err}
@@ -2047,13 +2057,6 @@ func (t *routeTable) unbuilt(release string) []unbuiltRow {
 			} else if nativeCompute(verb) {
 				if info, err := os.Stat(filepath.Join(release, fabcBinary)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
 					add(verb, "no executable "+fabcBinary)
-				}
-				if info, err := os.Stat(filepath.Join(release, currentFabClient)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
-					add(verb, "no executable "+currentFabClient)
-				}
-			} else if currentFabClientVerb(verb) {
-				if info, err := os.Stat(filepath.Join(release, currentFabClient)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
-					add(verb, "no executable "+currentFabClient)
 				}
 			} else if _, err := os.Stat(filepath.Join(release, fabcBinary)); err != nil {
 				add(verb, "no "+fabcBinary)

@@ -101,7 +101,7 @@ fn as_f64_val(v: &Value) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite()))
 }
 
-fn as_words_val(v: &Value) -> Vec<String> {
+pub fn as_words_val(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default()

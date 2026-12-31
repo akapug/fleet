@@ -313,6 +313,13 @@ impl fleetd_seats::seatevents::Seams for SeatEventsSeams {
     fn push(&self, body: &str, title: &str, reference: &str) -> Option<Result<bool, String>> {
         Some(Ok((self.roots.push)(body, title, reference)))
     }
+    fn helper_titles(&self, seat: &str) -> Option<Vec<String>> {
+        let Some(lines) = self.roots.seats.helper_lines() else { return None };
+        let record = self.roots.seats.records().ok()?.remove(seat)?;
+        let pids = if fleetd_seats::duty::claude_harness(&record) { Vec::new() } else { self.roots.seats.live_seat_pids(&record, seat) };
+        let rows = lines(&record, &pids, self.roots.seats.proc_dir()).ok()?;
+        Some(rows.into_iter().filter_map(|row| row.get("label").and_then(Value::as_str).map(str::to_owned)).collect())
+    }
     fn free(&self, seat: &str) -> Result<bool, String> {
         self.roots.seats.free_hung_turn(seat, fleetd_seats::duty::model::REST_QUIET_DEFAULT_S)
     }
@@ -496,6 +503,9 @@ impl fleetd_chat::beaconpass::PaneSide for BeaconPaneSeams<'_> {
         }
         fleetd_seats::duty::seat_type_as(&self.roots.seats, seat, fleetd_chat::beaconcensus::SENDER, line)
     }
+    fn pastes(&self, seat: &str) -> bool {
+        fleetd_seats::duty::seat_pastes(&self.roots.seats, seat)
+    }
     fn turn_runs(&self, seat: &str) -> Option<bool> {
         let (_, facts) = self.roots.seats.verdict(seat).ok()?;
         match facts.program.as_word()? {
@@ -533,6 +543,9 @@ impl fleetd_chat::beaconpass::PaneSide for PostPaneSeams {
     }
     fn type_line(&self, seat: &str, line: &str) -> fleetd_seats::duty::TypeAs {
         self.seams().type_line(seat, line)
+    }
+    fn pastes(&self, seat: &str) -> bool {
+        self.seams().pastes(seat)
     }
     fn turn_runs(&self, seat: &str) -> Option<bool> {
         self.seams().turn_runs(seat)
@@ -1901,7 +1914,7 @@ mod tests {
         assert_eq!(pass(&setting, vec![dead("dead-1")], 1000.0), Outcome::Changed);
         let rows = crashed_rows();
         assert_eq!(rows.len(), 1, "one Crashed row: {rows:?}");
-        assert!(rows[0].contains("@lead-seat SEAT CRASHED: dead-1 is Crashed since 1970-01-01T00:16:40Z"), "{rows:?}");
+        assert!(rows[0].contains("[ACT] @lead-seat SEAT CRASHED: dead-1 is Crashed since 1970-01-01T00:16:40Z"), "{rows:?}");
         assert_eq!(pass(&setting, vec![dead("dead-1")], 1300.0), Outcome::Unchanged);
         assert_eq!(crashed_rows().len(), 1, "the same episode posts once");
         // The only name left in its order is the dead seat itself: owed, and the clock says so.
@@ -1913,7 +1926,7 @@ mod tests {
         std::fs::create_dir_all(global.join("fleetd-front/seats")).unwrap();
         std::fs::write(global.join("fleetd-front/seats/seat-keeper.json"), serde_json::json!({"v": 2, "seat": "seat-keeper", "area": "rust/crates/fleetd-seats/ | seats"}).to_string()).unwrap();
         pass(&setting, vec![dead("dead-3")], 1900.0);
-        assert!(crashed_rows()[1].contains("@seat-keeper SEAT CRASHED: dead-3"), "{:?}", crashed_rows());
+        assert!(crashed_rows()[1].contains("[ACT] @seat-keeper SEAT CRASHED: dead-3"), "{:?}", crashed_rows());
         let _ = std::fs::remove_dir_all(&global);
     }
 
@@ -1960,7 +1973,7 @@ mod tests {
         assert_eq!(pass(1000.0), Outcome::Changed);
         let rows = crashed_rows();
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("@new-lead SEAT CRASHED: w "), "the live stand-in, never the rested lead: {rows:?}");
+        assert!(rows[0].contains("[ACT] @new-lead SEAT CRASHED: w "), "the live stand-in, never the rested lead: {rows:?}");
         assert_eq!(pass(1300.0), Outcome::Unchanged);
         assert_eq!(crashed_rows().len(), 1, "one row per episode");
         let _ = std::fs::remove_dir_all(&global);
@@ -1968,7 +1981,7 @@ mod tests {
 
     // danger: reached-people: a resting fleet lead's stand-in must not outrank the seats keeper, nor duplicate it.
     #[test]
-    fn seat_events_puts_keeper_before_rested_fleet_demolc_stand_in_and_dedups() {
+    fn seat_events_puts_keeper_before_rested_fleet_demomc_stand_in_and_dedups() {
         use fleetd_seats::seatevents::Seams as _;
         let global = scratch("seat-events-keeper-stand-in");
         let state_root = global.join("fleetd-front");
@@ -1986,11 +1999,11 @@ mod tests {
             serde_json::json!({"standin-lead": {}, "seat-keeper": {}, "other-lead": {}}).to_string(),
         )
         .unwrap();
-        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demolc");
+        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demomc");
         std::fs::create_dir_all(rest.parent().unwrap()).unwrap();
         std::fs::write(
             &rest,
-            serde_json::json!({"v": 1, "seat": "fleet-demolc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
+            serde_json::json!({"v": 1, "seat": "fleet-demomc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
         )
         .unwrap();
         let home = global.to_string_lossy().into_owned();
@@ -2003,7 +2016,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demolc", "alive.notifications": false}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demomc", "alive.notifications": false}).to_string(),
         )
         .unwrap();
         let roots = Roots {
@@ -2016,11 +2029,11 @@ mod tests {
         let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
         let seams = SeatEventsSeams { roots: roots.clone(), setting, reads: Vec::new(), progress: Value::Null };
 
-        // Fleet seat: keeper must precede fleet-demolc's live stand-in.
+        // Fleet seat: keeper must precede fleet-demomc's live stand-in.
         let fleet_rec = serde_json::json!({"project": "noteam"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper", "standin-lead"]);
 
-        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demolc's stand-in.
+        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demomc's stand-in.
         let other_rec = serde_json::json!({"project": "other", "room": "other"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-other", &other_rec), vec!["other-lead", "seat-keeper", "standin-lead"]);
 

@@ -142,8 +142,8 @@ fi
 # Said at the first install only: an update is no time for it.
 have cv || [ -L "$runtime/live" ] || printf 'install: recommended, not found: cv, the session search agents use. Install it: %s\n' \
     "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/emberian/cv/releases/latest/download/clustervision-installer.sh | sh" >&2
-# Recommended, never required (docs/install.md, "1. Install"): age keeps the key of a joined room and every stored secret encrypted.
-have age || [ -L "$runtime/live" ] || printf 'install: recommended, not found: age, which Fleet needs to join a room of another home and to keep secrets. Install it: sudo apt install age, or brew install age\n' >&2
+# Recommended, never required (docs/install.md, "1. Install"): age and age-keygen keep the key of a joined room and every stored secret encrypted.
+{ have age && have age-keygen; } || [ -L "$runtime/live" ] || printf 'install: recommended, not found: age (and age-keygen), which Fleet needs to join a room of another home and to keep secrets. Install it: sudo apt install age, or brew install age\n' >&2
 # Recommended, never required (docs/install.md, "macOS notes"): macOS has no `timeout`, and Fleet needs it to check the
 # sign-in of agy, codex, devin, grok or opencode. Said at the first install only, Darwin only.
 if [ "$os" = 'Darwin' ]; then
@@ -239,7 +239,11 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
 elif [ "$already" = 0 ]; then
     mkdir -p "$runtime/releases" "$runtime/build"
     printf 'install: building fleetd, fabd and the client (a first build takes a few minutes)...\n'
-    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land ) >&2
+    # The hook's one-thread client is Linux's; elsewhere every hook row keeps fleetc's own line.
+    shim=
+    [ "$(uname -s)" != Linux ] || shim='-p fleetc-hook --bin fleetc-hook'
+    # shellcheck disable=SC2086
+    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land $shim ) >&2
     built_fleetd="$runtime/build/target/debug/fleetd"
     built_fabd="$runtime/build/target/debug/fabd"
     [ -x "$built_fleetd" ] && [ -x "$built_fabd" ] || { printf 'install: the build finished without fleetd or fabd\n' >&2; exit 1; }

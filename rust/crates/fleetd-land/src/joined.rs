@@ -415,6 +415,7 @@ mod tests {
             none_owed: None,
             reader_ms: 0,
             lines: None,
+            looked_at: None,
         }
     }
     fn types_proof(n: usize, parts: &[&str], answer: Answer) -> Proof {

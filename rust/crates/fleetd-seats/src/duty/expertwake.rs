@@ -73,7 +73,7 @@ pub(super) fn move_width_word(duty: &SeatsDuty, who: &str, old: &str, new: &str)
 }
 
 pub(super) fn stays(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> CliAnswer {
-    if let Some(no) = super::may_act(duty, call, "set", seat) { return no; }
+    if let Some(no) = super::may_act(duty, call, "set", seat, false) { return no; }
     let failed = |why: String| CliAnswer::refuse(1, format!("fleet seat set: {why}; run it again"));
     let record = match duty.register().get_map(seat) {
         Ok(Some(record)) => record,
@@ -1002,10 +1002,10 @@ mod tests {
         let again = run(&["expert-land", "--stays"]);
         assert!(again.rc == 0 && again.lines.join(" ").contains("no expert"), "{:?}", again.lines);
         width(json!(["claude=16", "expert-land=8"]));
-        let renamed = run(&["--rename", "expert-land", "fleet-demokc-expert", "--apply"]);
+        let renamed = run(&["--rename", "expert-land", "fleet-demolc-expert", "--apply"]);
         assert_eq!(renamed.rc, 0, "{:?}", renamed.lines);
-        assert_eq!(duty.register().get_map("fleet-demokc-expert").unwrap().unwrap()["session"], json!(SID));
-        assert_eq!(widths(), json!(["claude=16", "fleet-demokc-expert=8"]), "{:?}", renamed.lines);
+        assert_eq!(duty.register().get_map("fleet-demolc-expert").unwrap().unwrap()["session"], json!(SID));
+        assert_eq!(widths(), json!(["claude=16", "fleet-demolc-expert=8"]), "{:?}", renamed.lines);
         let _ = std::fs::remove_dir_all(root);
 
     }
@@ -1876,30 +1876,30 @@ mod tests {
         let (root, duty, _host) = launchable_expert_estate("start-log-asker");
         let log_path = duty.state_root.join("seats/expert-land.relaunch.log");
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demogd-expert", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demohd-expert", |call| open(&duty, call, &words));
         assert_eq!(opened["rc"], json!(0), "open must succeed: {opened}");
         let log_after_open = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_open.contains("fleet seat start by fleet-demogd-expert:"),
+            log_after_open.contains("fleet seat start by fleet-demohd-expert:"),
             "start log must name the asker of fleet seat start: {log_after_open:?}"
         );
 
         let resume_words: Vec<String> = ["seat", "resume", "expert-land", "--no-first-turn"].iter().map(|w| (*w).to_owned()).collect();
-        let resumed = super::super::as_kernel("fleet-demomc", |call| {
+        let resumed = super::super::as_kernel("fleet-demonc", |call| {
             super::start::seat_start_verb(&duty, call, &resume_words, &resume_words[2..], StartMode::Resume)
         });
         assert_eq!(resumed["rc"], json!(0), "resume must succeed: {resumed}");
         let log_after_resume = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_resume.contains("fleet seat resume by fleet-demomc:"),
+            log_after_resume.contains("fleet seat resume by fleet-demonc:"),
             "start log must name the asker of fleet seat resume: {log_after_resume:?}"
         );
 
-        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demokc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
+        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demolc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
         assert_eq!(relaunched.rc, 0, "relaunch must succeed: {relaunched:?}");
         let log_after_relaunch = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_relaunch.contains("asked by fleet-demokc-expert"),
+            log_after_relaunch.contains("asked by fleet-demolc-expert"),
             "start log must name the asker of fleet seat relaunch: {log_after_relaunch:?}"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -2071,7 +2071,7 @@ mod tests {
         let row = json!({"topic": "codex-land", "domain": "codex-land", "harness": "codex", "repo": root.join("repo")});
         std::fs::write(duty.global_dir.join(experts::FILE), json!({(sid): row}).to_string()).unwrap();
         let words = ["codex-land", "--goal", "explain the queue", "--apply"].map(str::to_owned);
-        let answer = super::super::as_kernel("fleet-demomc", |call| open(&duty, call, &words));
+        let answer = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
         assert_eq!(answer["rc"], json!(1), "{answer}");
         assert!(answer.to_string().contains("without a bound seat, Fleet cannot verify this session is in the native store for codex; nothing was started"), "{answer}");
         assert!(host.starts.lock().unwrap().is_empty());
@@ -2101,12 +2101,12 @@ mod tests {
 
         let until = record::now_epoch() + 3600.0;
         crate::wake::rest::mark(&duty.global_dir, "fleet-demobc-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
-        let held = super::super::as_kernel("fleet-demomc", |call| open(&duty, call, &words));
+        let held = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
         assert!(held["rc"] == json!(0) && held.to_string().contains("row waits") && held.to_string().contains(&record::epoch_ts(until).unwrap()), "{held}");
         assert!(host.starts.lock().unwrap().is_empty() && posted.lock().unwrap().len() == 1 && posted.lock().unwrap()[0].contains("SECRET_GOAL_TOKEN_9911"));
 
         std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demobc-codex")).unwrap();
-        let started = super::super::as_kernel("fleet-demomc", |call| open(&duty, call, &words));
+        let started = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(started["rc"] == json!(0) && starts.len() == 1 && !starts[0].line.contains("SECRET_GOAL_TOKEN_9911"), "{started}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);
@@ -2126,7 +2126,7 @@ mod tests {
         std::fs::write(duty.global_dir.join(experts::FILE), json!({(agy_sid): {"domain": "agy-land", "topic": "agy-land", "harness": "antigravity", "seat": "fleet-agy", "repo": repo, "config_home": toy_home}}).to_string()).unwrap();
         duty.bind_expert_chat(Arc::new(|target, _, _, _| Ok(experts::ExpertPosted { row_id: "123456789abc".into(), room: format!("dm-{target}") })), Arc::new(|_| Ok(None)));
         let words: Vec<String> = ["agy-land", "--goal", "AGY_GOAL_SECRET check build", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demomc", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(opened["rc"] == json!(0) && starts.len() == 1 && starts[0].line.contains("--conversation") && starts[0].line.contains(agy_sid) && !starts[0].line.contains("AGY_GOAL_SECRET"), "{opened}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);

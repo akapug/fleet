@@ -1,5 +1,5 @@
 
-use crate::backing::{PageData, SourceReport};
+use crate::backing::{whole_tail_lines, PageData, SourceReport};
 use crate::settings::ConsoleSettings;
 use fleetd_store::settings::look::Look;
 use serde::Deserialize;
@@ -58,6 +58,7 @@ const BOARD_TOLD_S: f64 = 300.0;
 /// already spent when the board is a second older than it; one would refuse a board the ask itself still allows.
 const BOARD_STALE_TIMES: f64 = 2.0;
 const BEING_READ: &str = "they are being read now";
+const BOARD_DRAW_WAIT: Duration = Duration::from_millis(200);
 
 /// Each agent's `free_places` on a board (fleetd-planner board.rs), under its name.
 pub(crate) fn free_places(board: &Value) -> Map<String, Value> {
@@ -104,19 +105,8 @@ impl BoardCache {
     /// is held the answer is why there is none. One held longer than [`BOARD_TOLD_S`] tells no more what an agent does now.
     pub(crate) fn beside(&self, op: Option<&LocalOp>, ttl_s: f64) -> Result<Arc<Value>, String> {
         let Some(op) = op else { return Err("the list that shares out helpers is not bound to this console".into()) };
-        if ttl_s <= 0.0 || self.state.lock().unwrap_or_else(|p| p.into_inner()).cached.is_some() {
-            let read = self.get_or_refresh(op, ttl_s)?;
-            return if read.held_age.is_some_and(|age| age.as_secs_f64() > BOARD_TOLD_S.max(ttl_s * BOARD_STALE_TIMES)) { Err(BEING_READ.into()) } else { Ok(read.doc) };
-        }
-        let failed = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.cold_flight.is_some() { return Err(guard.failed.clone().unwrap_or_else(|| BEING_READ.into())); }
-            guard.failed.clone()
-        };
-        let (cache, op) = (self.clone(), Arc::clone(op));
-        let _ = std::thread::Builder::new().name("console-cap-board".into())
-            .spawn(move || fleetd_infra::dutyio::fold("console-cap-board", || cache.get_or_refresh(&op, ttl_s)));
-        Err(failed.unwrap_or_else(|| BEING_READ.into()))
+        let read = self.read(op, ttl_s, Some(Duration::ZERO))?;
+        if read.held_age.is_some_and(|age| age.as_secs_f64() > BOARD_TOLD_S.max(ttl_s * BOARD_STALE_TIMES)) { Err(BEING_READ.into()) } else { Ok(read.doc) }
     }
 
     /// The held board where one is fresh enough to tell of now; it asks for no reading.
@@ -126,6 +116,12 @@ impl BoardCache {
     }
 
     pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
+        self.read(op, ttl_s, None)
+    }
+
+    /// A held board is answered at once at any age. With none held, `wait` bounds how long the caller waits for the read,
+    /// which goes on behind it; None reads on the caller's own thread.
+    fn read(&self, op: &LocalOp, ttl_s: f64, wait: Option<Duration>) -> Result<BoardRead, String> {
         let Ok(ttl) = Duration::try_from_secs_f64(ttl_s) else {
             return words_doc(op, &CAPACITY_WORDS).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
         };
@@ -176,6 +172,17 @@ impl BoardCache {
                     }
                 }
                 return Ok(BoardRead { doc: out, held_age: Some(age) });
+            }
+            if let Some(wait) = wait {
+                let why = guard.failed.clone().unwrap_or_else(|| BEING_READ.into());
+                if guard.cold_flight.is_some() { return Err(why); }
+                drop(guard);
+                let (cache, op) = (self.clone(), Arc::clone(op));
+                let (send, done) = std::sync::mpsc::sync_channel(1);
+                let _ = std::thread::Builder::new().name("console-cap-board".into()).spawn(move || {
+                    fleetd_infra::dutyio::fold("console-cap-board", || { let _ = send.send(cache.read(&op, ttl_s, None)); })
+                });
+                return done.recv_timeout(wait).unwrap_or(Err(why));
             }
             if let Some(existing) = guard.cold_flight.clone() {
                 drop(guard);
@@ -568,11 +575,7 @@ fn free_beside_cache() -> &'static Mutex<HashMap<PathBuf, FreeBesideCacheEntry>>
 }
 
 fn parse_complete_and_tail(bytes: &[u8], skip_first_partial: bool) -> (Vec<FreeBesideMinute>, usize, Option<FreeBesideMinute>) {
-    let first = if skip_first_partial {
-        bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1)
-    } else {
-        0
-    };
+    let first = bytes.len() - whole_tail_lines(bytes, skip_first_partial).len();
     let last_nl = bytes[first..].iter().rposition(|b| *b == b'\n').map(|i| first + i + 1);
     let complete_end = last_nl.unwrap_or(first);
     let mut out = Vec::new();
@@ -760,9 +763,12 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
     const NAME: &str = "capacity board";
     let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
     let read = match sources.op.as_ref() {
-        Some(op) => cache.get_or_refresh(op, ttl_s),
+        Some(op) => cache.read(op, ttl_s, Some(BOARD_DRAW_WAIT)),
         None => Err("the board that shares out helpers is not connected to this console".to_owned()),
     };
+    if let Some(age) = read.as_ref().ok().and_then(|r| r.held_age).filter(|age| age.as_secs_f64() > BOARD_TOLD_S) {
+        base.facts.insert("board_age_s".into(), json!(age.as_secs()));
+    }
     if let Some(pools) = base.facts.get_mut("supply").and_then(|s| s.get_mut("pools")).and_then(Value::as_array_mut) {
         replace_weekly(pools, read.as_ref().map_err(String::as_str));
     }

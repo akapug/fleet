@@ -11,8 +11,10 @@ use crate::backing::{
     read_json_document, read_jsonl_tail, settled_dir_stamp, settled_file_stamp, BackingStore,
     FileStamp, PageData, ReadError, SourceReport,
 };
+use crate::byte_cache::ByteCache;
 use crate::owner_reads::{toggle_rows, TOGGLES};
 use fleetd_bones::settings::NO_FAB;
+use fleetd_infra::filecache::AppendProbe;
 use fleetd_store::settings::{val, SettingsDuty};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -73,8 +75,11 @@ struct FollowRow {
     #[serde(default, deserialize_with = "opt_str")] next: String,
 }
 
+/// The follow fold's warm state: the file's [`FileStamp`] at the read, `offset` the file position its
+/// committed rows reach (the last complete line's end — a trailing partial line is shown but never
+/// folded), and the [`AppendProbe`] proving `[0..offset]` still intact before an incremental read.
 #[derive(Default, Debug)]
-pub(crate) struct FollowCache { path: PathBuf, dev: u64, ino: u64, offset: u64, mtime: (i64, i64), rows: BTreeMap<String, FollowRow> }
+pub(crate) struct FollowCache { path: PathBuf, stamp: FileStamp, offset: u64, probe: AppendProbe, rows: BTreeMap<String, FollowRow> }
 
 fn apply_follow(map: &mut BTreeMap<String, FollowRow>, ops: Vec<(String, Option<FollowRow>)>) -> Result<(), ReadError> {
     for (id, row) in ops {
@@ -89,7 +94,6 @@ fn apply_follow(map: &mut BTreeMap<String, FollowRow>, ops: Vec<(String, Option<
 /// native-only: a page of a console no task fold is bound to; the live one reads `Tasks` first
 fn follow_latest(store: &BackingStore) -> Result<(PathBuf, Vec<FollowRow>, u64), ReadError> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-    use std::os::unix::fs::MetadataExt;
     let path = store.global_path("follow.jsonl");
     // When duty 8's resident task fold is bound to the console, read directly from that one warm fold instead of
     // re-streaming the ~224 MiB `follow.jsonl` file off disk. Keep symlink and missing-file semantics via lstat.
@@ -132,14 +136,20 @@ fn follow_latest(store: &BackingStore) -> Result<(PathBuf, Vec<FollowRow>, u64),
         Err(e) => return Err(ReadError::Io(e.to_string())),
     };
     let meta = file.metadata().map_err(|e| ReadError::Io(e.to_string()))?;
-    let (dev, ino, len, mtime) = (meta.dev(), meta.ino(), meta.len(), (meta.mtime(), meta.mtime_nsec()));
+    let stamp = FileStamp::from_meta(&meta);
+    let len = stamp.len;
     let seek_from = {
         let c = store.follow_cache().lock().unwrap_or_else(|p| p.into_inner());
-        let same = c.path == path && c.dev == dev && c.ino == ino;
-        if same && c.offset == len && c.mtime == mtime { return Ok((path, c.rows.values().cloned().collect(), len)); }
-        if same && c.offset < len { c.offset } else { 0 }
+        let same = c.path == path && c.stamp.dev == stamp.dev && c.stamp.ino == stamp.ino;
+        if same && c.stamp == stamp && c.offset == len { return Ok((path, c.rows.values().cloned().collect(), len)); }
+        // An incremental read only on a file that provably kept its committed prefix: the shared
+        // append probe's head+tail fingerprint, the same check every other tail reader makes.
+        if same && c.offset < len && c.probe.prefix_matches(&mut file, stamp) { c.offset } else { 0 }
     };
-    if seek_from > 0 { file.seek(SeekFrom::Start(seek_from)).map_err(|e| ReadError::Io(e.to_string()))?; }
+    // Always seek: `prefix_matches` leaves the cursor at the old committed offset whether it proved
+    // the prefix or not, so a same-inode rewrite (probe fails, `seek_from` 0) must seek back to 0 —
+    // `seek_from > 0` alone would resume the "full" re-read mid-file and drop every row before it.
+    file.seek(SeekFrom::Start(seek_from)).map_err(|e| ReadError::Io(e.to_string()))?;
     let (mut rdr, mut buf, mut committed, mut delta, mut extra) = (BufReader::new(file), Vec::new(), seek_from, Vec::new(), Vec::new());
     loop {
         buf.clear();
@@ -154,19 +164,23 @@ fn follow_latest(store: &BackingStore) -> Result<(PathBuf, Vec<FollowRow>, u64),
         let keep = !is_closed(&row.state);
         if complete { delta.push((row.id.clone(), keep.then_some(row))); } else { extra.push((row.id.clone(), keep.then_some(row))); }
     }
+    // The probe of what this read committed, captured beside the stamp it read under; a capture that
+    // fails leaves an empty probe, which simply never verifies — the next read goes full, as before.
+    let mut file = rdr.into_inner();
+    let probe = AppendProbe::capture(&mut file, stamp, committed).unwrap_or_default();
     let mut c = store.follow_cache().lock().unwrap_or_else(|p| p.into_inner());
-    let same = c.path == path && c.dev == dev && c.ino == ino;
+    let same = c.path == path && c.stamp.dev == stamp.dev && c.stamp.ino == stamp.ino;
     let mut out = if seek_from == 0 {
         let mut next = BTreeMap::new();
         apply_follow(&mut next, delta)?;
         let snap = next.clone();
-        if !(same && c.offset > committed) { *c = FollowCache { path: path.clone(), dev, ino, offset: committed, mtime, rows: next }; }
+        if !(same && c.offset > committed) { *c = FollowCache { path: path.clone(), stamp, offset: committed, probe, rows: next }; }
         snap
     } else {
         if same && c.offset == seek_from {
             let mut next = c.rows.clone();
             apply_follow(&mut next, delta)?;
-            (c.rows, c.offset, c.mtime) = (next, committed, mtime);
+            (c.rows, c.offset, c.stamp, c.probe) = (next, committed, stamp, probe);
         }
         c.rows.clone()
     };
@@ -425,7 +439,7 @@ fn read_nodes(store: &BackingStore, primary: PathBuf) -> PageData {
                 Some(boxes) => {
                     let nodes: Vec<Value> = boxes.iter().map(live_node).collect();
                     let at = f64_field(&doc, "now").unwrap_or_else(now_unix_f64);
-                    return with_vitals(store, ready_doc("fab capacity", &call, bytes, finish(json!({"at": at, "basis": "fab", "nodes": nodes}))));
+                    return with_vitals(store, ready_doc("fab capacity", &call, bytes, finish(json!({"at": at, "basis": "fab", "nodes": nodes, "drive_wear": doc["drive_wear"]}))));
                 }
                 None => format!("`{}` named no box", call.display()),
             },
@@ -497,7 +511,7 @@ fn live_node(n: &Value) -> Value {
     let keep = |from: &Value, keys: &[&str]| Value::Object(keys.iter().filter_map(|k| from.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_owned(), v.clone()))).collect());
     let mut row = keep(n, &[
         "host", "state", "executor", "online_cpus", "probe_error", "roles", "holds", "held",
-        "power_bound", "gate_admission", "load_source", "off",
+        "power_bound", "gate_admission", "load_source", "off", "drive_wear",
     ]);
     row["budget_cores"] = budget_for(free, f64_field(n, "budget_cores"));
     row["free"] = json!({"cores": free});
@@ -505,6 +519,7 @@ fn live_node(n: &Value) -> Value {
     row["probe"] = keep(&n["probe"], &[
         "load", "stale_s", "measured_idle_pct", "cpu_pressure_pct",
         "io_pressure_pct", "memory_pressure_pct", "stalled",
+        "sampled_at",
     ]);
     row
 }
@@ -796,16 +811,20 @@ const CENSUS_OLD_S: u64 = 3600;
 /// draw takes the last answer and the next one is made beside it. A draw waits only where none is held, or the held
 /// one failed or is old.
 fn held_census(held: &crate::cache::Kept<Census>, fresh_s: f64, argv: &[String], timeout_s: f64, op: Option<&crate::live::LocalOp>) -> Census {
+    let good = |c: &Census| c.as_ref().is_ok_and(|(doc, _)| doc.get("unreadable").is_none());
+    let fresh = fresh_s.min(CENSUS_OLD_S as f64);
     let read = || {
         let (argv, op) = (argv.to_vec(), op.cloned());
         move || compact_census(&argv, timeout_s, op.as_ref())
     };
     let now = std::time::Instant::now();
-    if let Some((census, age)) = held.read(fresh_s, Some(now), read()) {
-        if age < CENSUS_OLD_S && census.as_ref().is_ok_and(|(doc, _)| doc.get("unreadable").is_none()) { return census; }
+    if let Some((census, age)) = held.read_when(fresh, good, Some(now), read()) {
+        if age < CENSUS_OLD_S && good(&census) { return census; }
     }
     let by = now + fleetd_infra::time::safe_duration_secs(timeout_s);
-    held.read(fresh_s, Some(by), read()).map_or_else(|| Err(format!("the census of refusals gave no answer in {timeout_s} seconds")), |(census, _)| census)
+    held.read_when(fresh, good, Some(by), read())
+        .filter(|(_, age)| *age < CENSUS_OLD_S)
+        .map_or_else(|| Err(format!("the census of refusals gave no answer in {timeout_s} seconds")), |(census, _)| census)
 }
 
 /// The Guards page's read: the same weekly census the Rainbow Compact reads, what `judge.guard_modes` holds, and the
@@ -839,10 +858,23 @@ pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisi
     doc["turn"] = settings.get(crate::guards_page::TURN_KEY).cloned().unwrap_or(Value::Null);
     doc["guest"] = settings.get(crate::guards_page::GUEST_KEY).cloned().unwrap_or(Value::Null);
     doc["grant_scope"] = settings.get(crate::guards_page::GRANT_SCOPE_KEY).cloned().unwrap_or(Value::Null);
-    doc["paths"] = settings.get(crate::guards_page::PATHS_KEY).cloned().unwrap_or(Value::Null);
     let product = decisions.and_then(|d| crate::owner_writes::settings_product(d).ok());
+    let value = |key| product.as_ref().and_then(|p| crate::guards_page::key_value(p, key)).or_else(|| settings.get(key).cloned());
+    doc["paths"] = value(crate::guards_page::PATHS_KEY).unwrap_or(Value::Null);
+    doc["members"] = Value::Array(crate::guards_page::read_members(decisions.map_or(&store.global_dir(), |d| d.state_root()), &store.global_dir(), &decisions.map(|d| d.own_home.clone()).unwrap_or_default(), value(crate::guards_page::JOIN_KEY).as_ref(), value(crate::guards_page::MEMBERS_KEY).as_ref()));
+    // The lists are read only where something would go through them.
+    let noted = |row: &&mut Value| row["notes"].is_string();
+    if doc["members"].as_array().is_some_and(|rows| rows.iter().any(|row| row["notes"].is_string())) {
+        let missing: Vec<String> = decisions.map(|d| d.private_lists_missing()).unwrap_or_default().into_iter().map(|name| store.global_path(name).display().to_string()).collect();
+        doc["members"].as_array_mut().into_iter().flatten().filter(noted).for_each(|row| row["unchecked"] = json!(missing));
+    }
+    doc["visitors"] = value(crate::people::KEY).unwrap_or(Value::Null);
+    doc["answers"] = value(fleetd_chat::owner_cards::PEOPLE_ANSWER).unwrap_or(Value::Null);
+    doc["looks"] = Value::Array(crate::guards_page::read_looks(&store.global_dir(), value(crate::guards_page::JOIN_KEY).as_ref(), value(fleetd_line::LOOK_KEY).as_ref()));
+    doc["own_talk"] = Value::Array(crate::guards_page::read_own_talk(&store.global_dir(), value(crate::guards_page::JOIN_KEY).as_ref(), value(fleetd_line::OWN_TALK_KEY).as_ref()));
+    doc["sign_in"] = Value::Array(crate::linked::rows(&store.global_dir(), value(crate::guards_page::JOIN_KEY).as_ref(), value(crate::linked::KEY).as_ref()));
     let end = |key| product.as_ref().and_then(|p| crate::guards_page::key_end(p, key));
-    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY), "guest": end(crate::guards_page::GUEST_KEY), "machines": end(crate::guards_page::HOSTS_KEY), "grant_scope": end(crate::guards_page::GRANT_SCOPE_KEY), "paths": end(crate::guards_page::PATHS_KEY), "trust": end(fleetd_seats::cliprompt::KEY)});
+    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY), "guest": end(crate::guards_page::GUEST_KEY), "machines": end(crate::guards_page::HOSTS_KEY), "grant_scope": end(crate::guards_page::GRANT_SCOPE_KEY), "members": end(crate::guards_page::MEMBERS_KEY), "answers": end(fleetd_chat::owner_cards::PEOPLE_ANSWER), "looks": end(fleetd_line::LOOK_KEY), "own_talk": end(fleetd_line::OWN_TALK_KEY), "sign_in": end(crate::linked::KEY), "visitors": end(crate::people::KEY), "paths": end(crate::guards_page::PATHS_KEY), "trust": end(fleetd_seats::cliprompt::KEY)});
     doc["trust"] = crate::guards_page::read_trust(product.as_ref());
     doc["machines"] = Value::Array(crate::guards_page::read_machines(&store.global_dir(), settings.get(crate::guards_page::HOSTS_KEY)));
     doc["outward"] = decisions.map_or_else(|| Value::from("this door has no card record"), |d| crate::outward::read(d).map_or_else(Value::from, Value::from));
@@ -999,6 +1031,7 @@ fn read_hw_vitals_host(home: &Path, host: &str) -> Option<Value> {
         "nvme_slowed": doc.pointer("/nvme_slowed/summary").and_then(Value::as_str).unwrap_or(""),
         "nvme_warned": doc.pointer("/nvme_slowed/warned").and_then(Value::as_str).unwrap_or(""),
         "ecc": doc.pointer("/ecc/summary").and_then(Value::as_str).unwrap_or(""),
+        "journal": doc.pointer("/journal/text").and_then(Value::as_str).unwrap_or(""),
         "errors": errors,
     }))
 }
@@ -1137,7 +1170,7 @@ fn read_actuators(store: &BackingStore) -> PageData {
             let product = SettingsDuty::new_at(&store.global_dir(), store.root()).fold().get("fleet").cloned();
             let shipped = || product.as_ref().and_then(|p| p.lookup(RATE, None)).map(|(v, _)| val::to_serde(&v));
             let (rate, source) = match settings.get(RATE) { Some(v) => (v.clone(), "set"), None => (shipped().unwrap_or(Value::Null), "the default") };
-            ready_doc("actuators", &path, bytes, json!({"toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
+            ready_doc("actuators", &path, bytes, json!({"toggles": toggle_rows(&settings, product.as_ref(), TOGGLES.iter().filter(|t| !crate::owner_reads::UNREAD_SWITCHES.contains(&t.name))), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
         }
         Err(e) => unknown_doc("actuators", &path, &e),
     }
@@ -1329,6 +1362,14 @@ fn project_even_pace_pool(p: &Value, now: f64) -> Value {
             let mkey = member_labels.and_then(|ml| ml.get(m)).and_then(Value::as_str);
             rows.push(json!({"label": m, "member_key": mkey, "left_pct": Value::Null, "size": Value::Null, "pool_pct": Value::Null, "reset_h": Value::Null, "use_pct_per_h": Value::Null, "why": "counted by the pool's head; this publication lists no row for it"}));
         }
+    }
+    // Which window each number is of, when that window ends and when its account was read (http/picture.rs).
+    for row in &mut rows {
+        let of = details.get(sv(row, "label")).copied().flatten();
+        let meter = of.and_then(|a| a["meters"].as_array()?.iter().find(|m| m["primary"] == true));
+        let window = meter.and_then(|m| m["kind"].as_str()).map(str::to_owned).or_else(|| fnum(p, "window_h").map(|h| format!("{}d", h / 24.0)));
+        let reading = json!({"window": window, "ends_at": meter.filter(|_| row["left_pct"].is_number()).and_then(|m| fnum(m, "reset_at")), "read_at": of.and_then(|a| fnum(a, "observed_at"))});
+        row["reading"] = reading;
     }
     let next_reset_h = fold_next_at.filter(|at| *at >= now).map(|at| ((at - now) / 3600.0).max(0.0))
         .or_else(|| fnum(p, "next_reset_at").filter(|at| *at >= now).map(|at| ((at - now) / 3600.0).max(0.0)))
@@ -2373,63 +2414,34 @@ struct TrunkLandsCacheKey {
     max_directory_records: usize,
 }
 
-struct TrunkLandsCacheEntry {
+/// What one trunk-lands dir keeps: the stamp it was read under, the lands, and the ledger's byte count.
+struct TrunkLandsHeld {
     key: TrunkLandsCacheKey,
     entries: Arc<Vec<LandEntry>>,
+    /// The ledger's own byte count, reported with the read.
     bytes: u64,
-    approx_bytes: usize,
 }
 
-#[derive(Default)]
-struct TrunkLandsCache {
-    /// Most-recently-used at the back; bounded by `TRUNK_LANDS_CACHE_MAX`.
-    dirs: Vec<(PathBuf, TrunkLandsCacheEntry)>,
-    bytes: usize,
+/// The entry's share of the memory's byte count, as the hand-rolled cache reckoned it.
+fn trunk_lands_held_bytes(dir: &Path, entries: &[LandEntry]) -> usize {
+    dir.as_os_str()
+        .len()
+        .saturating_add(entries.len().saturating_mul(std::mem::size_of::<LandEntry>()))
+        .saturating_add(
+            entries
+                .iter()
+                .map(|e| e.sha.capacity() + e.repo.capacity() + e.root.capacity() + e.lane.capacity())
+                .sum::<usize>(),
+        )
+        .saturating_add(256)
 }
 
-impl TrunkLandsCache {
-    fn remove(&mut self, dir: &Path) {
-        if let Some(idx) = self.dirs.iter().position(|(p, _)| p == dir) {
-            let (_, old) = self.dirs.remove(idx);
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
+static TRUNK_LANDS_CACHE: OnceLock<Mutex<ByteCache<PathBuf, TrunkLandsHeld>>> = OnceLock::new();
 
-    fn get(&mut self, dir: &Path, key: &TrunkLandsCacheKey) -> Option<(Arc<Vec<LandEntry>>, u64)> {
-        let idx = self.dirs.iter().position(|(p, e)| p == dir && e.key == *key)?;
-        let item = self.dirs.remove(idx);
-        let out = (Arc::clone(&item.1.entries), item.1.bytes);
-        self.dirs.push(item);
-        Some(out)
-    }
-
-    fn put(&mut self, dir: PathBuf, key: TrunkLandsCacheKey, entries: Arc<Vec<LandEntry>>, bytes: u64) {
-        self.remove(&dir);
-        while self.dirs.len() >= TRUNK_LANDS_CACHE_MAX {
-            let (_, old) = self.dirs.remove(0);
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-        let approx_bytes = dir
-            .as_os_str()
-            .len()
-            .saturating_add(entries.len().saturating_mul(std::mem::size_of::<LandEntry>()))
-            .saturating_add(
-                entries
-                    .iter()
-                    .map(|e| e.sha.capacity() + e.repo.capacity() + e.root.capacity() + e.lane.capacity())
-                    .sum::<usize>(),
-            )
-            .saturating_add(256);
-        self.bytes = self.bytes.saturating_add(approx_bytes);
-        self.dirs.push((dir, TrunkLandsCacheEntry { key, entries, bytes, approx_bytes }));
-    }
-}
-
-static TRUNK_LANDS_CACHE: OnceLock<Mutex<TrunkLandsCache>> = OnceLock::new();
-
-fn trunk_lands_cache() -> &'static Mutex<TrunkLandsCache> {
+fn trunk_lands_cache() -> &'static Mutex<ByteCache<PathBuf, TrunkLandsHeld>> {
     TRUNK_LANDS_CACHE.get_or_init(|| {
-        Mutex::new(TrunkLandsCache::default())
+        // The byte count was always tracked and never bounded; the count is the whole bound.
+        Mutex::new(ByteCache::new(TRUNK_LANDS_CACHE_MAX, usize::MAX))
     })
 }
 
@@ -2446,8 +2458,11 @@ fn read_trunk_lands_cached(store: &BackingStore, dir: &Path) -> Result<Option<Tr
     };
     let before = stamp_of();
     if let (Some(key), Ok(mut c)) = (&before, trunk_lands_cache().lock()) {
-        if let Some((entries, bytes)) = c.get(dir, key) {
-            return Ok((!entries.is_empty()).then_some((entries, bytes)));
+        // A held dir under another stamp is not used: the read below is a miss, not a touch.
+        if c.peek(dir).is_some_and(|e| e.key == *key) {
+            if let Some(e) = c.get(dir) {
+                return Ok((!e.entries.is_empty()).then_some((Arc::clone(&e.entries), e.bytes)));
+            }
         }
     }
     let parsed = match read_dir_vals(store, dir) {
@@ -2488,7 +2503,8 @@ fn read_trunk_lands_cached(store: &BackingStore, dir: &Path) -> Result<Option<Tr
             .as_ref()
             .map_or_else(|| (Arc::new(Vec::new()), 0), |(e, b)| (Arc::clone(e), *b));
         if let Ok(mut c) = trunk_lands_cache().lock() {
-            c.put(dir.to_path_buf(), key, entries, bytes);
+            let approx = trunk_lands_held_bytes(dir, entries.as_slice());
+            c.insert(dir.to_path_buf(), TrunkLandsHeld { key, entries, bytes }, approx);
         }
     }
     Ok(parsed)
@@ -2590,64 +2606,32 @@ struct LandSummaryStamps {
     engine_turn: u64,
 }
 
-struct LandSummaryCacheEntry {
-    tick: u64,
+/// What one summary keeps: the stamps it was folded under, when the ledgers last stood as folded,
+/// and the fold's own parts for the caller's `fold`.
+struct LandSummaryHeld {
     stamps: LandSummaryStamps,
     /// When the ledgers last stood as this entry was folded from.
     current: std::time::Instant,
     repos: usize,
     dated: Vec<(i64, String)>,
     stopped: Option<String>,
-    approx_bytes: usize,
 }
 
-#[derive(Default)]
-struct LandSummaryCache {
-    tick: u64,
-    bytes: usize,
-    entries: BTreeMap<PathBuf, LandSummaryCacheEntry>,
+/// The entry's share of the memory's byte count, as the hand-rolled cache reckoned it.
+fn land_summary_held_bytes(key: &Path, dated: &Vec<(i64, String)>) -> usize {
+    key.as_os_str()
+        .len()
+        .saturating_add(dated.capacity().saturating_mul(std::mem::size_of::<(i64, String)>()))
+        .saturating_add(dated.iter().map(|(_, r)| r.capacity()).sum::<usize>())
+        .saturating_add(256)
 }
 
-impl LandSummaryCache {
-    fn remove(&mut self, key: &Path) {
-        if let Some(old) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
+static LAND_SUMMARY_CACHE: OnceLock<Mutex<ByteCache<PathBuf, LandSummaryHeld>>> = OnceLock::new();
 
-    fn insert(&mut self, key: PathBuf, stamps: LandSummaryStamps, repos: usize, dated: Vec<(i64, String)>, stopped: Option<String>) {
-        self.remove(&key);
-        while self.entries.len() >= LAND_SUMMARY_CACHE_MAX {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let approx_bytes = key
-            .as_os_str()
-            .len()
-            .saturating_add(dated.capacity().saturating_mul(std::mem::size_of::<(i64, String)>()))
-            .saturating_add(dated.iter().map(|(_, r)| r.capacity()).sum::<usize>())
-            .saturating_add(256);
-        self.bytes = self.bytes.saturating_add(approx_bytes);
-        self.entries.insert(
-            key,
-            LandSummaryCacheEntry { tick: self.tick, stamps, current: std::time::Instant::now(), repos, dated, stopped, approx_bytes },
-        );
-    }
-}
-
-static LAND_SUMMARY_CACHE: OnceLock<Mutex<LandSummaryCache>> = OnceLock::new();
-
-fn land_summary_cache() -> &'static Mutex<LandSummaryCache> {
+fn land_summary_cache() -> &'static Mutex<ByteCache<PathBuf, LandSummaryHeld>> {
     LAND_SUMMARY_CACHE.get_or_init(|| {
-        Mutex::new(LandSummaryCache::default())
+        // The byte count was always tracked and never bounded; the count is the whole bound.
+        Mutex::new(ByteCache::new(LAND_SUMMARY_CACHE_MAX, usize::MAX))
     })
 }
 
@@ -2730,22 +2714,26 @@ fn with_land_summary_cache<R>(
     };
     let before = stamps(engine_lands(store).map_err(land_failure)?.iter().map(|p| p.turn).sum());
     if let Ok(mut c) = land_summary_cache().lock() {
-        c.tick = c.tick.wrapping_add(1);
-        let tick = c.tick;
-        if let Some(e) = c.entries.get_mut(&global) {
+        // The stamp check is a peek: an entry that does not serve is not a use, as before.
+        let serve = c.peek(&global).and_then(|e| {
             let same = before.as_ref() == Some(&e.stamps);
-            if same {
-                e.current = std::time::Instant::now();
-            }
             let age = e.current.elapsed();
-            if same || (crate::engine_lands::waited() && age <= LAND_SUMMARY_HELD) {
-                if !same {
-                    fold_land_summary_behind(store);
-                    crate::engine_lands::given_from(age);
-                }
-                e.tick = tick;
-                return Ok(fold(e.repos, &e.dated, &e.stopped));
+            (same || (crate::engine_lands::waited() && age <= LAND_SUMMARY_HELD)).then_some((same, age))
+        });
+        if let Some((same, age)) = serve {
+            if !same {
+                fold_land_summary_behind(store);
+                crate::engine_lands::given_from(age);
             }
+            let mut out = None;
+            c.update_in_place(&global, |e| {
+                if same {
+                    e.current = std::time::Instant::now();
+                }
+                out = Some(fold(e.repos, &e.dated, &e.stopped));
+                land_summary_held_bytes(&global, &e.dated)
+            });
+            return Ok(out.expect("the entry was just read"));
         }
     }
     let LandRead { entries, engine_turn, stopped, .. } = match land_entries(store, Some(&legacy_path)) {
@@ -2762,7 +2750,12 @@ fn with_land_summary_cache<R>(
     let out = fold(repos, &dated, &stopped);
     if let Some(stamps) = before.filter(|b| stamps(engine_turn).as_ref() == Some(b)) {
         if let Ok(mut c) = land_summary_cache().lock() {
-            c.insert(global, stamps, repos, dated, stopped);
+            let approx = land_summary_held_bytes(&global, &dated);
+            c.insert(
+                global,
+                LandSummaryHeld { stamps, current: std::time::Instant::now(), repos, dated, stopped },
+                approx,
+            );
         }
     }
     Ok(out)
@@ -3030,5 +3023,102 @@ mod card_trial_tests {
         assert_eq!(of("c2"), &CardTrial { today_s: h, week_s: 3 * h, next: None });
         assert_eq!(of("c3"), &CardTrial { today_s: 0, week_s: 0, next: Some(now + h) });
         assert_eq!(got.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod held_census_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};
+    use std::time::Duration;
+
+    fn fleet_argv() -> Vec<String> {
+        vec!["fleet".into(), "friction".into(), "--days".into(), "7".into(), "--json".into()]
+    }
+
+    fn reply_op(state: Arc<Mutex<Result<String, String>>>, calls: Arc<AtomicUsize>) -> crate::live::LocalOp {
+        Arc::new(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let line = state.lock().unwrap().clone()?;
+            Ok(json!({"lines": [line]}))
+        })
+    }
+
+    #[test]
+    fn held_census_retries_failed_and_unreadable_without_waiting_for_fresh_s() {
+        let argv = fleet_argv();
+
+        // Failed (Err) census must not stay pinned for fresh_s (15 s).
+        let kept = crate::cache::Kept::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(Err("transient refusal".to_owned())));
+        let op = reply_op(Arc::clone(&answer), Arc::clone(&calls));
+
+        assert!(held_census(&kept, 15.0, &argv, 2.0, Some(&op)).is_err());
+
+        *answer.lock().unwrap() = Ok(json!({"checks": {"argv-guard": {"hub-cost": 7}}, "total": 7}).to_string());
+        let recovered = held_census(&kept, 15.0, &argv, 2.0, Some(&op)).expect("must retry past failed census");
+        assert_eq!(recovered.0["total"], 7);
+
+        // A fresh good census IS reused within fresh_s without calling op again.
+        let before = calls.load(Ordering::SeqCst);
+        let reused = held_census(&kept, 15.0, &argv, 2.0, Some(&op)).expect("fresh good census reused");
+        assert_eq!(reused.0["total"], 7);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+
+        // An "unreadable" census document must not stay pinned for fresh_s either.
+        let kept_unreadable = crate::cache::Kept::default();
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let answer2 = Arc::new(Mutex::new(Ok(json!({"unreadable": "ledger corrupt"}).to_string())));
+        let op2 = reply_op(Arc::clone(&answer2), Arc::clone(&calls2));
+
+        let first = held_census(&kept_unreadable, 15.0, &argv, 2.0, Some(&op2)).expect("unreadable doc returned");
+        assert!(first.0.get("unreadable").is_some());
+
+        *answer2.lock().unwrap() = Ok(json!({"checks": {"argv-guard": {"hub-cost": 9}}, "total": 9}).to_string());
+        let recovered2 = held_census(&kept_unreadable, 15.0, &argv, 2.0, Some(&op2)).expect("must retry past unreadable census");
+        assert!(recovered2.0.get("unreadable").is_none(), "got stale unreadable: {:?}", recovered2.0);
+        assert_eq!(recovered2.0["total"], 9);
+    }
+
+    #[test]
+    fn held_census_does_not_return_expired_census_on_timeout() {
+        let argv = fleet_argv();
+        for fresh_s in [15.0, (CENSUS_OLD_S as f64) * 2.0] {
+            let kept = crate::cache::Kept::default();
+            kept.put_aged(
+                Ok((json!({"checks": {"argv-guard": {"hub-cost": 42}}, "total": 42}), 40)),
+                Duration::from_secs(CENSUS_OLD_S + 1),
+            );
+            let (tx, rx) = mpsc::channel::<()>();
+            let rx = Arc::new(Mutex::new(rx));
+            let blocking_op: crate::live::LocalOp = Arc::new(move |_, _| {
+                let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(json!({"lines": [json!({"checks": {}, "total": 99}).to_string()]}))
+            });
+
+            let result = held_census(&kept, fresh_s, &argv, 0.05, Some(&blocking_op));
+            let _ = tx.send(());
+            assert!(
+                result.is_err(),
+                "fresh_s={fresh_s}: timed-out refresh must not return expired (>= CENSUS_OLD_S) census, got {result:?}"
+            );
+        }
+
+        // Stale-but-not-old (< CENSUS_OLD_S) good census still returns immediately without blocking on a slow refresh.
+        let kept_swr = crate::cache::Kept::default();
+        kept_swr.put_aged(
+            Ok((json!({"checks": {}, "total": 12}), 20)),
+            Duration::from_secs(30),
+        );
+        let (tx, rx) = mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let slow_op: crate::live::LocalOp = Arc::new(move |_, _| {
+            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Ok(json!({"lines": [json!({"checks": {}, "total": 13}).to_string()]}))
+        });
+        let swr = held_census(&kept_swr, 15.0, &argv, 2.0, Some(&slow_op)).expect("stale-but-not-old census served immediately");
+        let _ = tx.send(());
+        assert_eq!(swr.0["total"], 12);
     }
 }

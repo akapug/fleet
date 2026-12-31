@@ -1,0 +1,5 @@
+/* The cards of his projects over the Chat page of somebody the owner let in: never more than half of the window. */
+#asked{flex:none;box-sizing:border-box;max-height:55dvh;overflow-y:auto;margin:0 0 10px;padding:10px 14px;background:var(--card);border:1px solid var(--accent);border-radius:12px}
+#asked summary{cursor:pointer;font-weight:600}
+#asked .node{margin-top:10px;background:var(--bg)}#asked h3{margin:0}#asked p{margin:6px 0}#asked .node details{margin:4px 0 0;font-size:var(--t-sm);color:var(--mut)}#asked .node summary{font-weight:400}
+@media (max-width:760px){#asked{margin:8px}}

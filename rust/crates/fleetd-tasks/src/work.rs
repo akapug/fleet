@@ -43,6 +43,9 @@ const RELEASE_FLAGS: [(&str, bool); 11] = [
 const GC_FLAGS: [(&str, bool); 4] = [("--apply", false), ("--room", true), ("--repo", true), ("--seat", true)];
 const GC_USAGE: &str =
     "usage: fab work gc [--apply] [--room PATH] [--repo PATH] | fab work reap [--apply] [--room PATH] [--repo PATH] (--room judges that one room by the same checks; dry without --apply)";
+const REPAIR_FLAGS: [(&str, bool); 2] = [("--repo", true), ("--dry-run", false)];
+const REPAIR_USAGE: &str =
+    "usage: fab work repair-remote [--repo PATH] [--dry-run] (puts back the remote origin address a shared checkout had before a wrong one was set there; reads it from the records that hold it, never from the caller)";
 const CLAIM_DROPPED: [(&str, &str); 3] = [
     (
         "--adopt",
@@ -216,6 +219,7 @@ fn work_at_inner(
             got
         }
         "release" => release(tasks, &book, settings, args, cwd, caller, caller_pid, panes),
+        "repair-remote" => repair_remote(tasks, settings, args, cwd),
         "gc" | "reap" => gc_or_reap(tasks, settings, verb, args, cwd, panes, now),
         "current" | "show" => Err(Stop::Refused(
             format!(
@@ -260,6 +264,7 @@ pub fn parse(verb: &str, args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
     let (flags, usage): (&[(&'static str, bool)], &str) = match verb {
         "claim" => (&CLAIM_FLAGS, CLAIM_USAGE),
         "gc" | "reap" => (&GC_FLAGS, GC_USAGE),
+        "repair-remote" => (&REPAIR_FLAGS, REPAIR_USAGE),
         _ => (&RELEASE_FLAGS, RELEASE_USAGE),
     };
     let (mut opts, mut pos) = (Opts::new(), Vec::new());
@@ -535,6 +540,9 @@ fn claim(
         None => settings.lease_ttl_s,
     };
     let root = root_of(&opts, cwd)?;
+    if let Some(stop) = engine_clone_refusal(tasks.root(), &root) {
+        return Err(stop);
+    }
     let seat = actor("claim", &opts, caller)?;
     let (res, token, norm) = path_resource(&root, path)?;
     book.change(|g: &mut Grants| {
@@ -605,6 +613,243 @@ fn epoch_s(now: std::time::SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// The guard (rules/shared_checkout.ts `remoteAddress`) refuses EVERY change of a shared remote address, including
+/// the way back. This verb is the way back: it reads the address the project had from the records that hold it —
+/// the landing engine's own clone (`<global>/land/<NAME>/.git/config`'s `remote.origin.url`) and the row of
+/// `land.next.projects` whose `url` serves this checkout — and writes that one value back. It takes NO address from
+/// the caller, so it can never point a checkout somewhere new: the caller names no address, only the checkout
+/// (`--repo PATH`, else the cwd).
+///
+/// The records are read, then compared:
+///   - No record holds the address, or the records hold two different ones: stop and say so, writing nothing. The
+///     refusal names fleet-demohd-expert (the row's "when to ask").
+///   - One address equal to the current: already right, write nothing.
+///   - One address different: write it back (`git config remote.origin.url`), saying both.
+///
+/// The address is read raw from the records and compared raw, so two addresses that differ only in spelling (https
+/// vs ssh) read as different and the record's own spelling is what goes back.
+fn repair_remote(tasks: &crate::Tasks, settings: &Settings, args: &[String], cwd: &str) -> Result<Vec<String>, Stop> {
+    let (opts, pos) = parse("repair-remote", args)?;
+    if !pos.is_empty() {
+        return refused(format!("fab work repair-remote: takes no positional words; nothing changed"), 2);
+    }
+    let start = start_path(&opts, cwd);
+    let Some(root) = checkout_root(&start) else {
+        return refused("fab work repair-remote: not inside a registered git repo (--repo PATH names one)", 2);
+    };
+    let git = Git { timeout: settings.git_timeout };
+    // The checkout's current address, read raw: `answer_config_get` does not cache this form, so a write this verb
+    // makes is read back fresh on the next call.
+    let current = match git.run(&root, &["config", "--get", "remote.origin.url"]) {
+        ran if ran.ok() => Some(ran.out.trim().to_owned()),
+        ran => {
+            if ran.err.contains("No such config") || ran.code == 1 {
+                None
+            } else {
+                return refused(format!("fab work repair-remote: the checkout's remote.origin.url did not read ({}); nothing changed", unread_why(&ran)), 1);
+            }
+        }
+    };
+    let global = tasks.root();
+    // The records that hold the address the project had.
+    let records = record_addresses(global, &root);
+    let (recorded, no_record_why) = match records {
+        Ok(None) => (None, Some("no record of ours holds the address the project had".to_owned())),
+        Ok(Some(addrs)) if addrs.is_empty() => (None, Some("no record of ours holds the address the project had".to_owned())),
+        Ok(Some(mut addrs)) => {
+            addrs.sort();
+            addrs.dedup();
+            match addrs.as_slice() {
+                [one] => (Some(one.clone()), None),
+                _ => (None, Some(format!(
+                    "the records hold {} different addresses ({}); they disagree, so none is written back",
+                    addrs.len(),
+                    addrs.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(", ")
+                ))),
+            }
+        }
+        Err(why) => (None, Some(why)),
+    };
+    let Some(recorded) = recorded else {
+        return refused(
+            format!(
+                "fab work repair-remote: {}; nothing changed. The address the project had is not in any record, so \
+                 this verb cannot put it back. Ask fleet-demohd-expert: fleet dm fleet-demohd-expert -- <what happened>",
+                no_record_why.unwrap_or_default()
+            ),
+            2,
+        );
+    };
+    if let Some(current) = &current {
+        if current == &recorded {
+            return Ok(vec![format!("fab work repair-remote: already right; the checkout's remote.origin.url is {recorded:?}, nothing written")]);
+        }
+    }
+    let dry = opts.contains_key("--dry-run");
+    if dry {
+        return Ok(vec![format!(
+            "fab work repair-remote: --dry-run says it would write the recorded address {recorded:?} back \
+             (the checkout's is {}), nothing changed",
+            current.map(|c| format!("{c:?}")).unwrap_or_else(|| "none".to_owned())
+        )]);
+    }
+    let ran = config_write(&git, &root, settings.config_lock_wait, &["config", "remote.origin.url", &recorded]);
+    if !ran.ok() {
+        return refused(format!("fab work repair-remote: the recorded address was not written back ({}); nothing changed", unread_why(&ran)), 1);
+    }
+    let was = current.map(|c| c).unwrap_or_else(|| "none".to_owned());
+    Ok(vec![format!(
+        "fab work repair-remote: wrote the recorded address {recorded:?} back; the checkout's was {was:?}. Both said: recorded {recorded:?}, was {was:?}"
+    )])
+}
+
+/// The addresses the records hold for the checkout at `root`, or Err(why) when they read as nothing to compare.
+/// Two records hold it: the landing engine's own clone (`<global>/land/<NAME>/.git/config`'s `remote.origin.url`,
+/// written from the project row by fleetd-land's `stand_ready`), and the project's own row of `land.next.projects`.
+/// Both are read raw; a record that does not read is not an address the verb acts on.
+fn record_addresses(global: &Path, root: &Path) -> Result<Option<Vec<String>>, String> {
+    let mut addrs = Vec::new();
+    // The project name this checkout is, by the registry's path (the same map the landing door reads: fleetd-land's
+    // `right.rs claims_in` matches a registry record's `path` to the checkout's common gitdir).
+    let project = project_key_of(global, root);
+    if let Some(name) = project {
+        // The engine's own clone of the project, by its config file read directly (no git: fleetd-land does not read it).
+        let clone_config = global.join("land").join(&name).join(".git").join("config");
+        if let Some(addr) = config_get_of(&clone_config) {
+            addrs.push(addr);
+        }
+        // This project's own row of land.next.projects, by its name only: the checkout's origin may be the turned one,
+        // and a row found by it is the project it was turned to.
+        let rows = land_rows(global);
+        for row in rows.iter().filter_map(Value::as_str) {
+            let Some((row_name, raw)) = row.split_once('=') else { continue };
+            let Ok(doc) = serde_json::from_str::<Value>(raw.trim()) else { continue };
+            let Some(url) = doc.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else { continue };
+            if row_name.trim() == name {
+                addrs.push(url.to_owned());
+            }
+        }
+    }
+    Ok(Some(addrs))
+}
+
+/// The refusal names the project's registered folder when the registry gives one (`registry.json`'s `projects` row
+/// whose KEY is the clone's directory name); when the registry gives no folder, it names no folder and says the
+/// registry names none, so it never hands back the very path it just refused. `None` when the checkout is not the
+/// engine's clone, so the claim goes on as today.
+fn engine_clone_refusal(global: &Path, root: &Path) -> Option<Stop> {
+    // The checkout's parent is `<global>/land` exactly when the checkout is `<global>/land/<PROJECT>`. Both sides are
+    // canonicalized: `root` is already canonical (checkout_root), but `global` (the state root) is read as given, so a
+    // state root reached through a symlink would otherwise mismatch and the guard would not fire.
+    let parent = root.parent()?;
+    let land = std::fs::canonicalize(global.join("land")).unwrap_or_else(|_| global.join("land"));
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if parent != land {
+        return None;
+    }
+    let project = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let root_text = root.to_string_lossy().into_owned();
+    match registry_path_of(global, &root) {
+        Some(folder) => {
+            let named = folder.display().to_string();
+            Some(Stop::Refused(
+                format!(
+                    "fab work claim: {root_text} is the landing engine's own clone of {project}, not a checkout a lane is \
+                     worked in; a room cut here would stand beside the engine's copy and read as no registered project's \
+                     checkout. Claim the lane in the project's registered folder instead: `fab work claim <lane> --repo {named}`"
+                ),
+                2,
+            ))
+        }
+        None => Some(Stop::Refused(
+            format!(
+                "fab work claim: the landing engine's own clone of {project} ({root_text}) is not a checkout a lane is \
+                 worked in; a room cut here would stand beside the engine's copy and read as no registered project's \
+                 checkout. The registry names no registered folder for {project}, so none is named here; claim the lane \
+                 in the project's own checkout (`fab projects list` shows it), or register it first: \
+                 `fleet projects add CHECKOUT --apply`"
+            ),
+            2,
+        )),
+    }
+}
+
+/// The registered folder of the project whose engine clone stands at `root` (`<global>/land/<PROJECT>`): the `path`
+/// of the registry's `projects` row whose KEY is the project name (the clone's own directory name), read the same way
+/// `project_key_of` reads (one registry record per checkout). None when the registry does not read or names no such
+/// project.
+fn registry_path_of(global: &Path, root: &Path) -> Option<PathBuf> {
+    let registry = global.join("registry.json");
+    let doc: Value = fleetd_infra::fs::shared_target(&registry)
+        .and_then(|p| fleetd_infra::fs::read_regular(&p))
+        .ok()
+        .and_then(|b| fleetd_infra::json::decode(&b).ok())?;
+    let project = root.file_name()?.to_string_lossy().into_owned();
+    doc.get("projects")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get(&project))
+        .and_then(|r| r.get("path").and_then(Value::as_str))
+        .map(PathBuf::from)
+}
+
+/// The project name the registry gives the checkout at `root` (its record's `path`), or None when the registry does
+/// not read or names no such path. The same map the landing door reads (fleetd-land `right.rs`).
+fn project_key_of(global: &Path, root: &Path) -> Option<String> {
+    let registry = global.join("registry.json");
+    let doc: Value = fleetd_infra::fs::shared_target(&registry)
+        .and_then(|p| fleetd_infra::fs::read_regular(&p))
+        .ok()
+        .and_then(|b| fleetd_infra::json::decode(&b).ok())?;
+    let root_text = root.to_str()?;
+    doc.get("projects")
+        .and_then(Value::as_object)
+        .and_then(|p| p.iter().find(|(_, r)| r.get("path").and_then(Value::as_str) == Some(root_text)).map(|(k, _)| k.clone()))
+}
+
+/// The `url` of the `[remote "origin"]` section of a config file read directly, or None when the file does not read
+/// or holds no origin url. Read raw, with no git process: the engine's clone config is read here by file, the way
+/// fleetd-tasks reads every land record, so a write this verb makes is read back fresh on the next call.
+fn config_get_of(path: &Path) -> Option<String> {
+    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut in_remote = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_remote = t == "[remote \"origin\"]";
+            continue;
+        }
+        if in_remote {
+            // Inside [remote "origin"], the key is "url", not "remote.origin.url".
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim() == "url" {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The rows of `land.next.projects`, this estate's own first, else the shipped one — the same read the landing door's
+/// `catalog_trunk` makes (resident/lanefill/git.rs).
+fn land_rows(global: &Path) -> Vec<Value> {
+    let vals = crate::resident::values_arc(global);
+    let own = vals.get("land.next.projects").and_then(Value::as_array);
+    if let Some(arr) = own {
+        return arr.clone();
+    }
+    fleetd_store::settings::catalog::Catalog::shipped_merged_arcs()
+        .0
+        .default_of("land.next.projects")
+        .map(fleetd_store::settings::val::to_serde)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)] // the call's request and the readings it acts on
 fn release(
     tasks: &crate::Tasks,
@@ -624,7 +869,7 @@ fn release(
         return file_superseded(tasks, settings, &opts, &pos, cwd, caller);
     }
     let Some(path) = opts.get("--path") else {
-        return release_lane(tasks, book, settings, &opts, &pos, cwd, caller, caller_pid, panes);
+        return release_lane(tasks, book, settings, &opts, &pos, cwd, caller, caller_pid, panes, false);
     };
     if !pos.is_empty()
         || ["--stale", "--park", "--superseded", "--generation"]
@@ -1279,6 +1524,9 @@ fn claim_lane(
         }
     };
     let root = root_of(opts, cwd)?;
+    if let Some(stop) = engine_clone_refusal(tasks.root(), &root) {
+        return Err(stop);
+    }
     if let Some(task) = task.as_deref().filter(|_| !opts.contains_key("--repo") && !opts.contains_key("--lease")) {
         notes.extend(task_elsewhere(tasks, settings, &root, &start_path(opts, cwd), lane, task));
     }
@@ -2091,6 +2339,7 @@ fn release_lane(
     caller: &Caller,
     caller_pid: Option<u32>,
     panes: Panes,
+    stale_ridden: bool,
 ) -> Result<Vec<String>, Stop> {
     let root = root_of(opts, cwd)?;
     let git = Git {
@@ -2157,7 +2406,7 @@ fn release_lane(
         // The room goes by the release's own judgement, now that no lease holds it; where it stays, the answer says why.
         if stands {
             let own: Opts = [("--repo", root.display().to_string())].into_iter().collect();
-            match release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane), cwd, caller, caller_pid, panes) {
+            match release_lane(tasks, book, settings, &own, std::slice::from_ref(&lane), cwd, caller, caller_pid, panes, true) {
                 Ok(more) => lines.extend(more),
                 Err(Stop::Refused(why, _)) => lines.push(format!("fab work: THE ROOM STAYS: {}", why.trim_start_matches("fab work: "))),
                 Err(Stop::Unknown(why)) => lines.push(format!("fab work: THE ROOM STAYS: UNKNOWN: {why}; when that reads again: fab work release {lane} --stale --repo {}", root.display())),
@@ -2243,7 +2492,7 @@ fn release_lane(
         }
         if dirty {
             if grant.is_none()
-                && gone_grant_proof(&tasks.root, &git, &root, &path, room.as_ref(), &lane, lease, ended.as_ref(), seat)?.is_none()
+                && gone_grant_proof(&tasks.root, &git, &root, &path, room.as_ref(), &lane, lease, ended.as_ref(), seat, stale || stale_ridden, book, &res)?.is_none()
             {
                 return refused(format!("fab work: {path} is DIRTY of {}: {res} is not claimed and nothing proves the room is yours, so nothing is parked (nothing is ever discarded); commit in the room, then retry: {again}", dirt_words(&dirt)), 1);
             }
@@ -2298,7 +2547,7 @@ fn release_lane(
     });
     let retire = room.is_some() && !off && (landed || pushed || gone.is_some()) && kind.is_some();
     let proven = match (&grant, retire) {
-        (None, true) => gone_grant_proof(&tasks.root, &git, &root, &path, room.as_ref(), &lane, lease, ended.as_ref(), seat)?,
+        (None, true) => gone_grant_proof(&tasks.root, &git, &root, &path, room.as_ref(), &lane, lease, ended.as_ref(), seat, stale || stale_ridden, book, &res)?,
         _ => None,
     };
     let held_lease = grant.as_ref().and_then(|g| g.get("lease")).and_then(Value::as_str).map(str::to_owned).or(proven.clone());
@@ -2793,7 +3042,7 @@ fn park_room(git: &Git, path: &str, lane: &str) -> Result<String, Stop> {
     Ok(format!("fab work: {}. Bring them back: fab work claim {lane}, then in its room: fab work stash apply \"{message}\" --lane", said.join("; ")))
 }
 
-fn project_of_root(state_root: &Path, root: &Path) -> Option<String> {
+pub(crate) fn project_of_root(state_root: &Path, root: &Path) -> Option<String> {
     let root_text = root.to_str()?;
     let doc: Value = fleetd_infra::fs::shared_target(&state_root.join("registry.json"))
         .and_then(|p| fleetd_infra::fs::read_regular(&p))
@@ -2849,19 +3098,36 @@ fn gone_grant_proof(
     lease: Option<&str>,
     ended: Option<&serde_json::Map<String, Value>>,
     seat: &str,
+    stale: bool,
+    book: &Book,
+    res: &str,
 ) -> Result<Option<String>, Stop> {
     let Some(reason) = room.and_then(|r| r.locked.clone()).filter(|r| r.starts_with("lease:")) else {
         return Ok(None);
     };
+    let lock_id = reason.strip_prefix("lease:").unwrap_or_default();
+    let id8 = crate::text::cut(lock_id, 8);
+    if stale && lease.is_none() && !id8.is_empty() {
+        let book_now = book.read().map_err(|why| Stop::Refused(format!("fab work: the lease book did not read ({why}); the room and its lock are kept, nothing released"), 1))?;
+        let live: Vec<(&str, &Grant)> = book_now.all_live().filter(|(k, _)| *k != res).collect();
+        if let Some((other, grant)) = live.iter().find(|(_, g)| g.get("lease").and_then(Value::as_str).is_some_and(|l| crate::text::cut(l, 8) == id8)) {
+            let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("None");
+            let theirs = crate::custody::worktree_lane(other).unwrap_or_default();
+            return refused(format!("fab work: room {path} is locked {reason}, and a live grant of lane {theirs} ({holder}) holds that lease; that room is somebody's, so it stays and nothing is released; ask {holder}, or wait for its TTL"), 1);
+        }
+        return Ok(Some(lock_id.to_owned()));
+    }
+    let front = state.join("fleetd-front");
+    let same = |who: &str| fleetd_seats::record::same_seat_name(state, &front, who, seat);
     let own = || {
         let word = |key: &str| {
             let ran = git.run(root, &["config", "--get-all", &format!("branch.lane/{lane}.{key}")]);
             (ran.code == 0).then(|| ran.out.lines().last().unwrap_or("").trim().to_owned())
         };
         let id = word("fabLeaseId").filter(|id| !id.is_empty() && reason == format!("lease:{id}"))?;
-        word("fabLeaseHolder").filter(|holder| fleetd_seats::record::current_name(state, &state.join("fleetd-front"), holder.clone()) == seat)?;
+        word("fabLeaseHolder").filter(|holder| same(holder))?;
         let of = |k: &str| ended.and_then(|g| g.get(k)).and_then(Value::as_str).unwrap_or("");
-        (ended.is_none() || (of("holder") == seat && of("lease").starts_with(&id))).then_some(id)
+        (ended.is_none() || (same(of("holder")) && of("lease").starts_with(&id))).then_some(id)
     };
     if let Some(id) = lease.is_none().then(own).flatten() {
         return Ok(Some(id));
@@ -2893,9 +3159,9 @@ fn gone_grant_proof(
         Some(format!("the room is locked {reason}, not by the presented lease"))
     } else if id.as_deref() != Some(id8.as_str()) {
         Some(format!("lane/{lane}'s lease record names lease {}, not the presented one", id.as_deref().unwrap_or("<none>")))
-    } else if holder.as_deref() != Some(seat) {
+    } else if !holder.as_deref().is_some_and(&same) {
         Some(format!("lane/{lane}'s lease record names holder {}", holder.as_deref().unwrap_or("<none>")))
-    } else if ended.is_some() && (word("lease") != Some(lease) || word("holder") != Some(seat)) {
+    } else if ended.is_some() && (word("lease") != Some(lease) || !word("holder").is_some_and(&same)) {
         Some(format!("the ended grant on record is {}'s under another lease", word("holder").unwrap_or("None")))
     } else {
         None
@@ -3020,8 +3286,8 @@ mod tests {
         let (root, repo) = estate("who-builds");
         for args in [
             &["switch", "-q", "-c", "lane/newer-intent-16264"][..],
-            &["commit", "-q", "--allow-empty", "-m", "test(release): every late intent", "-m", "Fleet-Seat: fleet-demotc-qwen-2"],
-            &["commit", "-q", "--allow-empty", "-m", "merge origin/main into the lane", "-m", "Fleet-Seat: fleet-demotc-qwen-2"],
+            &["commit", "-q", "--allow-empty", "-m", "test(release): every late intent", "-m", "Fleet-Seat: fleet-demovc-qwen-2"],
+            &["commit", "-q", "--allow-empty", "-m", "merge origin/main into the lane", "-m", "Fleet-Seat: fleet-demovc-qwen-2"],
             &["switch", "-q", "main"],
         ] {
             assert!(git_in(&repo, args).status.success(), "git {args:?}");
@@ -3033,7 +3299,7 @@ mod tests {
             .expect("the work door answers");
         std::fs::remove_dir_all(root.parent().unwrap()).ok();
         assert_eq!(said.code, 0, "the claim is still taken: {}", said.stderr());
-        let want = format!("task/26264 is being built: fleet-demotc-qwen-2, lane newer-intent-16264, tip {}, 0 min ago", &tip[..11]);
+        let want = format!("task/26264 is being built: fleet-demovc-qwen-2, lane newer-intent-16264, tip {}, 0 min ago", &tip[..11]);
         assert!(said.stderr().contains(&want), "want {want:?} in: {}", said.stderr());
     }
 
@@ -3352,39 +3618,39 @@ mod tests {
             work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
 
-        let second = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14583"]);
+        let second = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14583"]);
         assert_ne!(second.code, 0, "second lane without --because must be refused");
         assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
         assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
         assert!(second.stderr().contains("--because"), "{}", second.stderr());
         assert!(second.stderr().contains("fab work release neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
-        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demomc-task-14583").exists());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demonc-task-14583").exists());
 
-        assert_eq!(ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14583", "--because", "   "]).code, 2);
+        assert_eq!(ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14583", "--because", "   "]).code, 2);
 
-        let sliced = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14583", "--because", "slice 2: docs"]);
+        let sliced = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14583", "--because", "slice 2: docs"]);
         assert_eq!(sliced.code, 0, "{}", sliced.stderr());
         assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
         assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
         let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
-        assert_eq!(claims["worktree:proj:helper-fleet-demomc-task-14583"]["because"], "slice 2: docs");
+        assert_eq!(claims["worktree:proj:helper-fleet-demonc-task-14583"]["because"], "slice 2: docs");
 
-        assert_eq!(ask("fleet-demotc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+        assert_eq!(ask("fleet-demovc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
 
-        assert_eq!(ask("fleet-demomc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
-        let dup_task = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14582"]);
+        assert_eq!(ask("fleet-demonc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14582"]);
         assert_ne!(dup_task.code, 0);
         assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
 
-        assert_eq!(ask("fleet-demotc-qwen-2", "claim", &["helper-fleet-demotc-qwen-2-task-14564"]).code, 0);
-        assert_eq!(ask("fleet-demotc-qwen-2", "claim", &["helper-fleet-demotc-qwen-2-task-14565"]).code, 0);
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-alpha-1224"]).code, 0);
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-beta-1224"]).code, 0);
+        assert_eq!(ask("fleet-demovc-qwen-2", "claim", &["helper-fleet-demovc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-demovc-qwen-2", "claim", &["helper-fleet-demovc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-beta-1224"]).code, 0);
 
-        assert_eq!(ask("fleet-demomc", "release", &["custom-slice"]).code, 0);
-        assert_eq!(ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14582"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14582"]).code, 0);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -3400,26 +3666,26 @@ mod tests {
                 .expect("the work door answers")
         };
         let now = std::time::SystemTime::now();
-        let first_args = fleetd_seats::duty::helper_claim_args("fleet-demomc", "task/24333", false).unwrap();
-        let first = ask("fleet-demomc", "claim", &first_args[2..], now);
+        let first_args = fleetd_seats::duty::helper_claim_args("fleet-demonc", "task/24333", false).unwrap();
+        let first = ask("fleet-demonc", "claim", &first_args[2..], now);
         assert_eq!(first.code, 0, "try 1 claim must succeed: {}", first.stderr());
 
-        let second_args = fleetd_seats::duty::helper_claim_args("fleet-demomc", "task/24333-b", true).unwrap();
-        let second = ask("fleet-demomc", "claim", &second_args[2..], now);
+        let second_args = fleetd_seats::duty::helper_claim_args("fleet-demonc", "task/24333-b", true).unwrap();
+        let second = ask("fleet-demonc", "claim", &second_args[2..], now);
         assert_eq!(second.code, 0, "try 2 (-b) claim must succeed beside try 1's live lane: {}", second.stderr());
 
-        let rel = ask("fleet-demomc", "release", &["helper-fleet-demomc-task-14333".to_owned()], now);
+        let rel = ask("fleet-demonc", "release", &["helper-fleet-demonc-task-14333".to_owned()], now);
         assert_eq!(rel.code, 0, "{}", rel.stderr());
         let quiet = now - std::time::Duration::from_secs(7200);
-        let b_room = repo.with_file_name("proj-wt").join("helper-fleet-demomc-task-14333-b");
+        let b_room = repo.with_file_name("proj-wt").join("helper-fleet-demonc-task-14333-b");
         let b_gitdir = crate::vcs::gitdir_of(&b_room).unwrap();
         std::fs::File::options().append(true).open(b_gitdir.join("logs/HEAD")).unwrap().set_modified(quiet).unwrap();
         let mut claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
         let old_iso = crate::clock::iso(quiet.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64());
-        claims["worktree:proj:helper-fleet-demomc-task-14333-b"]["ts"] = json!(old_iso);
+        claims["worktree:proj:helper-fleet-demonc-task-14333-b"]["ts"] = json!(old_iso);
         std::fs::write(root.join("chat/.claims.json"), claims.to_string()).unwrap();
 
-        let followup = ask("fleet-demomc", "claim", &first_args[2..], now);
+        let followup = ask("fleet-demonc", "claim", &first_args[2..], now);
         assert_eq!(followup.code, 0, "quiet abandoned -b lane must not block follow-up try 1 claim: {}", followup.stderr());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
@@ -3453,6 +3719,114 @@ mod tests {
         let moved = ask("claim", &[args.clone(), vec!["--repo".to_owned(), other.display().to_string()]].concat());
         assert_eq!(moved.code, 0, "{}", moved.stderr());
         assert!(moved.stdout().contains("other-wt/lane-x"), "{}", moved.stdout());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// danger: refusal: without this teeth a claim cut a room into the engine's own folder, and the landing door read
+    /// that room as no registered project's checkout — "no registered project has it. Next: fleet projects add
+    /// CHECKOUT --apply", a wrong way on.
+    #[test]
+    fn a_claim_over_the_landing_engines_own_clone_is_refused_naming_the_registered_folder() {
+        let (root, repo) = estate("engine-clone");
+        // The engine's own clone: `<state>/land/proj`, a repository of its own (the guard reads its parent only).
+        let clone = root.join("land").join("proj");
+        std::fs::create_dir_all(&clone).unwrap();
+        assert!(git_in(&clone, &["init", "-q", "-b", "main"]).status.success());
+        // The registry names the project's registered folder: the estate's own checkout.
+        std::fs::write(
+            root.join("registry.json"),
+            json!({"projects": {"proj": {"path": repo, "kind": "git"}}}).to_string(),
+        )
+        .unwrap();
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["lane-x", "--repo", clone.to_str().unwrap()].map(String::from).into();
+        let said = work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers");
+        let out = format!("{}{}", said.stdout(), said.stderr());
+        assert_ne!(said.code, 0, "a claim over the engine's own clone stood: {out}");
+        assert!(out.contains(&repo.display().to_string()), "the refusal names no registered folder: {out}");
+        assert!(out.contains("landing engine's own clone"), "the refusal names no engine clone: {out}");
+        // The line must START with the clone it refuses: the registered folder is named only as the way in, never as
+        // the thing that is the clone.
+        assert!(
+            out.contains(&format!("fab work claim: {} is the landing engine's own clone", clone.display())),
+            "the refusal does not start with the clone it refuses: {out}"
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// danger: refusal: without this teeth the guard could refuse the registered checkout too, or the engine's clone
+    /// could be claimed while the registered one is refused.
+    #[test]
+    fn a_claim_in_the_registered_folder_stands_and_the_engine_clone_stays_untouched() {
+        let (root, repo) = estate("engine-clone-ok");
+        // A `land/<name>` folder exists beside the registered checkout, but the claim is asked over the checkout.
+        let clone = root.join("land").join("proj");
+        std::fs::create_dir_all(&clone).unwrap();
+        assert!(git_in(&clone, &["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(
+            root.join("registry.json"),
+            json!({"projects": {"proj": {"path": repo, "kind": "git"}}}).to_string(),
+        )
+        .unwrap();
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["lane-x", "--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers");
+        assert_eq!(said.code, 0, "the registered checkout took no claim: {}", said.stderr());
+        assert!(said.stdout().contains("proj-wt/lane-x"), "{}", said.stdout());
+        // The engine's clone holds no lane record: nothing was written into it.
+        let lease = git_in(&clone, &["config", "--get", "branch.lane/lane-x.fabLeaseHolder"]).stdout;
+        assert!(lease.is_empty(), "the engine's clone took a lane record: {}", String::from_utf8_lossy(&lease));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// danger: refusal: a self-contradictory instruction that, followed, is refused again by the same guard, with no
+    /// way out.
+    #[test]
+    fn a_claim_over_the_engine_clone_with_no_registry_folder_does_not_name_the_clone_as_the_folder() {
+        let (root, repo) = estate("engine-clone-noreg");
+        let clone = root.join("land").join("proj");
+        std::fs::create_dir_all(&clone).unwrap();
+        assert!(git_in(&clone, &["init", "-q", "-b", "main"]).status.success());
+        // No registry.json at all: the registry gives no folder for the clone.
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["lane-x", "--repo", clone.to_str().unwrap()].map(String::from).into();
+        let said = work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers");
+        let out = format!("{}{}", said.stdout(), said.stderr());
+        assert_ne!(said.code, 0, "a claim over the engine's own clone stood: {out}");
+        // The refusal must not tell the caller to claim in the very folder it just refused.
+        assert!(
+            !out.contains(&format!("--repo {}", clone.display())),
+            "the refusal names the refused clone as the registered folder: {out}"
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// danger: refusal: a claim over the engine's clone on a symlinked state root stood, and its room read as no
+    /// registered project's checkout.
+    #[test]
+    fn a_claim_over_the_engine_clone_on_a_symlinked_state_root_is_refused() {
+        let (root, repo) = estate("engine-clone-symlink");
+        let clone = root.join("land").join("proj");
+        std::fs::create_dir_all(&clone).unwrap();
+        assert!(git_in(&clone, &["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(
+            root.join("registry.json"),
+            json!({"projects": {"proj": {"path": repo, "kind": "git"}}}).to_string(),
+        )
+        .unwrap();
+        // A symlink to the state root: the caller reaches the estate through it.
+        let link = root.with_file_name("state-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args: Vec<String> = ["lane-x", "--repo", clone.to_str().unwrap()].map(String::from).into();
+        let said = work_at(&crate::Tasks::open(&link), "claim", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+            .expect("the work door answers");
+        let out = format!("{}{}", said.stdout(), said.stderr());
+        assert_ne!(said.code, 0, "a claim over the engine's own clone on a symlinked state root stood: {out}");
+        assert!(out.contains("landing engine's own clone"), "the refusal names no engine clone: {out}");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -3544,7 +3918,7 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
 
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-14721-first"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-14721-first"]).code, 0);
         let room = repo.with_file_name("proj-wt").join("neon-14721-first");
         std::fs::write(room.join("done.txt"), b"done\n").unwrap();
         git_at_date(&room, &["add", "done.txt"]);
@@ -3552,22 +3926,22 @@ mod tests {
         git_at_date(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/neon-14721-first"]);
 
         // Follow-up helper lane for the same task must be admitted without --because.
-        let followup = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14721"]);
+        let followup = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14721"]);
         assert_eq!(followup.code, 0, "landed lane must not block follow-up claim: {}", followup.stderr());
 
         // A freshly cut lane with no commit yet must still block a second claim without --because.
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-14722-fresh"]).code, 0);
-        let blocked_fresh = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14722"]);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-14722-fresh"]).code, 0);
+        let blocked_fresh = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14722"]);
         assert_ne!(blocked_fresh.code, 0, "fresh lane without commits must still block duplicate claim");
         assert!(blocked_fresh.stderr().contains("neon-14722-fresh"), "{}", blocked_fresh.stderr());
 
         // An unlanded lane with a commit not on main must still block a second claim without --because.
-        assert_eq!(ask("fleet-demomc", "claim", &["neon-14723-wip"]).code, 0);
+        assert_eq!(ask("fleet-demonc", "claim", &["neon-14723-wip"]).code, 0);
         let wip_room = repo.with_file_name("proj-wt").join("neon-14723-wip");
         std::fs::write(wip_room.join("wip.txt"), b"wip\n").unwrap();
         git_at_date(&wip_room, &["add", "wip.txt"]);
         git_at_date(&wip_room, &["commit", "-q", "-m", "wip 14723"]);
-        let blocked_wip = ask("fleet-demomc", "claim", &["helper-fleet-demomc-task-14723"]);
+        let blocked_wip = ask("fleet-demonc", "claim", &["helper-fleet-demonc-task-14723"]);
         assert_ne!(blocked_wip.code, 0, "unlanded lane must still block duplicate claim");
         assert!(blocked_wip.stderr().contains("neon-14723-wip"), "{}", blocked_wip.stderr());
 
@@ -3701,6 +4075,93 @@ mod tests {
         assert!(said.stdout().contains("unlocked"), "the lock must lift: {}", said.stdout());
         let locked = git_in(&repo, &["worktree", "list", "--porcelain"]).stdout;
         assert!(!String::from_utf8_lossy(&locked).contains("locked"), "the room must be free: {}", String::from_utf8_lossy(&locked));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// The room's lock reason, read from git itself rather than assumed.
+    fn lock_reason(repo: &Path) -> String {
+        String::from_utf8_lossy(&git_in(repo, &["worktree", "list", "--porcelain"]).stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("locked ").map(str::to_owned))
+            .expect("the room must be locked")
+    }
+
+    fn grant_row(lease: &str, holder: &str) -> serde_json::Map<String, Value> {
+        serde_json::json!({
+            "holder": holder,
+            "session": null,
+            "lease": lease,
+            "fence": 1,
+            "exp_wall": crate::clock::now() + 3600.0,
+            "ts": crate::clock::iso(crate::clock::now()),
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn stale_frees_a_room_whose_lock_names_another_lease_than_its_record() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-work-stale-frees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        // The lane's record names ANOTHER lease than the lock, as a second lane checked out in it leaves it.
+        git_in(&root, &["config", "branch.lane/lane-x.fabLeaseId", "9fcd4795"]);
+        git_in(&root, &["config", "branch.lane/lane-x.fabLeaseHolder", "seat-me"]);
+        let git = Git { timeout: std::time::Duration::from_secs(5) };
+        let room = super::Room {
+            path: dir.join("wt").display().to_string(),
+            admin: dir.join("admin"),
+            branch: Some("refs/heads/lane/lane-x".into()),
+            head: None,
+            locked: Some("lease:deadbeef".into()),
+        };
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let book = Book::open(&state, &st);
+        // The lock names deadbeef; no live grant holds it, so the room frees on its own lock.
+        let proof = super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "lane-x", None, None, "seat-me", true, &book, "worktree:repo:lane-x",
+        );
+        assert_eq!(proof.ok().flatten().as_deref(), Some("deadbeef"), "the room's own lock must free it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_refuses_a_room_whose_lock_is_a_live_lease_of_another_lane() {
+        let (root, repo) = estate("stale-lock-carried");
+        assert_eq!(claim(&root, &repo).code, 0);
+        let room = repo.parent().unwrap().join("proj-wt").join("lane-x");
+        assert!(room.is_dir(), "the claim must have made the room: {}", room.display());
+        let reason = lock_reason(&repo);
+        let lock_id = reason.strip_prefix("lease:").expect("the lock must name a lease").to_owned();
+        assert!(!lock_id.is_empty(), "the lock names a lease: {reason}");
+        // The reboot dropped lane-x's own grant, but a live grant of another lane holds the lease the lock names, so
+        // the lock is carried and stands.
+        let other = "worktree:proj:lane-y";
+        super::Book::open(&root, &Settings::load(&root).unwrap())
+            .change(|g| -> Result<((), bool), String> {
+                g.rows.remove("worktree:proj:lane-x");
+                let fence = g.next_fence();
+                g.rows.insert(other.into(), Value::Object(grant_row(&format!("{lock_id}abcd"), "seat-them")));
+                g.rows.insert(crate::custody::FENCE.into(), fence.into());
+                Ok(((), true))
+            })
+            .unwrap();
+        let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+        let args = ["lane-x", "--stale", "--repo", repo.to_str().unwrap()].map(String::from);
+        let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
+        let said = format!("{}{}", said.stdout(), said.stderr());
+        assert!(
+            said.contains("lane-y") && said.contains("seat-them"),
+            "the refusal must name the lane and its holder: {said}"
+        );
+        assert!(room.is_dir(), "the room is untouched: {}", room.display());
+        let locked = lock_reason(&repo);
+        assert!(locked.contains(&lock_id), "the lock stands: {locked}");
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -4085,11 +4546,181 @@ mod tests {
         assert_eq!(landedness(&mut resident, &settings, &git, &repo, "lane-x", &doc, Some("proj"), true, None).state, crate::vcs::LANE_LANDED, "entered again reads landed");
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
+
+    /// danger: refusal: without this teeth a turned address stays turned — the guard (rules/shared_checkout.ts)
+    /// refuses every change of a shared remote address, the way back too, and this is the way back.
+    #[test]
+    fn a_turned_address_is_put_back_by_one_command_taking_no_address() {
+        let (root, repo) = estate("repair-put-back");
+        // The checkout was turned away: its origin points somewhere new.
+        let away = "git@example.invalid:someone/else.git";
+        let turn = git_in(&repo, &["remote", "add", "origin", away]);
+        assert!(turn.status.success(), "the turn stands: {}", String::from_utf8_lossy(&turn.stderr));
+        // The records hold the address the project had.
+        let had = "git@example.invalid:akapug/proj.git";
+        let name = "proj";
+        let clone = root.join("land").join(name).join(".git");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::write(clone.join("config"), format!("[remote \"origin\"]\n\turl = {had}\n")).unwrap();
+        // The checkout's registry record, by its path.
+        std::fs::write(root.join("registry.json"), json!({"projects": {name: {"path": repo.to_str().unwrap(), "kind": "git"}}}).to_string()).unwrap();
+        let row = format!("{name}={}", fleetd_infra::json::encode_compact_sorted(&json!({"url": had, "trunk": "main"})).unwrap());
+        std::fs::write(root.join("settings.json"), json!({"land.next.projects": [row]}).to_string()).unwrap();
+        // ONE command, taking no address: it reads the record and writes it back.
+        let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(
+            &crate::Tasks::open(&root),
+            "repair-remote",
+            &args,
+            repo.to_str().unwrap(),
+            &Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None },
+            None,
+            &|| Ok(Default::default()),
+            std::time::SystemTime::now(),
+        )
+        .expect("the work door answers");
+        assert_eq!(said.code, 0, "the repair is taken: {}", said.stderr());
+        let now = git_in(&repo, &["config", "--get", "remote.origin.url"]);
+        assert_eq!(String::from_utf8_lossy(&now.stdout).trim(), had, "the address is put back");
+        // Both addresses said.
+        let out = said.stdout();
+        assert!(out.contains(had) && out.contains(away), "both addresses said: {out}");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// danger: lost-data: a repair that rewrites an already-right address is a write where there is nothing to
+    /// fix, and the write is the only thing standing between the checkout and its own config's history.
+    #[test]
+    fn an_already_right_address_writes_nothing() {
+        let (root, repo) = estate("repair-already");
+        let had = "git@example.invalid:akapug/proj.git";
+        let turn = git_in(&repo, &["remote", "add", "origin", had]);
+        assert!(turn.status.success());
+        let name = "proj";
+        let clone = root.join("land").join(name).join(".git");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::write(clone.join("config"), format!("[remote \"origin\"]\n\turl = {had}\n")).unwrap();
+        std::fs::write(root.join("registry.json"), json!({"projects": {name: {"path": repo.to_str().unwrap(), "kind": "git"}}}).to_string()).unwrap();
+        let row = format!("{name}={}", fleetd_infra::json::encode_compact_sorted(&json!({"url": had, "trunk": "main"})).unwrap());
+        std::fs::write(root.join("settings.json"), json!({"land.next.projects": [row]}).to_string()).unwrap();
+        let before = std::fs::read(repo.join(".git/config")).unwrap();
+        let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(
+            &crate::Tasks::open(&root),
+            "repair-remote",
+            &args,
+            repo.to_str().unwrap(),
+            &Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None },
+            None,
+            &|| Ok(Default::default()),
+            std::time::SystemTime::now(),
+        )
+        .expect("the work door answers");
+        assert_eq!(said.code, 0, "the repair answers already right: {}", said.stderr());
+        let after = std::fs::read(repo.join(".git/config")).unwrap();
+        assert_eq!(before, after, "an already-right address writes nothing");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// danger: refusal: a repair that guessed an address, or wrote one when no record held it, would point a
+    /// checkout somewhere new — exactly what this verb must never do.
+    #[test]
+    fn no_record_says_so_and_writes_nothing() {
+        let (root, repo) = estate("repair-no-record");
+        let away = "git@example.invalid:someone/else.git";
+        let turn = git_in(&repo, &["remote", "add", "origin", away]);
+        assert!(turn.status.success());
+        // The registry names the project, but the engine has NO clone of it and no land row holds the address.
+        let name = "proj";
+        std::fs::write(root.join("registry.json"), json!({"projects": {name: {"path": repo.to_str().unwrap(), "kind": "git"}}}).to_string()).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"land.next.projects": []}).to_string()).unwrap();
+        let before = std::fs::read(repo.join(".git/config")).unwrap();
+        let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(
+            &crate::Tasks::open(&root),
+            "repair-remote",
+            &args,
+            repo.to_str().unwrap(),
+            &Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None },
+            None,
+            &|| Ok(Default::default()),
+            std::time::SystemTime::now(),
+        )
+        .expect("the work door answers");
+        assert_ne!(said.code, 0, "no record says so and refuses");
+        let after = std::fs::read(repo.join(".git/config")).unwrap();
+        assert_eq!(before, after, "no record writes nothing");
+        let err = said.stderr();
+        assert!(err.contains("fleet-demohd-expert"), "the refusal names fleet-demohd-expert: {err}");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// danger: reached-people: a turned checkout called already right keeps its pushes going to the other repository.
+    #[test]
+    fn the_row_of_the_project_it_was_turned_to_is_no_record_of_this_one() {
+        let (root, repo) = estate("repair-other-project");
+        let (had, away) = ("git@example.invalid:akapug/proj.git", "git@example.invalid:akapug/other.git");
+        assert!(git_in(&repo, &["remote", "add", "origin", away]).status.success());
+        std::fs::write(root.join("registry.json"), json!({"projects": {"proj": {"path": repo.to_str().unwrap(), "kind": "git"}}}).to_string()).unwrap();
+        let row = |name: &str, url: &str| format!("{name}={}", fleetd_infra::json::encode_compact_sorted(&json!({"url": url, "trunk": "main"})).unwrap());
+        let repair = |rows: Vec<String>| {
+            std::fs::write(root.join("settings.json"), json!({"land.next.projects": rows}).to_string()).unwrap();
+            let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
+            let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+            let said = work_at(&crate::Tasks::open(&root), "repair-remote", &args, repo.to_str().unwrap(), &caller, None, &|| Ok(Default::default()), std::time::SystemTime::now())
+                .expect("the work door answers");
+            let now = String::from_utf8_lossy(&git_in(&repo, &["config", "--get", "remote.origin.url"]).stdout).trim().to_owned();
+            (said.code, format!("{}{}", said.stdout(), said.stderr()), now)
+        };
+        let unheld = repair(vec![row("other", away)]);
+        let held = repair(vec![row("other", away), row("proj", had)]);
+        let seen = format!("no record of its own: {unheld:?}\nits own row stands: {held:?}");
+        assert!(unheld.0 != 0 && unheld.2 == away && held.0 == 0 && held.2 == had, "{seen}");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// danger: refusal: a repair that picked one of two disagreeing records would point a checkout somewhere the
+    /// records do not agree on.
+    #[test]
+    fn two_records_that_disagree_say_so_and_write_nothing() {
+        let (root, repo) = estate("repair-disagree");
+        let away = "git@example.invalid:someone/else.git";
+        let turn = git_in(&repo, &["remote", "add", "origin", away]);
+        assert!(turn.status.success());
+        let name = "proj";
+        let clone = root.join("land").join(name).join(".git");
+        std::fs::create_dir_all(&clone).unwrap();
+        // The engine's clone holds one address, the land row another.
+        std::fs::write(clone.join("config"), "[remote \"origin\"]\n\turl = git@example.invalid:akapug/one.git\n").unwrap();
+        std::fs::write(root.join("registry.json"), json!({"projects": {name: {"path": repo.to_str().unwrap(), "kind": "git"}}}).to_string()).unwrap();
+        let row = format!("{name}={}", fleetd_infra::json::encode_compact_sorted(&json!({"url": "git@example.invalid:akapug/two.git", "trunk": "main"})).unwrap());
+        std::fs::write(root.join("settings.json"), json!({"land.next.projects": [row]}).to_string()).unwrap();
+        let before = std::fs::read(repo.join(".git/config")).unwrap();
+        let args: Vec<String> = ["--repo", repo.to_str().unwrap()].map(String::from).into();
+        let said = work_at(
+            &crate::Tasks::open(&root),
+            "repair-remote",
+            &args,
+            repo.to_str().unwrap(),
+            &Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None },
+            None,
+            &|| Ok(Default::default()),
+            std::time::SystemTime::now(),
+        )
+        .expect("the work door answers");
+        assert_ne!(said.code, 0, "disagreeing records say so and refuse");
+        let after = std::fs::read(repo.join(".git/config")).unwrap();
+        assert_eq!(before, after, "disagreeing records write nothing");
+        let err = said.stderr();
+        assert!(err.contains("fleet-demohd-expert"), "the refusal names fleet-demohd-expert: {err}");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
 }
 
 #[cfg(test)]
 mod security_tests {
     use super::trunk;
+    use crate::custody::Book;
     use crate::git::Git;
     use crate::settings::Settings;
     use crate::Tasks;
@@ -4255,6 +4886,9 @@ mod security_tests {
             Some(non_ascii_lease),
             None,
             "seat-a",
+            false,
+            &Book::open(&state, &st),
+            "worktree:repo:demo",
         );
         assert!(proof.is_err(), "mismatched non-ASCII lease must refuse cleanly, not panic");
 
@@ -4276,6 +4910,81 @@ mod security_tests {
 
         let off = super::off_lane(&room, "demo");
         assert!(off.contains("aaaaaaaaaaaé"), "off_lane must slice on char boundary: {off}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gone_grant_proof_resolves_renamed_holder_with_lease_and_ended_grant() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-work-renamed-proof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(state.join(".state")).unwrap();
+        run_git(&["init", "-q", root.to_str().unwrap()]);
+        run_git(&["-C", root.to_str().unwrap(), "config", "branch.lane/demo.fabLeaseId", "deadbeef"]);
+        run_git(&["-C", root.to_str().unwrap(), "config", "branch.lane/demo.fabLeaseHolder", "old-seat"]);
+        std::fs::write(
+            state.join(".state/actors.json"),
+            r#"{"by_name":{"old-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}"#,
+        )
+        .unwrap();
+
+        let git = Git { timeout: Duration::from_secs(5) };
+        let room = super::Room {
+            path: dir.join("wt").display().to_string(),
+            admin: dir.join("admin"),
+            branch: Some("refs/heads/lane/demo".into()),
+            head: None,
+            locked: Some("lease:deadbeef".into()),
+        };
+        let ended_old = serde_json::json!({"lease": "deadbeef1234", "holder": "old-seat"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ended_other = serde_json::json!({"lease": "deadbeef1234", "holder": "stranger"})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let book = Book::open(&state, &st);
+        let res = "worktree:repo:demo";
+
+        // Renamed seat presenting its lease (no ended grant).
+        let with_lease = super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", Some("deadbeef1234"), None, "new-seat", false, &book, res,
+        );
+        assert_eq!(with_lease.ok().flatten().as_deref(), Some("deadbeef1234"));
+
+        // Renamed seat presenting its lease when the ended grant still records its former name.
+        let with_lease_ended = super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", Some("deadbeef1234"), Some(&ended_old), "new-seat", false, &book, res,
+        );
+        assert_eq!(with_lease_ended.ok().flatten().as_deref(), Some("deadbeef1234"));
+
+        // Renamed seat releasing without --lease when the ended grant still records its former name.
+        let without_lease_ended = super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", None, Some(&ended_old), "new-seat", false, &book, res,
+        );
+        assert_eq!(without_lease_ended.ok().flatten().as_deref(), Some("deadbeef"));
+
+        // A different seat is still refused with or without --lease.
+        assert!(super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", Some("deadbeef1234"), Some(&ended_old), "stranger", false, &book, res,
+        ).is_err());
+        assert!(super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", None, Some(&ended_old), "stranger", false, &book, res,
+        ).is_err());
+
+        // An ended grant held by a stranger still refuses the renamed seat.
+        assert!(super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", Some("deadbeef1234"), Some(&ended_other), "new-seat", false, &book, res,
+        ).is_err());
+        assert!(super::gone_grant_proof(
+            &state, &git, &root, &room.path, Some(&room), "demo", None, Some(&ended_other), "new-seat", false, &book, res,
+        ).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

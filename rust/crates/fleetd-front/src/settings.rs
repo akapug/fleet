@@ -214,6 +214,11 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Bool { default: false },
         doc: "macOS only: while fleetd runs, hold `caffeinate -i` so the Mac never idle-sleeps under it (a LaunchAgent install's whole point is an always-on front). The assertion is tied to fleetd's own pid, so it ends with the front however the front ends. Off ships: a Mac that should sleep still does.",
     },
+    Spec {
+        key: "chat.rooms_in_ram",
+        kind: Kind::Bool { default: false },
+        doc: "Place new Linux chat rooms in /dev/shm when the machine has room. Off by default. This chooses the location only on first setup; changing it never moves an existing chat directory or link.",
+    },
 ];
 
 /// The settings the front runs under, read once at start (the heap census reads its own keys again as the host override
@@ -272,6 +277,8 @@ pub struct Settings {
     pub nofile: u64,
     /// Hold `caffeinate -i` against idle sleep for the front's life; macOS only (`fleetd.keep_awake`).
     pub keep_awake: bool,
+    /// Whether fresh Linux estates keep chat rooms in `/dev/shm` (`chat.rooms_in_ram`, default `false`).
+    pub chat_rooms_in_ram: bool,
     /// The trunk keeper's git bound in seconds (`keeper_lag.git_timeout_s`, duty 5's threads git source reads it too).
     pub keeper_lag_git_timeout_s: u64,
 }
@@ -365,6 +372,7 @@ impl Settings {
         let ledger_line_max_bytes: usize = fleetd_infra::lines::LINE_MAX_BYTES;
         let nofile = count("fleetd.nofile");
         let keep_awake = get("fleetd.keep_awake").as_bool().expect("checked as a bool");
+        let chat_rooms_in_ram = get("chat.rooms_in_ram").as_bool().expect("checked as a bool");
         const KEEPER_LAG_GIT_TIMEOUT_S: u64 = 60;
         let keeper_lag_git_timeout_s = KEEPER_LAG_GIT_TIMEOUT_S;
         let mut secs =
@@ -442,6 +450,7 @@ impl Settings {
             ledger_line_max_bytes,
             nofile,
             keep_awake,
+            chat_rooms_in_ram,
             keeper_lag_git_timeout_s,
         };
         (settings, refused)
@@ -694,6 +703,21 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("fleetd.keep_awake: REFUSED"), "{said:?}");
         assert!(said[0].contains("must be true or false"), "{said:?}");
+    }
+
+    #[test]
+    fn chat_rooms_in_ram_ships_off_in_catalog_and_front_settings() {
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+        let entry = shipped.entry("chat.rooms_in_ram").expect("chat.rooms_in_ram must exist in shipped_fleet.json");
+        assert_eq!(entry.get("type").and_then(fleetd_store::settings::val::Value::as_str), Some("bool"));
+        assert_eq!(entry.get("default"), Some(&fleetd_store::settings::val::Value::Bool(false)));
+        assert!(SPECS.iter().any(|spec| spec.key == "chat.rooms_in_ram"));
+        assert!(!with(json!({})).0.chat_rooms_in_ram, "chat.rooms_in_ram defaults to false");
+        assert!(with(json!({"chat.rooms_in_ram": true})).0.chat_rooms_in_ram);
+        assert!(!with(json!({"chat.rooms_in_ram": false})).0.chat_rooms_in_ram);
+        let (s, said) = with(json!({"chat.rooms_in_ram": "yes"}));
+        assert!(!s.chat_rooms_in_ram);
+        assert!(said.len() == 1 && said[0].starts_with("chat.rooms_in_ram: REFUSED"), "{said:?}");
     }
 
     #[test]

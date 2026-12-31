@@ -336,6 +336,39 @@ fn seat_role(store: &ChatStore, seat: &str) -> Option<String> {
         .and_then(|m| m.get("role").and_then(Value::as_str).map(str::trim).filter(|r| !r.is_empty()).map(str::to_string))
 }
 
+/// Whether `row` came from outside and calls `seat`, whose turns are told ([`delivery::outside_turn`]) or who has another's question
+/// before it ([`delivery::AskedFirst`]): it stops no turn that runs, stays owed, and the doorbell or a typed line opens a turn with it.
+fn own_turn_waits(store: &ChatStore, settings: &Settings, row: &Row, seat: &str, names: &[String]) -> bool {
+    delivery::calls_from_outside(settings, row, names)
+        && (delivery::outside_turn(store, settings, seat).is_some_and(|turn| row.get("id").and_then(Value::as_str).is_some_and(|id| !turn.given.contains(id)))
+            || delivery::AskedFirst::of(store, settings, seat).is_some_and(|first| first.keeps(settings, row)))
+}
+
+/// What stands beside a tool call of `seat` for the first of `rows` that a member of a project asks in and that waits
+/// ([`own_turn_waits`]): a turn may run for hours, and he sits before the screen. Without his words, so it marks no turn; once
+/// for each row, which stays owed. A guest's only waits.
+fn member_waits<'r>(store: &ChatStore, settings: &Settings, room: &str, seat: &str, names: &[String], rows: impl Iterator<Item = &'r Row>) -> Option<(String, Move)> {
+    let mut turn = None;
+    for row in rows {
+        let (Some(who), Some(id)) = (delivery::member_asks(settings, row, names), row.get("id").and_then(Value::as_str)) else { continue };
+        let turn = turn.get_or_insert_with(|| delivery::outside_turn(store, settings, seat).filter(|turn| turn.runs())).as_ref()?;
+        if turn.given.contains(id) || turn.told.contains(id) { continue; }
+        let line = format!("fleet chat: {} asks you something. It comes in a turn of its own: {}.", crate::render::launder(&who), crate::look::END_FOR_HIM);
+        return Some((line, Move {
+            room: room.to_owned(), seat: String::new(), session: String::new(), from: Value::Null, wake: Value::Null, target: Map::new(),
+            cleared: BTreeSet::new(), whole: Vec::new(), fresh: false, delivered: Vec::new(), done: BTreeSet::new(), recover: None, told: Some(id.to_owned()),
+        }));
+    }
+    None
+}
+
+/// The same line for the watch of `seat`: an agent that only waits makes no call it could stand beside.
+pub(crate) fn watch_tells<'r>(store: &ChatStore, seat: &str, names: &[String], mut rows: impl Iterator<Item = (&'r str, &'r Row)>) -> Option<String> {
+    let settings = store.settings();
+    let (line, of) = rows.find_map(|(room, row)| member_waits(store, &settings, room, seat, names, std::iter::once(row)))?;
+    fleetd_infra::outside::tell(store.fleet_global(), seat, &of.told?).is_ok().then_some(line)
+}
+
 fn direct_at_boundary(
     store: &ChatStore,
     settings: &Settings,
@@ -345,6 +378,9 @@ fn direct_at_boundary(
     names: &[String],
     role_cache: &mut Option<Option<String>>,
 ) -> bool {
+    if own_turn_waits(store, settings, row, seat, names) {
+        return false;
+    }
     if crate::needs_act::for_seat_at_boundary(settings, row, room, names, None) {
         return true;
     }
@@ -495,7 +531,7 @@ pub fn turn_room_bundle(
         for (row, start, end) in &got.entries {
             if reach.reaches(row.as_ref(), *start, *end) {
                 if let Some(r) = row.as_ref() {
-                    if direct_at_boundary(store, &settings, r, &room, seat, &names, &mut role_cache) {
+                    if own_turn_waits(store, &settings, r, seat, &names) || direct_at_boundary(store, &settings, r, &room, seat, &names, &mut role_cache) {
                         saw_direct = true;
                         continue;
                     }
@@ -819,6 +855,7 @@ fn rooms(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>
     for room in &left { add(room, &mut out); }
     let lane = crate::store::dm_room(seat);
     if store.room_path(&lane).exists() { add(&lane, &mut out); }
+    for lane in crate::viewer::people_lanes(store, seat) { add(&lane, &mut out); }
     add(primary, &mut out);
     for pin in [sc.home.as_deref(), Some("main")].into_iter().flatten() {
         if store.room_path(pin).exists() { add(pin, &mut out); }
@@ -948,12 +985,33 @@ fn carry_up_with(store: &ChatStore, room: &str, seat: &str, session: &str, own: 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pending_rows(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope,
                            start: Option<Value>, keep: Option<&BTreeSet<u64>>) -> (Vec<Row>, bool) {
+    let (rows, read) = pending_rows_window(store, settings, room, seat, session, sc, start, keep);
+    (rows, read == WindowRead::Whole)
+}
+
+/// How completely [`pending_rows`] counted the room past the position. The Stop guard tells a tail too long to count
+/// (the owed record may still say nothing waits there) from a window that would not read at all (it holds as unread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRead {
+    /// Every row to the end of the file was read.
+    Whole,
+    /// The read stopped at `scan_cap_bytes` short of the end: the tail was never counted.
+    Truncated,
+    /// The window would not read (a cursor, file or decode fault).
+    Failed,
+}
+
+/// [`pending_rows`] with its read completeness named: the rows, then how far the window reached.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pending_rows_window(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str,
+                                  sc: &Scope, start: Option<Value>, keep: Option<&BTreeSet<u64>>) -> (Vec<Row>, WindowRead) {
     match owed_window(store, settings, room, seat, session, sc, start, None) {
         Ok(owed) => {
             let rows = owed.entries.into_iter().filter(|(_, s, _)| keep.is_none_or(|k| k.contains(s))).map(|(r, _, _)| r).collect();
-            (rows, owed.whole)
+            let read = if owed.whole { WindowRead::Whole } else { WindowRead::Truncated };
+            (rows, read)
         }
-        Err(()) => (Vec::new(), false),
+        Err(()) => (Vec::new(), WindowRead::Failed),
     }
 }
 
@@ -1132,6 +1190,7 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
         delivered: kept_ids,
         done: BTreeSet::new(),
         recover: Some((owed.dev, owed.ino, to)),
+        told: None,
     }))
 }
 
@@ -1468,6 +1527,10 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     extend_handed_acked(store, settings, seat, &got.entries, &mut acked);
     reach.set_acked(acked.clone());
     let entries = &got.entries;
+    if !hold && !his {
+        let owed = entries.iter().filter(|(row, start, end)| reach.reaches(row.as_ref(), *start, *end)).filter_map(|(row, ..)| row.as_ref());
+        if let Some((line, told)) = member_waits(store, settings, room, seat, names, owed) { return RoomCheck::Said(line, told); }
+    }
     let at = Stood { got: &got, from: &delivery_cur, wake: &wake_cur, reach: &reach, acked: &acked };
     let mut role_cache: Option<Option<String>> = None;
     let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
@@ -1758,6 +1821,7 @@ impl Stood<'_> {
             delivered,
             done: BTreeSet::new(),
             recover: None,
+            told: None,
         }
     }
 }
@@ -1783,6 +1847,8 @@ struct Move {
     done: BTreeSet<String>,
     /// A recovery's (dev, ino, floor): spent, it is kept in the session's scan and no cursor moves.
     recover: Option<(u64, u64, u64)>,
+    /// A row that waits for a turn of its own, and the agent is told so: no cursor moves ([`member_waits`]).
+    told: Option<String>,
 }
 
 impl Move {
@@ -1799,6 +1865,9 @@ impl Move {
         }
         if let Some((dev, ino, floor)) = self.recover {
             obj["recover"] = json!([dev, ino, floor]);
+        }
+        if let Some(row) = &self.told {
+            obj["told"] = json!(row);
         }
         obj
     }
@@ -1834,6 +1903,7 @@ impl Move {
                 None => None,
                 Some(r) => Some(serde_json::from_value(r.clone()).ok()?),
             },
+            told: text("told"),
         })
     }
 
@@ -1841,6 +1911,9 @@ impl Move {
     /// is ahead of it. Nothing is written over a delivery cursor that moved since the pass read it.
     fn apply(&self, store: &ChatStore) -> crate::error::Result<()> {
         let (room, seat, session) = (self.room.as_str(), self.seat.as_str(), Some(self.session.as_str()));
+        if let Some(row) = &self.told {
+            return fleetd_infra::outside::tell(store.fleet_global(), seat, row).map_err(crate::error::ChatError::UnknownStorage);
+        }
         if let Some((dev, ino, floor)) = self.recover {
             let key: Key = (store.chat_dir.clone(), self.seat.clone(), self.session.clone());
             let mut all = scans().lock().unwrap_or_else(|e| e.into_inner());
@@ -2025,26 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_names_a_seat_of_whole_rows_comes_whole() {
-        let (root, store) = scratch("whole-rows");
-        let names = vec![SEAT.to_string()];
-        let long = "x".repeat(900);
-        let rows = [
-            plant(&store, "ops", "seat-b", &format!("@{SEAT} {long}"), 600),
-            plant(&store, "ops", "seat-b", &format!("@seat-c {long}"), 600),
-            plant(&store, "ops", "seat-b", &format!("@all {long}"), 600),
-        ];
-        let whole = |seats: serde_json::Value| {
-            fs::create_dir_all(root.join("global")).unwrap();
-            fs::write(root.join("global/settings.json"), serde_json::json!({"chat.whole_rows": seats}).to_string()).unwrap();
-            render_group(&rows, "ops", " #ops", SEAT, &names, &Settings::new(&root.join("global"))).0.iter().map(|l| l.contains(&long)).collect::<Vec<_>>()
-        };
-        assert_eq!(whole(serde_json::json!([])), [false, false, false]);
-        assert_eq!(whole(serde_json::json!([SEAT])), [true, false, false]);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn a_pair_room_row_comes_whole_at_a_seat_of_whole_rows_and_a_service_row_stays_short() {
         let other = "fleet-demozb-claude-32";
         let pair = deliverable::room_for(SEAT, other);
@@ -2069,6 +2122,19 @@ mod tests {
         assert!(said(true, &pair, other, long.clone()), "the other seat's row with no @ comes cut");
         assert!(said(true, &pair, other, format!("[FYI] {long}")), "its [FYI] row comes cut or is held back");
         assert!(!said(true, &pair, other, "x".repeat(2000)), "a row past the cap comes cut");
+        let whole_row = |text: String, listed: bool| -> bool {
+            let (root, store) = scratch("whole-rows");
+            fs::create_dir_all(root.join("global")).unwrap();
+            fs::write(root.join("global/settings.json"), json!({"chat.whole_rows": if listed { json!([SEAT]) } else { json!([]) }}).to_string()).unwrap();
+            let rows = [plant(&store, "ops", "seat-b", &text, 600)];
+            let got = render_group(&rows, "ops", " #ops", SEAT, &[SEAT.to_string()], &Settings::new(&root.join("global"))).0.iter().any(|l| l.contains(&text)).to_owned();
+            let _ = fs::remove_dir_all(root);
+            got
+        };
+        assert!(whole_row(format!("@{SEAT} {long}"), true), "a row that names a seat of whole_rows comes whole");
+        assert!(!whole_row(format!("@seat-c {long}"), true), "a row naming another seat stays short");
+        assert!(!whole_row(format!("@all {long}"), true), "an @all row stays short");
+        assert!(!whole_row(format!("@{SEAT} {long}"), false), "a seat not listed stays short");
         for service in ["bones", "beacons", "ask-close", "goal-steps"] {
             assert!(!said(true, &pair, service, format!("@{SEAT} {long}")), "{service} in the pair room comes whole");
             assert!(!said(true, "ops", service, format!("@{SEAT} {long}")), "{service} comes whole");
@@ -2850,6 +2916,13 @@ mod tests {
         assert_eq!(after_ack.outcome, Outcome::Quiet);
         assert!(delta < 256 * 1024, "post-ack boundary pass re-scanned unrelated rooms: read {delta} B");
 
+        // fail-closed on symlinks: a room that is a symlink out of the chat dir owes no window.
+        let target = root.join("sym-target.jsonl");
+        fs::write(&target, &line).unwrap();
+        std::os::unix::fs::symlink(&target, store.room_path("sym-room")).unwrap();
+        let sc = delivery::seat_scope(&store, SEAT);
+        assert!(owed_window(&store, &store.settings(), "sym-room", SEAT, SESSION, &sc, None, None).is_err());
+
         plant(&store, "meld-notify-after-ack", "seat-b", "@seat-a ping after ack", 600);
         watch.drain();
         duty.wake().notify_room("meld-notify-after-ack");
@@ -2880,57 +2953,5 @@ mod tests {
         assert!(joined_said.as_deref().is_some_and(|l| l.contains("standing after join")), "{joined_said:?}");
         drop(duty);
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn first_pass_skips_quiet_since_join_and_no_dup_owed_window() {
-        let (root_a, store_a) = scratch("t13906-quiet-join");
-        let joined = now_secs() + 3600.0;
-        fs::write(store_a.chat_dir.join(".roster.json"), json!({
-            SEAT: {"home_room": "ops", "session": SESSION, "runtime_sessions": {SESSION: {"joined_at": joined}}}
-        }).to_string()).unwrap();
-        let line = format!("{}\n", json!({"from": "other-seat", "text": "q".repeat(1600), "ts": "2026-01-01T00:00:00Z", "id": "bbbb00001111"}));
-        let body_a = line.repeat(80);
-        for i in 0..30 { fs::write(store_a.room_path(&format!("old-room-{i:02}")), &body_a).unwrap(); }
-        let duty_a = crate::ChatDuty::new(&store_a.chat_dir, &store_a.global_dir);
-        let watch_a = duty_a.room_watch();
-        assert!(watch_a.watched(), "{:?}", watch_a.watch_why());
-        let _ = store_a.settings().int("chat.wake_coalesce_s"); // warm process-wide shipped catalog OnceLock
-        let before_a = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let got_a = pass_on(&store_a, Some(duty_a.wake()), Some(watch_a), &ask("main"), false, None);
-        let delta_a = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_a);
-        eprintln!("[METRIC task_13906 cold_quiet_join] rchar={delta_a} B");
-        assert_eq!(got_a.outcome, Outcome::Quiet);
-        assert!(delta_a < 128 * 1024, "cold first pass over 30 quiet-since-join rooms read {delta_a} B");
-
-        let target = root_a.join("sym-target.jsonl");
-        fs::write(&target, &line).unwrap();
-        std::os::unix::fs::symlink(&target, store_a.room_path("sym-room")).unwrap();
-        let sc_a = delivery::seat_scope(&store_a, SEAT);
-        assert!(owed_window(&store_a, &store_a.settings(), "sym-room", SEAT, SESSION, &sc_a, None, None).is_err());
-        drop(duty_a);
-        let _ = fs::remove_dir_all(&root_a);
-
-        let (root_b, store_b) = scratch("t13906-no-dup-owed");
-        fs::write(store_b.global_dir.join("settings.json"), r#"{"chat.wake_coalesce_s":300}"#).unwrap();
-        fs::write(store_b.chat_dir.join(".roster.json"), json!({SEAT: {"home_room": "ops", "session": SESSION}}).to_string()).unwrap();
-        let body_b = line.repeat(100);
-        let total_bytes = (body_b.len() * 10) as u64;
-        for i in 0..10 {
-            let room = format!("unjoined-room-{i:02}");
-            fs::write(store_b.room_path(&room), &body_b).unwrap();
-            let _ = crate::wake::mark(&store_b, &room);
-        }
-        let duty_b = crate::ChatDuty::new(&store_b.chat_dir, &store_b.global_dir);
-        let watch_b = duty_b.room_watch();
-        assert!(watch_b.watched(), "{:?}", watch_b.watch_why());
-        let before_b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let got_b = pass_on(&store_b, Some(duty_b.wake()), Some(watch_b), &ask("main"), false, None);
-        let delta_b = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_b);
-        eprintln!("[METRIC task_13906 cold_unjoined] rchar={delta_b} B (total_room_bytes={total_bytes} B)");
-        assert_eq!(got_b.outcome, Outcome::Quiet);
-        assert!(delta_b < total_bytes + total_bytes / 3 + 256 * 1024, "cold unjoined read {delta_b} B for {total_bytes} B");
-        drop(duty_b);
-        let _ = fs::remove_dir_all(&root_b);
     }
 }

@@ -2,8 +2,8 @@
 
 use super::briefing::LiveDigest;
 use super::front::FrontRuntime;
-use super::his_words::{hand_on, is_cut_sentence, is_hold_phrase, is_pure_small_talk, is_question_change_or_drop, points_back, takes_it_back, HandOn};
-use super::line::line_of;
+use super::his_words::{hand_on, is_cut_sentence, is_hold_phrase, is_pure_small_talk, is_question_change_or_drop, looks_like_action_request, points_back, takes_it_back, HandOn};
+use super::line::{line_of, line_word};
 use super::names::match_seat_by_sound;
 use super::prompt::{call_chat_completion, no_think_chat_body, NEAR_RULE, WHICH_RULE, WHOLE_RULE, WORK_RULE};
 use super::say::{append_front_reply_or_dm, append_triage_ledger, say_without_model};
@@ -23,6 +23,12 @@ pub(super) const NOTHING_SENT: &str = "Nothing was sent of what you began before
 pub(super) const CUT_SENTENCE_WAIT: Duration = Duration::from_secs(8);
 /// Silence after the nudge: then a question is answered as it stands. Until then a finishing fragment still joins it.
 pub(super) const CUT_AFTER_NUDGE_WINDOW: Duration = Duration::from_secs(5);
+/// Words by microphone that send something wait this long: the end of speech cut a sentence of his in two, and half
+/// of it went out as an order. No model tells the half from the whole: it took 7 of 12 such halves for whole.
+const SEND_WAITS: Duration = Duration::from_secs(2);
+/// He speaks again meanwhile: until he ends, and then until those words are written down. A cough or a car brings none.
+const SEND_WAITS_WHILE_HE_SPEAKS: Duration = Duration::from_secs(15);
+const SEND_WAITS_FOR_HIS_WORDS: Duration = Duration::from_secs(3);
 
 /// A browser names its calls; only the server names the window. Neither name alone is a lifetime.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -218,8 +224,29 @@ pub(super) struct PendingCut {
     pub(super) joined: bool,
     pub(super) nudged_at: Option<Instant>,
     heard: Option<Arc<Heard>>,
-    /// The quick judge took the words for a whole sentence.
+    /// Nothing more belongs to it: the quick judge took the words for a whole sentence, or he began another.
     whole: bool,
+    /// A sentence that looks whole and sends something waits, for this may be the end of speech and not his.
+    sends: bool,
+    /// He spoke again: it waits so long.
+    until: Option<Instant>,
+}
+
+impl PendingCut {
+    /// Whether nothing is taken from him when it goes as it stands; half an order is not sent.
+    pub(super) fn goes_out(&mut self) -> bool {
+        self.whole |= self.sends;
+        self.sends
+    }
+
+    /// He begins to speak, or ends.
+    pub(super) fn he_speaks(&mut self, begins: bool) {
+        if begins {
+            self.until = Some(Instant::now() + SEND_WAITS_WHILE_HE_SPEAKS);
+        } else if self.until.is_some() {
+            self.until = Some(Instant::now() + SEND_WAITS_FOR_HIS_WORDS);
+        }
+    }
 }
 
 /// One place for each way his words come in ([`TurnSource`]): half a sentence of the page is never ended by phone.
@@ -362,6 +389,7 @@ pub(super) fn asks_for_the_unheard(words: &str, receivers: &[String]) -> bool {
 /// `"Go on, I'm listening."` and keeps the first half for a short grace window so a finishing
 /// fragment right after the nudge still joins and sends cleanly. Nothing more: a question is
 /// answered as it stands, half an order is not sent. A whole sentence by the quick judge waits for neither.
+/// Words by microphone that send something wait too, though they look whole ([`SEND_WAITS`]), and then go as they stand.
 pub(super) fn maybe_join_cut_sentence(
     store: &ChatStore,
     utterance: &str,
@@ -372,6 +400,8 @@ pub(super) fn maybe_join_cut_sentence(
 ) -> Option<String> {
     let via = digest.via as usize;
     let (lock, cv) = &rt.pending_cut[via];
+    let agents = digest.routing_seat_names();
+    let mut before = None;
     // On a straight line all he says goes out, so half of it is like half an order: not sent, and he hears that.
     let on_line = line_of(rt, digest).is_some();
     let mut joined_text = utterance.trim().to_owned();
@@ -387,7 +417,6 @@ pub(super) fn maybe_join_cut_sentence(
                 let prev_text = prev.text.trim().to_owned();
                 let half = prev.heard.take();
                 slot.remove(&digest.call);
-                let agents = digest.routing_seat_names();
                 if at.elapsed() <= CUT_AFTER_NUDGE_WINDOW && should_join_after_nudge(&prev_text, &joined_text, &agents) {
                     ends_half(half.as_ref());
                     joined_text = format!("{prev_text} {joined_text}");
@@ -395,6 +424,17 @@ pub(super) fn maybe_join_cut_sentence(
                     // He began an order and never ended it: he must not think that it went out.
                     let _ = append_front_reply_or_dm(store, &cfg.seat, &digest.ask_id, NOTHING_SENT);
                 }
+            } else if prev.sends && takes_it_back(&joined_text) {
+                prev.joined = true;
+                cv.notify_all();
+                drop(slot);
+                rt.turn_seq.fetch_add(1, Ordering::SeqCst);
+                say_without_model(store, cfg, rt, digest, started, &joined_text, NOTHING_SENT, "taken back before it went");
+                return None;
+            } else if prev.sends && !prev.joined && !should_join_after_nudge(&prev.text, &joined_text, &agents) {
+                prev.whole = true;
+                before = Some(rt.turn_seq.load(Ordering::SeqCst));
+                cv.notify_all();
             } else if !prev.joined {
                 joined_text = format!("{} {}", prev.text.trim(), joined_text);
                 ends_half(prev.heard.as_ref());
@@ -403,15 +443,26 @@ pub(super) fn maybe_join_cut_sentence(
             }
         }
     }
-    if !is_cut_sentence(&joined_text) {
+    // The turn before this one goes first: of two turns the later is the one that is answered.
+    let since = Instant::now();
+    while before.is_some_and(|seq| rt.turn_seq.load(Ordering::SeqCst) == seq) && since.elapsed() < SEND_WAITS {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cut = is_cut_sentence(&joined_text);
+    let hands_on = hand_on(&joined_text, &agents);
+    let sends = !cut && digest.heard.is_some() && line_word(&joined_text, &[]).is_none()
+        && (on_line || matches!(hands_on, HandOn::Order | HandOn::Question) || looks_like_action_request(&joined_text, &agents));
+    if !cut && !sends {
         return Some(joined_text);
     }
     let my_id = rt.cut_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
     // Close marks the end before taking this lock. A turn queued before it must not reinstall the half.
     if rt.overheard.lock().unwrap_or_else(|e| e.into_inner()).ended(&digest.call) {
-        return None;
+        return sends.then_some(joined_text);
     }
+    // He began again before these words were written down.
+    let speaks = rt.speaking.lock().unwrap_or_else(|e| e.into_inner()).contains(&digest.call);
     slot.insert(digest.call.clone(), PendingCut {
         id: my_id,
         row: digest.ask_id.clone(),
@@ -420,9 +471,11 @@ pub(super) fn maybe_join_cut_sentence(
         nudged_at: None,
         heard: digest.heard.clone(),
         whole: false,
+        sends,
+        until: speaks.then(|| Instant::now() + SEND_WAITS_WHILE_HE_SPEAKS),
     });
-    let order = hand_on(&joined_text, &digest.routing_seat_names()) == HandOn::Order;
-    if !order {
+    let order = hands_on == HandOn::Order;
+    if !order && !sends {
         let (pending, gate, asked, words, call) = (Arc::clone(&rt.pending_cut), Arc::clone(&rt.gate), cfg.clone(), joined_text.clone(), digest.call.clone());
         let _ = std::thread::Builder::new().name("voice-whole".into()).spawn(move || {
             fleetd_infra::dutyio::fold("voice-front", || {
@@ -435,7 +488,7 @@ pub(super) fn maybe_join_cut_sentence(
             });
         });
     }
-    let mut deadline = Instant::now() + CUT_SENTENCE_WAIT;
+    let mut deadline = Instant::now() + if sends { SEND_WAITS } else { CUT_SENTENCE_WAIT };
     let mut nudged = false;
     loop {
         if rt.closing.load(Ordering::SeqCst) {
@@ -451,6 +504,7 @@ pub(super) fn maybe_join_cut_sentence(
                 slot.remove(&digest.call);
                 return Some(joined_text);
             }
+            Some(p) if p.sends => deadline = p.until.unwrap_or(deadline),
             None => return None,
             _ => {}
         }
@@ -463,6 +517,10 @@ pub(super) fn maybe_join_cut_sentence(
         if nudged {
             slot.remove(&digest.call);
             break;
+        }
+        if sends {
+            slot.remove(&digest.call);
+            return Some(joined_text);
         }
         // Still nothing after 8 s of silence: nudge softly once, wake nobody, keep first half for continuation.
         nudged = true;

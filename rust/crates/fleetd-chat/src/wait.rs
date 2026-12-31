@@ -5,7 +5,7 @@ use crate::duty::map_err;
 use crate::error::{ChatError, Result};
 use crate::nativejoin::{session_busy, WaitFence};
 use crate::roster::aliases_for;
-use crate::store::{slug, ChatStore, DM_PREFIX};
+use crate::store::{agent_lane, slug, ChatStore, DM_PREFIX};
 use crate::types::ChatRow;
 use fleetd_infra::time::{instant_now, park_for};
 use fleetd_infra::{crypto, duty::Refusal};
@@ -181,6 +181,9 @@ pub fn caught_up(
     let mut short: Vec<String> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let settings = store.settings();
+    let later = crate::look::ForLater::of(store, &settings, seat).filter(|later| !later.moves());
+    let mut waits: Vec<String> = Vec::new();
     for r in &rooms {
         let outcome: std::result::Result<(), String> = (|| {
             use std::os::unix::fs::MetadataExt;
@@ -203,6 +206,10 @@ pub fn caught_up(
             let end = crate::wake::baseline(store, r, false, None).map_err(|e| e.to_string())?;
             if end.get("dev").is_none_or(Value::is_null) { return Ok(()); }
             let cur = crate::cursor::checked(store, r, seat, session, false).0.and_then(|v| v.as_object().cloned());
+            if later.as_ref().is_some_and(|later| crate::rows::read_checked(store, r).rows.iter().any(|row| later.keeps(row))) {
+                waits.push(r.clone());
+                return Ok(());
+            }
             let (by, mine, whole, lost) = passed(store, r, cur.as_ref(), &end, seat, &sc);
             let commit_one = |sess: Option<&str>| {
                 crate::cursor::commit(store, r, seat, sess, Some(end.clone()), Some(end.clone())).map_err(|e| e.to_string())
@@ -222,7 +229,7 @@ pub fn caught_up(
     let mut ranked: Vec<(String, usize)> = total.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let senders = ranked.iter().map(|(who, n)| format!("{who} {n}")).collect::<Vec<_>>().join(", ");
-    let room_count = rooms.len().saturating_sub(failed.len());
+    let room_count = rooms.len().saturating_sub(failed.len() + waits.len());
     let plural = |n: usize, one: &str| if n == 1 { one.to_string() } else { format!("{one}s") };
     let tail = if senders.is_empty() { String::new() } else { format!(": {senders}") };
     let mut lines = vec![format!(
@@ -242,6 +249,9 @@ pub fn caught_up(
             "[fleet chat] the row your mark stood after is gone, so the count starts at the oldest row and may hold rows you read, in: {}",
             gone.join(", ")
         ));
+    }
+    if !waits.is_empty() {
+        lines.push(format!("[fleet chat] not passed over, for a question from outside waits there and comes in a turn of its own: {}", waits.join(", ")));
     }
     if !failed.is_empty() {
         lines.push(format!("[fleet chat] these rooms did not move and stay where they stood: {}", failed.join("; ")));
@@ -342,7 +352,7 @@ fn is_addressed_to_row(
     my_names: &BTreeSet<String>,
 ) -> bool {
     let from = row.get("from").and_then(Value::as_str).unwrap_or("");
-    if let Some(owner) = room.strip_prefix(DM_PREFIX) {
+    if let Some(owner) = agent_lane(room).strip_prefix(DM_PREFIX) {
         if my_names.iter().any(|m| slug(m) == owner || crate::store::seat_key(m) == owner)
             && (!my_names.iter().any(|m| m.eq_ignore_ascii_case(from))
                 || crate::deliverable::is_helper_dm(row))
@@ -407,6 +417,9 @@ struct PendingRing {
     /// `(room, row_id)` pairs offered on this ring, logged to the delivery trace when `chat.rung` confirms it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     delivered: Vec<(String, String)>,
+    /// Of a watch that follows: a helper's arm of one is refused (rules/sidechain_beacon.ts), so its confirmation is the seat's.
+    #[serde(default)]
+    follow: bool,
 }
 
 #[derive(Debug)]
@@ -438,7 +451,7 @@ fn ring_offers(seat_lower: &str, session: Option<String>, events: Vec<Event>, ro
             .partition(|(room, _)| last || left.get(room.as_str()) == Some(&0));
         positions = later;
         let ring = PendingRing { seat_lower: seat_lower.to_string(), session: session.clone(), positions: now, whole: event.whole,
-            seq: 0, at: Some(instant_now()), bell: if last { bell.take() } else { None }, delivered };
+            seq: 0, at: Some(instant_now()), bell: if last { bell.take() } else { None }, delivered, follow: false };
         (event.line, ring)
     }).collect()
 }
@@ -465,6 +478,7 @@ struct CarriedEntry {
 
 #[derive(Debug, Default)]
 struct WakeState {
+    closing: bool,
     generation: u64,
     arm_seq: u64,
     carry_seq: u64,
@@ -724,6 +738,18 @@ impl WakePlane {
         Self { instance, state: Mutex::new(state), cond: Condvar::new() }
     }
 
+    /// End only the hold. Superseding would end the client too; a timeout makes it
+    /// ask the successor, which also honors confirmations of rings already offered.
+    pub(crate) fn close_waits(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closing = true;
+        self.cond.notify_all();
+    }
+
+    fn rearm(&self, state: &WakeState) -> WaitOutcome {
+        WaitOutcome::empty(format!("{}:{}:more", self.instance, state.generation), self.instance.clone(), false, None, true)
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_for_parked(&self, seat: &str) {
         let want = seat.trim().to_lowercase();
@@ -895,12 +921,11 @@ impl WakePlane {
                 None => return Ok(0),
             },
         };
-        // A delegate of this session (a subagent or a Workflow agent) ran a chat call inside the mark, so this confirmation
-        // may be the delegate's (delivery::delegate_marked). The wake cursor still moves: it only says "do not ring this
-        // again" and records no delivery, and the seat's own --follow beacon shares the session, so holding it re-rang the
-        // same rows at every wait of the mark (tests/rung_delegate_mark.rs counted 6 offers in 6 waits). The doorbell's bell
+        // A delegate of this session (a subagent or a Workflow agent) ran a chat call inside the mark, so the confirmation of a
+        // one-shot wait may be the delegate's (delivery::delegate_marked); a follower's is the seat's. The wake cursor still moves: it only says "do not ring this
+        // again" and records no delivery, and holding it re-rang the same rows at every wait of the mark. The doorbell's bell
         // is not rung: that would mark the offered rows shown, and the rows stay owed by the read cursor.
-        let marked = crate::delivery::delegate_marked(&store.settings(), store, entry.session.as_deref());
+        let marked = !entry.follow && crate::delivery::delegate_marked(&store.settings(), store, entry.session.as_deref());
         for (room, pos) in &entry.positions {
             let _held = crate::cursor::moving(store, room, seat, entry.session.as_deref())?;
             commit_offered_wake(store, room, seat, entry.session.as_deref(), pos)?;
@@ -1012,14 +1037,13 @@ impl WakePlane {
             guard.record_arm(seat_lower.clone(), req.kind.clone(), id, crate::readop::now_epoch_f64());
             let mut stood = false;
             while !guard.is_retired(id) && guard.moved_to(&seat_lower, req.release.as_deref(), id).is_none()
-                && guard.taken(id, &seat_lower, req, stood)
+                && (guard.closing || guard.taken(id, &seat_lower, req, stood))
             {
                 stood = true;
                 let left = end.saturating_duration_since(instant_now());
-                if left.is_zero() {
-                    let tok = format!("{}:{}:more", self.instance, guard.generation);
+                if guard.closing || left.is_zero() {
                     guard.waiters.remove(&id);
-                    return Ok(WaitOutcome::empty(tok, self.instance.clone(), false, None, true));
+                    return Ok(self.rearm(&guard));
                 }
                 guard = self.cond.wait_timeout(guard, park_for(left.min(Duration::from_secs(1))))
                     .map_err(|_| map_err(ChatError::UnknownStorage("wake plane condvar poisoned".into())))?.0;
@@ -1068,6 +1092,7 @@ impl WakePlane {
         }
         loop {
             if guard.is_retired(waiter_id) || !guard.is_current(seat_lower, &req.kind, waiter_id) { return None; }
+            if guard.closing { return Some(self.rearm(&guard)); }
             let wait = next.after.saturating_duration_since(instant_now());
             if wait.is_zero() { break; }
             guard = self.cond.wait_timeout(guard, park_for(wait)).ok()?.0;
@@ -1077,7 +1102,15 @@ impl WakePlane {
         drop(guard);
         let ring_id = crypto::hex_encode(&crypto::random_bytes::<12>().unwrap_or([0u8; 12]));
         crate::ringkeep::keep(store, seat_lower, &ring_id, serde_json::to_value(&pending).unwrap_or(Value::Null), req.rings_max);
+        let marked = crate::delivery::offered(store, &req.seat, &pending.delivered);
         let mut guard = self.state.lock().ok()?;
+        if guard.closing {
+            let out = self.rearm(&guard);
+            drop(guard);
+            crate::delivery::not_offered(store, &req.seat, &marked);
+            let _ = crate::ringkeep::take(store, seat_lower, &ring_id);
+            return Some(out);
+        }
         guard.hold(ring_id.clone(), pending, req.rings_max);
         let token = next.token.clone();
         if !next.offers.is_empty() {
@@ -1149,6 +1182,7 @@ impl WakePlane {
                 if let Some(rel) = guard.moved_to(seat_lower, req.release.as_deref(), waiter_id) {
                     return Ok(WaitOutcome::empty(base_token.unwrap_or(tok), self.instance.clone(), false, Some(rel), false));
                 }
+                if guard.closing { return Ok(self.rearm(&guard)); }
                 guard.scan_progress_seq += 1;
                 let used = guard.scan_progress_seq;
                 let prog = guard.scan_progress.get_mut(&held_key).map(|kept| { kept.0 = used; Arc::clone(&kept.1) }).unwrap_or_default();
@@ -1241,6 +1275,10 @@ impl WakePlane {
                         return self.offer_ring(store, req, seat_lower, waiter_id, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
                     }
                     held_now = true;
+                    // What a wait that ends with its line prints before that, nobody reads yet.
+                    if req.follow && scan.digest.is_none() {
+                        scan.digest = crate::boundary::watch_tells(store, &req.seat, &names_vec, found.iter().map(|f| (f.room.as_str(), &f.row)));
+                    }
                     if scan.omitted == 0 { held_rooms.clear(); }
                     held_rooms.extend(found.iter().map(|f| f.room.clone()));
                     if let Ok(mut guard) = self.state.lock() { guard.set_held_rooms(held_key.clone(), held_rooms.clone()); }
@@ -1294,7 +1332,7 @@ impl WakePlane {
             let guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
             let park_until = recheck_at.map_or(end, |r| r.min(end));
             let _ = self.cond.wait_timeout_while(guard, park_for(park_until.saturating_duration_since(now)), |g| {
-                g.generation == mine_gen
+                !g.closing && g.generation == mine_gen
                     && g.is_current(seat_lower, &req.kind, waiter_id)
                     && !g.is_retired(waiter_id)
                     && !g.is_reaped(seat_lower, &req.kind, req.pid, req.start)
@@ -1321,22 +1359,27 @@ impl WakePlane {
     ) -> std::result::Result<WaitOutcome, Refusal> {
         let events = format_ring_line(store, &req.seat, my_names, &scan, req.follow);
         let mut offers = ring_offers(seat_lower, req.session.clone(), events, &scan.room_rows, scan.positions, bell);
+        offers.iter_mut().for_each(|(_, ring)| ring.follow = req.follow);
         let Some((ring_line, pending)) = offers.pop_front() else { return Err(map_err(ChatError::UnknownStorage("a ring with no event".into()))) };
         let ring_id = crypto::hex_encode(&crypto::random_bytes::<12>().unwrap_or([0u8; 12]));
         // Kept on disk before the answer leaves and outside the plane's lock, so a restart before chat.rung loses no ring.
         crate::ringkeep::keep(store, seat_lower, &ring_id, serde_json::to_value(&pending).unwrap_or(Value::Null), req.rings_max);
+        let marked = crate::delivery::offered(store, &req.seat, &pending.delivered);
         let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
         let current = crate::cursor::check_cutoff(scan_cutoff).is_ok()
             && !(guard.is_retired(waiter_id)
                 || guard.is_reaped(seat_lower, &req.kind, req.pid, req.start)
                 || !guard.is_current(seat_lower, &req.kind, waiter_id));
-        if !current {
+        if !current || guard.closing {
             let late = crate::cursor::check_cutoff(scan_cutoff).is_err();
-            let gen = guard.generation;
+            let out = if current { self.rearm(&guard) } else {
+                WaitOutcome::empty(format!("{}:{}", self.instance, guard.generation), self.instance.clone(), true, None, false)
+            };
             drop(guard);
+            crate::delivery::not_offered(store, &req.seat, &marked);
             let _ = crate::ringkeep::take(store, seat_lower, &ring_id);
             if late { return Err(session_busy()); }
-            return Ok(WaitOutcome::empty(format!("{}:{gen}", self.instance), self.instance.clone(), true, None, false));
+            return Ok(out);
         }
         guard.hold(ring_id.clone(), pending, req.rings_max);
         guard.set_held_rooms((seat_lower.to_string(), req.session.clone(), req.ambient), remaining_held);
@@ -1743,7 +1786,7 @@ fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Ma
         return "ask";
     }
     let fyi = crate::address::declared_fyi(text);
-    if crate::post::from_a_room_elsewhere(row) {
+    if crate::post::brings_a_person(row) {
         return "ask";
     }
     if service {
@@ -1781,7 +1824,8 @@ fn wake_kinds(settings: &crate::settings::Settings) -> Vec<String> {
     if kinds.is_empty() || kinds.iter().any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "*" | "all")) { Vec::new() } else { kinds }
 }
 
-fn wake_kind_allowed(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> bool {
+/// Whether a row's kind may wake a parked `chat.wait` (`chat.wait.wake_kinds`, [`WAKE_KINDS`]).
+pub(crate) fn wake_kind_allowed(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> bool {
     let kind = classify_wake_kind(settings, room, row, names);
     let kinds = wake_kinds(settings);
     kinds.is_empty() || kinds.iter().any(|k| k.trim().eq_ignore_ascii_case(kind))
@@ -2161,8 +2205,10 @@ fn scan_unread_for_wait(
         let mut ack_map: Option<std::sync::Arc<crate::pending::AckMap>> = None;
         let next_off = win.entries.last().map(|(_, _, end)| *end).unwrap_or(win.base);
         let mut had_non_wake = false;
+        let shown_past = crate::delivery::shown_past(store, &settings, &r, seat, session);
         for (maybe_row, start, end) in win.entries {
             let Some(row) = maybe_row else { continue; };
+            if shown_past.contains(&crate::cursor::occurrence(dev, ino, start)) { continue; }
             if crate::render::truthy(row.get("ack"))
                 || crate::render::truthy(row.get("ambient"))
                 || crate::render::truthy(row.get("restored"))
@@ -2555,7 +2601,7 @@ mod tests {
             [(0, false, 2), (0, false, 0), (1, true, 1)]);
         assert_eq!(offers.iter().map(|(_, r)| r.whole.get("ops").map_or(0, Vec::len)).collect::<Vec<_>>(), [2, 0, 1]);
         let ring = PendingRing { seat_lower: "alice".into(), session: None, positions: scan.positions, whole: all,
-            seq: 0, at: None, bell: None, delivered: vec![("ops".into(), "000000000001".into())] };
+            seq: 0, at: None, bell: None, delivered: vec![("ops".into(), "000000000001".into())], follow: false };
         let mut saved = serde_json::to_value(&ring).unwrap();
         plane.state.lock().unwrap().hold("offer".into(), serde_json::from_value(saved.clone()).unwrap(), 3);
         saved.as_object_mut().unwrap().remove("whole");
@@ -2655,7 +2701,7 @@ mod tests {
                     whole: BTreeMap::new(),
                     seq: 0, at: None,
                     bell: None,
-                    delivered: Vec::new(),
+                    delivered: Vec::new(), follow: false,
                 };
                 guard.hold(format!("ring:{n}"), ring, 3);
             }

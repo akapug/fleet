@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 import (
 	"encoding/json"
@@ -121,9 +121,7 @@ func TestJobListNamesTheProjectItLists(t *testing.T) {
 	}{
 		{"a page short of the limit", map[string]any{"next_before": 41}, []string{"--limit", "2500"}, "cut at 2 jobs, the most one answer holds (read.page_rows); older ones: --before 41"},
 		{"a page with no limit asked", map[string]any{"next_before": 41}, nil, "--before 41"},
-		{"the end of fabd's record", map[string]any{"next_before": nil, "held_since": 1797882980.5, "held_where": "retention"}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. What fabd keeps of them: retention under its state root."},
-		{"the end of the record with no keeper named", map[string]any{"next_before": nil, "held_since": 1797882980.5}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. No copy of them is named"},
-		{"the end of the record held by the load bound", map[string]any{"next_before": nil, "held_since": 1797882980.5, "held_where": "fabd.sqlite3"}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. What fabd keeps of them: fabd.sqlite3 under its state root."},
+		{"the end of fabd's record", map[string]any{"next_before": nil, "held_since": 1797882980.5, "held_where": "fabd.sqlite3"}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones: --since 24h (or 7d, 14d); one reads by its id (fab job get JOB)"},
 		{"all that was asked, and more exist", map[string]any{"next_before": 41}, []string{"--limit", "2"}, "cut at 2 jobs, the --limit asked; older ones: --before 41"},
 		{"every job there is", map[string]any{"next_before": nil}, []string{"--limit", "2500"}, ""},
 	} {

@@ -3190,7 +3190,7 @@ fn cron_first(cron: &str, from: i64, zone: &fleetd_infra::time::Zone) -> Option<
 /// (`scheduled_task_fire`, a `turnOrigin: scheduled` turn) or a CronDelete's non-error result, and a CronCreate's
 /// result arms a job (its `toolUseResult.id`, else the id in its text). An ended id stays ended (compaction copies
 /// old records forward), and a job armed again with the same cron and prompt replaces the old one. A durable job
-/// (`durable: true`) lives in the project's.claude/scheduled_tasks.json and survives a restart, so it is never
+/// (`durable: true`) lives in the project's .claude/scheduled_tasks.json and survives a restart, so it is never
 /// named; a recurring job past its `maxAgeMs` from its `createdAt` has ended by Claude Code's own age bound. A
 /// one-shot whose moment passed is left out, or, when it passed no earlier than the newest carry (less
 /// [`MISSED_GRACE_MS`]), named `missed`. `now_ms` 0: no time bound.

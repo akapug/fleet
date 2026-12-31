@@ -98,7 +98,8 @@ pub(super) struct EndLog {
 
 impl EndLog {
     /// `filters`: the names each `cargo test` of the job's command filters by.
-    pub(super) fn inspect<E>(run_result: &Result<ExecutionOutput, E>, filters: &[Vec<String>]) -> Self {
+    /// `node_test_cmd`: whether the job's command runs `node --test` alone, wraps a runner, or runs another/compound command.
+    pub(super) fn inspect<E>(run_result: &Result<ExecutionOutput, E>, filters: &[Vec<String>], node_test_cmd: NodeTestCommand) -> Self {
         let Ok(o) = run_result else { return Self::default() };
         let wide = read_log_tail(&o.log_path, WIDE_END_BYTES);
         if o.cancelled || o.overrun {
@@ -115,13 +116,13 @@ impl EndLog {
             let not_exec = if matches!(o.exit_code, 126 | 127) { not_executable_in_tree(buf) } else { None };
             // `timeout`'s own 124, with no word of whose timeout it was: the job's command ran past a bound it named.
             let cut = o.exit_code == 124 && !cut_named_in_log(buf);
-            let says = no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf))
+            let says = no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf)).or_else(|| no_card(buf)).or_else(|| no_target(buf))
                 .or_else(|| first_compiler_error(buf))
                 .or_else(|| not_exec.as_deref().map(not_executable_why));
             (no_tool(o.exit_code, buf), move_ok && not_exec.is_none(), not_exec, cut, disk_full_line(buf), full_disk_end(buf), says, false, false)
         } else {
             // A part of a whole ask may hold a changed module that has no test of its own.
-            match with_empty_filter(log_says(&wide, wide_cut), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
+            match with_empty_filter(log_says_with_cmd(&wide, wide_cut, node_test_cmd), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
                 Some(ls) => (false, false, None, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
                 None => (false, false, None, false, None, None, None, false, false),
             }
@@ -258,6 +259,28 @@ fn no_kvm(tail: &[u8]) -> Option<String> {
     static LOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:/dev/kvm|kvm kernel module)\b.*(?:permission denied|not writable)|permission denied\b.*/dev/kvm").unwrap());
     LOST.is_match(&String::from_utf8_lossy(tail))
         .then(|| "its log says /dev/kvm could not be opened: a job has it only when it asks. To ask, add --require probe=kvm-qemu to the fab command".to_owned())
+}
+
+/// What to do, when `tail` holds a program's word that it found no graphics card (SANDBOX_SH closes them to a job that did not ask).
+fn no_card(tail: &[u8]) -> Option<String> {
+    static LOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)/dev/(?:nvidia|kfd|dri/render)\S*.*(?:permission denied|no such file)|(?:permission denied|no such file)\b.*/dev/(?:nvidia|kfd|dri/render)|nvidia-smi has failed|failed to initialize nvml|no cuda gpus are available|no cuda-capable device").unwrap());
+    LOST.is_match(&String::from_utf8_lossy(tail))
+        .then(|| "its log says a program found no graphics card: a job sees one only when it asks. To ask, add --work-kind card to the fab command, and --host with a computer that has one".to_owned())
+}
+
+/// What to do, when `tail` holds rustup's or rustc's word that this box lacks a compile target: a job cannot add
+/// one, the toolchain is read-only to it.
+fn no_target(tail: &[u8]) -> Option<String> {
+    static LOST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"toolchains/([^/\s]+?)-(?:x86_64|aarch64)-[^/\s]+/lib/rustlib/([a-z0-9_]+-[^/\s']+)\S*: Read-only file system|the `([a-z0-9_]+-[^`]+)` target may not be installed").unwrap()
+    });
+    let text = String::from_utf8_lossy(tail);
+    let c = LOST.captures(&text)?;
+    let ask = match (c.get(1), c.get(2), c.get(3)) {
+        (Some(version), Some(target), _) => format!("rust_toolchain_target={}+{}", version.as_str(), target.as_str()),
+        (_, _, target) => format!("rust_target={}", target?.as_str()),
+    };
+    Some(format!("its log says this box has no such compile target, and a job cannot add one. To be placed where it is, add --require {ask} to the fab command, once for each target it builds"))
 }
 
 static RUSTC_ERR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^error(?:\[E\d+\])?: .+").unwrap());
@@ -853,6 +876,7 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     let mut last_cargo_line: Option<usize> = None;
     let mut last_go_line: Option<usize> = None;
     let mut last_unittest: Option<(usize, usize, usize, usize)> = None;
+    let mut unittests_after_last_run: Vec<(usize, usize, usize)> = Vec::new();
     let lines: Vec<&str> = text.lines().skip(usize::from(cut)).map(str::trim_end).collect();
     let part = text.lines().any(|l| l.starts_with(crate::reds_first::AGAIN_LINE));
 
@@ -888,6 +912,9 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
             };
             if let Some((end_idx, status_line)) = status_at {
                 if let Some((u_failed, u_skipped)) = parse_unittest_status(status_line) {
+                    if let Some((prev_ran, prev_failed, prev_skipped, _)) = last_unittest {
+                        unittests_after_last_run.push((prev_ran, prev_failed, prev_skipped));
+                    }
                     last_unittest = Some((ran, u_failed, u_skipped, end_idx));
                 }
             }
@@ -927,7 +954,28 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
 
     if let Some((u_ran, u_failed, u_skipped, u_end)) = last_unittest {
         if last_cargo_line.is_none_or(|c| u_end > c) && last_go_line.is_none_or(|g| u_end > g) {
-            let line = if u_skipped > 0 {
+            let nested = last_cargo_line.is_some() || last_go_line.is_some();
+            let (e_ran, e_failed, e_skipped): (usize, usize, usize) = if nested {
+                (0, 0, 0)
+            } else {
+                unittests_after_last_run.iter().fold((0, 0, 0), |(r, f, s), (er, ef, es)| (r + er, f + ef, s + es))
+            };
+            let u_ran = u_ran + e_ran;
+            let u_failed = u_failed + e_failed;
+            let u_skipped = u_skipped + e_skipped;
+            let suites = if nested { 1 } else { unittests_after_last_run.len() + 1 };
+            let line = if suites > 1 {
+                let head = if cut { format!("at least {} in {suites} suites", plural(u_ran, "test", "tests")) } else { format!("{} in {suites} suites", plural(u_ran, "test", "tests")) };
+                let head = if cut { format!("{head}, the log's start was not read") } else { head };
+                if u_skipped > 0 {
+                    format!("{head}, {u_failed} failed, {u_skipped} skipped")
+                } else if u_failed > 0 {
+                    format!("{head} ({u_failed} failed)")
+                } else {
+                    head
+                }
+            } else if u_skipped > 0 {
+                // One suite: the same words as today.
                 format!("{}, {u_failed} failed, {u_skipped} skipped", plural(u_ran, "test", "tests"))
             } else if u_failed > 0 {
                 format!("{} ({u_failed} failed)", plural(u_ran, "test", "tests"))
@@ -997,14 +1045,306 @@ pub(super) struct LogSays {
     pub(super) zero_tests_fail: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum NodeTestCommand {
+    /// Direct `node --test ...` or a shell script with only fail-fast non-test setup before `node --test` and no pipes,
+    /// `||`, subshells, or other runners. Any non-`node --test` red tally before `node --test`'s own green closing
+    /// summary block came from a fixture inside it.
+    Exclusive,
+    /// Single wrapper command (e.g. `pnpm test:shards`, or a direct `log_says` call with no argv): a fixture red tally
+    /// is answered only when bracketed inside one `node --test` run (`✔`/`▶`/`TAP` before it, green `node --test`
+    /// closing block after it, and no summary block in between).
+    #[default]
+    Wrapper,
+    /// A compound command with `;`/`|`/`||`/subshells, or another test runner (`vitest`, `jest`, `pytest`, `cargo`, ...):
+    /// never silence an earlier runner's red tally.
+    Other,
+}
+
+fn strip_wrappers<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+    loop {
+        let Some((&word, tail)) = words.split_first() else { return words };
+        if crate::kind_identity::is_assign(word) {
+            words = tail;
+            continue;
+        }
+        let name = fleetd_infra::shell::basename(word);
+        if !matches!(name, "env" | "exec" | "time" | "nohup" | "command" | "nice" | "ionice" | "stdbuf" | "timeout") {
+            return words;
+        }
+        if name == "command" && tail.first().is_some_and(|a| matches!(*a, "-v" | "-V")) {
+            return &[];
+        }
+        let mut rest = tail;
+        while let Some(&opt) = rest.first().filter(|a| a.starts_with('-')) {
+            if opt == "--" { rest = &rest[1..]; break; }
+            let takes_val = match name {
+                "env" => matches!(opt, "-u" | "-C" | "--unset" | "--chdir"),
+                "timeout" => matches!(opt, "-k" | "-s" | "--kill-after" | "--signal"),
+                "nice" => opt == "-n",
+                "ionice" => matches!(opt, "-c" | "-n"),
+                "stdbuf" => matches!(opt, "-i" | "-o" | "-e"),
+                "exec" => opt == "-a",
+                _ => false,
+            };
+            rest = rest.get(if takes_val { 2.. } else { 1.. }).unwrap_or_default();
+        }
+        if name == "timeout" { rest = rest.get(1..).unwrap_or_default(); }
+        words = rest;
+    }
+}
+
+fn is_node_test_invocation(words: &[&str]) -> bool {
+    let Some((&prog, args)) = words.split_first() else { return false };
+    if fleetd_infra::shell::basename(prog) != "node" { return false; }
+    let (mut i, mut has_test) = (0, false);
+    while let Some(&a) = args.get(i) {
+        if a == "--" { break; }
+        if matches!(a, "-e" | "--eval" | "-p" | "--print") { return false; }
+        if a == "--test" { has_test = true; i += 1; continue; }
+        if matches!(
+            a,
+            "-r" | "--require" | "--import" | "-C" | "--conditions" | "--loader" | "--experimental-loader"
+                | "--test-name-pattern" | "--test-reporter" | "--test-reporter-destination"
+                | "--test-concurrency" | "--test-shard" | "--test-timeout" | "--test-global-setup"
+                | "--env-file" | "--env-file-if-exists" | "--max-old-space-size"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') { i += 1; continue; }
+        break;
+    }
+    has_test
+}
+
+fn is_safe_node_test_setup(words: &[&str]) -> bool {
+    let Some((&prog, args)) = words.split_first() else { return true };
+    let base = fleetd_infra::shell::basename(prog);
+    if matches!(
+        base,
+        "set" | "shopt" | "cd" | "pushd" | "popd" | "export" | "unset" | "umask" | "ulimit" | "mkdir" | "rm"
+            | "rmdir" | "cp" | "mv" | "ln" | "touch" | "chmod" | "true" | ":" | "test" | "[" | "[[" | "echo"
+            | "printf" | "pwd" | "which" | "git" | "corepack"
+    ) {
+        return true;
+    }
+    matches!(base, "pnpm" | "npm" | "yarn" | "bun")
+        && args.iter().find(|a| !a.starts_with('-')).is_some_and(|v| matches!(*v, "install" | "i" | "ci" | "build"))
+}
+
+fn is_other_test_runner(words: &[&str]) -> bool {
+    let Some((&prog, args)) = words.split_first() else { return false };
+    let base = fleetd_infra::shell::basename(prog);
+    if matches!(base, "vitest" | "jest" | "pytest" | "py.test" | "playwright" | "mocha" | "ava" | "cargo" | "go" | "python" | "python3")
+        || base.starts_with("python3.")
+    {
+        return true;
+    }
+    matches!(base, "npx" | "pnpx" | "pnpm" | "npm" | "yarn" | "bun")
+        && args.iter().any(|a| matches!(fleetd_infra::shell::basename(a), "vitest" | "jest" | "playwright" | "mocha" | "ava"))
+}
+
+fn shell_inline_script<'a>(args: &'a [&'a str]) -> Option<(bool, &'a str)> {
+    let (mut i, mut inline, mut set_e) = (0, false, false);
+    while let Some(&a) = args.get(i).filter(|a| a.len() > 1 && a.starts_with(['-', '+'])) {
+        if a == "--" { i += 1; break; }
+        let minus = a.starts_with('-');
+        if !a.starts_with("--") {
+            let flags = &a[1..];
+            if minus && flags.contains('n') { return None; }
+            if minus && flags.contains('c') { inline = true; }
+            if flags.contains('e') { set_e = minus; }
+            if flags.ends_with(['o', 'O']) {
+                if args.get(i + 1).copied() == Some("errexit") { set_e = minus; }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    inline.then(|| args.get(i).map(|&s| (set_e, s))).flatten()
+}
+
+pub(super) fn node_test_command(argv: &[String]) -> NodeTestCommand {
+    if argv.is_empty() { return NodeTestCommand::Wrapper; }
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let rest = strip_wrappers(&words);
+    let Some((&prog, args)) = rest.split_first() else { return NodeTestCommand::Wrapper };
+    if is_node_test_invocation(rest) { return NodeTestCommand::Exclusive; }
+    if matches!(fleetd_infra::shell::basename(prog), "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash") {
+        let Some((mut set_e, script)) = shell_inline_script(args) else { return NodeTestCommand::Wrapper };
+        let Some(tokens) = crate::compiler_use::tokenize_shell(script) else { return NodeTestCommand::Other };
+        let (mut segments, mut cur, mut skip): (Vec<(Vec<String>, Option<String>)>, Vec<String>, bool) = (Vec::new(), Vec::new(), false);
+        for (tok, operator) in tokens {
+            if skip { skip = false; continue; }
+            if operator {
+                if matches!(tok.as_str(), "|" | "|&" | "||" | "&" | "(" | ")" | ";;") {
+                    return NodeTestCommand::Other;
+                }
+                if matches!(tok.as_str(), ";" | "&&" | "\n") {
+                    segments.push((std::mem::take(&mut cur), Some(tok)));
+                } else if tok.bytes().all(|b| matches!(b, b'<' | b'>' | b'&')) && (tok.contains('<') || tok.contains('>')) {
+                    skip = true;
+                }
+            } else {
+                cur.push(tok);
+            }
+        }
+        segments.push((cur, None));
+        let (mut saw_node_test, mut all_exclusive, mut has_other, mut non_empty) = (false, true, false, 0usize);
+        let mut pending_non_failfast = false;
+        for (cmd, sep_after) in &segments {
+            let cmd_words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            let stripped = strip_wrappers(&cmd_words);
+            if !stripped.is_empty() {
+                if non_empty > 0 && pending_non_failfast { return NodeTestCommand::Other; }
+                non_empty += 1;
+                if stripped[0] == "set" {
+                    let mut k = 1;
+                    while let Some(&flag) = stripped.get(k) {
+                        if flag == "--" { break; }
+                        let minus = flag.starts_with('-');
+                        let plus = flag.starts_with('+');
+                        if (minus || plus) && flag.len() > 1 && !flag.starts_with("--") && !flag.starts_with("++") {
+                            let body = &flag[1..];
+                            if body.contains('e') { set_e = minus; }
+                            if body.ends_with(['o', 'O']) {
+                                if stripped.get(k + 1).copied() == Some("errexit") { set_e = minus; }
+                                k += 2;
+                                continue;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                if is_node_test_invocation(stripped) {
+                    saw_node_test = true;
+                } else if !is_safe_node_test_setup(stripped) {
+                    all_exclusive = false;
+                    if is_other_test_runner(stripped) { has_other = true; }
+                }
+                pending_non_failfast = false;
+            }
+            if let Some(sep) = sep_after.as_deref() {
+                if matches!(sep, ";" | "\n") && !set_e { pending_non_failfast = true; }
+            }
+        }
+        if has_other { return NodeTestCommand::Other; }
+        if saw_node_test && all_exclusive { return NodeTestCommand::Exclusive; }
+        return NodeTestCommand::Wrapper;
+    }
+    if is_other_test_runner(rest) { NodeTestCommand::Other } else { NodeTestCommand::Wrapper }
+}
+
+fn parse_node_summary_kv<'a>(line: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let (k, v) = line.strip_prefix(prefix)?.split_once(' ')?;
+    match k {
+        "tests" | "suites" | "pass" | "fail" | "cancelled" | "skipped" | "todo"
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => Some((k, v)),
+        "duration_ms"
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') && v.bytes().any(|b| b.is_ascii_digit()) => Some((k, v)),
+        _ => None,
+    }
+}
+
+fn is_node_test_progress(line: &str) -> bool {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("✔ ").and_then(|s| s.strip_suffix("ms)")) {
+        if let Some((_, dur)) = rest.rsplit_once('(') {
+            return !dur.is_empty() && dur.bytes().all(|b| b.is_ascii_digit() || b == b'.') && dur.bytes().any(|b| b.is_ascii_digit());
+        }
+    }
+    if t.starts_with("▶ ") || line == "TAP version 13" || t.starts_with("# Subtest: ") { return true; }
+    t.strip_prefix("ok ").and_then(|r| r.split_once(" - "))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_node_test_failure_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("✖ ").and_then(|s| s.strip_suffix("ms)")) {
+        if let Some((_, dur)) = rest.rsplit_once('(') {
+            if !dur.is_empty() && dur.bytes().all(|b| b.is_ascii_digit() || b == b'.') && dur.bytes().any(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    t.starts_with("not ok ")
+}
+
+fn green_node_test_spans(lines: &[&str], cmd: NodeTestCommand) -> Vec<std::ops::Range<usize>> {
+    if cmd == NodeTestCommand::Other { return Vec::new(); }
+    let mut spans = Vec::new();
+    let (mut i, mut prev_summary_end) = (0usize, 0usize);
+    while i < lines.len() {
+        let pfx = if parse_node_summary_kv(lines[i], "ℹ ").is_some() {
+            Some("ℹ ")
+        } else if parse_node_summary_kv(lines[i], "# ").is_some() {
+            Some("# ")
+        } else {
+            None
+        };
+        let Some(pfx) = pfx else { i += 1; continue };
+        let block_start = i;
+        let (mut tests, mut pass, mut fail, mut cancelled): (Option<usize>, Option<usize>, Option<usize>, Option<usize>) = (None, None, None, None);
+        while i < lines.len() {
+            let Some((k, v)) = parse_node_summary_kv(lines[i], pfx) else { break };
+            match k {
+                "tests" => tests = v.parse().ok(),
+                "pass" => pass = v.parse().ok(),
+                "fail" => fail = v.parse().ok(),
+                "cancelled" => cancelled = v.parse().ok(),
+                _ => {}
+            }
+            i += 1;
+        }
+        let block_end = i;
+        if fail.is_some() {
+            let green = tests.is_some_and(|n| n > 0)
+                && pass.is_some_and(|p| p > 0)
+                && fail == Some(0)
+                && cancelled.unwrap_or(0) == 0;
+            if green && !lines[prev_summary_end..block_start].iter().any(|l| is_node_test_failure_line(l)) {
+                match cmd {
+                    NodeTestCommand::Exclusive => spans.push(prev_summary_end..block_start),
+                    NodeTestCommand::Wrapper => {
+                        if let Some(rel) = lines[prev_summary_end..block_start].iter().position(|l| is_node_test_progress(l)) {
+                            spans.push((prev_summary_end + rel + 1)..block_start);
+                        }
+                    }
+                    NodeTestCommand::Other => {}
+                }
+            }
+            prev_summary_end = block_end;
+        }
+    }
+    spans
+}
+
 /// `exit 0, but the end of this log says: ...`, or None when the last LOG_END_BYTES of `read` hold no red. `read` is the
 /// last bytes of the log, and the count of tests that ran is taken over all of it. `cut` says it starts inside the log, so
 /// its first line may be the rest of a longer one and is not read.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
+    log_says_with_cmd(read, cut, NodeTestCommand::Wrapper)
+}
+
+pub(super) fn log_says_with_cmd(read: &[u8], cut: bool, node_test_cmd: NodeTestCommand) -> Option<LogSays> {
+    /// Cargo's closing line under --no-fail-fast, `error: 2 targets failed:`: all a cut pipe may leave of a red.
+    fn targets_failed(line: &str) -> bool {
+        line.strip_prefix("error: ").and_then(|r| r.strip_suffix(" targets failed:").or_else(|| r.strip_suffix(" target failed:")))
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+    }
     static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
     // pytest; vitest and jest; playwright; node --test. Each is the runner's own summary line.
     static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:=+ )?([1-9]\d* failed)\b.* in \d|^ *Tests:? +([1-9]\d* failed)\b|^ +([1-9]\d* failed)$|^(?:ℹ|#) (fail [1-9]\d*)$").unwrap()
+    });
+    static NODE_FAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:ℹ|#) fail [1-9]\d*$").unwrap()
+    });
+    static CARGO_PASSED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^test result: \w+\. [1-9]\d* passed;").unwrap()
     });
     // Python unittest closing summary: `FAILED (failures=1)` / `FAILED (errors=2)`.
     static UNITTEST: LazyLock<Regex> = LazyLock::new(|| {
@@ -1040,11 +1380,48 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
     let text = COLOUR.replace_all(&text, "");
     let end_cut = cut || read.len() >= LOG_END_BYTES;
     let lines: Vec<&str> = text.lines().skip(usize::from(end_cut)).map(str::trim_end).collect();
-    let (mut cargo, mut cargo_err, mut go, mut go_pkg) = (0usize, false, 0usize, 0usize);
+    let green_node = green_node_test_spans(&lines, node_test_cmd);
+    let in_green_node = |idx: usize| green_node.iter().any(|r| r.contains(&idx));
+    let says_own_red = |line: &str| line.starts_with("test result: FAILED") || line.starts_with("error: test failed, to rerun pass") || targets_failed(line);
+    let opens_run = |line: &str| {
+        line.strip_prefix("running ")
+            .and_then(|rest| rest.strip_suffix(" tests").or_else(|| rest.strip_suffix(" test")))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            || line.trim_start().starts_with("Running ") && line.contains(" (")
+            || line.trim_start().starts_with("Doc-tests ")
+    };
+    // A runner's own red is looked for over ALL of `read`, not only the last LOG_END_BYTES `lines`: a red that stands
+    // above the window (a first crate's FAILED run) is still the job's red, and a later crate's `test result: ok`
+    // inside the window must not answer it (the log read green and the job's real red is lost). When the log was cut
+    // (it starts inside the log, not at a line) a red above the window is unseen, and the note counts (below). The
+    // same bracket runs over all lines of `read`: a Go red (`--- FAIL:`, a package's FAIL, a summary line) outside a
+    // passing run is the job's red too, not only a cargo one.
+    let all_read = String::from_utf8_lossy(&read);
+    let all_read_lines: Vec<&str> = all_read.lines().map(str::trim_end).collect();
+    // A red word is output of a passing test only inside that test's own bracket: after the last run-opener line
+    // above it, and before the first result line after that one. A red that stands below its own run's result line
+    // belongs to no bracket (a suite whose verdict a pipe cut off between two green cargo runs) and counts. A bracket
+    // also closes void at the next run-opener line: a run whose result line a pipe cut off borrows no later run's ok.
+    // `in_passing_run` over one slice; the same bracket runs over all of `read` (all_read_lines) and the window.
+    let in_passing_run = |slice: &[&str], idx: usize| slice[..idx].iter().rposition(|l| opens_run(l)).is_some_and(|at| {
+        slice[at + 1..].iter().position(|l| l.starts_with("test result: ") || opens_run(l)).is_some_and(|off| at + 1 + off > idx && slice[at + 1 + off].starts_with("test result: ok"))
+    });
+    // A runner's own red: a cargo verdict, or a Go red (`--- FAIL:`, a package's FAIL, a runner's summary line) that
+    // stands outside a passing run's bracket. A red inside a passing run is a passing test's own output, not the job's.
+    // The cheap words are asked first: a line that matches no red word never pays for the bracket scan (a 679 KB log
+    // of ok lines would otherwise make judging quadratic).
+    let is_runner_red = |idx: usize, line: &str| says_own_red(line) || ((line.starts_with("--- FAIL: ") || GO_PKG_FAIL.is_match(line) || SUMMARY.is_match(line) || UNITTEST.is_match(line)) && !in_passing_run(&all_read_lines, idx));
+    let own_red_anywhere = all_read_lines.iter().enumerate().any(|(i, l)| is_runner_red(i, l));
+    // fab's own note counts when a runner's own red stands anywhere in the log (the note is its trace, and a red above
+    // the window is still the job's red), or when it stands in no passing run's bracket and no ok result line above it
+    // answers it. When the log was cut (truncated, first line partial) a red may stand above the window unseen, so the
+    // note counts whatever the ok says. `cut` is the truncation flag, not the window's end_cut (always true here).
+    let note_counts = |idx: usize| own_red_anywhere || (!in_passing_run(&lines, idx) && !(cut || lines[..idx].iter().rposition(|l| l.starts_with("test result: ")).is_some_and(|at| lines[at].starts_with("test result: ok"))));
+    let (mut cargo, mut cargo_err, mut go, mut go_pkg) = (0usize, None::<&str>, 0usize, 0usize);
     let (mut no_target, mut compile_err, mut debug_id): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let (mut test_quoted, mut rc_quoted) = (Vec::<String>::new(), Vec::<String>::new());
     let (mut gate_done, mut gate_green, mut gate_red, mut red_on_purpose) = (false, false, false, false);
-    for &line in &lines {
+    for (idx, &line) in lines.iter().enumerate() {
         if let Some(part) = line.strip_prefix("land-gate: ") {
             gate_done |= part == "done";
             if let Some((_, rc)) = part.strip_prefix("part ").and_then(|p| p.split_once(" exit ")) {
@@ -1053,27 +1430,31 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
         } else if let Some(why) = line.strip_prefix(RED_ON_PURPOSE_PREFIX) {
             if !why.trim().is_empty() { red_on_purpose = true; }
         } else if line.starts_with("test result: FAILED") {
-            cargo += 1;
+            if !in_green_node(idx) { cargo += 1; }
         } else if line.starts_with("error: test failed, to rerun pass") {
-            cargo_err = true;
+            if !in_green_node(idx) { cargo_err.get_or_insert("error: test failed"); }
+        } else if targets_failed(line) {
+            if !in_green_node(idx) { cargo_err = Some(line); }
         } else if let Some(c) = NO_TEST_TARGET.captures(line) {
-            if no_target.is_none() { no_target = Some(c[1].to_owned()); }
+            if !in_green_node(idx) && no_target.is_none() { no_target = Some(c[1].to_owned()); }
         } else if let Some(c) = COMPILE_ERR.captures(line) {
-            if compile_err.is_none() { compile_err = Some(c[1].to_owned()); }
+            if !in_green_node(idx) && compile_err.is_none() { compile_err = Some(c[1].to_owned()); }
         } else if line.starts_with("--- FAIL: ") {
-            go += 1;
+            if !in_green_node(idx) && !in_passing_run(&lines, idx) { go += 1; }
         } else if GO_PKG_FAIL.is_match(line) {
-            go_pkg += 1;
+            if !in_green_node(idx) && !in_passing_run(&lines, idx) { go_pkg += 1; }
         } else if let Some(id) = line.strip_prefix("[fab.test.failure_debug] ") {
-            if debug_id.is_none() && !id.trim().is_empty() { debug_id = Some(id.trim().to_owned()); }
+            if debug_id.is_none() && !id.trim().is_empty() && note_counts(idx) { debug_id = Some(id.trim().to_owned()); }
         } else if let Some(said) = SUMMARY.captures(line).and_then(|c| c.iter().skip(1).flatten().next().map(|m| m.as_str()))
             .or_else(|| UNITTEST.captures(line).map(|c| c.get(1).unwrap().as_str()))
         {
-            if !test_quoted.iter().any(|q| q == said) { test_quoted.push(said.to_owned()); }
+            if in_green_node(idx) && !NODE_FAIL.is_match(line) { continue; }
+            if !in_passing_run(&lines, idx) && !test_quoted.iter().any(|q| q == said) { test_quoted.push(said.to_owned()); }
         }
     }
     let vitest_startup = lines.iter().enumerate().any(|(i, &line)| {
-        VITEST_BANNER.is_match(line)
+        !in_green_node(i)
+            && VITEST_BANNER.is_match(line)
             && lines[i + 1..]
                 .iter()
                 .copied()
@@ -1099,12 +1480,11 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
     }
     // A land gate gives its own verdict per part, and its tests print planted reds.
     if gate_done && gate_green && !gate_red { return None; }
-    let has_runner_red = cargo > 0 || cargo_err || no_target.is_some() || compile_err.is_some()
+    let has_runner_red = cargo > 0 || cargo_err.is_some() || no_target.is_some() || compile_err.is_some()
         || go > 0 || go_pkg > 0 || !test_quoted.is_empty();
     let has_any_red = has_runner_red || debug_id.is_some() || !rc_quoted.is_empty();
     let failed = has_any_red && !red_on_purpose;
-    // A test job whose log's own count is 0 ran nothing: a filter that matched nothing ends 0 and reads green.
-    if !has_any_red && test_summary(read, cut).is_some_and(|s| s.ran == 0) {
+    if !has_any_red && !lines.iter().any(|l| CARGO_PASSED.is_match(l)) && test_summary(read, cut).is_some_and(|s| s.ran == 0) {
         return Some(LogSays {
             reason: "no test ran (count 0): a filter that matched nothing runs nothing and ends 0, so this job proved nothing".into(),
             failed: false,
@@ -1113,7 +1493,7 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
     }
     let mut items: Vec<String> = Vec::new();
     if cargo > 0 { items.push(format!("test result: FAILED ({cargo})")); }
-    else if cargo_err { items.push("error: test failed".to_owned()); }
+    else if let Some(said) = cargo_err { items.push(said.to_owned()); }
     if let Some(nt) = no_target { items.push(nt); }
     if let Some(ce) = compile_err { items.push(ce); }
     if go > 0 { items.push(format!("--- FAIL ({go})")); }
@@ -1159,6 +1539,7 @@ type Program = (String, Option<(usize, usize)>);
 /// beside a suite that has it is how cargo runs every name. Each call's programs stand under its own `Finished` line;
 /// where the log does not hold one such part for each call, which call ran what cannot be told and nothing changes.
 pub(super) fn with_empty_filter(said: Option<LogSays>, read: &[u8], cut: bool, filters: &[Vec<String>]) -> Option<LogSays> {
+    if counted_elsewhere(read) { return said; }
     static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
     static BUILT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*Finished .*target\(s\) in ").unwrap());
     static ENDED: LazyLock<Regex> = LazyLock::new(|| {
@@ -1215,6 +1596,13 @@ pub(super) fn with_empty_filter(said: Option<LogSays>, read: &[u8], cut: bool, f
     })
 }
 
+/// Whether the log holds the line `fab test`'s own judge prints when a name ran 0 tests in one of its places but another place ran it: "fab test: NAME ran 0 tests in FILE, counted elsewhere" (byname.go's `group`).
+fn counted_elsewhere(read: &[u8]) -> bool {
+    String::from_utf8_lossy(read)
+        .lines()
+        .any(|l| l.starts_with("fab test: ") && l.ends_with(", counted elsewhere"))
+}
+
 /// The seconds a line's own ` in 12.17s` names, as milliseconds.
 fn cargo_secs(line: &str) -> Option<u64> {
     let t = line.rsplit_once(" in ")?.1.trim();
@@ -1245,7 +1633,7 @@ pub(super) fn cargo_phases(tail: &[u8]) -> Vec<StepUse> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cargo_phases, first_compiler_error, log_says, test_summary, tests_red, MAX_CHARS};
+    use super::{cargo_phases, first_compiler_error, log_says, test_summary, tests_red, LOG_END_BYTES, MAX_CHARS};
 
     #[test]
     fn a_cargo_tests_log_says_how_long_it_compiled_and_how_long_it_tested() {
@@ -1280,6 +1668,12 @@ mod tests {
         assert!(got.failed, "{got:?}");
         assert!(got.reason.contains("could not compile `fleetd-fab` (lib)"), "{got:?}");
         assert!(got.reason.contains("red on purpose: NAME"), "{got:?}");
+
+        // job_53135aa8861c98114acbdbbc: --no-fail-fast and `| grep -v .. | tail` left cargo's closing line alone, exit 0, green.
+        for (red, said) in [("error: 1 target failed:\n    `-p fleetd-store --lib`\n", "error: 1 target failed:"), ("error: 2 targets failed:\n", "error: 2 targets failed:")] {
+            assert!(log_says(red.as_bytes(), false).is_some_and(|l| l.failed && l.reason.contains(said)), "{red}");
+        }
+        assert_eq!(log_says(b"  \"error: 1 target failed:\"\nerror: 1 target failed: said a test of ours\n", false), None);
 
         let quoted = b"running 1 test\n  \"error: could not compile `fake` (lib)\"\ntest prints_compile_err ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
         assert_eq!(log_says(quoted, false), None);
@@ -1325,6 +1719,97 @@ mod tests {
         assert!(long_fail.failed, "{long_fail:?}");
         assert!(long_fail.reason.contains("red on purpose: NAME"), "{long_fail:?}");
         assert!(long_fail.reason.chars().count() <= 200, "{long_fail:?}");
+    }
+
+    #[test]
+    fn a_note_of_a_passing_runs_own_words_is_answered_while_a_failed_runs_stays_red() {
+        // The end of that job's log, cut to its last dozen lines: every test said ok, the run closed
+        // `test result: ok. 8 passed`, and fab's note stands after it with the debugger's words under it.
+        let job = concat!(
+            "test tests::pa_nav_code_graph_reads_shebang_scripts_and_names_text_hits_on_a_miss ... ok\n",
+            "\n",
+            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 2290 filtered out; finished in 0.70s\n",
+            "\n",
+            "test rules: 10310 tests of 102 crates keep them; 328 can skip and still say ok (--names lists them)\n",
+            "[fab] building: 12 of 25 libraries came from the node's cache, 13 compiled (87 s one after another)\n",
+            "\n",
+            "[fab.test.failure_debug] tests::wanted\n",
+            "pa debug: the test FAILED, no debugger values: its 60 s cap (--cap-s) ran out before the test stopped at a line: 1 s finding its program, 55 s building it anew with full debug information\n",
+            "  `tests` of the name was not found at src/mcp-server/src/file_check_packages.rs:204: taken as the only function named `wanted`\n",
+            "fabd-node: this job's own layer over shared folder 1 held 1093443584 bytes, in memory\n",
+            "\n",
+        );
+        assert_eq!(log_says(job.as_bytes(), false), None, "{job}");
+
+        // The same log with one test result FAILED is judged red: a runner's own verdict is never answered by a
+        // sibling's ok, so the note beside it counts and says what decided the job.
+        let failed = format!("{job}test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out\n");
+        let got = log_says(failed.as_bytes(), false).expect("a FAILED run must not pass silently");
+        assert!(got.failed && got.reason.contains("test result: FAILED (1)"), "{got:?}");
+
+        // Keep: a note that stands in a run whose own result is FAILED still fails the job — a runner's own verdict is
+        // never answered by a sibling's ok.
+        let in_failed_run = "running 1 test\ntest a_test ... FAILED\n\nfailures:\n\n---- a_test stdout ----\n\nfailures:\n    a_test\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n[fab.test.failure_debug] a_test\n";
+        let got = log_says(in_failed_run.as_bytes(), false).expect("a note in a FAILED run must not pass silently");
+        assert!(got.failed && got.reason.contains("test result: FAILED (1)"), "{got:?}");
+
+        // Keep: `red on purpose: NAME` still opts a red out while keeping the reason (the runner's own FAILED line is
+        // what a log like this names; the note under it is answered by it).
+        let marked = format!("red on purpose: a_test\n{in_failed_run}");
+        let ok = log_says(marked.as_bytes(), false).expect("opted-out note keeps reason");
+        assert!(!ok.failed && ok.reason.contains("test result: FAILED (1)"), "{ok:?}");
+
+        // Keep: a red that stands between two runs is no run's own output — a `cargo test` of a green run above, a Go
+        // suite whose verdict a pipe cut off, then another cargo run of a green run below. The ok below answers the
+        // run it belongs to, not the red above it.
+        let between_runs = concat!(
+            "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-fab/aaaaaaaa11111111/out/fleetd_fab-aaaaaaaa11111111)\n",
+            "running 1 test\ntest a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+            "--- FAIL: TestA (0.01s)\nFAIL\texample.org/m\t0.02s\n===== 1 failed in 0.5s =====\n",
+            "     Running tests/suite.rs (/tmp/fab-sccache/target/debug/build/fleetd-chat/bbbbbbbb22222222/out/suite-bbbbbbbb22222222)\n",
+            "running 1 test\ntest b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        );
+        let got = log_says(between_runs.as_bytes(), false).expect("a red between two runs must not pass silently");
+        assert!(got.failed && got.reason.contains("--- FAIL (1)"), "{got:?}");
+
+        // Keep: a log with no result line at all keeps today's reading — a pipe that cut the run's own verdict off
+        // leaves the note to say what it can.
+        let cut = "[fab.test.failure_debug] tests::wanted\n";
+        let got = log_says(cut.as_bytes(), false).expect("a note with no verdict above it must not pass silently");
+        assert!(got.failed && got.reason.contains("failure_debug: tests::wanted"), "{got:?}");
+
+        let ok_filler = "     Running unittests src/lib.rs (/t/target/debug/deps/bbbbbbbb11112222)\nrunning 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n";
+        let mut pad = String::new();
+        while pad.len() < LOG_END_BYTES { pad.push_str(ok_filler); }
+        let wide = format!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out\n\n{pad}[fab.test.failure_debug] a_test\n");
+        let got = log_says(wide.as_bytes(), false).expect("a red above the window must not pass silently");
+        assert!(got.failed, "a red above the window stays red (wide log, {} bytes)", wide.len());
+
+        let echo_then_go = "running go tests\n--- FAIL: TestA (0.01s)\nFAIL\texample.org/m\t0.02s\n";
+        let got = log_says(echo_then_go.as_bytes(), false).expect("a Go red after an echo must not pass silently");
+        assert!(got.failed && got.reason.contains("--- FAIL (1)"), "{got:?}");
+
+        let cut_borrows = concat!(
+            "running 1 test\ntest a ... ok\n",
+            "--- FAIL: TestA (0.01s)\nFAIL\texample.org/m\t0.02s\n",
+            "running 1 test\ntest b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        );
+        let got = log_says(cut_borrows.as_bytes(), false).expect("a cut run must not borrow a later ok");
+        assert!(got.failed && got.reason.contains("--- FAIL (1)"), "{got:?}");
+
+        let mut go_pad = String::new();
+        while go_pad.len() < LOG_END_BYTES { go_pad.push_str(ok_filler); }
+        let go_wide = format!("--- FAIL: TestA (0.01s)\nFAIL\texample.org/m\t0.02s\n\n{go_pad}[fab.test.failure_debug] example.org/m::TestA\n");
+        let got = log_says(go_wide.as_bytes(), false).expect("a Go red above the window must not pass silently");
+        assert!(got.failed, "a Go red above the window stays red (wide log, {} bytes)", go_wide.len());
+
+        let singular_borrows = concat!(
+            "running 2 tests\ntest x ... ok\n",
+            "--- FAIL: TestA (0.01s)\nFAIL\texample.org/m\t0.02s\n",
+            "running 1 test\ntest b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        );
+        let got = log_says(singular_borrows.as_bytes(), false).expect("a singular run must not borrow a later ok");
+        assert!(got.failed && got.reason.contains("--- FAIL (1)"), "{got:?}");
     }
 
     #[test]
@@ -1488,6 +1973,13 @@ mod tests {
         }
         let cut = said(&format!("cut line\n{found}"), true, &["gone", "here"]).expect("a cut log says so");
         assert!(cut.reason.contains("cannot be told") && !cut.zero_tests_fail, "{cut:?}");
+
+        let marker = "fab test: lanecap_sample:: ran 0 tests in rust/crates/fleetd-bones/src/lanecap_sample.rs, counted elsewhere\n";
+        let with_marker = format!("{empty}{found}{marker}");
+        assert_eq!(said(&with_marker, false, &["gone::", "here"]), None, "byname's line leaves the 0 to byname");
+        // The green run beside it keeps its count; only the empty call's 0 is answered.
+        let green = cargo(&[program("b", 0, 0, 3), program("b-suite", 21, 0, 9)]);
+        assert_eq!(said(&format!("{empty}{green}{marker}"), false, &["gone::", "here"]), None);
     }
 
     #[test]
@@ -1541,7 +2033,7 @@ mod tests {
             let path = dir.join(name);
             std::fs::write(&path, log).expect("the log stands where the run left it");
             let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput { exit_code: code, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None });
-            super::EndLog::inspect(&out, &[])
+            super::EndLog::inspect(&out, &[], super::NodeTestCommand::Wrapper)
         };
         let moved = ran("moved.log", 126, b"bash: line 1: foo: command not found\n");
         assert!(moved.lacks_tool && moved.lacks_tool_move && moved.not_executable.is_none() && moved.reason.is_none(), "a tool the box lacks moves: lack={} move={} own={:?}", moved.lacks_tool, moved.lacks_tool_move, moved.not_executable);
@@ -1613,7 +2105,7 @@ mod tests {
             let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput {
                 exit_code: code, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None,
             });
-            super::EndLog::inspect(&out, &[])
+            super::EndLog::inspect(&out, &[], super::NodeTestCommand::Wrapper)
         };
 
         // Exact witness shape of job_778acd850cd9266e5886d426 (ResourceWarning quotes fake cargo lines; unittest closes 149 / skipped=1 / exit 0).
@@ -1643,6 +2135,53 @@ mod tests {
             assert_eq!((got.ran, got.failed, got.line.as_str()), want, "{log}");
         }
 
+        let two_suites = concat!(
+            "Ran 302 tests in 39.824s\n\nOK\n",
+            "Ran 66 tests in 5.159s\n\nOK\n",
+        );
+        let got = test_summary(two_suites.as_bytes(), false).expect("two unittest suites");
+        assert_eq!((got.ran, got.failed, got.line.as_str()), (368, 0, "368 tests in 2 suites"));
+        // A failure in any one suite stays a failure (sum of failures, not the last suite's).
+        let one_red = "Ran 302 tests in 39.824s\n\nFAILED (failures=1)\nRan 66 tests in 5.159s\n\nOK\n";
+        let got = test_summary(one_red.as_bytes(), false).expect("one red suite");
+        assert_eq!((got.ran, got.failed, got.line.as_str()), (368, 1, "368 tests in 2 suites (1 failed)"));
+        let one_suite = "Ran 302 tests in 39.824s\n\nOK\n";
+        let got = test_summary(one_suite.as_bytes(), false).expect("one suite");
+        assert_eq!((got.ran, got.failed, got.line.as_str()), (302, 0, "302 tests"));
+        let cut_suites = "the rest of a line\nRan 302 tests in 39.824s\n\nOK\nRan 66 tests in 5.159s\n\nOK\n";
+        let got = test_summary(cut_suites.as_bytes(), true).expect("cut two suites");
+        assert_eq!((got.ran, got.line.as_str()), (368, "at least 368 tests in 2 suites, the log's start was not read"));
+
+        let piped = concat!(
+            "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-infra/8cd9103caea1bdaf/out/fleetd_infra-8cd9103caea1bdaf)\n",
+            "running 1 test\ntest gitstore::tests::a_store_at_or_under_the_pack_bound_is_left_alone ... ok\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 307 filtered out; finished in 0.00s\n",
+            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 479 filtered out; finished in 0.16s\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 923 filtered out; finished in 0.00s\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 683 filtered out; finished in 0.00s\n",
+        );
+        assert_eq!(log_says(piped.as_bytes(), false), None, "{piped}");
+        assert_eq!(test_summary(piped.as_bytes(), false).map(|s| s.ran), Some(0));
+        // A log with no test at all keeps its "no test ran".
+        assert!(log_says(b"running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n", false)
+            .is_some_and(|l| l.reason.starts_with("no test ran (count 0)")));
+
+        let fixture = "❯ source-census census-b.test.mjs (1 test | 1 failed) 8ms\nTest Files  1 failed | 3 passed (4)\n     Tests  1 failed | 3 passed (4)\n";
+        let node_red_then_green = format!("{fixture}✔ a test of ours (12ms)\nℹ tests 29\nℹ pass 29\nℹ fail 0\n");
+        assert!(log_says(node_red_then_green.as_bytes(), false).is_some_and(|l| l.failed), "{node_red_then_green}");
+        // Keep: a cargo FAILED under --no-fail-fast is answered by no sibling's green `test result: ok. 0 passed`.
+        let cargo_no_fail_fast = "test result: ok. 0 passed; 0 failed; 0 ignored\n     Running tests/suite.rs (/tmp/t/out/suite-0123456789abcdef)\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+        assert!(log_says(cargo_no_fail_fast.as_bytes(), false).is_some_and(|l| l.failed), "{cargo_no_fail_fast}");
+        // Keep: every red closing shape stays red, whatever green closing follows it.
+        for (log, said) in [
+            ("ℹ fail 1\n✔ a test of ours (12ms)\nℹ pass 28\nℹ fail 0\n", "fail 1"),
+            ("FAILED (failures=1)\nRan 10 tests in 0.250s\n\nℹ fail 0\n", "FAILED (failures=1)"),
+            ("=== 1 failed, 2 passed in 0.50s ===\nℹ fail 0\n", "1 failed"),
+        ] {
+            assert!(log_says(log.as_bytes(), false).is_some_and(|l| l.failed && l.reason.contains(said)), "{log}");
+        }
+
         // Exit-code reconciliation: contradictions say so in words and go by exit; agreements stay plain.
         for (name, code, log, want) in [
             ("fail-0.log", 0, "red on purpose: demo\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n", "log count contradicts exit 0 (parsed: 3 tests (1 failed)); going by exit 0"),
@@ -1656,5 +2195,118 @@ mod tests {
             assert_eq!(line.as_deref(), Some(want), "{name}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn node_test_fixture_tally_closed_by_fail_0_is_not_red_while_own_red_stays_red() {
+        use super::{log_says_with_cmd, node_test_command, NodeTestCommand};
+        let argv = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Command classification: sole node --test jobs (direct or fail-fast setup && node --test) are Exclusive;
+        // single wrappers stay Wrapper; pipes, non-fail-fast `;`, `||`, and other test runners stay Other.
+        assert_eq!(node_test_command(&argv(&["node", "--test", "scripts/tests/ci-api-shards.test.mjs"])), NodeTestCommand::Exclusive);
+        assert_eq!(node_test_command(&argv(&["node", "--test", "--test-name-pattern", "a|b", "scripts/tests/vitest-fixture.test.mjs"])), NodeTestCommand::Exclusive);
+        assert_eq!(node_test_command(&argv(&["bash", "-lc", "pnpm install --frozen-lockfile >/dev/null && node --test scripts/tests/ci-api-shards.test.mjs"])), NodeTestCommand::Exclusive);
+        assert_eq!(node_test_command(&argv(&["bash", "-lc", "set -euo pipefail; pnpm install --frozen-lockfile; node --test a.test.mjs"])), NodeTestCommand::Exclusive);
+        assert_eq!(node_test_command(&argv(&["pnpm", "test:shards"])), NodeTestCommand::Wrapper);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "printf 'hi\\n'"])), NodeTestCommand::Wrapper);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "vitest run | tail -3; node --test a.test.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "vitest run | tail -3 && node --test a.test.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "vitest run; node --test a.test.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "set -e; vitest run; node --test a.test.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "node --test a.mjs | head -20; vitest run | tail -3; node --test b.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "python3 -m unittest | tail -3; node --test a.mjs"])), NodeTestCommand::Other);
+        assert_eq!(node_test_command(&argv(&["bash", "-c", "node --test a.mjs; node --test b.mjs"])), NodeTestCommand::Other);
+
+        // Exact job_b1440d69ec85880d21353446 shape: node --test already running (`✔ ...`), vitest fixture prints
+        // `Tests  1 failed | 3 passed (4)`, test passes (`✔ ...`), node --test closes `ℹ tests 29 / ℹ pass 29 / ℹ fail 0`.
+        let witness = concat!(
+            "✔ host and worker counts share one Fab allowance (2.836501ms)\n",
+            " RUN  v4.1.0 /tmp/fabd-1000/gt-api-shard-fixture/apps/api\n",
+            " ❯  source-census  census-b.test.mjs (1 test | 1 failed) 8ms\n",
+            "   × real failure 7ms\n",
+            " Test Files  1 failed | 3 passed (4)\n",
+            "      Tests  1 failed | 3 passed (4)\n",
+            "   Start at  02:11:47\n",
+            "   Duration  286ms\n",
+            "✔ filtered API unions the native unfiltered census once (12560.464309ms)\n",
+            "ℹ tests 29\n",
+            "ℹ suites 0\n",
+            "ℹ pass 29\n",
+            "ℹ fail 0\n",
+            "ℹ cancelled 0\n",
+            "ℹ skipped 0\n",
+            "ℹ todo 0\n",
+            "ℹ duration_ms 131089.854958\n",
+            "fabd-node: this job's own layer over its prepared packages held 436424704 bytes, in memory\n",
+        );
+        assert_eq!(log_says(witness.as_bytes(), false), None, "{witness}");
+        assert_eq!(log_says_with_cmd(witness.as_bytes(), false, NodeTestCommand::Exclusive), None, "{witness}");
+        // Even bracketed text stays red when the command itself ran another runner or a compound pipe/`;` script.
+        assert!(log_says_with_cmd(witness.as_bytes(), false, NodeTestCommand::Other).is_some_and(|l| l.failed && l.reason.contains("1 failed")));
+
+        // Single-test filtered `node --test` where the fixture runs in test #1 (no prior `✔` line):
+        // green for an Exclusive `node --test` command, still red for Wrapper/Other (indistinguishable from `vitest; node --test`).
+        let first_test_fixture = concat!(
+            " RUN  v4.1.0 /tmp/fabd-1000/gt-api-shard-fixture/apps/api\n",
+            " Test Files  1 failed | 3 passed (4)\n",
+            "      Tests  1 failed | 3 passed (4)\n",
+            "✔ filtered API unions the native unfiltered census once (12560.464309ms)\n",
+            "ℹ tests 1\n",
+            "ℹ suites 0\n",
+            "ℹ pass 1\n",
+            "ℹ fail 0\n",
+        );
+        assert_eq!(log_says_with_cmd(first_test_fixture.as_bytes(), false, NodeTestCommand::Exclusive), None, "{first_test_fixture}");
+        assert!(log_says_with_cmd(first_test_fixture.as_bytes(), false, NodeTestCommand::Wrapper).is_some_and(|l| l.failed && l.reason.contains("1 failed")));
+        assert!(log_says_with_cmd(first_test_fixture.as_bytes(), false, NodeTestCommand::Other).is_some_and(|l| l.failed && l.reason.contains("1 failed")));
+
+        // TAP reporter (`--test-reporter=tap`) bracketing a vitest fixture inside a passing node --test run.
+        let tap_fixture = concat!(
+            "TAP version 13\n",
+            "# Subtest: filtered API\n",
+            "      Tests  1 failed | 3 passed (4)\n",
+            "ok 1 - filtered API\n",
+            "1..1\n",
+            "# tests 1\n",
+            "# suites 0\n",
+            "# pass 1\n",
+            "# fail 0\n",
+        );
+        assert_eq!(log_says(tap_fixture.as_bytes(), false), None, "{tap_fixture}");
+
+        // EndLog::inspect end-to-end with job_b1440d69ec85880d21353446's exact argv and exit 0.
+        let dir = std::env::temp_dir().join(format!("fab-log-says-17979-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("job_b1440d69.log");
+        std::fs::write(&path, first_test_fixture).expect("write log");
+        let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput {
+            exit_code: 0, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None,
+        });
+        let cmd = node_test_command(&argv(&["bash", "-lc", "pnpm install --frozen-lockfile >/dev/null && node --test scripts/tests/ci-api-shards.test.mjs"]));
+        let end = super::EndLog::inspect(&out, &[], cmd);
+        assert!(!end.failed && end.reason.is_none(), "failed={} reason={:?}", end.failed, end.reason);
+        let bad_cmd = node_test_command(&argv(&["bash", "-lc", "vitest run | tail -3; node --test scripts/tests/ci-api-shards.test.mjs"]));
+        let bad_end = super::EndLog::inspect(&out, &[], bad_cmd);
+        assert!(bad_end.failed && bad_end.reason.as_deref().is_some_and(|r| r.contains("1 failed")), "failed={} reason={:?}", bad_end.failed, bad_end.reason);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Real red closing summaries of a runner's own stay red (even under Exclusive when node --test itself fails
+        // or prints a red after its closing block, or when cancelled > 0 / zero tests / stray `# fail 0`).
+        for (cmd, log, said) in [
+            (NodeTestCommand::Exclusive, "✔ ok test (1ms)\n✖ broken test (2ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n", "fail 1"),
+            (NodeTestCommand::Exclusive, "ℹ tests 10\nℹ pass 9\nℹ fail 1\n✔ ok (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", "fail 1"),
+            (NodeTestCommand::Exclusive, "✔ ok (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n      Tests  1 failed | 3 passed (4)\n", "1 failed"),
+            (NodeTestCommand::Exclusive, "      Tests  1 failed | 3 passed (4)\n✖ broken (2ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", "1 failed"),
+            (NodeTestCommand::Exclusive, "      Tests  1 failed | 3 passed (4)\nℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ cancelled 1\n", "1 failed"),
+            (NodeTestCommand::Exclusive, "      Tests  1 failed | 3 passed (4)\nℹ tests 0\nℹ pass 0\nℹ fail 0\n", "1 failed"),
+            (NodeTestCommand::Exclusive, "      Tests  1 failed | 3 passed (4)\n# fail 0\n", "1 failed"),
+            (NodeTestCommand::Wrapper, " Test Files  1 failed | 3 passed (4)\n      Tests  1 failed | 3 passed (4)\n   Duration  286ms\n", "1 failed"),
+            (NodeTestCommand::Wrapper, "✔ a (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n      Tests  1 failed | 3 passed (4)\n✔ b (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", "1 failed"),
+            (NodeTestCommand::Other, "Ran 10 tests in 0.250s\n\nFAILED (failures=1)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", "FAILED (failures=1)"),
+            (NodeTestCommand::Other, "=== 1 failed, 2 passed in 0.50s ===\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", "1 failed"),
+        ] {
+            assert!(log_says_with_cmd(log.as_bytes(), false, cmd).is_some_and(|l| l.failed && l.reason.contains(said)), "{cmd:?}\n{log}");
+        }
     }
 }

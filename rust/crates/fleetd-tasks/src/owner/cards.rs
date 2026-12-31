@@ -8,13 +8,19 @@ use fleetd_infra::owner_wait::NOT_READ_BACK_KEY;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{
     card_rev, claimed, close_tail, filed_by_owner, objects, options, or, parse_body, pushed, py, pyrepr, s, sub, truthy,
-    By, Refused, ANSWERED, DISMISSED, NO_CHAT, WITHDRAWN,
+    By, Refused, ANSWERED, DISMISSED, FOR, NO_CHAT, RIGHT, WITHDRAWN,
 };
 use serde_json::{json, Map, Value};
 
 /// A card that hands the owner a command to paste is refused with 2, as `fleet asks` and `fab goal` refuse it.
 fn refused(say: Say, why: &str) -> Say {
     say.fail(if why.starts_with("REFUSED") { 2 } else { 1 }, &format!("fleet decide: {why}"))
+}
+
+/// What a card says beside its title, its flag for each: where, how long, what happens if not, and what was tried.
+fn answer_flags() -> impl Iterator<Item = (&'static str, String)> {
+    let keys = fleetd_infra::owner_wait::CARD_ANSWERS.into_iter().map(|(key, _)| key).filter(|key| *key != "do").chain([fleetd_infra::owner_wait::TRIED_KEY]);
+    keys.map(|key| (key, fleetd_infra::owner_wait::card_flag(key)))
 }
 
 fn card_done<T>(say: Say, res: Result<T, Refused>, ok: impl FnOnce(&mut Say, T)) -> Say {
@@ -51,13 +57,12 @@ pub(crate) fn command<'a>(
             let asker = pop_valued(&mut rest, "--asker");
             let source = pop_valued(&mut rest, "--source");
             let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-            let mut answers = Map::new();
-            for (key, _) in fleetd_infra::owner_wait::CARD_ANSWERS.iter().filter(|(key, _)| *key != "do") {
-                answers.insert((*key).to_owned(), serde_json::Value::from(
-                    pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(key)).unwrap_or_default()));
+            let mut answers: Map<String, Value> = answer_flags().map(|(key, flag)| (key.to_owned(), Value::from(pop_valued(&mut rest, &flag).unwrap_or_default()))).collect();
+            for (key, flag) in [(FOR, "--for"), (RIGHT, "--right")] {
+                if rest.iter().any(|w| w == flag) {
+                    answers.insert(key.to_owned(), Value::from(pop_valued(&mut rest, flag).unwrap_or_default()));
+                }
             }
-            answers.insert(fleetd_infra::owner_wait::TRIED_KEY.to_owned(), serde_json::Value::from(
-                pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(fleetd_infra::owner_wait::TRIED_KEY)).unwrap_or_default()));
             let mut refs = Vec::new();
             while rest.iter().any(|w| w == "--ref") {
                 if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
@@ -118,8 +123,9 @@ pub(crate) fn command<'a>(
                             say.err(&note);
                         }
                         say.out(&format!(
-                            "decision {} filed for the owner: {} ({}) — verdict will DM {}",
+                            "decision {} filed for the owner{}: {} ({}) — verdict will DM {}",
                             s(&row, "id"),
+                            whose(&row),
                             s(&row, "title"),
                             labels(&row),
                             s(&row, "asker")
@@ -238,15 +244,30 @@ pub(crate) fn command<'a>(
                 return say.fail(2, DECIDE_USAGE);
             }
             let rid = rest.remove(0);
+            if rest.iter().take_while(|w| *w != "--").any(|w| w == "--for" || w == "--right") {
+                return fail(say, 2, "a card keeps the project it was filed for: withdraw it, and file it again with --for PROJECT. Nothing was recorded");
+            }
             let rev = match take_rev(&mut rest) {
                 Ok(rev) => rev,
                 Err(why) => return fail(say, 2, &why),
             };
+            // The same flags as `file`, each of them where it stands before the title's words; one that is not named stays as it is.
+            let cut = rest.iter().position(|w| w == "--").unwrap_or(rest.len());
+            let (mut head, words) = (rest[..cut].to_vec(), rest[cut..].to_vec());
+            let mut answers = Map::new();
+            for (key, flag) in answer_flags() {
+                if !head.contains(&flag) { continue; }
+                match pop_valued(&mut head, &flag).map(|said| said.trim().to_owned()).filter(|said| !said.is_empty()) {
+                    Some(said) => answers.insert(key.to_owned(), Value::from(said)),
+                    None => return fail(say, 2, &format!("{flag} needs its words after it. Nothing was recorded")),
+                };
+            }
+            let rest = [head, words].concat();
             let (context, options) = match parse_body(body.unwrap_or(""), q.settings.max_options) {
                 Ok(parsed) => parsed,
                 Err(why) => return fail(say, 2, &why),
             };
-            card_done(say, q.cards.revise(chat, &rid, &context, options, &tail(&rest), rev, by, None), move |say, (row, _)| {
+            card_done(say, q.cards.revise(chat, &rid, &context, options, &tail(&rest), rev, by, None, &answers), move |say, (row, _)| {
                 say.out(&format!(
                     "decision {} revised to rev {}: {} ({}){}",
                     s(&row, "id"),
@@ -385,7 +406,7 @@ fn print_card(say: &mut Say, r: &Row) {
     let who = if filed_by_owner(r) {
         format!("to: {}", py(r.get("to")))
     } else {
-        format!("asker: {}", py(r.get("asker")))
+        format!("asker: {}{}", py(r.get("asker")), whose(r))
     };
     say.out(&format!(
         "{}  {:<9}  {}  {}{extra}  ({who})",
@@ -394,6 +415,11 @@ fn print_card(say: &mut Say, r: &Row) {
         py(r.get("ts")),
         py(r.get("title"))
     ));
+}
+
+/// Whose card it is beside the owner's: ", for PROJECT (right: kept)", or nothing.
+fn whose(row: &Row) -> String {
+    match s(row, FOR) { "" => String::new(), project => format!(", for {project} (right: {})", s(row, RIGHT)) }
 }
 
 fn indented(v: Option<&Value>, pad: &str) -> String {
@@ -488,7 +514,9 @@ fn show(say: &mut Say, r: &Row, chat: &dyn Chat) {
     }
     let v = sub(r, "verdict");
     if !v.is_empty() {
-        say.out(&format!("  verdict {} ({}): {}{}", py(v.get("ts")), py(v.get("by")), py(v.get("label")), fmt_comment(&v)));
+        let p = sub(&v, "person");
+        let who = if p.is_empty() { py(v.get("by")) } else { format!("{}, {} of {} on {}, id {}", s(&p, "name"), s(&p, "role"), s(&v, "project"), s(&v, "home"), s(&p, "id")) };
+        say.out(&format!("  verdict {} ({who}): {}{}", py(v.get("ts")), py(v.get("label")), fmt_comment(&v)));
         if let Some(Value::Object(g)) = v.get("authorize") {
             say.out(&format!("  authorized: {}", fmt_grant(g)));
             if truthy(v.get("set")) { say.out(&format!("  set at his press: {}", py(v.get("set")))); }

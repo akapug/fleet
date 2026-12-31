@@ -14,7 +14,7 @@
 .go>a b{overflow-wrap:anywhere}.go>a small{color:var(--mut)}
 .go>a span{grid-column:1/-1;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:var(--t-sm);overflow-wrap:anywhere}
 .go>a .none{color:var(--mut)}
-.go>.mf{padding-top:6px}.go>.mf>summary{align-content:start!important}
+.go>.saying{grid-column:2}.go>.mf{padding-top:6px}.go>.mf>summary{align-content:start!important}
 .go>p{grid-column:2;margin:0 0 6px;font-size:var(--t-sm);overflow-wrap:anywhere}.go>.bad{color:var(--bad)}.go>.idle{color:var(--warn)}.go>.ag-act,.go>form{grid-column:2}.go>.ag-act{display:flex;gap:6px}.go>.promises small{color:var(--mut)}
 .brief{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 14px;margin:8px 0}
 .brief dt{color:var(--mut)}.brief dd{margin:0;text-align:left;overflow-wrap:anywhere}

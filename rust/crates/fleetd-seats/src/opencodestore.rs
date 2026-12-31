@@ -1,4 +1,4 @@
-//! An OpenCode seat's own store, its read half that says how its newest turn ended. That CLI runs no turn hook (its family
+//! An OpenCode seat's own store, its read half that says how its newest turn ended, and what was said in it ([`talk`]). That CLI runs no turn hook (its family
 //! row names no hooks), so a hook record never answers for its turn; its store does: each turn closes with an "idle" row
 //! naming its outcome, and a refused one its error and the wait it asks ([`wall`]). The store is "<data home>/opencode/opencode.db", the data home the
 //! launch line's "XDG_DATA_HOME" names, else the folder fleet's own launch line gives the seat.
@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How many of a session's newest rows are searched for the end of its newest turn: a compaction or an instruction change
 /// writes rows after it.
@@ -45,12 +45,13 @@ struct CachedOpencodeDb {
     data_version: Option<i64>,
     holds: BTreeMap<String, bool>,
     ended: BTreeMap<String, Option<Ended>>,
+    talks: BTreeMap<String, Arc<Talk>>,
     tick: u64,
 }
 
 impl CachedOpencodeDb {
     fn query_count(&self) -> usize {
-        self.holds.len() + self.ended.len()
+        self.holds.len() + self.ended.len() + self.talks.len()
     }
 
     fn trim_queries_for_insert(&mut self) {
@@ -63,7 +64,7 @@ impl CachedOpencodeDb {
 
 impl CachedStore for CachedOpencodeDb {
     fn new(ino: (u64, u64), conn: Connection) -> Self {
-        Self { ino, conn, data_version: None, holds: BTreeMap::new(), ended: BTreeMap::new(), tick: 0 }
+        Self { ino, conn, data_version: None, holds: BTreeMap::new(), ended: BTreeMap::new(), talks: BTreeMap::new(), tick: 0 }
     }
 
     fn conn(&mut self) -> &mut Connection {
@@ -93,6 +94,7 @@ impl CachedStore for CachedOpencodeDb {
     fn clear_queries(&mut self) {
         self.holds.clear();
         self.ended.clear();
+        self.talks.clear();
     }
 
     fn not_regular(store: &Path) -> String {
@@ -191,10 +193,84 @@ pub fn holds(global: &Path, seat: &str, record: &Map<String, Value>, session: &s
     })
 }
 
+/// How many of a session's newest messages [`talk`] reads: a turn writes one at each step of its work.
+const TALK_BACK: i64 = 200;
+
+/// One message with words in it: the agent's own, or what was typed to it.
+#[derive(Debug, PartialEq)]
+pub struct Spoke {
+    pub agent: bool,
+    pub text: String,
+    pub at: f64,
+    /// The turn ended with it. One that went on to a tool, or is still being written, did not.
+    pub ended: bool,
+}
+
+/// What was said in a session, oldest first.
+#[derive(Debug, Default)]
+pub struct Talk {
+    pub spoke: Vec<Spoke>,
+    /// Older messages were not read.
+    pub earlier: bool,
+    /// Another number once somebody has spoken since.
+    pub mark: u64,
+}
+
+/// The words of "session"'s newest messages: whole texts alone, never what the model thought nor what a tool ran or answered. The
+/// talk of a helper is a session of its own. Err when the store does not read.
+pub fn talk(store: &Path, session: &str) -> Result<Arc<Talk>, String> {
+    let shown = store.display().to_string();
+    let unread = |e: rusqlite::Error| format!("{shown} did not read ({e})");
+    with_cached_db(store, |db| {
+        if let Some(held) = db.talks.get(session) {
+            return Ok(Arc::clone(held));
+        }
+        let mut talk = Talk::default();
+        {
+            let mut newest = db
+                .conn
+                .prepare_cached("with newest as (select id, seq, type, data, time_created, time_updated from session_message
+                        where session_id = ?1 and type in ('user', 'assistant') order by seq desc limit ?2)
+                    select n.id, n.type, coalesce(json_extract(n.data, '$.time.completed'), n.time_created), json_extract(n.data, '$.finish'),
+                        case n.type when 'user' then json_extract(n.data, '$.text') else json_extract(p.data, '$.text') end, max(n.time_updated, coalesce(p.time_updated, 0))
+                    from newest n left join session_part p on n.type = 'assistant' and p.session_id = ?1 and p.message_id = n.id and p.type = 'text'
+                    order by n.seq, p.ordinal")
+                .map_err(unread)?;
+            let mut rows = newest.query(rusqlite::params![session, TALK_BACK]).map_err(unread)?;
+            let (mut last, mut messages, mut spoken) = (String::new(), 0, String::new());
+            while let Some(row) = rows.next().map_err(unread)? {
+                let id: String = row.get(0).map_err(unread)?;
+                if id != last { messages += 1; last = id; }
+                let text: Option<String> = row.get(4).map_err(unread)?;
+                let Some(text) = text.filter(|t| !t.trim().is_empty()) else { continue };
+                talk.mark = talk.mark.max(row.get::<_, i64>(5).map_err(unread)? as u64);
+                // The texts of one message are one answer.
+                if spoken == last {
+                    if let Some(before) = talk.spoke.last_mut() { before.text = format!("{}\n\n{text}", before.text); }
+                    continue;
+                }
+                spoken.clone_from(&last);
+                let agent = row.get::<_, String>(1).map_err(unread)? == "assistant";
+                let finish: Option<String> = row.get(3).map_err(unread)?;
+                talk.spoke.push(Spoke { agent, text, at: row.get::<_, f64>(2).map_err(unread)? / 1000.0, ended: finish.is_some_and(|f| f != "tool-calls") });
+            }
+            talk.earlier = messages == TALK_BACK;
+        }
+        let talk = Arc::new(talk);
+        db.trim_queries_for_insert();
+        db.talks.insert(session.to_owned(), Arc::clone(&talk));
+        Ok(talk)
+    })
+}
+
+/// A message the model streams is written when it began and when it ends, nothing between: it reads as work for this long,
+/// so that one that stops in the middle is still found.
+const STREAM_MAX_S: f64 = 15.0 * 60.0;
+
 /// What "session"'s newest rows show of its work ([`crate::working::signs`]). A message's own row carries no words: what
 /// the model said and each tool it ran are parts of it. A turn whose model does not answer writes the row at each try,
 /// with the error and no part: that is no work.
-pub fn progress(store: &Path, session: &str) -> Result<crate::working::Signs, String> {
+pub fn progress(store: &Path, session: &str, now: f64) -> Result<crate::working::Signs, String> {
     use crate::working::{Signs, Why};
     let shown = store.display().to_string();
     let unread = |e: rusqlite::Error| format!("{shown} did not read ({e})");
@@ -219,6 +295,8 @@ pub fn progress(store: &Path, session: &str) -> Result<crate::working::Signs, St
                 let error = [&row["retry"]["error"], &row["error"]].into_iter().find_map(|e| e["type"].as_str());
                 signs.why = error.filter(|e| e.starts_with("provider.")).map(|e| if e == "provider.transport" { Why::ModelUnreachable } else { Why::ModelFails });
                 signs.why_at = signs.why.map(|_| *at);
+                let (began, ended) = (row["time"]["firstToken"].as_f64(), &row["time"]["completed"]);
+                signs.busy = error.is_none() && ended.is_null() && began.is_some_and(|ms| now - ms / 1000.0 < STREAM_MAX_S);
             }
             if kind != "assistant" {
                 continue;
@@ -309,12 +387,18 @@ mod tests {
             create table session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)").unwrap();
         let row = |seq: i64, data: &str| db.execute("insert into session_message values (?1, 's', 'assistant', ?1, 0, ?1 * 1000, ?2)", rusqlite::params![seq, data]).unwrap();
         row(1, r#"{"content":[],"retry":{"attempt":5,"error":{"type":"provider.transport","message":"ECONNREFUSED"}}}"#);
-        let gone = super::progress(&path, "s").unwrap();
+        let gone = super::progress(&path, "s", 10.0).unwrap();
         assert_eq!((gone.worked, gone.busy, gone.why, gone.why_at), (None, false, Some(Why::ModelUnreachable), Some(1.0)));
         row(2, r#"{"content":[]}"#);
         db.execute(r#"insert into session_part values ('2', 's', 0, 'tool', 'c1', 0, 3000, '{"type":"tool","state":{"status":"running"}}')"#, []).unwrap();
-        let building = super::progress(&path, "s").unwrap();
+        let building = super::progress(&path, "s", 10.0).unwrap();
         assert_eq!((building.worked, building.busy, building.why), (Some(3.0), true, None));
+        // As 2.5.1 keeps a long answer while it streams: a first token, no end, nothing written since.
+        row(3, r#"{"content":[],"time":{"created":4000,"firstToken":5000}}"#);
+        assert!(super::progress(&path, "s", 600.0).unwrap().busy);
+        assert!(!super::progress(&path, "s", 1000.0).unwrap().busy, "one that stopped in the middle");
+        row(4, r#"{"content":[],"time":{"created":4000,"firstToken":5000,"completed":6000}}"#);
+        assert!(!super::progress(&path, "s", 10.0).unwrap().busy);
         std::fs::remove_file(&path).unwrap();
     }
 }

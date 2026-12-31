@@ -7,12 +7,14 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/akapug/fleet/client/internal/byname"
 	"github.com/akapug/fleet/client/internal/fabd"
 )
 
@@ -389,6 +391,65 @@ func under(p, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
+var testFlagNames = []string{"artifact", "booking", "cancel-on-exit", "client-root", "compiler-use", "cores",
+	"cores-exact", "cores-max", "detach", "exact", "exclude-host", "executor", "fabd-repo", "fallback",
+	"focus", "independent-of-key", "input", "isolated-home", "isolated-network", "isolated-toolchain",
+	"job-id", "json", "key", "kind", "memory-gb", "no-answer-reuse", "no-supersede", "open-home", "p0", "plan",
+	"priority", "project", "push-qualification-json", "quiet", "quiet-node", "ref", "repo", "require", "research",
+	"role", "scratch-gb", "secret", "send", "send-loose", "serves", "slots", "strict", "suite", "supersede-key",
+	"wall-min"}
+
+// slippedFlag names the flag a command's first word means with its dashes put back, or "". The words must hold a second
+// lone "--" after it: `-- patch -p1 < x` is the patch program and its own redirect, and passes. The corrected line is
+// given whole, so a caller can paste it; the flags of the line that was typed are not carried, for they stand where
+// they belong and are not what slipped.
+func slippedFlag(command []string) string {
+	if len(command) < 2 || command[0] == "" || strings.HasPrefix(command[0], "-") {
+		return ""
+	}
+	name := command[0]
+	if !slices.Contains(testFlagNames, name) {
+		return ""
+	}
+	// A name that is a program of PATH is that program: `-- docker run --rm IMG` and `-- host -a example.com` are
+	// commands, not a flag whose dashes slipped.
+	if _, err := exec.LookPath(name); err == nil {
+		return ""
+	}
+	rest := command[1:]
+	i := slices.Index(rest, "--")
+	if i < 0 {
+		return ""
+	}
+	// The word after the slipped name is its value: a word that holds a blank is a command of its own, not a value.
+	if i == 0 || strings.ContainsAny(rest[0], " \t") {
+		return ""
+	}
+	fixed := append([]string{"fab test", "--" + name, rest[0]}, flagWords(rest[1:i])...)
+	if tail := rest[i+1:]; len(tail) > 0 {
+		fixed = append(fixed, "--")
+		for _, word := range tail {
+			fixed = append(fixed, byname.Quote(word))
+		}
+	}
+	return fmt.Sprintf("fab test: REFUSED, nothing sent: %s has a space: write --%s. This is the call that works:\n  %s",
+		name, name, strings.Join(fixed, " "))
+}
+
+// flagWords puts the dashes back on the words of a slipped flag line: a bare flag name becomes --NAME, and a word that
+// already holds a dash stands as it is.
+func flagWords(words []string) []string {
+	out := make([]string, len(words))
+	for i, word := range words {
+		if !strings.HasPrefix(word, "-") && slices.Contains(testFlagNames, word) {
+			out[i] = "--" + word
+		} else {
+			out[i] = word
+		}
+	}
+	return out
+}
+
 // hubOnlyPath is the refusal for a word of the command that names a plain file of this machine and nothing a node
 // holds, or "". It refuses only what it is sure of: a word that is not absolute, holds a shell word this does not
 // spell out, or names a directory, a link, a path a node may hold too, passes unchanged.
@@ -448,7 +509,7 @@ func inputDirNote(inputPath string, command []string) string {
 	return ""
 }
 
-func notExecutable(repoDir, tip string, command []string) string {
+func notExecutable(repoDir, tip string, command []string, readyCall string) string {
 	if len(command) == 0 || strings.HasPrefix(command[0], "-") || strings.ContainsAny(command[0], " \t") {
 		return ""
 	}
@@ -491,8 +552,12 @@ func notExecutable(repoDir, tip string, command []string) string {
 		} else {
 			runner = "; name the program that runs this file"
 		}
+		tail := ""
+		if readyCall != "" {
+			tail = ". This is the call that works, whole, ready to copy:\n  " + readyCall
+		}
 		return fmt.Sprintf("fab: REFUSED, nothing sent: %s is a file of the repository and not a program (git holds it "+
-			"as mode %s), so the node could only run it under bwrap and answer Permission denied%s", rel, mode, runner)
+			"as mode %s), so the node could only run it under bwrap and answer Permission denied%s%s", rel, mode, runner, tail)
 	}
 	return ""
 }
@@ -517,30 +582,27 @@ func runnerFor(name string) string {
 	return ""
 }
 
-// scriptWrites is the text ONE command gives to a program that makes a file: what a redirect names, what tee or
-// --output, --out or -o names, and what cp, mv, ln, touch or install makes. The caller hands in one command at a time
-// ([`commandsOf`]) and joins what every command writes: a file the script makes anywhere is the job's own.
-func scriptWrites(words []shellWord) []string {
-	var written []string
+func scriptMakes(words []shellWord) []string {
+	var made []string
 	for i, word := range words {
 		text := word.text
 		if word.redirect {
 			if k := strings.LastIndexByte(text, '>'); k >= 0 {
 				if rest := text[k+1:]; rest != "" {
-					written = append(written, rest)
+					made = append(made, rest)
 				}
 			}
 			if strings.HasSuffix(text, ">") && i+1 < len(words) {
-				written = append(written, words[i+1].text)
+				made = append(made, words[i+1].text)
 			}
 		}
 		if strings.HasPrefix(text, "-") {
 			flag, value, joined := strings.Cut(text, "=")
 			if flag == "--output" || flag == "--out" || flag == "-o" {
 				if joined {
-					written = append(written, value)
+					made = append(made, value)
 				} else if i+1 < len(words) {
-					written = append(written, words[i+1].text)
+					made = append(made, words[i+1].text)
 				}
 			}
 			continue
@@ -550,10 +612,10 @@ func scriptWrites(words []shellWord) []string {
 			continue
 		}
 		switch path.Base(text) {
-		case "tee", "touch":
+		case "tee", "touch", "mkdir", "truncate", "mktemp":
 			for _, next := range words[i+1:] {
 				if !strings.HasPrefix(next.text, "-") {
-					written = append(written, next.text)
+					made = append(made, next.text)
 				}
 			}
 		case "cp", "mv", "ln", "install":
@@ -567,11 +629,11 @@ func scriptWrites(words []shellWord) []string {
 				}
 			}
 			if last != "" && !target {
-				written = append(written, last)
+				made = append(made, last)
 			}
 		}
 	}
-	return written
+	return made
 }
 
 // wrappers are the words a command may open with before the name of its program.
@@ -640,14 +702,14 @@ func everyCommandWord(command []string) []string {
 		for _, segment := range segments {
 			flat = append(flat, nestedScript(segment)...)
 		}
-		var written []string
+		var made []string
 		for _, segment := range segments {
 			for _, one := range commandsOf(segment) {
-				written = append(written, scriptWrites(one)...)
+				made = append(made, scriptMakes(one)...)
 			}
 		}
 		for _, word := range flat {
-			if !slices.Contains(written, word.text) {
+			if !slices.Contains(made, word.text) {
 				words = append(words, word.text)
 			}
 		}

@@ -70,6 +70,8 @@ pub type AfterCommitFn = Box<dyn Fn(&Path, &Path)>;
 
 /// Environment and injectable seams for the monthly clean pass (`CleanEnv::live` in `gc_loop`, temp fixture in tests).
 pub struct CleanEnv {
+    /// Whether this computer's person asked for the clean, by making `backup_root`: nowhere else is a conversation deleted.
+    pub asked: bool,
     pub backup_root: PathBuf,
     pub proc_root: PathBuf,
     pub min_free_bytes: u64,
@@ -96,8 +98,10 @@ impl CleanEnv {
     /// Live production environment for the resident gc loop.
     pub fn live(global: &Path, push: OwnerPushDoor) -> Self {
         let push_global = global.to_path_buf();
+        let backup_root = default_backup_root();
         Self {
-            backup_root: default_backup_root(),
+            asked: backup_root.is_dir(),
+            backup_root,
             proc_root: PathBuf::from("/proc"),
             min_free_bytes: 60_000_000_000,
             sqlite_tmp_dir: None,

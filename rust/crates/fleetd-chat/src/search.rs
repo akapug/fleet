@@ -8,6 +8,7 @@ use crate::render::{clip, cut_tail, day_stamp, field, launder, py_repr, Budget, 
 pub const SEARCH_MAX_HITS: usize = 1000;
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
+use fleetd_room::SearchWords;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -46,8 +47,11 @@ pub fn search_rooms(store: &ChatStore, room: Option<&str>) -> Vec<String> {
     if keyed == canon { vec![canon] } else { vec![canon, keyed] }
 }
 
-fn clean_text(m: &Row) -> String {
-    launder(&field(m, "text", "").split_whitespace().collect::<Vec<_>>().join(" "))
+/// Who said it and the words on one line, as they stand before and after the colon; for the `owner` a person's own words
+/// (`members::own_words`).
+fn said_by(m: &Row, owner: bool) -> (String, String) {
+    let (who, said) = crate::members::own_words(m).filter(|_| owner).map_or_else(|| (field(m, "from", "?"), field(m, "text", "")), |(who, said)| (who, said.to_owned()));
+    (launder(&who), launder(&said.split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
 /// A hit's time, as a read prints a row's.
@@ -104,18 +108,18 @@ enum Sink<'a> {
     Count(&'a mut SeatDay, &'a OwnerClock),
 }
 
-pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings) -> String {
-    let (rid, clean) = (launder(&field(m, "id", "?")), clean_text(m));
+pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings, owner: bool) -> String {
+    let (rid, (who, clean)) = (launder(&field(m, "id", "?")), said_by(m, owner));
     const READ_FULL_ROW_BYTES: usize = 65_536;
     let (text, dropped, unit) = if full { clip(&clean, None, Some(READ_FULL_ROW_BYTES)) }
         else { clip(&clean, Some(crate::render::READ_ROW_CHARS), None) };
     let tail = if dropped > 0 { let cut = cut_tail(&rid, dropped, unit, full, None); format!(" {}", cut.strip_prefix('\n').unwrap_or(&cut)) } else { String::new() };
-    format!("[{rid}] {} {} {}: {text}{tail}", launder(room), stamp(m, settings), launder(&field(m, "from", "?")))
+    format!("[{rid}] {} {} {who}: {text}{tail}", launder(room), stamp(m, settings))
 }
 
 /// The newest of `hits` that fit, in time order: whole rows as `readop`'s newest-first read admits them, before them an
 /// address line for each older hit that fits its own budget, and first of all how many older ones were left out.
-fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, full: bool, settings: &Settings) -> Vec<String> {
+fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, full: bool, settings: &Settings, owner: bool) -> Vec<String> {
     const SEARCH_ADDR_CHARS: usize = 80;
     const SEARCH_MAX_ROWS: usize = 200;
     let (cap, addr) = (SEARCH_MAX_ROWS, SEARCH_ADDR_CHARS);
@@ -123,7 +127,7 @@ fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, f
     let mut newest_first = hits.kept.iter().rev().filter_map(|((_, room, _), line)| Some((targets[*room].0.as_str(), serde_json::from_str::<Row>(line).ok()?))).peekable();
     let mut lines = Vec::new();
     while let Some((room, m)) = newest_first.peek().filter(|_| lines.len() < cap) {
-        let line = search_line(room, m, full, settings);
+        let line = search_line(room, m, full, settings, owner);
         if !page.admit(&line) { break; }
         lines.push(line);
         newest_first.next();
@@ -131,8 +135,9 @@ fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, f
     let (shown, left) = (lines.len(), hits.total.saturating_sub(lines.len()));
     if left == 0 { lines.reverse(); return lines; }
     for (room, m) in newest_first {
-        let (body, _, _) = clip(&clean_text(&m), Some(addr), None);
-        let line = format!("[{}] {} {} {}: {body}", launder(&field(&m, "id", "?")), launder(room), stamp(&m, settings), launder(&field(&m, "from", "?")));
+        let (who, clean) = said_by(&m, owner);
+        let (body, _, _) = clip(&clean, Some(addr), None);
+        let line = format!("[{}] {} {} {who}: {body}", launder(&field(&m, "id", "?")), launder(room), stamp(&m, settings));
         if !addresses.admit(&line) { break; }
         lines.push(line);
     }
@@ -184,9 +189,9 @@ impl<'a> Said<'a> {
     }
 }
 
-/// What a search asks of every row: the lowered texts it must hold, the seat, and the times it starts and stops at.
+/// What a search asks of every row: the words it must hold, the seat, and the times it starts and stops at.
 struct Ask<'a> {
-    lowered: Vec<String>,
+    words: Option<&'a SearchWords>,
     seat: Option<&'a str>,
     cutoff: Option<i64>,
     stop: Option<i64>,
@@ -215,7 +220,7 @@ fn stream_room(file: &File, name: &str, room: usize, ask: &Ask<'_>, line_cap: u6
         let ts = parse_ts_epoch(&said.ts);
         if ask.cutoff.is_some_and(|cut| ts.is_none_or(|ep| ep < cut))
             || ask.stop.is_some_and(|up| ts.is_none_or(|ep| ep >= up))
-            || { let text = said.text.to_lowercase(); !ask.lowered.iter().all(|one| text.contains(one.as_str())) }
+            || ask.words.is_some_and(|w| !w.matches(&said.text))
         {
             continue;
         }
@@ -240,9 +245,20 @@ fn taken_word_for_word(pattern: &str) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room: Option<&str>, pinned_rooms: Option<&[(String, PathBuf)]>, seat: Option<&str>, since_spec: Option<&str>, until_spec: Option<&str>, full: bool, literal: bool, caller_deadline: Option<Instant>, count_spec: Option<&str>) -> (Vec<String>, Vec<String>, i64) {
-    let usage = "usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--full]";
-    if pattern.is_empty() { return (Vec::new(), vec![usage.into()], 2); }
+pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room: Option<&str>, pinned_rooms: Option<&[(String, PathBuf)]>, seat: Option<&str>, since_spec: Option<&str>, until_spec: Option<&str>, full: bool, literal: bool, caller_deadline: Option<Instant>, count_spec: Option<&str>, owner: bool) -> (Vec<String>, Vec<String>, i64) {
+    // A blank or punctuation-only room would otherwise slug to the default room.
+    let scoped = (room.is_some() || seat.is_some())
+        && room.is_none_or(|r| r.bytes().any(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        && seat.is_none_or(|s| !s.trim().is_empty());
+    let words = if scoped && !literal && pattern == "." {
+        None
+    } else {
+        let words = if literal { SearchWords::literal(&[pattern]) } else { SearchWords::parse(pattern) };
+        if words.first().is_none() {
+            return (Vec::new(), vec!["fleet chat search: pattern contains no word; give a word, put -- before literal text, or use . with --room or --seat for all matching rows".into()], 2);
+        }
+        Some(words)
+    };
     if pattern.starts_with('-') && !literal { return (Vec::new(), vec!["fleet chat search: the pattern is positional and cannot start with '-'; put `--` before it if it must: usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--full]".into()], 2); }
     let now = now_epoch();
     let since = match since_spec {
@@ -284,7 +300,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
             return (Vec::new(), vec![format!("fleet chat search: no live room {} has a log, so nothing was searched (`fleet chat rooms` lists them)", py_repr(&Value::String(named.to_string())))], 2);
         }
     }
-    let ask = Ask { lowered: vec![pattern.to_lowercase()], seat, cutoff: since.map(|s| now - s), stop };
+    let ask = Ask { words: words.as_ref(), seat, cutoff: since.map(|s| now - s), stop };
     let total_rooms = targets.len();
     let mut hits = NewestHits { cap: SEARCH_MAX_HITS, total: 0, kept: BTreeMap::new() };
     let mut counts = SeatDay::default();
@@ -306,10 +322,9 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
                 if ask.seat.is_some_and(|s| from != s) { continue; }
                 let ts_str = field(row, "ts", "");
                 let ts = parse_ts_epoch(&ts_str);
-                let text_lc = field(row, "text", "").to_lowercase();
                 if ask.cutoff.is_some_and(|cut| ts.is_none_or(|ep| ep < cut))
                     || ask.stop.is_some_and(|up| ts.is_none_or(|ep| ep >= up))
-                    || !ask.lowered.iter().all(|one| text_lc.contains(one.as_str()))
+                    || ask.words.is_some_and(|w| !w.matches(&field(row, "text", "")))
                 {
                     continue;
                 }
@@ -336,7 +351,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         searched.push(name.clone());
     }
 
-    let lines = if counted { counts.lines(stopped.is_some()) } else { newest_lines(&hits, targets, stopped.is_none() && faults.is_empty(), full, settings) };
+    let lines = if counted { counts.lines(stopped.is_some() || !faults.is_empty()) } else { newest_lines(&hits, targets, stopped.is_none() && faults.is_empty(), full, settings, owner) };
     let had_printed = !lines.is_empty();
     let found_nothing = if counted { counts.0.is_empty() } else { !had_printed };
     let mut notes = Vec::new();
@@ -348,27 +363,41 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     }
     if found_nothing {
         let gaps = if faults.is_empty() { String::new() } else { format!(", {}", faults.iter().map(|f| format!("live {}", launder(f))).collect::<Vec<_>>().join(", ")) };
-        let word_for_word = match taken_word_for_word(pattern) {
+        let word_for_word = match words.as_ref().and_then(|_| taken_word_for_word(pattern)) {
             Some(signs) => format!(", taken word for word and not as a pattern ({signs} stands in it); ask each word alone"),
             None => String::new(),
         };
-        notes.push(format!("fleet chat search: no row matches {} (searched {} live room{}{gaps}){word_for_word}", py_repr(&Value::String(pattern.to_string())), searched.len(), if searched.len() == 1 { "" } else { "s" }));
+        let query = if words.is_none() { "the filters".to_string() } else { py_repr(&Value::String(pattern.to_string())) };
+        notes.push(format!("fleet chat search: no row matches {query} (searched {} live room{}{gaps}){word_for_word}", searched.len(), if searched.len() == 1 { "" } else { "s" }));
     }
     (lines, notes, 0)
 }
 
 /// The newest rows of the live rooms, at most `most`, oldest first, that hold every one of `words` wherever they stand in it.
-/// Private messages are not read. A room that is not reached before `deadline` is left out.
+/// Private messages are not read, and a person's words are his own: they are read out to the owner. A room that is not reached before `deadline` is left out.
 pub fn newest_rows_holding(store: &ChatStore, settings: &Settings, words: &[&str], since_secs: i64, most: usize, deadline: Instant) -> Vec<String> {
-    let ask = Ask { lowered: words.iter().map(|w| w.to_lowercase()).collect(), seat: None, cutoff: Some(now_epoch() - since_secs), stop: None };
+    let found = newest_holding(store, settings, &SearchWords::literal(words), Some(since_secs), most, deadline, &crate::viewer::Eyes::default()).0;
+    found.iter().map(|(_, room, row)| search_line(room, row, true, settings, true)).collect()
+}
+
+/// The rows of [`newest_rows_holding`], each with its time and room, of all time without `since_secs`; and whether
+/// `deadline` left something unread. Only what `by` may be shown is opened.
+pub fn newest_holding(store: &ChatStore, settings: &Settings, words: &SearchWords, since_secs: Option<i64>, most: usize, deadline: Instant, by: &crate::viewer::Eyes) -> (Vec<(i64, String, Row)>, bool) {
+    let cutoff = since_secs.map(|s| now_epoch() - s);
     let line_cap = store.scan_cap_bytes.max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
-    let rooms = search_rooms(store, None);
+    // Of the private lanes those he keeps with an agent, where his own page shows them to him; the owner's are not read.
+    let lanes = if by.whose.is_owner() { Vec::new() } else { list_room_names(store, true).unwrap_or_default().into_iter().filter(|room| crate::store::is_person_lane(room)).collect() };
+    let rooms: Vec<String> = search_rooms(store, None).into_iter().chain(lanes).filter(|room| by.sees(room)).collect();
     let mut hits = NewestHits { cap: most, total: 0, kept: BTreeMap::new() };
+    let mut stopped = false;
     for (at, name) in rooms.iter().enumerate() {
         let Ok(Some((file, _))) = fleetd_infra::fs::open_regular(&store.room_path(name)) else { continue };
-        if stream_room(&file, name, at, &ask, line_cap, deadline, &mut Sink::Hits(&mut hits), &mut Vec::new()) { break; }
+        // What he does not hear (`Eyes::hears`) takes no place among the newest.
+        let ask = Ask { words: Some(words), seat: None, cutoff: cutoff.max(by.since(name).map(|since| since + 1)), stop: None };
+        stopped = stream_room(&file, name, at, &ask, line_cap, deadline, &mut Sink::Hits(&mut hits), &mut Vec::new());
+        if stopped { break; }
     }
-    hits.kept.iter().filter_map(|((_, room, _), line)| Some(search_line(&rooms[*room], &serde_json::from_str::<Row>(line).ok()?, true, settings))).collect()
+    (hits.kept.iter().filter_map(|((at, room, _), line)| Some((*at, rooms[*room].clone(), serde_json::from_str::<Row>(line).ok()?))).collect(), stopped)
 }
 
 #[cfg(test)]
@@ -406,7 +435,7 @@ mod failopen_hardening_tests {
         let store = scratch.store();
         let settings = store.settings();
         let pinned = [("devnull".to_string(), PathBuf::from("/dev/null"))];
-        let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, None, false, false, None, None);
+        let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, None, false, false, None, None, false);
         assert_eq!(code, 0);
         assert!(notes.iter().any(|n| n.contains("devnull (unreadable)")), "search_answer must report non-regular /dev/null as unreadable fault, got notes={notes:?}");
     }

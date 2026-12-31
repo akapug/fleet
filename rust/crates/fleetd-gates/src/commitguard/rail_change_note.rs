@@ -1,5 +1,5 @@
 
-use super::git::{show, Repo};
+use super::git::{batch_step, show, BatchStep, Repo};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{self, HeldDirectory, ReplaceError, ReplaceOptions};
 use fleetd_infra::json::{decode_strict, StrictDecodeError};
@@ -632,15 +632,16 @@ fn inspect(read: &mut Reader<'_>) -> Result<Review, Fault> {
 }
 
 fn next_blob<'a>(bytes: &'a [u8], oid: &str) -> Option<(&'a [u8], &'a [u8])> {
-    let end = bytes.iter().position(|&b| b == b'\n')?;
-    let header = std::str::from_utf8(&bytes[..end]).ok()?;
-    let size = header
-        .strip_prefix(oid)?
-        .strip_prefix(" blob ")?
-        .parse()
-        .ok()?;
-    let (body, tail) = bytes[end + 1..].split_at_checked(size)?;
-    Some((body, tail.strip_prefix(b"\n")?))
+    let BatchStep::Record {
+        oid: head,
+        kind,
+        body,
+        next,
+    } = batch_step(bytes, 0).ok()?
+    else {
+        return None;
+    };
+    (head == oid.as_bytes() && kind == b"blob").then_some((body, &bytes[next..]))
 }
 
 // Python str.splitlines, after treating CRLF as one separator.

@@ -91,8 +91,10 @@ impl Engine<'_> {
         // How often in a row main moved under a take-out before its push, and the head seen broken the last time.
         let mut moved: (u8, Option<Oid>) = (0, None);
         while !(self.over)() {
-            // Others push past the door, and the round behind main, which looks too, can take half an hour.
-            (self.follow)()?;
+            // Others push past the door, and the round behind main, which looks too, can take half an hour. This loop is a
+            // work part (the type check of main) and asks of main as it always did: only the idle polling behind
+            // ([Engine::behind]) rests between asks.
+            self.follow_raw()?;
             builds.follow(self.log)?;
             let Some((head, parts)) = builds.owes().map(|(l, parts)| (l.place.clone(), parts)) else {
                 self.pause(self.conf.look_ms);

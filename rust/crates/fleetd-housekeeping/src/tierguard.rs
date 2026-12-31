@@ -24,6 +24,8 @@ const PIECE: &str = "slice-limits";
 const TO_SLICE: &str = "agents-tools.slice";
 /// Seconds between two full looks at `app.slice`, the backstop to the inotify watch.
 pub const SWEEP_S: f64 = 5.0;
+/// Seconds between two writes of a status in which only the time moved: its sign of life.
+const STATUS_KEEP_S: f64 = 60.0;
 /// Unit-name prefix for escaped processes moved into `agents-tools.slice` (matches Go `ownkey.MovedScope`).
 const UNIT_PREFIX: &str = "fleet-escape-";
 const ENV_PIDS: usize = 3;
@@ -43,7 +45,11 @@ pub struct Guard {
     /// Named scopes judged clean, so a later look with the same processes does not re-read them.
     clean: BTreeMap<String, (u64, u64, BTreeSet<u32>)>,
     rounds: BTreeMap<String, u32>,
+    /// Cleared when this systemd turns down OOMPolicy for a scope (before 253).
+    window_outlives_oom: bool,
     started: f64,
+    /// The status on the disk: units moved by then, and when it was written.
+    wrote: Option<(u64, f64)>,
 }
 
 impl Guard {
@@ -61,7 +67,9 @@ impl Guard {
             moved: 0,
             clean: BTreeMap::new(),
             rounds: BTreeMap::new(),
+            window_outlives_oom: true,
             started: crate::unix_now_f64(),
+            wrote: None,
         }
     }
 
@@ -117,17 +125,25 @@ impl Guard {
         dir.is_dir().then_some(dir)
     }
 
-    pub fn save(&self) {
+    pub fn save(&mut self) {
+        let now = crate::unix_now_f64();
+        if self.wrote.is_some_and(|(moved, at)| moved == self.moved && (0.0..STATUS_KEEP_S).contains(&(now - at))) {
+            return;
+        }
         let doc = json!({
             "moved": self.moved,
             "from": "app.slice",
             "to": TO_SLICE,
-            "last_pass": crate::unix_now_f64(),
+            "last_pass": now,
             "since": self.started,
             "every": SWEEP_S,
         });
-        let path = self.global_dir.join(".state").join("tierguard.json");
-        let _ = crate::atomic_write_bytes(&path, &fleetd_infra::json::encode(&doc).unwrap_or_default());
+        let dir = self.global_dir.join(".state");
+        let Ok(body) = fleetd_infra::json::encode(&doc) else { return };
+        let mode = fleetd_infra::fs::ReplaceOptions { mode: 0o600 };
+        if fs::create_dir_all(&dir).is_ok() && fleetd_infra::fs::replace_unsynced(&dir.join("tierguard.json"), &body, mode).is_ok() {
+            self.wrote = Some((self.moved, now));
+        }
     }
 
     fn watched_dir(&self) -> PathBuf {
@@ -247,6 +263,10 @@ impl Guard {
             const TOOL_SCOPES: [&str; 2] = ["fleet-call-*.scope", "fleet-escape-run-*.scope"];
             let line = if is_tool_scope(&TOOL_SCOPES, &unit) {
                 tool_props(self.int("box_weight.tool_memory_high_mb"), self.int("box_weight.tool_io_weight"))
+            } else if self.window_outlives_oom {
+                // An agent's window: systemd's default ends the whole scope, the agent with it, when the kernel ends one program
+                // in it for want of memory.
+                vec![("OOMPolicy".to_owned(), "s".to_owned(), "continue".to_owned())]
             } else {
                 Vec::new()
             };
@@ -259,6 +279,8 @@ impl Guard {
             if rc == 0 {
                 result = Some(true);
                 gone(&path, &pids, MOVE_WAIT);
+            } else if err.contains("OOMPolicy") {
+                self.window_outlives_oom = false;
             } else if !STALE.iter().any(|w| err.contains(w)) {
                 result = Some(result.unwrap_or(false));
                 break;

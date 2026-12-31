@@ -5,7 +5,8 @@
 //!   `bones.leftovers.orphan_s` (`act: "report"`, never stopped).
 //! - `seat-probe`: an agent CLI under a seat's `FLEET_CHAT_NAME` with its config in a session's
 //!   scratchpad for `bones.leftovers.probe_s` (`act: "stop"` when its maker session is gone,
-//!   `act: "report"` while that session lives; topmost only).
+//!   `act: "report"` while that session lives; topmost only). Never an agent that runs that session itself
+//!   (`--resume`/`--session-id`) or is a seat's pane program; report only when panes or records do not read.
 //! - `idle-shell-pane`: an unclaimed bare-shell pane whose session holds only that shell, silent
 //!   for `bones.leftovers.pane_idle_s` (`act: "close"`).
 //!
@@ -98,7 +99,8 @@ pub struct PaneRow {
 /// Pane host seam for `idle-shell-pane` detection and closing.
 pub trait PaneSource: Send + Sync {
     fn rows(&self, fresh: bool) -> Result<Vec<PaneRow>, String>;
-    fn claimed(&self) -> BTreeSet<String>;
+    /// Pane handles the seat records name; an unreadable record is an error, never "none claimed".
+    fn claimed(&self) -> Result<BTreeSet<String>, String>;
     fn close(&self, handle: &str, leader: u32) -> Result<(), String>;
 }
 
@@ -159,16 +161,14 @@ impl PaneSource for SeatsPaneSource {
             .collect())
     }
 
-    fn claimed(&self) -> BTreeSet<String> {
+    fn claimed(&self) -> Result<BTreeSet<String>, String> {
         let reg = Register::new(self.state_root.join("seats"), self.global.join("seats"))
             .with_global_dir(self.global.clone());
-        let Ok(members) = reg.members_map() else {
-            return BTreeSet::new();
-        };
-        members
+        let members = reg.members_map().map_err(|e| format!("seat records: {e}"))?;
+        Ok(members
             .values()
             .filter_map(|rec| rec.get("handle").and_then(Value::as_str).map(str::to_owned))
-            .collect()
+            .collect())
     }
 
     fn close(&self, handle: &str, leader: u32) -> Result<(), String> {
@@ -503,11 +503,6 @@ fn scratch_session(row: &ProcRow, rx: &Regex, env_keys: Option<&[String]>) -> Op
                 }
             }
         }
-        for arg in row.argv.iter().skip(1) {
-            if let Some(sess) = session_of(arg, rx) {
-                return Some(sess);
-            }
-        }
         return None;
     }
     for arg in &row.argv {
@@ -802,11 +797,13 @@ pub fn candidates_in(
 
     let mut pane_entries = Vec::new();
     let mut pane_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    // Leaders of the panes a seat record names; `None` when panes or records did not read.
+    let mut seat_leaders: Option<BTreeSet<u32>> = Some(BTreeSet::new());
     match panes {
         None => notes.push("no pane host is bound here".into()),
-        Some(host) => match host.rows(fresh_panes) {
-            Ok(rows) => {
-                let claimed = host.claimed();
+        Some(host) => match host.rows(fresh_panes).and_then(|rows| Ok((rows, host.claimed()?))) {
+            Ok((rows, claimed)) => {
+                seat_leaders = Some(rows.iter().filter(|p| claimed.contains(&p.handle)).filter_map(|p| p.leader).collect());
                 for p in rows {
                     if p.handle.is_empty() {
                         continue;
@@ -838,7 +835,10 @@ pub fn candidates_in(
                     });
                 }
             }
-            Err(why) => notes.push(format!("pane host: {why}")),
+            Err(why) => {
+                seat_leaders = None;
+                notes.push(format!("pane host: {why}"));
+            }
         },
     }
 
@@ -927,8 +927,26 @@ pub fn candidates_in(
     for (pid, sess) in probes {
         let Some(row) = table.get(&pid) else { continue };
         let Some(seat) = seat_now(row) else { continue };
+        // A live agent is no probe: it runs the session itself, or it is a seat's pane program.
+        let runs_it = row.argv.windows(2).any(|w| {
+            matches!(w[0].as_str(), "--resume" | "--session-id") && w[1].eq_ignore_ascii_case(&sess)
+        });
+        let under_shell = table.get(&row.ppid).is_some_and(|p| cfg.shells.contains(&p.comm));
+        let in_seat_pane = seat_leaders
+            .as_ref()
+            .is_some_and(|l| l.contains(&pid) || (under_shell && l.contains(&row.ppid)));
+        if runs_it || in_seat_pane {
+            continue;
+        }
         let live = named.contains(&sess);
-        let (act, why) = if live {
+        let (act, why) = if seat_leaders.is_none() {
+            (
+                "report".to_owned(),
+                format!(
+                    "an agent CLI under seat {seat}'s name with its config in session {sess}'s scratchpad; panes or seat records did not read, so it is told, not stopped"
+                ),
+            )
+        } else if live {
             (
                 "report".to_owned(),
                 format!(

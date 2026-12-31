@@ -78,7 +78,7 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat redact":
 		usage = "usage: fleet chat redact ID --because TEXT\nReplaces the row's body with a tombstone in the store, delivery queues, caches, indexes, and journal, keeping the row id and recording who redacted and why. Nothing is redacted by help."
 	case "fleet chat search":
-		usage = "usage: fleet chat search PATTERN [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full]\nPut -- before a pattern that starts with -. Search changes nothing. --until drops every row at or after that instant; --count seat,day prints one line per seat and day over ALL matching rows, past the read budget, and a total; --limit N is this client's own cap on the lines it prints, and never drops the total.\nexample: fleet chat search 'joined tree' --since 2h"
+		usage = "usage: fleet chat search [PATTERN] [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full]\nWith --room or --seat, omit PATTERN or use . for all matching rows. Put -- before a literal pattern, including . or one starting with -. Search changes nothing. --until drops every row at or after that instant; --count seat,day prints one line per seat and day over ALL matching rows, past the read budget, and a total; --limit N is this client's own cap on the lines it prints, and never drops the total.\nexample: fleet chat search 'joined tree' --since 2h"
 	case "fleet chat verify":
 		usage = "usage: fleet chat verify [--room R]\nRecomputes each row's signed payload and checks its key signature, a bot row's under this machine's key; exits 1 on any MISMATCH or BAD-SIG, 3 (UNKNOWN) when a row could not be read. Verify changes nothing."
 	case "fleet chat transport":

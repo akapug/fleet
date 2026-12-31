@@ -256,10 +256,15 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, seat: Option<&str>, rung:
     let (Some(session), Some(key)) = (session.filter(|s| token(s)), key.filter(|k| !k.is_empty())) else {
         return (None, None);
     };
+    let agent = counted_agent(call);
     let checkout = counted_checkout(call);
-    let scope = match counted_agent(call).or(checkout.as_deref()).or_else(|| seat.filter(|s| token(s))) {
-        Some(caller) => format!("{session}\u{0}{caller}"),
-        None => session.to_owned(),
+    let seat = seat.filter(|s| token(s));
+    let scope = {
+        let mut parts = vec![session.to_owned()];
+        if let Some(s) = seat { parts.push(s.to_owned()); }
+        if let Some(a) = agent { parts.push(a.to_owned()); }
+        if let Some(c) = checkout { parts.push(c); }
+        parts.join("\u{0}")
     };
     let content = call.cwd.and_then(|cwd| named_file_stamp(Path::new(cwd), key));
     let digest = match content {
@@ -1080,6 +1085,40 @@ mod repeat_agent_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // danger: refusal: a helper's first refusal counted as its whole team's fifth stops it before it ever retried.
+    #[test]
+    fn two_helpers_in_two_lanes_each_read_no_stop_and_one_helpers_three_do() {
+        let dir = fresh_dir("composition");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+
+        // Two lanes: each a git dir whose config the toplevel fast path reads, so the call's cwd names it.
+        let lane = |name: &str| {
+            let path = dir.join(format!("lane-{name}"));
+            fs::create_dir_all(path.join(".git")).unwrap();
+            fs::write(path.join(".git").join("config"), b"[core]\n\trepositoryformatversion = 0\n").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        // Helper A in lane 1: its FIRST refusal is its own first, not the seat's fifth.
+        let a = lane("a");
+        let a_first = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
+        assert!(a_first.lines.is_empty(), "helper-a's first refusal is its own first, not the seat's fifth: {a_first:?}");
+
+        // Helper B in lane 2: its FIRST refusal is its own first, not helper-a's second or the seat's sixth.
+        let b = lane("b");
+        let b_first = record_as(&dir, &chat, &settings, &b, "sess-17887", "fleet-demohd-expert", Some("helper-b"));
+        assert!(b_first.lines.is_empty(), "helper-b's first refusal is its own first: {b_first:?}");
+
+        // Helper A's own three refusals stop it, under its own count.
+        record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
+        let a_stop = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
+        assert_eq!(a_stop.lines.len(), 1, "helper-a's own three stop it: {a_stop:?}");
+        assert!(a_stop.lines[0].contains("helper-a") && a_stop.lines[0].contains("3 times"), "{}", a_stop.lines[0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // danger: refusal: one lane's git-hook refusals counted the whole session's, stopping a lane that never retried.
     #[test]
     fn one_checkouts_refusals_never_stop_another_checkouts() {
@@ -1116,14 +1155,14 @@ mod repeat_agent_tests {
         assert_eq!(b_stop.lines.len(), 1, "{b_stop:?}");
         assert!(b_stop.lines[0].contains("3 times in this checkout"), "{}", b_stop.lines[0]);
 
-        // The agent-id arm is unchanged: a mark's count is that agent's alone and carries across checkouts,
-        // and its line still names the agent rather than the checkout.
         assert!(record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1")).lines.is_empty(),
-                "helper-1's first try is not lane B's fourth");
+                "helper-1's first try in lane B is its own first");
         record(&dir, &chat, &settings, &a, "sess-1", Some("helper-1"));
-        let mark_stop = record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1"));
-        assert_eq!(mark_stop.lines.len(), 1, "{mark_stop:?}");
-        assert!(mark_stop.lines[0].contains("for agent helper-1 this session"), "{}", mark_stop.lines[0]);
+        let b_second = record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1"));
+        assert_eq!(b_second.lines.len(), 0, "helper-1's second try in lane B is its own second, not a stop: {b_second:?}");
+        let b_third = record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1"));
+        assert_eq!(b_third.lines.len(), 1, "helper-1's third try in lane B stops it: {b_third:?}");
+        assert!(b_third.lines[0].contains("helper-1") && b_third.lines[0].contains("3 times"), "{}", b_third.lines[0]);
 
         let _ = fs::remove_dir_all(&dir);
     }

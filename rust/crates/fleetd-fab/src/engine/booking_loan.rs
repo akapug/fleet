@@ -6,24 +6,113 @@ use crate::reserves::{borrow_doc, Kind, BORROW_KEY};
 use crate::store::{JobState, NodeBooking, StoreSnapshot};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The seat a submit serves (`extra.serves.seat`, as the server normalized it and `overtaken` reads it), or None when the
+/// ask names no seat.
+pub(super) fn served_seat(req: &super::SubmitRequest) -> Option<&str> {
+    req.extra.get("serves")?.get("seat")?.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The seat `holder` names, or None where it is a principal's own id or login name, which any seat of a hub may
+/// sign as: `JobEngine::holder_principal` reads a name in the same order.
+pub(super) fn seat_named<'a>(global: Option<&Path>, snap: &StoreSnapshot, holder: &'a str) -> Option<&'a str> {
+    let seat = crate::route_read::holder_seat(holder)?;
+    let same = |n: &str| crate::seat_lineage::same_seat(global, n, holder) || crate::seat_lineage::same_seat(global, n, seat);
+    let principal = snap.principals.contains_key(holder) || snap.principals.contains_key(seat)
+        || snap.principals.values().any(|p| p.extra.get("fleet_name").and_then(Value::as_str).is_some_and(same));
+    (!principal).then_some(seat)
+}
+
+/// The seat booking `found` was made for by its name. None where a principal holds it, and for a free label: a name that
+/// resolved to nobody when it was booked.
+pub(super) fn booked_seat<'a>(global: Option<&Path>, snap: &StoreSnapshot, found: &'a NodeBooking) -> Option<&'a str> {
+    found.resolved_holder().and_then(|_| seat_named(global, snap, &found.owner))
+}
+
+fn live_booking<'a>(snap: &'a StoreSnapshot, bid: &str, now: u64) -> Option<&'a NodeBooking> {
+    snap.bookings.values().find(|b| b.book_id() == Some(bid) && b.is_live_at(now))
+}
 
 impl JobEngine {
-    /// `actor` submits a job on booking `bid` pinned to `pin`.
-    pub(super) fn draw_booking(&self, actor: &str, bid: &str, pin: Option<&str>, now: u64) -> Result<(), FabError> {
-        let mut guard = self.lock_store()?;
-        let host = {
-            let snap = guard.snapshot();
-            let found = snap.bookings.values().find(|b| b.book_id() == Some(bid) && b.is_live_at(now))
-                .ok_or_else(|| FabError::bad_request(format!("booking {bid} is not a live booking: it is unknown, expired or rebooked")))?;
-            if let Some(host) = pin.filter(|h| *h != found.host) {
-                return Err(FabError::bad_request(format!("booking {bid} is on {}, not on pinned {host}", found.host)));
+    /// What the answer to a submit says of `job` where it draws on a seat's booking and names no seat. Its record keeps
+    /// `serves.seat` absent, as it was sent.
+    pub(super) fn unnamed_note(&self, snap: &StoreSnapshot, job: &crate::store::JobRecord) -> Option<String> {
+        if job.extra.get("serves").and_then(|s| s.get("seat")).is_some() { return None; }
+        let bid = job.extra.get(BOOKING_KEY)?.as_str()?;
+        let seat = booked_seat(self.config.fleet_global_dir(), snap, live_booking(snap, bid, super::now_ms())?)?;
+        Some(format!("booking {bid} was made for {seat}, and this job names no seat: it draws by its login {}", crate::sqlite_store::holder_name(&job.submitted_by, &snap.principals)))
+    }
+
+
+    /// Whether `a` and `b` are logins of one hub: the same principal, or two its admin enrolled under one fleet by name
+    /// (`admin.principal.add` fleet). One added with no fleet stands under the domain's own id, which says nothing of a hub.
+    fn one_hub(&self, snap: &StoreSnapshot, a: &str, b: &str) -> bool {
+        let fleet = |who: &str| snap.principals.get(who).and_then(|p| p.extra.get("fleet")).and_then(Value::as_str).filter(|f| !f.is_empty() && *f != self.config.domain_id);
+        a == b || fleet(a).is_some_and(|f| fleet(b) == Some(f))
+    }
+
+    /// Why `actor` may not draw booking `found` with an ask that serves `served`, or None where it may.
+    fn may_not_draw(&self, snap: &StoreSnapshot, found: &NodeBooking, actor: &str, served: Option<&str>) -> Option<String> {
+        let global = self.config.fleet_global_dir();
+        let name = |who: &str| crate::sqlite_store::holder_name(who, &snap.principals);
+        // Never a bare principal id: it says nothing to whoever reads the refusal.
+        let sent_by = || crate::sqlite_store::account_name(actor, &snap.principals).unwrap_or("another login");
+        let signs = found.held_by_in(global, actor) || found.made_by(actor) && (found.holder_inferred() || found.resolved_holder().is_none_or(|p| p == actor));
+        let serves = format!("this ask serves {}", served.unwrap_or("no seat"));
+        let why = match (booked_seat(global, snap, found), served) {
+            (Some(seat), Some(s)) if crate::seat_lineage::same_seat(global, crate::route_read::holder_seat(s).unwrap_or(s), seat) => {
+                let booked_on = [found.resolved_holder(), found.extra.get(crate::placement_health::BOOKED_BY_KEY).and_then(Value::as_str)];
+                (!booked_on.into_iter().flatten().any(|p| self.one_hub(snap, p, actor)))
+                    .then(|| format!("{serves} but is sent by {}, no login of the hub it was booked on: only that hub's jobs may draw from it", sent_by()))
             }
-            let made_for_another = found.resolved_holder().is_some_and(|p| p != actor);
-            if !found.held_by_in(self.config.fleet_global_dir(), actor) && !(found.made_by(actor) && !made_for_another) {
-                return Err(FabError::forbidden(format!("booking {bid} is held by {}, not by {actor}: only its holder may draw from it", found.owner)));
-            }
-            found.host.clone()
+            (Some(seat), served) => (served.is_some() || !signs).then(|| format!("{serves}: only a job that serves {seat} may draw from it")),
+            _ if signs => None,
+            _ if found.resolved_holder().is_none() && seat_named(global, snap, &found.owner).is_some() => Some(format!("{serves}: only a job of its maker may draw from it")),
+            _ => Some(format!("this ask is sent by {}: only a job sent by {} may draw from it", sent_by(), name(&found.owner))),
         };
+        why.map(|why| format!("held by {}, and {why}", name(&found.owner)))
+    }
+
+    /// A submit (or its preview) that names a booking runs on the booking's node, or waits for it: the booked cores, memory and cards are nowhere else.
+    pub(crate) fn bind_to_booking(&self, actor: &str, req: &mut super::SubmitRequest) -> Result<(), FabError> {
+        let Some(named) = req.extra.get(BOOKING_KEY).filter(|v| !v.is_null()) else { return Ok(()) };
+        let bid = named.as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .ok_or_else(|| FabError::bad_request("booking must be a booking id string"))?;
+        let (host, fixed) = {
+            let guard = self.lock_store()?;
+            let snap = guard.snapshot();
+            let found = live_booking(snap, bid, super::now_ms())
+                .ok_or_else(|| FabError::bad_request(format!("booking {bid} is not a live booking: it is unknown, expired or rebooked")))?;
+            if let Some(pin) = req.pin_host.as_ref().filter(|h| **h != found.host) {
+                return Err(FabError::bad_request(format!("booking {bid} is on {}, not on pinned {pin}", found.host)));
+            }
+            if let Some(why) = self.may_not_draw(snap, found, actor, served_seat(req)) {
+                return Err(FabError::forbidden(format!("booking {bid} is {why}")));
+            }
+            (found.host.clone(), found.is_fixed().then(|| found.booked_cores().and_then(|c| u32::try_from(c).ok()).unwrap_or(0)))
+        };
+        if let Some(cpus) = fixed {
+            if req.min_cores.is_some_and(|least| least > cpus) {
+                return Err(FabError::bad_request(format!("booking {bid} holds {cpus} fixed CPUs on {host}, fewer than the {} this job needs at least: ask for {cpus} or fewer", req.min_cores.unwrap_or(0))));
+            }
+            req.max_cores = Some(req.max_cores.unwrap_or(cpus).min(cpus));
+        }
+        req.pin_host = Some(host);
+        if !req.strict {
+            req.strict = true;
+            req.extra.insert("strict_reason".to_owned(), json!(if fixed.is_some() { "its booking's fixed cores are there" } else { "its booking is there" }));
+        }
+        Ok(())
+    }
+
+    /// A submit that `bind_to_booking` let draw booking `bid` is admitted: a booking that was lent has its cores and memory
+    /// again from here on; the jobs that started on its node meanwhile, and that a reserve may take back from, owe them as any
+    /// borrower does (reserve_yield_round). One that ended in between is not live, and its job runs on as one whose booking
+    /// ends while it waits.
+    pub(super) fn draw_booking(&self, bid: &str, now: u64) -> Result<(), FabError> {
+        let mut guard = self.lock_store()?;
+        let Some(host) = live_booking(guard.snapshot(), bid, now).map(|b| b.host.clone()) else { return Ok(()) };
         if self.end_yield(guard.snapshot_mut(), &host, bid, now).is_some() {
             guard.commit()?;
         }

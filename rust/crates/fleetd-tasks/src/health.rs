@@ -2,6 +2,7 @@
 //! and the Work page's own. A routed row carries no `created`, no due and no close record: its filing is `ts`, its
 //! end `closed_at`, else its last write. The definitions, each hand-countable:
 
+use crate::actuator::standdown_rests_until;
 use crate::argv::{self, task_usage, TASK_FLAGS};
 use crate::clock;
 use crate::legacy;
@@ -58,12 +59,14 @@ pub struct Figures {
     seats: Tallies,
 }
 
-/// How long past its `due` an open row is, in seconds. None for a closed row and for one that waits
-/// ([`is_waiting`]): its date is what wakes somebody, not a date it is late against. The one definition
-/// `fab task list`, `health` and `add` read.
+/// How long past its `due` an open row is, in seconds.
 pub(crate) fn late_by(row: &Row, now: f64) -> Option<f64> {
     let due = f(row, "due").filter(|due| *due < now)?;
-    (!closed(row) && is_waiting(row, now).is_none()).then_some(now - due)
+    if closed(row) || is_waiting(row, now).is_some() {
+        return None;
+    }
+    let lift_max_s = crate::resident::idleassigned::STANDDOWN_LIFT_S;
+    standdown_rests_until(row, now, lift_max_s).is_none().then_some(now - due)
 }
 
 /// One owner's rows: open now and late among them, and those of them filed and ended in the last 24 h.

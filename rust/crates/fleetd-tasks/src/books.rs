@@ -897,10 +897,6 @@ fn day_hm(v: Option<&Value>) -> String {
     format!("{} {}Z", &stamp[5..10], &stamp[11..16])
 }
 
-fn pad(s: &str, n: usize) -> String {
-    format!("{s}{}", " ".repeat(n.saturating_sub(s.chars().count())))
-}
-
 fn held_by(row: &Row) -> Option<String> {
     row.get("refs")?.as_array()?.iter().find_map(|r| {
         let r = py(Some(r));
@@ -980,8 +976,8 @@ pub(crate) fn places(
                     .filter(|x| !x.is_empty())
                     .unwrap_or("-");
                 ended.push(format!(
-                    "  {} closed ({}); last placement {} on {on}",
-                    pad(rid, 12),
+                    "  {:<12} closed ({}); last placement {} on {on}",
+                    rid,
                     s(row, "state"),
                     p("key")
                 ));
@@ -991,8 +987,8 @@ pub(crate) fn places(
         let state = s(placed, "state");
         if state == "held" {
             held.push(format!(
-                "  {} HELD since {} by {} ({}): {}",
-                pad(rid, 12),
+                "  {:<12} HELD since {} by {} ({}): {}",
+                rid,
                 day_hm(placed.get("at")),
                 p("by"),
                 p("key"),
@@ -1035,8 +1031,8 @@ pub(crate) fn places(
                 .entry(holder.clone().unwrap_or_default())
                 .or_default()
                 .push(format!(
-                    "    {} {} since {} by {} as {}{moved}: {how}",
-                    pad(rid, 12),
+                    "    {:<12} {} since {} by {} as {}{moved}: {how}",
+                    rid,
                     p("key"),
                     day_hm(placed.get("at")),
                     p("by"),
@@ -1044,8 +1040,8 @@ pub(crate) fn places(
                 ));
         } else if let Some(h) = &holder {
             by_seat.entry(h.clone()).or_default().push(format!(
-                "    {} the seat's own claim (no placement), open",
-                pad(rid, 12)
+                "    {:<12} the seat's own claim (no placement), open",
+                rid
             ));
         } else if show_all && matches!(state, "released" | "lapsed") {
             let why = match placed.get("why") {
@@ -1053,8 +1049,8 @@ pub(crate) fn places(
                 _ => String::new(),
             };
             ended.push(format!(
-                "  {} {state} ({}, was on {}){why}",
-                pad(rid, 12),
+                "  {:<12} {state} ({}, was on {}){why}",
+                rid,
                 p("key"),
                 p("seat")
             ));
@@ -1096,9 +1092,9 @@ pub(crate) fn places(
                 _ => String::new(),
             };
             out.push(format!(
-                "    {} {} {} {}{on} by {}: {}",
+                "    {} {:<17} {} {}{on} by {}: {}",
                 day_hm(r.get("at")),
-                pad(&py(r.get("refusal")), 17),
+                py(r.get("refusal")),
                 py(r.get("act")),
                 py(r.get("row")),
                 py(r.get("by")),

@@ -536,3 +536,48 @@ func TestWorkCloneUnpublishedRevisionRefusesBeforeCreatingAView(t *testing.T) {
 		t.Fatal("an unpublished view left its destination")
 	}
 }
+
+func TestWorkCloneSharedRefreshesOriginMain(t *testing.T) {
+	f := newCloneFixture(t)
+	remote := f.viewOrigin()
+
+	// The source's local main is at the first commit.
+	f.git(f.src, "push", "-q", "origin", "main")
+
+	// The origin's main moves ahead: a commit that changes a file.
+	writer := filepath.Join(f.base, "writer")
+	f.git(f.base, "clone", "-q", remote, writer)
+	f.git(writer, "config", "user.name", "fixture")
+	f.git(writer, "config", "user.email", "fixture@example.invalid")
+	f.write(filepath.Join(writer, "top"), "new origin\n")
+	f.git(writer, "commit", "-qam", "two")
+	f.git(writer, "push", "-q", "origin", "main")
+
+	// The source's local main is still at the first commit, but its origin/main is at the newer commit.
+	// Fetch to update the source's origin/main.
+	f.git(f.src, "fetch", "-q", "origin")
+
+	// Make a clone of the source with --shared as a clone argument.
+	dst := filepath.Join(f.base, "shared")
+	rc, _, errw := f.clone("", f.src, dst, "--", "--shared")
+	if rc != 0 {
+		t.Fatalf("rc %d: %s", rc, errw)
+	}
+
+	// The clone's origin/main should be the source's origin/main, not its local main.
+	cloneOriginMain := f.git(dst, "rev-parse", "origin/main")
+	sourceOriginMain := f.git(f.src, "rev-parse", "origin/main")
+	sourceLocalMain := f.git(f.src, "rev-parse", "main")
+	t.Logf("clone's origin/main: %s", cloneOriginMain)
+	t.Logf("source's origin/main: %s", sourceOriginMain)
+	t.Logf("source's local main: %s", sourceLocalMain)
+	if cloneOriginMain != sourceOriginMain {
+		t.Fatalf("clone's origin/main %s != source's origin/main %s", cloneOriginMain, sourceOriginMain)
+	}
+
+	// git diff --name-only origin/main...HEAD should say nothing.
+	diff := f.git(dst, "diff", "--name-only", "origin/main...HEAD")
+	if diff != "" {
+		t.Fatalf("git diff --name-only origin/main...HEAD = %q, want empty", diff)
+	}
+}

@@ -874,6 +874,29 @@ impl Desk {
         Ok((vec![format!("hand: {caller} cures findings on {label}")], true))
     }
 
+    pub fn not_mine(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+        let room = self.room(&project.name)?;
+        let rows = room.log.after(0, usize::MAX)?;
+        let (tip, asked, _) = resolve_commit(&rows, project, tip)?;
+        let Some(c) = asked else {
+            return Err(Fault(format!("{tip} is no change handed in that a reader is asked of. Next: name the commit of a change that was asked")));
+        };
+        let family = |seat: &str| {
+            family_of(seat)
+                .filter(|f| !is_unknown(f) && f != readers::PERSON)
+                .ok_or_else(|| Fault(format!("no record names the model family of {seat}, so this is no word of its reader. Next: fleet seat set {seat} --family NAME")))
+        };
+        let own = family(by)?;
+        let theirs = family_of_author(project, c, family_of);
+        if !readers::counts(by, &own, &c.author, &theirs) {
+            return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}, so this is no word of its reader. Next: a seat of another family says it", c.id.0, c.author)));
+        }
+        let nm = words::NotMine { tip: c.tip.clone(), by: by.to_owned(), family: own.clone(), why: why.to_owned() };
+        room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_not_mine(&nm), ended: None })?;
+        let hold = if project.reader_ms(&c.author).is_some() { ", and the wait for its reader ends" } else { "" };
+        Ok((vec![format!("{by} ({own}) gives no word on {} ({}): it is no read{hold}", &c.tip.as_str()[..12], c.id.0)], true))
+    }
+
     /// [withdraw], where no process stands for this project.
     pub fn withdraw(&self, project: &Project, name: &str, by: &str, time: &dyn Time) -> Result<String, Fault> {
         withdraw(&*self.room(&project.name)?.log, name, by, time.now_ms())
@@ -1869,6 +1892,7 @@ mod tests {
             none_owed: None,
             reader_ms: 0,
             lines: None,
+            looked_at: None,
         }
     }
 
@@ -2102,6 +2126,7 @@ mod tests {
             unread: false,
             lines: None,
             reader_ms: 0,
+            looked_at: None,
         };
         room.log.append(1_000, Event::Landed(squash_landed)).unwrap();
 
@@ -2118,6 +2143,7 @@ mod tests {
             unread: false,
             lines: None,
             reader_ms: 0,
+            looked_at: None,
         };
         room.log.append(2_000, Event::Landed(merge_landed)).unwrap();
 
@@ -2572,6 +2598,7 @@ mod tests {
             unread: false,
             lines: None,
             reader_ms: 0,
+            looked_at: None,
         };
         room.log.append(2_000, Event::Landed(merge_landed)).unwrap();
 

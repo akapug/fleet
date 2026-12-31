@@ -2,8 +2,7 @@
 
 use super::briefing::LiveDigest;
 use super::call_sheet::CallSheetStore;
-use super::her_words::{cut_report, MORE_LINE};
-use super::his_words::{classify_pass_policy, hand_on, is_hold_phrase, is_pure_small_talk, lead_in, wants_telling, wants_the_rest, HandOn, PassPolicy, WORK_CUES};
+use super::his_words::{classify_pass_policy, hand_on, is_hold_phrase, is_pure_small_talk, lead_in, wants_telling, HandOn, PassPolicy, WORK_CUES};
 use super::settings::FrontConfig;
 use fleetd_chat::store::ChatStore;
 use serde_json::Value;
@@ -25,7 +24,7 @@ const PLAIN: &str = "a an the of for from on in at to with about across over sin
     project projects status report how hows update updates news latest progress going doing where stand stands look looks one sentence line \
     happened landed overall things tell give say get hear want wanted would like hoping can could just so and hey ok okay please quick quickly \
     short out walking let know what whats saying word lead leads product meantime id now right today tonight yesterday morning night week day days hour hours last past twelve \
-    work nights overnight";
+    work nights overnight go through basic those other";
 
 /// "I meant only the active ones": the list again, without those that sleep.
 fn asks_for_the_active_ones(said: &str) -> bool {
@@ -38,7 +37,7 @@ fn asks_for_the_active_ones(said: &str) -> bool {
 /// A plain question on the projects or their leads: they are named, something is asked, and every other word is a plain
 /// one; a name, a thing, "which" or "how many" leaves it to the model.
 fn asks_of_the_projects(said: &str) -> bool {
-    const ASKS: &[&str] = &[" status ", " report ", " how ", " hows ", " update ", " updates ", " news ", " latest ", " progress ", " going ", " doing ", " word ", " saying ", " where are we ", " where we are ", " one sentence ", " happened ", " landed "];
+    const ASKS: &[&str] = &[" status ", " report ", " how ", " hows ", " update ", " updates ", " news ", " latest ", " progress ", " going ", " doing ", " go through ", " word ", " saying ", " where are we ", " where we are ", " one sentence ", " happened ", " landed "];
     // "Tell the lead how the projects are going" is about the one.
     names_them(said)
         && !said.contains(" the lead ")
@@ -135,25 +134,10 @@ fn only(said: &str, plain: &str) -> bool {
     said.split_whitespace().all(|w| plain.split_whitespace().any(|p| p == w) || w.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// "Go on", and "yes" right after an answer that ended by offering it.
-pub(super) fn goes_on(call: &CallSheetStore, words: &str) -> bool {
-    wants_the_rest(words)
-        || matches!(crate::voice::text::normalize_sentence(words).as_str(), "yes" | "yes please") && call.last_spoken().is_some_and(|said| said.ends_with(MORE_LINE))
-}
-
-/// An answer the code gives by itself: read now, one row for each part of `read`, and `rest` kept for "go on".
+/// An answer the code gives by itself: one row for each part of `read`.
 pub(super) struct Told {
     pub(super) what: &'static str,
-    pub(super) answer: String,
     pub(super) read: Vec<String>,
-    pub(super) rest: String,
-}
-
-impl Told {
-    /// Projects, all of them in one go. Each is a row of its own, so that where he talks over her marks what he did not hear.
-    pub(super) fn projects(lines: Vec<String>) -> Self {
-        Told { what: "projects", answer: lines.join(" "), read: lines, rest: READ_TO_THE_END.to_owned() }
-    }
 }
 
 /// How the projects are or what landed, when that is what these words of his ask for and nothing else is to be done with them.
@@ -181,8 +165,7 @@ pub(super) fn told_by_code(
         return Some(told);
     }
     let answer = landings.then(|| crate::voice::landed::landed_answer(store, lookups, &cfg.lead, words)).flatten()?;
-    let (read, rest) = cut_report(&answer);
-    Some(Told { what: "landed", answer, read: vec![read], rest })
+    Some(Told { what: "landed", read: vec![answer] })
 }
 
 /// Each project's sentence, the newest first, all of them. A project whose lead never said anything sleeps and is left
@@ -241,11 +224,8 @@ fn told_projects(store: &ChatStore, lookups: &crate::voice::lookups::VoiceLookup
     if others && lines.is_empty() {
         lines.push("You have had all of them.".to_owned());
     }
-    Some(Told::projects(lines))
+    Some(Told { what: "projects", read: lines })
 }
-
-/// Kept as the rest once all was read: one more "go on" is then the code's to answer, not the model's.
-pub(crate) const READ_TO_THE_END: &str = "\u{1e}";
 
 #[cfg(test)]
 mod tests {
@@ -262,6 +242,7 @@ mod tests {
             "did you miss any projects", "did you leave any project out", "did you forget a project", "was that all of the projects", "did you mention all the projects",
             // The leads of all of them count like the projects, and a correction reads the list again.
             "give me a word from each lead", "an update from every lead please", "I would like a status from all the leads", "how are my leads doing",
+            "could I hear a basic word on each of those other projects tonight", "so please go through each project",
             "can you get me a word from each of the product leads in the meantime", "what's the latest from the project leads", "I'd like a status update from each of the leads",
             "what are the leads saying", "did you miss any leads", "a short report from each project lead", "I meant only the active ones", "only the active projects", "just the active leads please",
         ];

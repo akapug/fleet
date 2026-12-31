@@ -1,16 +1,20 @@
 //! The rules themselves.
 
 use crate::types::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod carry;
 pub(crate) mod edit;
 mod marks;
 pub(crate) mod names;
+pub(crate) mod owed;
+mod quiet;
 mod react;
-mod search;
-mod tell;
+pub(crate) mod tell;
 mod thread;
+mod visit;
+mod vote;
+pub(crate) mod words;
 
 const PAGE: u64 = 50;
 const PAGE_MAX: u64 = 200;
@@ -25,11 +29,10 @@ const SHORT_MAX: usize = 2 * 1024;
 const NAME_MAX: usize = 80;
 const LIST_MAX: usize = 50;
 const ATTACHMENTS_MAX: usize = 10;
+/// Why a call to an agent of [`CallContext::personal`] is refused.
+const PERSONAL: &str = "personal";
 /// Of all attachments of a message together.
 const ATTACHED_MAX: usize = 32 * 1024;
-
-/// Past every number, and exact for a home that counts in doubles.
-const END: u64 = (1 << 53) - 1;
 
 enum Stop {
     No(Refusal),
@@ -60,34 +63,44 @@ fn say(answer: Answer) -> Got<Decision> {
 
 /// The one call. Same snapshot and request, same decision, wherever it runs.
 pub fn decide(snap: &Snapshot, ask: &Request) -> Decision {
-    let decision = match (&snap.project, &ask.op) {
-        (None, Op::Begin(setup)) => Rules {
-            snap,
-            ask,
-            project: &start(setup),
-        }
-        .begin(setup),
-        (Some(_), Op::Begin(_)) => say(Answer::Same),
-        (None, Op::Pull { .. }) => say(Answer::Batch(Batch::Ended)),
-        (None, _) => unseen(),
-        (Some(project), _) => Rules { snap, ask, project }.run(),
-    };
-    let mut decision = match decision {
-        Ok(decision) => decision,
-        Err(Stop::No(why)) => Decision::Say(Answer::No(why)),
-        Err(Stop::Load(need)) => Decision::Load(need),
-    };
-    if let Decision::Say(answer) = &mut decision {
-        hide(snap, answer);
-    }
-    decision
+    CallContext::default().decide(snap, ask)
 }
 
-/// The one place that covers words: those taken away are shown to nobody, and those that were changed only as they are
-/// now, wherever their row or an edit of it turns up.
-fn hide(snap: &Snapshot, answer: &mut Answer) {
+impl CallContext {
+    /// Like `decide`, with the home's current admin ids and owners of its agents.
+    pub fn decide(&self, snap: &Snapshot, ask: &Request) -> Decision {
+        let decision = match (&snap.project, &ask.op) {
+            (None, Op::Begin(setup)) => Rules {
+                snap,
+                ask,
+                context: self,
+                project: &start(setup),
+            }
+            .begin(setup),
+            (Some(_), Op::Begin(_)) => say(Answer::Same),
+            (None, Op::Pull { .. }) => say(Answer::Batch(Batch::Ended)),
+            (None, _) => unseen(),
+            (Some(project), _) => Rules { snap, ask, project, context: self }.run(),
+        };
+        let mut decision = match decision {
+            Ok(decision) => decision,
+            Err(Stop::No(why)) => Decision::Say(Answer::No(why)),
+            Err(Stop::Load(need)) => Decision::Load(need),
+        };
+        if let Decision::Say(answer) = &mut decision {
+            hide(snap, answer);
+            if let Some(project) = &snap.project {
+                visit::cover(project, &ask.caller, rows_of(answer));
+            }
+        }
+        decision
+    }
+}
+
+/// Every row that is in this answer.
+fn rows_of(answer: &mut Answer) -> Vec<&mut Entry> {
     use Refusal::{Closed, Decided, RequestConflict};
-    let rows: Vec<&mut Entry> = match answer {
+    match answer {
         Answer::Repeat(row)
         | Answer::No(RequestConflict(Some(row)) | Decided(row) | Closed(row)) => vec![row],
         Answer::Home(home) => home.cards.iter_mut().collect(),
@@ -97,8 +110,13 @@ fn hide(snap: &Snapshot, answer: &mut Answer) {
         Answer::Thread { root, answers } => answers.rows.iter_mut().chain([&mut **root]).collect(),
         Answer::Batch(Batch::Rows { rows, .. }) => rows.iter_mut().collect(),
         _ => vec![],
-    };
-    for row in rows {
+    }
+}
+
+/// The one place that covers words: those taken away are shown to nobody, and those that were changed only as they are
+/// now, wherever their row or an edit of it turns up.
+fn hide(snap: &Snapshot, answer: &mut Answer) {
+    for row in rows_of(answer) {
         let Some(look) = snap.looks.get(&row.target().unwrap_or(row.n)) else {
             continue;
         };
@@ -106,6 +124,9 @@ fn hide(snap: &Snapshot, answer: &mut Answer) {
             edit::take_words(row);
         } else if look.body.is_some() && matches!(row.said.kind, Kind::Message | Kind::Edit) {
             row.said.body = look.body.clone();
+            if let Some(names) = &look.mentions {
+                row.said.mentions = Some(names.clone());
+            }
         }
     }
 }
@@ -138,6 +159,8 @@ fn start(setup: &Setup) -> Project {
         moving: None,
         given_up: Default::default(),
         calls: Default::default(),
+        quiet: Default::default(),
+        votes: Default::default(),
     }
 }
 
@@ -182,6 +205,23 @@ pub fn fold(project: Option<Project>, entry: &Entry) -> Option<Project> {
             Some(calls) => project.calls.insert(pair, calls),
             None => project.calls.remove(&pair),
         };
+    }
+    for (place, until) in change.quiet {
+        match until {
+            Some(until) => project.quiet.insert(place, until),
+            None => project.quiet.remove(&place),
+        };
+    }
+    for (id, vote) in change.votes {
+        match vote {
+            Some(vote) => project.votes.insert(id, vote),
+            None => project.votes.remove(&id),
+        };
+    }
+    if let Some((id, index)) = change.ballot {
+        if let Some(vote) = project.votes.get_mut(&id) {
+            vote.ballots.insert(entry.actor.id.clone(), index);
+        }
     }
     project.rev += 1;
     Some(project)
@@ -396,11 +436,31 @@ impl Post {
                 on: Some(on),
                 ..about(Kind::Pin, target, from)
             },
+            Post::Vote { body, choices, until } => Said {
+                kind: Kind::Vote,
+                body: Some(body),
+                choices: Some(choices),
+                rest: [("until".to_owned(), until.into())].into_iter().collect(),
+                ..Said::default()
+            },
+            Post::Ballot { vote_id, choice } => Said {
+                kind: Kind::Ballot,
+                choice: Some(choice),
+                rest: [("vote_id".to_owned(), vote_id.into())].into_iter().collect(),
+                ..Said::default()
+            },
+            Post::Quiet { agent_id, until } => Said {
+                kind: Kind::Quiet,
+                agent_id: Some(agent_id),
+                rest: [("until".to_owned(), until.into())].into_iter().collect(),
+                ..Said::default()
+            },
         }
     }
 }
 
 struct Rules<'a> {
+    context: &'a CallContext,
     snap: &'a Snapshot,
     ask: &'a Request,
     project: &'a Project,
@@ -415,7 +475,6 @@ impl<'a> Rules<'a> {
             _ => {}
         }
         let room = match &self.ask.op {
-            Op::Search { room, .. } => room.as_deref(),
             Op::Page { room, .. } | Op::Pull { room, .. } => {
                 // All rooms at once: a page is a Fleet's to read, a line also a person's.
                 let line = matches!(self.ask.op, Op::Pull { .. });
@@ -448,6 +507,8 @@ impl<'a> Rules<'a> {
             return self.shut_out();
         }
         match &self.ask.op {
+            // The project's rules are not in the rooms a visitor was let into.
+            Op::RuleBook(_) | Op::SetRule { .. } if self.ask.caller.visit.is_some() => unseen(),
             Op::Move(step) => self.take_move(role, step),
             Op::Home => self.home(),
             Op::Page { room, feed, page } => {
@@ -455,20 +516,12 @@ impl<'a> Rules<'a> {
                     Some(room) if *feed => Scope::Feed(room.clone()),
                     _ => self.scope(room),
                 };
-                say(Answer::Page(self.page(scope, page, None)?))
-            }
-            Op::Search { room, words, page } => {
-                let words = search::words(words)?;
-                say(Answer::Page(self.page(
-                    self.scope(room),
-                    page,
-                    Some(&words),
-                )?))
+                say(Answer::Page(self.page(scope, page)?))
             }
             Op::Thread { room, root, page } => thread::read(self, room, root, page),
             Op::Pull { room, after } => self.pull(self.scope(room), *after),
             Op::RuleBook(page) => {
-                let changes = self.page(Scope::Rules, page, None)?;
+                let changes = self.page(Scope::Rules, page)?;
                 say(Answer::RuleBook {
                     rules: self.project.rules.clone(),
                     changes,
@@ -512,14 +565,17 @@ impl<'a> Rules<'a> {
     /// The caller's place in the project now, and in this room; none when he has none. What a guest is elsewhere does not
     /// count: he is never a member.
     fn role(&self, room: Option<&str>) -> Option<Role> {
-        let (setup, me) = (&self.project.setup, &self.ask.caller.id);
+        let (setup, me, now) = (&self.project.setup, &self.ask.caller.id, self.ask.now);
+        if !visit::runs(&self.ask.caller.visit, now) {
+            return None;
+        }
         let team = &setup.audience;
         let role = match self.ask.caller.sort {
             Sort::Person if team.owners.contains(me) => Role::Owner,
             Sort::Person if team.members.contains(me) => Role::Member,
             Sort::Person if team.viewers.contains(me) => Role::Viewer,
             Sort::Guest if setup.guests.list.contains_key(me) => Role::Guest,
-            Sort::Fleet if setup.agents.list.iter().any(|a| a.fleet_id == *me) => Role::Fleet,
+            Sort::Fleet if setup.agents.list.iter().any(|a| a.fleet_id == *me && visit::runs(&a.visit, now)) => Role::Fleet,
             // The home says who is one.
             Sort::Service => Role::Service,
             _ => return None,
@@ -534,12 +590,14 @@ impl<'a> Rules<'a> {
         if moving.is_some_and(|m| m.rooms.iter().any(|r| r.id == room.id)) {
             return false;
         }
-        reads(
-            &self.project.setup,
-            room,
-            self.ask.caller.sort,
-            &self.ask.caller.id,
-        )
+        let caller = &self.ask.caller;
+        caller.visit.as_ref().is_none_or(|visit| visit.has(&room.id))
+            && reads(&self.project.setup, room, caller.sort, &caller.id, self.ask.now)
+    }
+
+    /// The number of the last row the caller has no place in: of one who belongs here none, of a visitor the last before it came.
+    fn came(&self) -> u64 {
+        self.ask.caller.visit.as_ref().map_or(0, |visit| visit.after)
     }
 
     fn scope(&self, room: &Option<String>) -> Scope {
@@ -583,9 +641,11 @@ impl<'a> Rules<'a> {
     fn found(&self, key: &Key) -> Option<&'a Entry> {
         self.snap.found.get(key)?.as_ref()
     }
-    /// The loaded row of this id in this room; the id may have come in with it, and then says no number.
+    /// The loaded row of this id in this room; the id may have come in with it, and then says no number. An older one than a
+    /// visitor is there for it only while it owes an answer to it.
     fn message(&self, id: &str, room: Option<&str>) -> Option<&'a Entry> {
-        let here = |row: &&Entry| row.id == id && row.room_id.as_deref() == room;
+        let owed = || self.project.work.values().any(|w| w.fleet_id == self.ask.caller.id && w.message == id);
+        let here = |row: &&Entry| row.id == id && row.room_id.as_deref() == room && (row.n > self.came() || owed());
         keys_of(id)
             .iter()
             .filter_map(|key| self.found(key))
@@ -622,7 +682,7 @@ impl<'a> Rules<'a> {
             .filter(|r| self.reads(r))
             .cloned()
             .collect();
-        let mine = |c: &&Card| rooms.iter().any(|r| r.id == c.room_id);
+        let mine = |c: &&Card| c.n > self.came() && rooms.iter().any(|r| r.id == c.room_id);
         let cards: Vec<Key> = self
             .project
             .cards
@@ -645,21 +705,32 @@ impl<'a> Rules<'a> {
             .filter(|w| me.sort == Sort::Fleet && w.fleet_id == me.id)
             .map(|w| w.n)
             .min();
-        say(Answer::Home(Home {
+        let quiet = quiet::standing(self, &rooms);
+        // A visitor hears of who is in its rooms; one whose time is over is in no list.
+        let mut agents = setup.agents.list.clone();
+        agents.retain(|a| {
+            visit::runs(&a.visit, self.ask.now)
+                && (me.visit.is_none() || rooms.iter().any(|r| visit::stands(a, r, self.ask.now)))
+        });
+        let mut calls = setup.calls();
+        calls.retain(|_, id| id.as_ref().is_none_or(|id| agents.iter().any(|a| a.id == *id)));
+        say(Answer::Home(Box::new(Home {
+            call_ends_after_hours: Some(self.project.rules.call_ends_after_hours()),
             id: setup.id.clone(),
             team_id: setup.audience.team_id.clone(),
             name: setup.name.clone(),
+            votes: vote::standing(self, &rooms),
             rooms,
-            agents: setup.agents.list.clone(),
-            calls: setup.calls(),
+            agents,
+            calls,
             cards,
+            quiet,
             head: self.head(),
             start: owed.map_or(self.head(), |n| n - 1),
-        }))
+        })))
     }
 
-    /// With `words` only the rows that say them, out of all there are.
-    fn page(&self, scope: Scope, page: &Page, words: Option<&[String]>) -> Got<Rows> {
+    fn page(&self, scope: Scope, page: &Page) -> Got<Rows> {
         let limit = page.limit.unwrap_or(PAGE);
         check((1..=PAGE_MAX).contains(&limit), "limit is 1 to 200")?;
         let Turn { before, head } = page.from.unwrap_or(Turn {
@@ -668,14 +739,12 @@ impl<'a> Rules<'a> {
         });
         let rows = self.rows(Range {
             scope,
-            after: 0,
+            after: self.came(),
             before,
-            limit: words.map_or(limit + 1, |_| END),
+            limit: limit + 1,
             back: true,
         })?;
-        let mut rows = rows
-            .iter()
-            .filter(|row| words.is_none_or(|words| search::says(self, row, words)));
+        let mut rows = rows.iter();
         let mut rows_here: Vec<Entry> = rows.by_ref().take(limit as usize).cloned().collect();
         rows_here.reverse();
         Ok(Rows {
@@ -699,7 +768,7 @@ impl<'a> Rules<'a> {
         }
         let rows = self.rows(Range {
             scope,
-            after,
+            after: after.max(self.came()),
             before: self.head() + 1,
             limit: PAGE,
             back: false,
@@ -744,7 +813,7 @@ impl<'a> Rules<'a> {
             },
             at: self.ask.now,
             decided_by: DecidedBy {
-                core: CORE,
+                core: project.core.max(BASE_CORE),
                 rules: project.rules.revision,
             },
             said,
@@ -754,7 +823,7 @@ impl<'a> Rules<'a> {
         };
         entry.kept.change.talked = room.is_some_and(|r| !r.is_empty()) && !project.talked;
         // The first row under newer rules marks the project, so that an older home stops deciding.
-        entry.kept.change.core = (project.core != CORE).then_some(CORE);
+        entry.kept.change.core = (project.core < BASE_CORE).then_some(BASE_CORE);
         entry
     }
 
@@ -771,7 +840,7 @@ impl<'a> Rules<'a> {
             let look = fold_message(n, held.cloned(), &entry);
             looks.extend(look.filter(|look| Some(look) != held).map(|look| (n, look)));
         }
-        let tell = tell::tell(self, &entry);
+        let tell = tell::tell(self, &entry)?;
         Ok(Decision::Write(Box::new(Commit {
             head: self.snap.head,
             rev,
@@ -854,15 +923,17 @@ impl<'a> Rules<'a> {
         post: &Post,
         mark: &Option<Mark>,
     ) -> Got<Decision> {
-        let decides = matches!(role, Role::Owner | Role::Member);
+        let decides = crate::people::may_answer(role);
         // An agent and a guest see a card and cannot decide it. Work is a Fleet's to speak of.
         match post {
-            Post::Answer { .. } if !decides => return unseen(),
+            Post::Vote { .. } | Post::Ballot { .. } if !decides || !by_hand(&self.ask.caller) => return unseen(),
+            Post::Answer { .. } | Post::Quiet { .. } if !decides => return unseen(),
             Post::Work { .. } if role != Role::Fleet => return unseen(),
             Post::Message { .. } | Post::Edit { .. } | Post::Delete { .. } => {}
             _ if role == Role::Service => return unseen(),
             _ => {}
         }
+        visit::refuse(self, post)?;
         let said = post.said();
         if said.work_id.is_some() && role != Role::Fleet {
             return unseen();
@@ -898,6 +969,7 @@ impl<'a> Rules<'a> {
         if let Some(repeat) = self.once(&mut entry, request_id, keys, |first| first.said == said)? {
             return Ok(repeat);
         }
+        quiet::refuse_new(self, room, post, open.is_some(), &entry.actor)?;
         within_limits(&said, mark)?;
         entry.adds.mark = mark.clone();
         if let Some(target) = self.relate(&mut entry)? {
@@ -911,6 +983,9 @@ impl<'a> Rules<'a> {
         match post {
             // Decided with their target.
             Post::Edit { .. } | Post::Delete { .. } | Post::React { .. } | Post::Pin { .. } => {}
+            Post::Vote { body, choices, until } => vote::open(self, room, body, choices, *until, &mut entry)?,
+            Post::Ballot { vote_id, choice } => vote::cast(self, room, vote_id, choice, &mut entry)?,
+            Post::Quiet { agent_id, until } => quiet::decide(self, room, agent_id, *until, &mut entry)?,
             Post::Message {
                 body,
                 mentions,
@@ -982,8 +1057,8 @@ impl<'a> Rules<'a> {
                 revises,
                 ..
             } => {
-                let whole =
-                    role != Role::Guest && (2..=10).contains(&choices.len()) && !blank(body);
+                let ends = revises.is_some() && choices.is_empty();
+                let whole = role != Role::Guest && (ends || (2..=10).contains(&choices.len())) && !blank(body);
                 check(whole, "a card has words and 2 to 10 choices")?;
                 let me = &self.ask.caller;
                 let asker = Asker {
@@ -1010,7 +1085,12 @@ impl<'a> Rules<'a> {
                     choices: choices.clone(),
                     asker,
                 };
-                entry.kept.change.cards.insert(id, Some(card));
+                if ends {
+                    end_card(&id, &mut entry);
+                    entry.adds.cards.push(id);
+                } else {
+                    entry.kept.change.cards.insert(id, Some(card));
+                }
             }
             Post::Answer {
                 card: at, choice, ..
@@ -1141,22 +1221,54 @@ impl<'a> Rules<'a> {
     }
 
     fn in_room(&self, room: &str, id: &str) -> bool {
-        self.project
-            .setup
-            .rooms
-            .list
-            .iter()
-            .any(|r| r.id == room && is_in(r, id))
+        let setup = &self.project.setup;
+        let agent = setup.agents.list.iter().find(|a| a.id == id);
+        let here = |r: &Room| agent.map_or_else(|| is_in(r, id), |a| visit::stands(a, r, self.ask.now));
+        setup.rooms.list.iter().any(|r| r.id == room && here(r))
     }
 
     fn may_call(&self, role: Role) -> bool {
-        match self.project.rules.value(&WHO_MAY_CALL) {
-            _ if role == Role::Service => false,
-            "everyone" => true,
-            "owner" => role == Role::Owner,
-            "nobody" => false,
-            _ => role != Role::Guest,
+        let id = &self.ask.caller.id;
+        crate::people::may_call(self.project.rules.value(&WHO_MAY_CALL), role, self.context.admins.contains(id), id)
+    }
+
+    /// A personal agent, and neither its owner nor an agent of his calls it.
+    fn anothers(&self, agent: &Agent, speaker: &str) -> bool {
+        let CallContext { agent_owners, personal, .. } = self.context;
+        personal.contains(&agent.id)
+            && agent_owners.get(&agent.id).is_none_or(|owner| match self.ask.caller.sort {
+                Sort::Person => *owner != self.ask.caller.id,
+                _ => agent_owners.get(speaker) != Some(owner),
+            })
+    }
+
+    /// Reserve only an otherwise accepted call. The same commit advances both buckets, so
+    /// changing the limit or period doesn't buy another allowance. A retry reuses the row.
+    fn count_other(&self, agent: &Agent, entry: &mut Entry) -> Result<(), Option<u64>> {
+        let value = self.project.rules.value(&OTHER_CALLS);
+        let caller = &self.ask.caller;
+        if value == OTHER_CALLS.default || (caller.sort == Sort::Person
+            && self.context.agent_owners.get(&agent.id) == Some(&caller.id)) {
+            return Ok(());
         }
+        let (period, limit) = ceiling(value).ok_or(None)?;
+        const DAY: u64 = 24 * HOUR_MS;
+        let now = self.ask.now;
+        let day = now / DAY;
+        // 1970-01-01 was Thursday. A backwards clock never reopens a spent bucket.
+        let tomorrow = (day + 1).saturating_mul(DAY);
+        let monday = (day + 7 - (day + 3) % 7).saturating_mul(DAY);
+        let key = format!("other:{}", agent.id);
+        let mut counts = self.project.calls.get(&key).cloned().unwrap_or_else(|| vec![(0, tomorrow), (0, monday)]);
+        let [daily, weekly] = counts.as_mut_slice() else { return Err(None) };
+        if now >= daily.1 { *daily = (0, tomorrow); }
+        if now >= weekly.1 { *weekly = (0, monday); }
+        let (used, reset) = if period == "day" { *daily } else { *weekly };
+        if used >= u64::from(limit) { return Err(Some(reset)); }
+        daily.0 = daily.0.saturating_add(1);
+        weekly.0 = weekly.0.saturating_add(1);
+        entry.kept.change.calls.insert(key, Some(counts));
+        Ok(())
     }
 
     /// A mention of an agent that is in the room is a piece of work it owes, or, when a rule of the project does not let
@@ -1179,7 +1291,8 @@ impl<'a> Rules<'a> {
             young.copied().collect()
         };
         let held: BTreeMap<&String, Vec<(u64, u64)>> =
-            self.project.calls.iter().map(|(pair, calls)| (pair, lately(calls))).collect();
+            self.project.calls.iter().filter(|(key, _)| !key.starts_with("other:"))
+                .map(|(pair, calls)| (pair, lately(calls))).collect();
         // An agent that does not name its work is taken to speak of the newest an agent asked of it here within the hour.
         let owed = self.project.work.values().filter(|w| {
             w.agent_id == speaker
@@ -1205,23 +1318,37 @@ impl<'a> Rules<'a> {
                 Role::Fleet => 1 + chain.max(calls.len() as u32),
                 _ => 0,
             };
+            let ruled = |rule: &Rule, until| (rule.name, Some(rules.value(rule).to_owned()), until);
             let against = if !may_call {
-                Some((WHO_MAY_CALL, None))
+                // A refusal can reach guests. Do not publish the list of people in it.
+                if rules.value(&WHO_MAY_CALL).starts_with("named:") {
+                    Some((WHO_MAY_CALL.name, Some("named".into()), None))
+                } else {
+                    Some(ruled(&WHO_MAY_CALL, None))
+                }
+            } else if visit::may_not_call(self, agent) {
+                Some((visit::RULE, None, None))
+            } else if self.anothers(agent, &speaker) {
+                Some((PERSONAL, None, None))
+            } else if let Some(until) = quiet::until(self, room, &agent.id) {
+                Some((quiet::RULE, None, Some(until)))
             } else if steps > limit {
                 // One more may go when so many are over an hour old that it is one of `limit` again.
                 let last = calls.len().checked_sub(limit as usize).and_then(|i| calls.get(i));
                 let from = if chain >= limit { Some(now) } else { last.map(|(_, at)| *at) };
-                Some((AGENT_CALLS_IN_A_ROW, from.filter(|_| limit > 0).map(|at| at + HOUR_MS)))
+                Some(ruled(&AGENT_CALLS_IN_A_ROW, from.filter(|_| limit > 0).map(|at| at + HOUR_MS)))
+            } else if let Err(until) = self.count_other(agent, entry) {
+                Some(ruled(&OTHER_CALLS, until))
             } else {
                 None
             };
-            if let Some((rule, until)) = against {
+            if let Some((rule, value, until)) = against {
                 entry.adds.work.push(WorkItem::Refused {
                     agent_id: agent.id.clone(),
-                    rule: rule.name.to_owned(),
+                    rule: rule.to_owned(),
                     revision: rules.revision,
                     name: Some(agent.name.clone()),
-                    value: Some(rules.value(&rule).to_owned()),
+                    value,
                     until,
                 });
                 continue;
@@ -1250,8 +1377,13 @@ impl<'a> Rules<'a> {
     /// calls do not hold it up; each return takes one off `back` and adds none, so it ends by itself. An agent that reads its
     /// answers itself is only told of it, and who waits for that agent gets it now: nothing of its own would bring it on.
     fn tell_back(&self, work: &Work, entry: &mut Entry) {
-        // Where a call was refused, agents have come to rest until a person speaks.
-        let on = |item: &WorkItem| matches!(item, WorkItem::Queued { .. } | WorkItem::Refused { .. });
+        // Where a rule refused a call, agents have come to rest until a person speaks; a mute or an agent of somebody else's is
+        // no such rest.
+        let on = |item: &WorkItem| match item {
+            WorkItem::Queued { .. } => true,
+            WorkItem::Refused { rule, .. } => rule != quiet::RULE && rule != PERSONAL,
+            _ => false,
+        };
         if entry.adds.work.iter().any(on) {
             return;
         }
@@ -1272,7 +1404,7 @@ impl<'a> Rules<'a> {
     /// What nobody answered in the project's time is over, with a row in its room. It is no answer: nobody is called or
     /// told by it, and what comes later is a message as any other.
     fn end_old_work(&self) -> Got<Decision> {
-        let hours: u64 = self.project.rules.value(&CALL_ENDS_AFTER_HOURS).parse().unwrap_or(0);
+        let hours = u64::from(self.project.rules.call_ends_after_hours());
         if hours == 0 || self.project.moving.is_some() {
             return say(Answer::Same);
         }
@@ -1359,6 +1491,19 @@ impl<'a> Rules<'a> {
         else {
             return bad("no such rule or value");
         };
+        if name == WHO_MAY_CALL.name {
+            if let Some(ids) = named_people(value) {
+                let team = &self.project.setup.audience;
+                check(ids.iter().all(|id| team.owners.contains(id) || team.members.contains(id)), "name people in this project")?;
+            }
+        }
+        // Core 1 treats unfamiliar caller words as members and ignores unfamiliar rules.
+        // Fence it in the very row which first needs the new decision, not on unrelated writes.
+        if (name == WHO_MAY_CALL.name && (value == "admins" || value.starts_with("named:")))
+            || (name == OTHER_CALLS.name && value != OTHER_CALLS.default) {
+            entry.decided_by.core = CORE;
+            entry.kept.change.core = Some(CORE);
+        }
         check(!blank(reason), "a change of a rule says why")?;
         check(reason.len() <= SHORT_MAX, "a reason is at most 2 KB")?;
         let mut rules = self.project.rules.clone();
@@ -1395,7 +1540,8 @@ impl<'a> Rules<'a> {
 
     fn own_agents(&self, own: &OwnAgents) -> Got<Decision> {
         let (caller, held) = (&self.ask.caller, &self.project.setup.agents);
-        if caller.sort == Sort::Fleet && caller.id != own.fleet_id {
+        let theirs = caller.sort == Sort::Fleet && caller.id != own.fleet_id;
+        if theirs || !visit::runs(&caller.visit, self.ask.now) {
             return unseen();
         }
         self.may_decide()?;
@@ -1438,6 +1584,7 @@ impl<'a> Rules<'a> {
         let mut new: Vec<Agent> = if own.more { mine.clone() } else { vec![] };
         new.extend(own.list.iter().filter(free).map(|a| Agent {
             fleet_id: own.fleet_id.clone(),
+            visit: caller.visit.clone().or(a.visit.clone()),
             ..a.clone()
         }));
         for agents in [&mut mine, &mut new] {
@@ -1511,7 +1658,7 @@ impl<'a> Rules<'a> {
                             .agents
                             .list
                             .iter()
-                            .any(|a| a.id == id && a.fleet_id == fleet)
+                            .any(|a| a.id == id && a.fleet_id == fleet && a.visit.as_ref().is_none_or(|v| v.has(&room.id)))
                 })
             })
         };
@@ -1552,12 +1699,14 @@ impl<'a> Rules<'a> {
             "a reason is at most 2 KB",
         )?;
         entry.adds.reason = new.reason.clone();
+        quiet::drop_gone(self, &after, &mut entry);
+        vote::drop_gone(self, &after, &mut entry);
         self.write(entry)
     }
 }
 
 /// Whether somebody who has a place in the project has one in the room. The one place that says so.
-fn reads(setup: &Setup, room: &Room, sort: Sort, id: &str) -> bool {
+fn reads(setup: &Setup, room: &Room, sort: Sort, id: &str, now: u64) -> bool {
     match sort {
         Sort::Person => is_in(room, id),
         Sort::Service => room.only.is_none(),
@@ -1574,7 +1723,7 @@ fn reads(setup: &Setup, room: &Room, sort: Sort, id: &str) -> bool {
             .agents
             .list
             .iter()
-            .any(|a| a.fleet_id == id && is_in(room, &a.id)),
+            .any(|a| a.fleet_id == id && visit::stands(a, room, now)),
     }
 }
 
@@ -1745,9 +1894,14 @@ fn pairs_in(room: &str) -> String {
     format!("{}:{room}/", room.len())
 }
 
+/// The id of one piece of work: the message that asks, and the agent it asks.
+pub fn work_id(message: &str, agent_id: &str) -> String {
+    format!("w-{message}-{agent_id}")
+}
+
 /// One piece of work for an agent, owed from this row on. An edit asks for its message: the answer stands under that.
 fn queue_work(agent_id: &str, fleet_id: &str, room: &str, steps: u32, back: Vec<String>, entry: &mut Entry) {
-    let id = format!("w-{}-{agent_id}", entry.id);
+    let id = work_id(&entry.id, agent_id);
     entry.adds.work.push(WorkItem::Queued {
         id: id.clone(),
         agent_id: agent_id.to_owned(),

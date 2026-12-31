@@ -76,7 +76,7 @@ fn who_now_lists_a_process_the_held_pass_lacks() {
     estate.harness(4300, "gamma");
     let duty = estate.duty();
     let pids = |words: &[&str]| {
-        let answer = duty.who(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        let answer = duty.who(None, &words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
         assert_eq!(answer.rc, 0, "{answer:?}");
         let doc: serde_json::Value = serde_json::from_str(&answer.lines.join("\n")).unwrap();
         doc["rows"].as_array().unwrap().iter().map(|row| row["pid"].as_i64().unwrap()).collect::<Vec<_>>()

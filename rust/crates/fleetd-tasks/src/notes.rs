@@ -339,8 +339,8 @@ impl Notes<'_> {
         let at = now();
         let row = |r: &Seen| {
             format!(
-                "  {} {}  — {}, {}",
-                pad(&r.key, 24),
+                "  {:<24} {}  — {}, {}",
+                r.key,
                 r.headline.chars().take(80).collect::<String>(),
                 r.by,
                 age_word(&r.ts, at)
@@ -735,12 +735,6 @@ pub(crate) fn refused(c: char) -> bool {
 /// Python's str.strip().
 fn py_strip(s: &str) -> &str {
     s.trim_matches(is_py_space)
-}
-
-/// Python's `%-Ns`: left-justified to N characters.
-fn pad(s: &str, n: usize) -> String {
-    let len = s.chars().count();
-    format!("{s}{}", " ".repeat(n.saturating_sub(len)))
 }
 
 /// Python's `str.encode("unicode_escape").decode("ascii")`.

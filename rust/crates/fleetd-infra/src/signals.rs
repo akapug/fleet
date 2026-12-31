@@ -194,6 +194,27 @@ pub struct CaughtStops {
     held: (libc::sighandler_t, libc::sighandler_t),
 }
 
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// From now on TERM, INT and HUP set the flag this gives back and end the wait they interrupt: without SA_RESTART, unlike
+/// [`CaughtStops`], so a blocked read returns.
+#[allow(unsafe_code)]
+pub fn stop_ends_waits() -> &'static std::sync::atomic::AtomicBool {
+    // SAFETY: a zeroed sigaction with an async-signal-safe handler that only stores a flag.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in SIGNALS {
+            libc::sigaction(signal, &action, ptr::null_mut());
+        }
+    }
+    &STOPPED
+}
+
 static TERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static INT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

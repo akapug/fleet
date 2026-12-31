@@ -68,10 +68,15 @@ fn monitor() -> Result<i32, Box<dyn std::error::Error>> {
     cmd.args(&payload.argv[1..]).env_clear().stdin(Stdio::null());
     for (k, v) in payload.env { cmd.env(std::ffi::OsString::from_vec(k), std::ffi::OsString::from_vec(v)); }
     if let Some(dir) = payload.cwd { cmd.current_dir(dir); }
-    let code = match cmd.status() {
+    let mut code = match cmd.status() {
         Ok(status) => status.code().unwrap_or(-1),
         Err(e) => { eprintln!("fabd: local command: {e}"); 125 }
     };
+    // A program of it that the kernel ended is no pass, whatever the rest made of it.
+    if let Some(words) = crate::probe::detect_self_cgroup_path(&crate::probe::SensorPaths::default()).and_then(|g| crate::this_computer::ran_out(&g)) {
+        eprintln!("\n{words}");
+        if code == 0 { code = 137; }
+    }
     let cpu = process_cpu_s(scope.pid);
     publish(&payload.group.with_file_name("scope-exit"), &serde_json::to_vec(&(code, cpu))?)?;
     Ok(if code < 0 { 125 } else { code })

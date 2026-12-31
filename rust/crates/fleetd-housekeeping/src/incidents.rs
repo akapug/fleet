@@ -620,6 +620,8 @@ pub struct IncidentEngine {
     store: EpisodeStore,
     episodes_loaded_file: Option<String>,
     episodes_corrupt: Option<String>,
+    /// The episodes as this process last saved them.
+    episodes_saved: Option<Vec<u8>>,
     last_status: BTreeMap<String, Status>,
     last_probed_at: BTreeMap<String, f64>,
     cached_readings: BTreeMap<String, ProbeReading>,
@@ -689,6 +691,7 @@ impl IncidentEngine {
             store: EpisodeStore { v: 1, ..Default::default() },
             episodes_loaded_file: None,
             episodes_corrupt: None,
+            episodes_saved: None,
             last_status: BTreeMap::new(),
             last_probed_at: BTreeMap::new(),
             cached_readings: BTreeMap::new(),
@@ -758,7 +761,7 @@ impl IncidentEngine {
     }
 
     // writes: fleet's own
-    fn save_episodes(&self, file_name: &str, max_bytes: usize) -> Result<(), String> {
+    fn save_episodes(&mut self, file_name: &str, max_bytes: usize) -> Result<(), String> {
         if let Some(err) = &self.episodes_corrupt {
             return Err(err.clone());
         }
@@ -767,7 +770,13 @@ impl IncidentEngine {
         if max_bytes > 0 && bytes.len() > max_bytes {
             return Err(format!("episode store {} bytes exceeds budget {max_bytes}", bytes.len()));
         }
-        atomic_write_bytes(&path, &bytes).map_err(|e| e.to_string())
+        if self.episodes_saved.as_ref() == Some(&bytes) && read_regular(&path).is_ok_and(|stands| stands == bytes) {
+            return Ok(());
+        }
+        self.episodes_saved = None;
+        atomic_write_bytes(&path, &bytes).map_err(|e| e.to_string())?;
+        self.episodes_saved = Some(bytes);
+        Ok(())
     }
 
     // writes: fleet's own
@@ -1211,7 +1220,6 @@ impl IncidentEngine {
     }
 
     /// Execute one bounded resident incident pass enforcing all 7 repair-order invariants.
-    // writes: fleet's own
     pub fn run_pass(&mut self, settings: &Settings, now: f64) -> IncidentSnapshot {
         self.pass_count = self.pass_count.saturating_add(1);
         let enabled = settings.bool("incidents.enabled");
@@ -1724,10 +1732,9 @@ impl IncidentEngine {
             rows,
         };
 
-        // Atomically publish `<global>/incident-status.json`.
         let status_path = self.global.join("incident-status.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&status_json(&snap)) {
-            let _ = atomic_write_bytes(&status_path, &bytes);
+            let _ = fleetd_infra::fs::replace_unsynced(&status_path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
         }
 
         snap

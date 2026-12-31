@@ -443,10 +443,9 @@ fn agy_limit_page_refuses_typing_and_every_key_with_zero_keys_pressed() {
                 json!({"seats.blocking_prompts": []}).to_string(),
             ).unwrap();
         }
-        // Typing into the pane via the guarded host (Typing::send) is refused with zero keys sent.
         let host = (world.duty.host_fn.as_ref().unwrap())(Some("orca")).unwrap();
         let typed = host.send(PANE, "continue", true);
-        assert!(typed.as_ref().is_err_and(|e| e.code() == Some(crate::cliprompt::ASKING)), "empty_table={empty_table}: send must refuse with ASKING: {typed:?}");
+        assert!(typed.as_ref().is_err_and(|e| e.code() == Some(crate::cliprompt::ASKING) && e.to_string().contains(crate::cliprompt::NO_KEY_PHRASE)), "empty_table={empty_table}: send must refuse with the no-key phrase: {typed:?}");
         assert!(world.pressed().is_empty(), "empty_table={empty_table}: send pressed keys: {:?}", world.pressed());
         // Direct host.answer is also refused with zero keys sent.
         let answered = host.answer(PANE, "\r");

@@ -3,7 +3,7 @@
 use crate::backing::PageData;
 use crate::nodes_page::is_down;
 use crate::pages_b2::val_str;
-use crate::pages_people_trace::{is_left_out, state_of};
+use crate::pages_people_trace::{village_agents, VillageAgent};
 use serde_json::{json, Map, Value};
 
 /// The village's asks, at the addresses its own files use. Each is answered only while the switch is on and the reader
@@ -26,8 +26,16 @@ fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).filter(|f| f.is_finite())
 }
 
+#[cfg(test)]
+fn records_page(records: &[Value]) -> PageData {
+    let mut facts = Map::new();
+    facts.insert("records".into(), Value::Array(records.to_vec()));
+    PageData { state: "ok".into(), sources: Vec::new(), facts }
+}
+
 /// A machine's row as the village styles it: `vitals` are the same keys the June server sent, so `house.js` styles a
-/// hub and a spoke alike. A key that did not read is left out, never faked.
+/// hub and a spoke alike. A key that did not read is left out, never faked; a machine with neither a known state nor
+/// probe numbers answers `Null` so the client marks it `unknown`.
 fn vitals(node: &Value) -> Value {
     let mut out = Map::new();
     if let Some(load) = num(&node["probe"], "load").or_else(|| num(node, "load")) {
@@ -45,13 +53,41 @@ fn vitals(node: &Value) -> Value {
     if let Some(free) = num(&node["disk"], "free_gb") {
         out.insert("disk_free".into(), json!(format!("{free:.0}G")));
     }
-    out.insert("reachable".into(), json!(node["state"].as_str().is_none_or(|s| !is_down(s))));
-    Value::Object(out)
+    if let Some(state) = node["state"].as_str().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown")) {
+        out.insert("reachable".into(), json!(!is_down(state)));
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
 }
 
-/// Every machine as a house: the hub first, then the machines fab names, then the machines the agents say they live on.
-/// A machine that did not read still gets its house, with no vitals on it.
-pub(crate) fn houses(records: &[Value], nodes: Option<&PageData>) -> (Vec<Value>, String, bool) {
+fn at_home(machine: &str) -> bool {
+    machine.is_empty() || machine.eq_ignore_ascii_case("local")
+}
+
+/// Where an agent lives: its recorded machine, or the hub when it names none. `home` is the hub house's own name,
+/// so an agent that names no machine stands in the house the machines named the hub by.
+fn same_place(agent: &VillageAgent, house: &str, home: &str) -> bool {
+    if at_home(&agent.machine) {
+        house.eq_ignore_ascii_case(home)
+    } else {
+        agent.machine.eq_ignore_ascii_case(house)
+    }
+}
+
+/// Where an agent lives, named the way the village names a house.
+fn place_of(machine: &str, home: &str) -> String {
+    if at_home(machine) { home.to_owned() } else { machine.to_owned() }
+}
+
+fn insert_look(map: &mut Map<String, Value>, a: &VillageAgent) {
+    if !a.avatar.is_empty() { map.insert("avatar".into(), json!(a.avatar)); }
+    if !a.face.is_empty() { map.insert("face".into(), json!(a.face)); }
+    if !a.tint.is_empty() { map.insert("tint".into(), json!(a.tint)); }
+    if !a.accent.is_empty() { map.insert("accent".into(), json!(a.accent)); }
+}
+
+/// Every machine as a house: the hub first, then the machines fab names, then the machines living agents say they live
+/// on. Left-out seats (`agents_of`) never spawn phantom houses.
+fn houses_from_agents(agents: &[VillageAgent], nodes: Option<&PageData>) -> (Vec<Value>, String, bool) {
     let doc = nodes.filter(|p| p.state != "unknown").and_then(|p| p.facts.get("document"));
     let read = doc.is_some();
     let mut names: Vec<(String, Value, bool)> = Vec::new();
@@ -70,128 +106,88 @@ pub(crate) fn houses(records: &[Value], nodes: Option<&PageData>) -> (Vec<Value>
             if seen.insert(name.to_ascii_lowercase()) { names.push((name, row.clone(), local)); }
         }
     }
-    // The agents' own places: a machine nobody read still stands as a house, so no agent is left without a door.
-    // An agent that names no machine lives on the hub: the hub as the machines named it, or the standing hub when
-    // the machine read did not answer.
     let mut home = names.iter().find(|(_, _, local)| *local).map(|(name, _, _)| name.clone());
-    let at_home = |r: &Value| text(r, "machine").is_empty() || text(r, "machine").eq_ignore_ascii_case("local");
-    // An agent that names no machine lives on the hub: the house the machines named the hub by, or the standing hub
-    // when the machine read did not answer or named no local box.
-    if living(records).any(|r| at_home(r)) && home.as_ref().map_or(true, |h| !seen.contains(&h.to_lowercase())) {
+    if agents.iter().any(|a| at_home(&a.machine)) && home.as_ref().map_or(true, |h| !seen.contains(&h.to_lowercase())) {
         home = Some(HUB.to_owned());
         seen.insert(HUB.to_lowercase());
         names.push((HUB.to_owned(), Value::Object(Map::new()), true));
     }
     let home = home.unwrap_or_else(|| HUB.to_owned());
-    for row in records {
-        let machine = text(row, "machine");
-        if at_home(row) { continue; }
-        if seen.insert(machine.to_lowercase()) { names.push((machine.clone(), Value::Object(Map::new()), false)); }
+    for a in agents {
+        if at_home(&a.machine) { continue; }
+        if seen.insert(a.machine.to_lowercase()) { names.push((a.machine.clone(), Value::Object(Map::new()), false)); }
     }
     let houses = names
         .into_iter()
         .map(|(name, row, local)| {
             let hw = text(&row, "hardware");
-            let mut house = json!({
+            let here: Vec<&VillageAgent> = agents.iter().filter(|a| same_place(a, &name, &home)).collect();
+            let active = here.iter().filter(|a| a.active).count();
+            let needs_help = here.iter().filter(|a| a.needs_help).count();
+            let resting = here.iter().filter(|a| a.resting).count();
+            json!({
                 "id": name,
                 "kind": if local { "hub" } else { "spoke" },
                 "roles": [],
                 "caps": {},
-                "vitals": if row.as_object().is_none() { Value::Null } else { vitals(&row) },
+                "vitals": if row.as_object().is_none_or(|m| m.is_empty()) { Value::Null } else { vitals(&row) },
                 "reservations": [],
-                "residents_count": 0,
+                "residents_count": here.len(),
+                "active_count": active,
+                "needs_help_count": needs_help,
+                "resting_count": resting,
+                "blocked_count": needs_help,
+                "awake_count": active,
+                "asleep_count": resting,
                 "hardware": (!hw.is_empty()).then_some(hw),
                 "wakeable": false,
                 "readonly": true,
-            });
-            let map = house.as_object_mut().unwrap();
-            map.insert("residents_count".into(), json!(living(records).filter(|r| same_place(r, &name, &home)).count()));
-            house
+            })
         })
         .collect();
     (houses, home, read)
 }
 
-/// The agents that stand in the Agents list: the same gate (`is_left_out`) as every other count of them.
-fn living<'a>(records: &'a [Value]) -> impl Iterator<Item = &'a Value> + 'a {
-    records.iter().filter(|r| !is_left_out(&state_of(r)))
-}
-
-/// Where an agent lives: its recorded machine, or the hub when it names none. `home` is the hub house's own name,
-/// so an agent that names no machine stands in the house the machines named the hub by.
-fn same_place(record: &Value, house: &str, home: &str) -> bool {
-    let machine = text(record, "machine");
-    if machine.is_empty() || machine.eq_ignore_ascii_case("local") {
-        house.eq_ignore_ascii_case(home)
-    } else {
-        machine.eq_ignore_ascii_case(house)
-    }
-}
-
-/// The look one agent chose (avatars.example.toml, carried on its record): `kind` is one of the village's own shapes,
-/// `tint` and `accent` are hex without `#`. Nobody is given one: an agent with no choice gets the village's default.
-fn chosen_look(record: &Value) -> Value {
-    let mut out = Map::new();
-    let kind = text(record, "avatar");
-    if !kind.is_empty() { out.insert("avatar".into(), json!(kind)); }
-    for key in ["tint", "accent"] {
-        let v = text(record, key);
-        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()) { out.insert(key.into(), json!(v)); }
-    }
-    Value::Object(out)
-}
-
-/// `/api/agents`: the live roster the village draws at the hub's desks. Each row carries the agent's own label, the
-/// machine it lives on, its program, and the look it chose. A record whose words are private is never carried here.
-pub(crate) fn agents_doc(records: &[Value], home: &str, read_at: Option<f64>) -> Value {
-    let agents: Vec<Value> = living(records)
-        .map(|r| {
-            let sid = text(r, "session");
+/// `/api/agents`: the exact living roster from the Agents page (`pages_people_trace::agents_of` and `AgentRow::word()`),
+/// with exact matching counts (`all`, `active`, `needs_help`, `resting`).
+fn agents_doc_from(agents: &[VillageAgent], home: &str, read_at: Option<f64>) -> Value {
+    let active_n = agents.iter().filter(|a| a.active).count();
+    let help_n = agents.iter().filter(|a| a.needs_help).count();
+    let resting_n = agents.iter().filter(|a| a.resting).count();
+    let rows: Vec<Value> = agents
+        .iter()
+        .map(|a| {
             let mut row = json!({
-                "label": text(r, "seat"),
-                "agent": text(r, "seat"),
-                "harness": harness_of(r),
-                "status": status_of(r),
-                "box": place_of(r, home),
-                "session": (!sid.is_empty()).then_some(sid),
-                "workspace": text(r, "project"),
+                "label": a.seat,
+                "agent": a.seat,
+                "harness": a.harness,
+                "state": a.state_word,
+                "status": a.state_word,
+                "active": a.active,
+                "needs_help": a.needs_help,
+                "working": a.working,
+                "resting": a.resting,
+                "awake": a.active,
+                "blocked": a.needs_help,
+                "box": place_of(&a.machine, home),
+                "session": (!a.session.is_empty()).then_some(a.session.as_str()),
+                "project": a.project,
+                "workspace": a.project,
             });
-            let map = row.as_object_mut().unwrap();
-            for (key, value) in chosen_look(r).as_object().into_iter().flatten() {
-                map.insert(key.clone(), value.clone());
-            }
+            insert_look(row.as_object_mut().unwrap(), a);
             row
         })
-        .filter(|row| !row["label"].as_str().is_some_and(|s| s.is_empty()))
         .collect();
-    json!({"agents": agents, "roster": {"as_of": read_at, "stale": read_at.is_none()}})
-}
-
-/// The agent's program, as the village names it: its own harness, or its family when it names none.
-fn harness_of(record: &Value) -> String {
-    let own = text(record, "harness");
-    if !own.is_empty() { return own; }
-    text(record, "family")
-}
-
-/// Where an agent lives, named the way the village names a house.
-fn place_of(record: &Value, home: &str) -> String {
-    let machine = text(record, "machine");
-    if machine.is_empty() || machine.eq_ignore_ascii_case("local") { home.to_owned() } else { machine }
-}
-
-/// The village lights a figure by `status`: working, blocked or idle. Anything the console calls a state maps to one
-/// of those three, and never to a word of the agent's own.
-fn status_of(record: &Value) -> &'static str {
-    let state = state_of(record);
-    if state.eq_ignore_ascii_case("working") { "working" }
-    else if ["crashed", "cut off", "gone", "unknown"].iter().any(|s| state.eq_ignore_ascii_case(s)) { "blocked" }
-    else { "idle" }
+    json!({
+        "agents": rows,
+        "counts": { "all": agents.len(), "active": active_n, "needs_help": help_n, "resting": resting_n },
+        "roster": {"as_of": read_at, "stale": read_at.is_none()},
+    })
 }
 
 /// `/api/world`: the town. Houses stand on their own; everything else is a nicety and is left out when it did not read.
-pub(crate) fn world_doc(records: &[Value], nodes: Option<&PageData>, read_at: Option<f64>) -> Value {
-    let (houses, home, machines_read) = houses(records, nodes);
+fn world_doc_from(agents: &[VillageAgent], nodes: Option<&PageData>, read_at: Option<f64>) -> Value {
+    let (houses, home, machines_read) = houses_from_agents(agents, nodes);
     let mut box_map = json!({"ok": machines_read, "fallback": "the agents' own recorded places"});
     if !machines_read {
         box_map["error"] = Value::String("machines not read; the town stands on the agents' places".into());
@@ -201,8 +197,6 @@ pub(crate) fn world_doc(records: &[Value], nodes: Option<&PageData>, read_at: Op
         "hub": home,
         "houses": houses,
         "box_map": box_map,
-        // The sky, the townsfolk and the square are the village's own: nothing here stands for them, so the town
-        // draws them empty rather than inventing people or notices (no private words in the public copy).
         "sky": [],
         "claims": [],
         "people": [],
@@ -211,42 +205,60 @@ pub(crate) fn world_doc(records: &[Value], nodes: Option<&PageData>, read_at: Op
     })
 }
 
-/// `/api/house/<id>`: one house opened. Residents are the agents that live there, each with the look it chose; a house
-/// that did not read answers `None` and the village leaves the door shut.
-pub(crate) fn house_doc(records: &[Value], nodes: Option<&PageData>, id: &str) -> Option<Value> {
-    let (houses, hub, _) = houses(records, nodes);
-    // The bare house address opens the hub the machines named, so a click on it never answers an empty door.
+/// `/api/house/<id>`: one house opened. Residents are the living agents that live there, carrying the Agents page's
+/// exact state words; a house that did not read answers `None` and the village leaves the door shut.
+fn house_doc_from(agents: &[VillageAgent], nodes: Option<&PageData>, id: &str) -> Option<Value> {
+    let (houses, hub, _) = houses_from_agents(agents, nodes);
     let id = if id.is_empty() { hub.as_str() } else { id };
     let house = houses.iter().find(|h| h["id"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(id)))?;
     let home = hub.as_str();
-    let residents: Vec<Value> = living(records)
-        .filter(|r| same_place(r, id, home))
-        .map(|r| {
-            let sid = text(r, "session");
+    let residents: Vec<Value> = agents
+        .iter()
+        .filter(|a| same_place(a, id, home))
+        .map(|a| {
             let mut row = json!({
-                "agent": text(r, "seat"),
+                "agent": a.seat,
                 "sessions": Value::Null,
                 "last": Value::Null,
-                "harness": harness_of(r),
-                "session": (!sid.is_empty()).then_some(sid),
-                "status": status_of(r),
-                "live": true,
+                "harness": a.harness,
+                "session": (!a.session.is_empty()).then_some(a.session.as_str()),
+                "state": a.state_word,
+                "status": a.state_word,
+                "active": a.active,
+                "needs_help": a.needs_help,
+                "working": a.working,
+                "resting": a.resting,
+                "awake": a.active,
+                "blocked": a.needs_help,
+                "live": a.active,
+                "project": a.project,
             });
-            let map = row.as_object_mut().unwrap();
-            for (key, value) in chosen_look(r).as_object().into_iter().flatten() {
-                map.insert(key.clone(), value.clone());
-            }
+            insert_look(row.as_object_mut().unwrap(), a);
             row
         })
         .collect();
     let mut out = house.as_object().cloned().unwrap_or_default();
     out.insert("residents".into(), Value::Array(residents));
-    // No books, no contact, no doorbell: a console look opens no private shelf and rings no real machine.
     out.insert("books".into(), json!([]));
     out.insert("more".into(), json!(false));
     out.insert("wakeable".into(), json!(false));
     out.insert("readonly".into(), json!(true));
     Some(Value::Object(out))
+}
+
+#[cfg(test)]
+pub(crate) fn agents_doc(records: &[Value], home: &str, read_at: Option<f64>) -> Value {
+    agents_doc_from(&village_agents(&records_page(records)), home, read_at)
+}
+
+#[cfg(test)]
+pub(crate) fn world_doc(records: &[Value], nodes: Option<&PageData>, read_at: Option<f64>) -> Value {
+    world_doc_from(&village_agents(&records_page(records)), nodes, read_at)
+}
+
+#[cfg(test)]
+pub(crate) fn house_doc(records: &[Value], nodes: Option<&PageData>, id: &str) -> Option<Value> {
+    house_doc_from(&village_agents(&records_page(records)), nodes, id)
 }
 
 /// `/api/statues` and `/api/presence`: the village asks for them and degrades without them. Nothing here stands for
@@ -264,21 +276,33 @@ pub(crate) fn auth_doc() -> Value {
     json!({"token": Value::Null, "readonly": true})
 }
 
-/// The one answer a village ask gets: `None` when the switch is off, the reader is not signed in, or the ask is not
-/// one of the village's own reads.
-pub(crate) fn serve(path: &str, on: bool, signed_in: bool, records: &[Value], nodes: Option<&PageData>, read_at: Option<f64>) -> Option<Value> {
+/// The one answer a village ask gets from the console's own `seats` `PageData`: `None` when the switch is off, the
+/// reader is not signed in, or the ask is not one of the village's own reads.
+pub(crate) fn serve_page(
+    path: &str,
+    on: bool,
+    signed_in: bool,
+    seats: &PageData,
+    nodes: Option<&PageData>,
+    read_at: Option<f64>,
+) -> Option<Value> {
     if !on || !signed_in { return None; }
-    if path == WORLD { return Some(world_doc(records, nodes, read_at)); }
-    let (_, home, _) = houses(records, nodes);
-    if path == AGENTS { return Some(agents_doc(records, &home, read_at)); }
     if path == STATUES { return Some(statues_doc()); }
     if path == PRESENCE { return Some(presence_doc()); }
     if path == AUTH { return Some(auth_doc()); }
+    let agents = village_agents(seats);
+    if path == WORLD { return Some(world_doc_from(&agents, nodes, read_at)); }
+    let (_, home, _) = houses_from_agents(&agents, nodes);
+    if path == AGENTS { return Some(agents_doc_from(&agents, &home, read_at)); }
     if path == HOUSE || path.strip_prefix(&format!("{HOUSE}/")).is_some() {
-        // The bare address opens the hub; house_doc takes the empty id as that ask.
-        return house_doc(records, nodes, path.strip_prefix(HOUSE)?.trim_matches('/'));
+        return house_doc_from(&agents, nodes, path.strip_prefix(HOUSE)?.trim_matches('/'));
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn serve(path: &str, on: bool, signed_in: bool, records: &[Value], nodes: Option<&PageData>, read_at: Option<f64>) -> Option<Value> {
+    serve_page(path, on, signed_in, &records_page(records), nodes, read_at)
 }
 
 /// The village's own files, as they stand: one line of credit and licence for the bytes this crate ships.
@@ -303,8 +327,8 @@ mod tests {
 
     fn records() -> Vec<Value> {
         vec![
-            json!({"seat": "hub-worker", "state": "Working", "machine": "", "harness": "claude", "project": "fleet"}),
-            json!({"seat": "quiet-one", "state": "Asleep", "machine": "quiet-box", "family": "codex", "avatar": "owl", "tint": "9a6bd0"}),
+            json!({"seat": "hub-worker", "state": "Working", "machine": "", "harness": "claude", "project": "fleet", "face": "(o_o)"}),
+            json!({"seat": "quiet-one", "state": "Asleep", "machine": "quiet-box", "family": "codex", "avatar": "owl", "tint": "9a6bd0", "face": "(-_-)"}),
             json!({"seat": "gone-seat", "state": "Archived", "machine": "quiet-box"}),
         ]
     }
@@ -326,8 +350,12 @@ mod tests {
         assert_eq!(houses[0]["id"].as_str().unwrap(), "hub-box");
         assert_eq!(houses[0]["kind"].as_str().unwrap(), "hub");
         assert_eq!(houses[0]["residents_count"].as_u64().unwrap(), 1, "{world}");
+        assert_eq!(houses[0]["awake_count"].as_u64().unwrap(), 1, "{world}");
+        assert_eq!(houses[0]["asleep_count"].as_u64().unwrap(), 0, "{world}");
         assert_eq!(houses[1]["id"].as_str().unwrap(), "quiet-box");
         assert_eq!(houses[1]["residents_count"].as_u64().unwrap(), 1, "the archived one is not a resident: {world}");
+        assert_eq!(houses[1]["awake_count"].as_u64().unwrap(), 0, "{world}");
+        assert_eq!(houses[1]["asleep_count"].as_u64().unwrap(), 1, "{world}");
         assert_eq!(world["readonly"].as_bool().unwrap(), true);
         assert_eq!(world["square"]["notices"].as_array().unwrap().len(), 0, "the board is closed at the start");
         assert!(houses.iter().all(|h| h["wakeable"].as_bool() == Some(false)), "no doorbell rings from here");
@@ -357,10 +385,16 @@ mod tests {
         let agents = doc["agents"].as_array().unwrap();
         assert_eq!(agents.len(), 2, "{doc}");
         assert!(agents.iter().all(|a| a["label"].as_str().unwrap() != "gone-seat"), "{doc}");
+        let worker = agents.iter().find(|a| a["label"].as_str().unwrap() == "hub-worker").unwrap();
+        assert_eq!(worker["state"].as_str().unwrap(), "Burning");
+        assert_eq!(worker["active"].as_bool().unwrap(), true);
+        assert_eq!(worker["face"].as_str().unwrap(), "(o_o)");
         let owl = agents.iter().find(|a| a["label"].as_str().unwrap() == "quiet-one").unwrap();
         assert_eq!(owl["avatar"].as_str().unwrap(), "owl", "the look it chose rides along: {owl}");
         assert_eq!(owl["tint"].as_str().unwrap(), "9a6bd0");
-        assert_eq!(owl["status"].as_str().unwrap(), "idle");
+        assert_eq!(owl["face"].as_str().unwrap(), "(-_-)");
+        assert_eq!(owl["state"].as_str().unwrap(), "At rest");
+        assert_eq!(owl["resting"].as_bool().unwrap(), true);
         assert_eq!(agents_doc(&records(), HUB, None)["roster"]["stale"].as_bool().unwrap(), true);
     }
 
@@ -400,10 +434,53 @@ mod tests {
     /// A tint the agent did not choose in hex is left out rather than carried into the public copy.
     #[test]
     fn a_look_that_is_not_a_look_is_left_out() {
-        let row = json!({"seat": "a", "state": "Working", "avatar": "dog", "tint": "red<script>", "accent": "5fa86a"});
-        let look = chosen_look(&row);
+        let doc = agents_doc(&[json!({"seat": "a", "state": "Working", "avatar": "dog", "tint": "red<script>", "accent": "5fa86a"})], HUB, None);
+        let look = &doc["agents"][0];
         assert_eq!(look["avatar"].as_str().unwrap(), "dog");
         assert_eq!(look["accent"].as_str().unwrap(), "5fa86a");
         assert!(look.get("tint").is_none(), "{look}");
+    }
+
+    #[test]
+    fn blocked_not_asleep_and_unread_null_vitals() {
+        let recs = vec![
+            json!({"seat": "c", "state": "Crashed", "machine": "m"}),
+            json!({"seat": "w", "state": "Working", "machine": "m"}),
+            json!({"seat": "s", "state": "Asleep", "machine": "m"}),
+        ];
+        let hub = &world_doc(&recs, Some(&unread()), None)["houses"][0];
+        assert!(hub["vitals"].is_null() && hub["needs_help_count"] == 1 && hub["active_count"] == 1 && hub["resting_count"] == 1, "{hub}");
+        let c = &agents_doc(&recs, "m", None)["agents"][0];
+        assert_eq!((&c["state"], &c["active"], &c["needs_help"]), (&json!("Down"), &json!(false), &json!(true)));
+    }
+
+    #[test]
+    fn village_matches_agents_page_rows_filter_and_state_words() {
+        let recs = vec![
+            json!({"seat": "gone-sandbox-claude", "state": "Gone", "machine": "phantom-box", "project": "sandbox"}),
+            json!({"seat": "old-archived", "state": "Archived", "machine": "phantom-box"}),
+            json!({"seat": "old-retired", "state": "Retired", "machine": "phantom-box"}),
+            json!({"seat": "democc", "state": "Unknown", "project": "fleet"}),
+            json!({"seat": "hub-worker", "state": "Working", "project": "fleet", "harness": "claude-native"}),
+            json!({"seat": "idle-recent", "state": "Listening", "last_turn_age": 120, "project": "ember"}),
+            json!({"seat": "idle-old", "state": "Listening", "last_turn_age": 7200, "project": "ember"}),
+            json!({"seat": "nap-seat", "state": "Asleep", "project": "fleet"}),
+            json!({"seat": "pace-seat", "state": "Paused", "project": "fleet"}),
+            json!({"seat": "crashed-seat", "state": "Crashed", "project": "infra"}),
+        ];
+        let world = world_doc(&recs, Some(&page(nodes())), Some(1_798_000_000.0));
+        assert!(world["houses"].as_array().unwrap().iter().all(|h| h["id"].as_str() != Some("phantom-box")), "{world}");
+        let doc = agents_doc(&recs, "hub-box", Some(1_798_000_000.0));
+        let agents = doc["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 7, "{doc}");
+        assert!(agents.iter().all(|a| !matches!(a["label"].as_str(), Some("gone-sandbox-claude" | "old-archived" | "old-retired"))), "{doc}");
+        assert_eq!(doc["counts"], json!({"all": 7, "active": 2, "needs_help": 1, "resting": 4}), "{doc}");
+        let by = |name: &str| agents.iter().find(|a| a["label"].as_str() == Some(name)).unwrap();
+        assert_eq!((&by("hub-worker")["state"], &by("hub-worker")["active"], &by("hub-worker")["resting"]), (&json!("Burning"), &json!(true), &json!(false)));
+        assert_eq!((&by("idle-recent")["state"], &by("idle-recent")["active"]), (&json!("Idle"), &json!(true)));
+        assert_eq!((&by("idle-old")["state"], &by("idle-old")["active"], &by("idle-old")["resting"]), (&json!("Idle"), &json!(false), &json!(true)));
+        assert_eq!((&by("nap-seat")["state"], &by("pace-seat")["state"]), (&json!("At rest"), &json!("At rest")));
+        assert_eq!((&by("democc")["state"], &by("democc")["needs_help"], &by("democc")["blocked"]), (&json!("Not read"), &json!(false), &json!(false)));
+        assert_eq!((&by("crashed-seat")["state"], &by("crashed-seat")["needs_help"]), (&json!("Down"), &json!(true)));
     }
 }

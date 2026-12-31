@@ -1,5 +1,5 @@
 
-use super::git::{self, Repo};
+use super::git::{self, batch_step, BatchStep, Repo};
 use fleetd_infra::crypto::sha256_hex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -196,21 +196,28 @@ fn inspect(repo: &Repo) -> Result<Findings, String> {
 
 fn parse_batch<'a>(
     held: BTreeMap<&'a str, &str>,
-    mut bytes: &'a [u8],
+    bytes: &'a [u8],
 ) -> Result<Blobs<'a>, String> {
     let mut blobs = BTreeMap::new();
+    let mut at = 0usize;
     for (path, oid) in held {
-        let end = bytes.iter().position(|b| *b == b'\n').ok_or(BLOB_ERROR)?;
-        let size = std::str::from_utf8(&bytes[..end])
-            .ok()
-            .and_then(|line| line.strip_prefix(oid)?.strip_prefix(" blob "))
-            .and_then(|s| s.parse().ok())
-            .ok_or(BLOB_ERROR)?;
-        let (body, tail) = bytes[end + 1..].split_at_checked(size).ok_or(BLOB_ERROR)?;
-        bytes = tail.strip_prefix(b"\n").ok_or(BLOB_ERROR)?;
+        let step = batch_step(bytes, at).map_err(|_| BLOB_ERROR)?;
+        let BatchStep::Record {
+            oid: found,
+            kind,
+            body,
+            next,
+        } = step
+        else {
+            return Err(BLOB_ERROR.into());
+        };
+        if found != oid.as_bytes() || kind != b"blob" {
+            return Err(BLOB_ERROR.into());
+        }
         blobs.insert(path, std::str::from_utf8(body).map_err(|e| e.to_string())?);
+        at = next;
     }
-    if !bytes.is_empty() {
+    if at != bytes.len() {
         return Err(BLOB_ERROR.into());
     }
     Ok(blobs)

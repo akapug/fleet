@@ -5,7 +5,6 @@
 //!   ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
 
 pub use crate::backing::{read_face_book as faces, Faces};
-use crate::backing::{read_cached_bounded_bytes, ReadError};
 pub(crate) use crate::seat_carry::{eval_carry, CarrySnapshot};
 use fleetd_seats::lifecycle::parse_ts_epoch;
 use fleetd_seats::record::{archive_mark, archive_read, judge_names, valid_name, NameRow, CANONICAL, KEPT};
@@ -26,19 +25,7 @@ pub(crate) enum SettingsRead { NoHome, Missing(PathBuf), Ready(PathBuf, Map<Stri
 fn safe_seat_name(seat: &str) -> bool { valid_name(seat) && !seat.contains("..") }
 
 fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    said(path, max_bytes, read_cached_bounded_bytes(path, max_bytes).map(|arc| arc.to_vec()))
-}
-
-fn said(path: &Path, max_bytes: usize, read: Result<Vec<u8>, ReadError>) -> Result<Option<Vec<u8>>, String> {
-    match read {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(ReadError::NotFound) => Ok(None),
-        Err(ReadError::TooLarge) => Err(format!("{} exceeds {max_bytes} byte bound", path.display())),
-        Err(ReadError::Io(e)) if e.contains("not a regular file") => {
-            Err(format!("{} is not a regular file", path.display()))
-        }
-        Err(e) => Err(format!("read {}: {e}", path.display())),
-    }
+    crate::owner_reads::read_regular(path, max_bytes)
 }
 
 fn read_json_object(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
@@ -147,7 +134,7 @@ pub(crate) fn traits_cached(
     let (waiter, culture, max_bytes) = (&live.waiter, &live.culture, live.max_bytes);
     let home = fleetd_seats::recipe::config_home(rec);
     let config_home = home.as_deref().and_then(Path::to_str);
-    let opencode = crate::seat_culture::OpenCodeHome::of(rec, config_home, seat, global_dir);
+    let opencode = crate::seat_culture::OpenCodeHome::of(rec, seat, global_dir);
     // OpenCode's login and Devin's are never in their config home.
     let elsewhere = opencode.is_some() || crate::seat_culture::vendor_cli_word(rec) == Some("devin");
     let vendor_cred = if str_opt(rec, "cred_home").is_none() && (config_home.is_none() || elsewhere) {
@@ -649,23 +636,23 @@ mod tests {
         let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
         let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
         let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
-            let mut m = json!({"seat": "fleet-demomc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            let mut m = json!({"seat": "fleet-demonc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
             if let Some(s) = sess { m["session"] = json!(s); }
-            traits("fleet-demomc", "fleet-demomc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+            traits("fleet-demonc", "fleet-demonc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
         };
         let ended = base_ts + 200.0;
         let waiting = badge_standing("no turn yet on this login");
         put(&counters, &json!({"turn-ended-at": ended}).to_string());
-        put(&autoswitch, &json!({"agy": {"fleet-demomc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": base_ts + 50.0}}}).to_string());
         // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
         assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
         // Account switched at or after last turn -> badge_standing (not green).
         for at in [ended, ended + 10.0] {
-            put(&autoswitch, &json!({"agy": {"fleet-demomc": {"at": at}}}).to_string());
+            put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": at}}}).to_string());
             assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
         }
         // Restarted since last turn or no session known -> badge_standing.
-        put(&autoswitch, &json!({"agy": {"fleet-demomc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": base_ts + 50.0}}}).to_string());
         assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
         assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
         // Missing cred_home stays red even when a turn finished.

@@ -53,7 +53,7 @@ pub(crate) fn rows(
     // A row a task names stands whatever its gist says: the task is the ask's own, and its words stand where an id
     // stood. One the file holds with no task and an id for a gist is no ask to show.
     let keeps = |row: &Value| !token_gist(row.get("gist").and_then(Value::as_str).unwrap_or("")) || open.contains_key(row.get("task").and_then(Value::as_str).unwrap_or(""));
-    latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && keeps(row))
+    latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && row.get("same").and_then(Value::as_str).unwrap_or("").is_empty() && keeps(row))
         .map(|row| {
         let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
         let state = match open.get(text("task")) {

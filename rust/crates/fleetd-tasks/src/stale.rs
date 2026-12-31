@@ -1902,7 +1902,7 @@ mod end_asks_machine_tests {
         let now = crate::clock::now();
         let dir = estate("other-act");
         write_rows(&dir, &[row("task/12", "seat-b", now)]);
-        let not_landed = bones_dm(&dir, "seat-b", "[ACT] @seat-b fleet land, demo: not landed: lane/helper-fleet-demotc-qwen-2-task-17390 (11111111): the type check is red when merged onto main; next: merge main into the branch, commit, and enter again");
+        let not_landed = bones_dm(&dir, "seat-b", "[ACT] @seat-b fleet land, demo: not landed: lane/helper-fleet-demovc-qwen-2-task-17390 (11111111): the type check is red when merged onto main; next: merge main into the branch, commit, and enter again");
         let live = bones_dm(&dir, "seat-b", "[ACT] @seat-b your rows are live at 2026-12-26T13:00Z (release 0123456789):\n- task/12 (t) sha a1b2c3d4e5: x");
         let wrong_first = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] the type check is red for task/12: merge main and enter again");
         let comment_ask = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] task/12: seat-a asked you in a comment: \"@seat-b is the count complete\" — answer with: fab task comment task/12 '<your answer>'");

@@ -423,7 +423,7 @@ fn waits_over(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, glo
 }
 
 /// Whether the live release holds `sha` of `repo`, and the fabd beside the front too where the change is its own; a commit git cannot read is never called live.
-fn is_live(global: &Path, repo: &str, sha: &str) -> bool {
+pub(crate) fn is_live(global: &Path, repo: &str, sha: &str) -> bool {
     let Some(live) = fleetd_seats::duty::live_release_commit(global) else { return false };
     let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
     fleetd_infra::revlist_cache::is_ancestor(Path::new(repo), sha, &live, || {

@@ -14,13 +14,14 @@ const TEMPORARY_HOURS: &str = "settings.temporary_hours";
 /// Key areas, beside every `authority.act=owner` key, whose writes are never ended by a guess.
 const NEVER_GUESSED: [&str; 3] = ["judge.", "custody.", "hub_load_guard."];
 
+const NEVER_ENDED_BY_WORD: [&str; 3] = ["console.port", "web.bind", "console.tls_port"];
+
 /// What the answer says of a write that puts back what stood.
 pub(super) const PUT_BACK: &str = "  no end: this is the value from before";
 
 /// What the reason of a write with no `--until` asks of it.
 pub(super) enum Reason {
-    /// End at `iso`; `why` says where that time is from.
-    Ends { iso: String, why: String },
+    Ends { iso: String, phrase: String },
     /// A condition with no time: written with no end, and the answer says so.
     Open { phrase: String },
 }
@@ -62,14 +63,12 @@ impl Product {
                  stand or ends by hand, say so in --because without those words"
             ));
         }
+        if NEVER_ENDED_BY_WORD.contains(&canon) {
+            return Ok(None);
+        }
         if opts.pin {
             return Ok(None);
         }
-        let kind = if temporary {
-            "temporary"
-        } else {
-            "conditional"
-        };
         let spanned = || {
             let span = named_span(&because, &temp_words)?;
             timed::parse_until(&format!("{span}s"), now, &self.owner_zone(opts.project))
@@ -77,10 +76,7 @@ impl Product {
                 .map(|(_, iso)| iso)
         };
         if let Some(iso) = named_time(&because, now).or_else(spanned) {
-            return Ok(Some(Reason::Ends {
-                iso,
-                why: format!("the reason reads as {kind} ({phrase:?}) and names that time"),
-            }));
+            return Ok(Some(Reason::Ends { iso, phrase }));
         }
         if !temporary {
             return Ok(Some(Reason::Open { phrase }));
@@ -92,10 +88,7 @@ impl Product {
         let iso = timed::format_iso((now + hours * 3600.0).floor()).ok_or_else(|| {
             format!("{TEMPORARY_HOURS} = {hours} is out of range; name the end with --until TIME")
         })?;
-        Ok(Some(Reason::Ends {
-            iso,
-            why: format!("the reason reads as temporary ({phrase:?}) and names no time, so {TEMPORARY_HOURS} = {hours}"),
-        }))
+        Ok(Some(Reason::Ends { iso, phrase }))
     }
 
     /// Whether a write that would be ended by its reason gets no end after all: None where it does. Some(None) where

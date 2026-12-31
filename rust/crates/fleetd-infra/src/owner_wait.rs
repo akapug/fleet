@@ -256,6 +256,23 @@ pub fn is_own_call(row: &Value) -> bool {
     OWN_CALL_WORDS.iter().any(|w| says_whole(&low, w))
 }
 
+/// More words of the same four kinds. [`is_own_call`] weighs whether a card owes an answer more and may miss one of these;
+/// [`kept_for_him`] may not.
+const KEPT_WORDS: [&str; 92] = ["$", "€", "£", "usd", "eur", "dollars", "euro", "euros", "pays", "paying", "payments", "refunds", "buy", "buys",
+    "buying", "bought", "purchase", "order", "spend", "spending", "price", "costs", "invoice", "billing", "bank", "credit card", "subscribe",
+    "subscription", "account", "accounts", "logins", "logging in", "log into", "sign into", "sign-in", "sign-ins", "signing in", "sign up",
+    "credentials", "passwords", "passphrase", "passkey", "secret", "secrets", "token", "tokens", "key", "keys", "oauth", "public", "publicly",
+    "publishes", "published", "publishing", "pushes", "pushed", "pushing", "releases", "released", "releasing", "announce", "announcement",
+    "tweet", "newsletter", "blog", "launch", "website", "go live", "goes live", "deletes", "deleted", "deleting", "deletions", "remove",
+    "removes", "removed", "removing", "erase", "erased", "erases", "purge", "destroy", "destroys", "drop table", "drop the", "overwrite", "overwrites",
+    "wiped", "wipes", "discard", "trash", "throw away"];
+
+/// Whether `text` names money, a sign-in or a key, something the public sees, or a deletion, in any word known here. For who
+/// lets a card be answered away from his own page: a word too many costs him a walk there, one that is missing his say.
+pub fn kept_for_him(text: &str) -> bool {
+    OWN_CALL_WORDS.iter().chain(&KEPT_WORDS).any(|w| says_whole(text, w))
+}
+
 fn needs_tried(row: &Value) -> bool {
     let (do_, where_, low) = own_words(row);
     // His own call: money, logins, public pushes, deletions. A card that says one of these is his alone and goes in as
@@ -708,6 +725,12 @@ pub struct HandBack {
     pub sentence: String,
 }
 
+fn asks_nothing(after: &str) -> bool {
+    [" hold", " row"].iter().any(|thing| after.starts_with(thing))
+        || [" is over", " ended", " has ended"].iter().filter_map(|said| after.strip_prefix(said))
+            .any(|rest| rest.trim_start_matches(' ').chars().next().is_none_or(|c| ",.;:!?()\n".contains(c)))
+}
+
 /// The matching rules over folded, lowercased prose: the first that fires, as its label and the words it looked for.
 fn matched_handback(low: &str, owners: &[String]) -> Option<(&'static str, String)> {
     if word_bounded_match(low, "[owner decision]", false) {
@@ -753,9 +776,14 @@ fn matched_handback(low: &str, owners: &[String]) -> Option<(&'static str, Strin
         if name != "owner" && word_bounded_match(low, &format!("ask {name}"), true) {
             return Some(("ask owner", format!("ask {name}")));
         }
-        // "NAME's call hold" and "NAME's call row" name a thing on the board; they ask nothing.
+        // Each call for itself: one that asks nothing excuses no other.
         let call = format!("{name}'s call");
-        let unnamed = low.replace(&format!("{call} hold"), "").replace(&format!("{call} row"), "");
+        let mut parts = low.split(&call);
+        let mut unnamed = parts.next().unwrap_or("").to_owned();
+        for after in parts {
+            if !asks_nothing(after) { unnamed.push_str(&call); }
+            unnamed.push_str(after);
+        }
         if word_bounded_match(&unnamed, &call, true) {
             return Some(("owner's call", call));
         }
@@ -1037,6 +1065,28 @@ mod tests {
         assert!(marked_waits_on_owner(&json!({"waits": "owner"})));
         assert!(marked_waits_on_owner(&json!({"refs": ["waits:owner"]})));
         assert!(!marked_waits_on_owner(&json!({"labels": ["post-0.1"]})));
+    }
+
+    // danger: refusal: a word anywhere beside his call lets a decision past the door, or a telephone call he had is refused
+    #[test]
+    fn a_telephone_call_of_the_owner_is_no_decision_handed_back_to_him() {
+        let owners = vec!["Robin".to_string()];
+        for pass in [
+            "Robin's call is over (12:04 to 12:26 AM, 99 turns, voice-calls/...)", "your call to end", "on the call",
+            "once Robin's call is over, I post it", "Robin's call has ended", "Robin's call hold on the board", "Robin's call row on the board",
+        ] {
+            assert_eq!(hands_back_to_owner(pass, &owners), None, "expected pass: {pass:?}");
+        }
+        let let_out: Vec<&str> = [
+            "that is Robin's call", "Robin's call whether we ship", "Robin's call - whether we ship", "It is Robin's call by 7:00 AM",
+            "Robin's call whether we start over", "it is Robin's call who turns it on", "Robin's call within ten minutes",
+            "what it is called is Robin's call", "Robin's call over which of the two", "Robin's call is over which of the two",
+            "Robin's call whether we wait 20 minutes.", "I called the host twice, so shipping is Robin's call.",
+            "Which telephone line stays is Robin's call", "Robin's call whether we close from 12:04 to 12:26",
+            "That is Robin's call - hold the landing until he answers.", "It is Robin's call, hold the landing",
+            "Robin's call is over. Whether we ship is Robin's call.", "Whether we ship is Robin's call. Robin's call is over.",
+        ].into_iter().filter(|hit| hands_back_to_owner(hit, &owners).is_none()).collect();
+        assert!(let_out.is_empty(), "decisions let out: {let_out:#?}");
     }
 
     // danger: refusal: a refusal that names a label and keeps its rewrites off the last line is met again by the same seat

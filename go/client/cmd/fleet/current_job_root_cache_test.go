@@ -7,11 +7,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 func TestCurrentKeptJobRootHonorsSharedIndex(t *testing.T) {
+	// What the index file itself holds after a write: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	home := t.TempDir()
 	path := filepath.Join(home, "_global", ".state", "job-roots.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

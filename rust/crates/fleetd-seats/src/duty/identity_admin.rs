@@ -267,7 +267,7 @@ pub(super) fn seat_lead_handoff(duty: &SeatsDuty, call: &Call<'_>, rest: &[Strin
     }
 }
 
-pub(super) fn add_may_act(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "add", seat) }
+pub(super) fn add_may_act(duty: &SeatsDuty, call: &Call<'_>, seat: &str, dry: bool) -> Option<CliAnswer> { may_act(duty, call, "add", seat, dry) }
 
 fn deny_gate(global_dir: &Path) -> Result<identity::Deny, Refusal> {
     match identity::deny_policy(identity::flat_deny_read(global_dir)) {
@@ -314,9 +314,26 @@ pub(crate) fn name_gain(global_dir: &Path, old: &str, new: &str) -> Result<Vec<S
     Ok(now.earned().into_iter().filter(|cap| !was.contains(cap)).map(str::to_owned).collect())
 }
 
-pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str) -> Option<CliAnswer> {
+/// Check before teams grants either the self exemption in require_manage or the project-lead fallback.
+/// A recipe read and cancelling a queue are not relaunches.
+pub(super) fn require_act(duty: &SeatsDuty, call: &Call<'_>, label: &str, act: &str, seat: &str, record: &Map<String, Value>, beyond: &Beyond<'_>) -> Result<(), CliAnswer> {
+    if act == "relaunch" && call.caller_text("name") == Some(seat) {
+        super::projectbox::allow_self_change(duty, seat).map_err(|why| {
+            CliAnswer::refuse(2, format!("{label}: refused - {why}; ask the project lead to relaunch this seat"))
+        })?;
+    }
+    super::teams::require_act(duty, call, label, act, seat, record, beyond)
+}
+
+pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str, dry: bool) -> Option<CliAnswer> {
+    if call.caller_text("name") == Some(seat) {
+        if let Err(why) = super::projectbox::allow_self_change(duty, seat) {
+            return Some(CliAnswer::refuse(2, format!("fleet seat {verb}: refused - {why}; ask the project lead to change the record")));
+        }
+    }
     match may_act_on_seat(&duty.global_dir, call.caller, seat) {
         Ok(true) => None,
+        Ok(false) if dry && dry_run_of_own_project(duty, call, seat) => None,
         Ok(false) => Some(CliAnswer::refuse(2, format!(
             "fleet seat {verb}: refused - {} may not act on {seat}: it holds no seats.manage",
             call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("caller"),
@@ -325,12 +342,38 @@ pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str)
     }
 }
 
+pub(super) fn dry_run_of_own_project(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> bool {
+    let Some(actor) = call.caller_text("name").filter(|s| !s.is_empty()) else { return false };
+    match duty.register().peek_map(seat) {
+        // The seat does not exist yet: a dry run of its add needs no right (its own add refuses the same door).
+        Ok(None) => true,
+        // The seat exists: the caller must be an agent whose own record names the seat's project.
+        Ok(Some(record)) => {
+            let Some(seat_project) = super::teams::project_of(duty, &record).ok().flatten().map(|(project, _)| project) else { return false };
+            duty.register().peek_map(actor).ok().flatten()
+                .and_then(|own| super::teams::project_of(duty, &own).ok().flatten())
+                .is_some_and(|(caller_project, _)| caller_project.eq_ignore_ascii_case(&seat_project))
+        }
+        // A record that does not read says nothing about the project, so the right stands.
+        Err(_) => false,
+    }
+}
+
+pub(super) fn dry_run_plan_note(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<String> {
+    // The caller holds the right or acts on itself: no note needed.
+    if may_act_on_seat(&duty.global_dir, call.caller, seat).unwrap_or(false) { return None; }
+    // The dry-run bypass does not apply: no note (the verb would refuse anyway).
+    if !dry_run_of_own_project(duty, call, seat) { return None; }
+    let actor = call.caller_text("name").filter(|s| !s.is_empty());
+    Some(format!("plan only: to do it you need seats.manage, ask {}", super::teams::whom_to_ask(duty, actor, Some(seat))))
+}
+
 fn key_usage() -> String {
     let names = key_names("|");
     format!("usage: fleet seat key <seat> [{names}] [--json]\n       fleet seat key <seat> {names} - type one named key into its pane")
 }
 
-fn key_names(between: &str) -> String {
+pub(super) fn key_names(between: &str) -> String {
     crate::host::keys::KEYS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(between)
 }
 fn key_apply() -> String {
@@ -402,6 +445,12 @@ fn cursor_line(name: &str, before: &Looked, now: &Looked) -> Option<String> {
 }
 
 pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Result<CliAnswer, Refusal> {
+    seat_key_as(duty, call, rest, false)
+}
+
+/// [`seat_key`], `person`: the key is pressed by a person on their own signed-in device (crate::duty `press_in_pane`), who may
+/// end a turn as they may in the pane itself. No verb and no agent sets it.
+pub(super) fn seat_key_as(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], person: bool) -> Result<CliAnswer, Refusal> {
     if asks_help(rest) { return Ok(refuse_lines(2, &key_usage())); }
     if rest.iter().any(|w| w == "--apply") { return Ok(CliAnswer::refuse(2, key_apply())); }
     let (words, flags) = match parse(rest, &["--json"]) {
@@ -440,7 +489,7 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     }
     let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
     let before = if questions.is_empty() { Ok(None) } else { screen_now.map(|screen| crate::cliprompt::cursor(&screen, &questions)) };
-    if crate::host::keys::refused_here(name, matches!(before, Ok(Some(_)))) {
+    if !person && crate::host::keys::refused_here(name, matches!(before, Ok(Some(_)))) {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. `esc` goes in only while its pane waits on its CLI's own question (seats.blocking_prompts), which it dismisses, or stands in a helper's page, where it goes back one page; {}. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`",
             match &before { Ok(Some((question, _))) => format!("its page asks {question:?}, where one `esc` dismisses it and `{name}` is more than that"), Ok(None) => "no such question shows on its screen".to_owned(), Err(why) => format!("its screen did not read ({why})") })));
     }

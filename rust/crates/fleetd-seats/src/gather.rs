@@ -924,19 +924,22 @@ impl LiveReads<'_> {
     }
 
     /// The words for a local pane whose bottom screen window shows a `seats.blocking_prompts` question (crate::cliprompt).
-    /// No table, no pane, or a node seat's pane: None, and no tail is read.
     fn blocked_at(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<String> {
         let (rec, pane) = (rec?, pane?);
         if remote_node(Some(rec)).is_some() {
             return None;
         }
+        let lines = PANE_TAIL_LINES_DEFAULT;
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
+        let seat = rec.get("seat").and_then(Value::as_str).unwrap_or_default();
+        if let Some(signed) = crate::cliprompt::signed_out(&tail, crate::cliprompt::cli_of(rec), rec.get("pane_host").and_then(Value::as_str), seat) {
+            return Some(signed);
+        }
         let rows = crate::cliprompt::table(self.settings);
         if rows.is_empty() {
             return None;
         }
-        let lines = PANE_TAIL_LINES_DEFAULT;
-        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
-        crate::cliprompt::asking(&tail, &rows).map(|page| crate::cliprompt::blocked(&tail, page))
+        crate::cliprompt::asking(&tail, &rows).map(|page| crate::cliprompt::blocked(&tail, page, rec, seat))
     }
 
     /// The words for a local pane whose bottom rows show its CLI's empty prompt (crate::cliprompt `seats.vendor_cli_idle_marker`).
@@ -2082,7 +2085,7 @@ fn is_fleet_command(text: &str) -> bool {
         return true;
     }
     let wrapper = r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:'[^']*/bin/fleet-seat-hook'|[^\s']*/bin/fleet-seat-hook)(?:\s|$)";
-    let command = r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*exec \S+/bin/(?:fleet-hook|fleetc) ";
+    let command = r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:\S+/bin/fleetc-hook )?\S+/bin/(?:fleet-hook|fleetc) ";
     if [wrapper, command].iter().any(|p| fleetd_infra::regex::python(p).is_ok_and(|rx| rx.is_match(text))) {
         return true;
     }
@@ -3736,6 +3739,43 @@ mod flight_teeth {
                 assert_eq!(turn, Fact::Unknown, "with no table the stale frame reads as before: {why}");
                 assert!(why.contains("has shown nothing new"), "{why}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// TOOTH: a quiet pane at a vendor CLI's own sign-in page reads its turn jammed with the one sentence that says the seat is not signed in and what to do in its window, and the word a person reads for that reason is `Not signed in`, in place of the Idle a hookless seat at a login menu used to read.
+    #[test]
+    fn a_signed_out_vendor_seat_reads_not_signed_in_with_what_to_do() {
+        let global = std::env::temp_dir().join(format!("cli-signin-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let proc = global.join("proc");
+        std::fs::create_dir_all(&proc).unwrap();
+        // A stand-in that draws each CLI's login menu, as it does the first time it runs with no login.
+        let menus = [
+            ("codex", "Choose how you want to use Codex.\n\u{276f} 1. Sign in with ChatGPT\n  2. Provide your own API key\n  3. Device Code\n"),
+            ("agy", "Select login method:\n\u{276f} 1. Login with Google\n  2. Use an API key\n"),
+            ("devin", "How would you like to log in?\n  1. Browser\n\u{276f} 2. Paste a token manually\n"),
+        ];
+        let ways = [
+            ("codex", "In its window choose 2, Device Code."),
+            ("agy", "Choose 1, open the link on your other computer, paste the code back."),
+            ("devin", "In its window choose 2, Paste a token manually."),
+        ];
+        for (cli, screen) in &menus {
+            let rec = serde_json::json!({"seat": format!("{cli}-seat"), "harness": "vendor-cli", "cli": cli, "pane_host": "tmux", "handle": "h1"});
+            let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(18_600.0), ..Pane::default() };
+            let panes = Still(screen);
+            let cache = LiveCache::default();
+            let keys = PromptKeys(serde_json::json!(crate::cliprompt::SIGNIN_PAGES.iter().map(|(_, heading, _)| *heading).collect::<Vec<_>>()));
+            let reads = LiveReads { global_dir: &global, proc_root: &proc, settings: &keys, panes: &panes, now: 20_000.0, cache: &cache, chat: None };
+            let (turn, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            let way = ways.iter().find(|(name, _)| name == cli).unwrap().1;
+            assert_eq!(turn, Fact::word(state::TURN_JAMMED), "{cli}: {why}");
+            assert!(why.starts_with(&format!("not signed in: {cli} stands at its own sign-in page")), "{cli}: {why}");
+            assert!(why.contains(way) && why.contains(&format!("tmux attach -t seat-{cli}-seat")), "{cli}: {why}");
+            assert_eq!(state::shown_with_reason(state::NOT_LISTENING, &why), state::SIGNED_OUT, "{cli}: the list must not read Idle");
         }
         let _ = std::fs::remove_dir_all(&global);
     }

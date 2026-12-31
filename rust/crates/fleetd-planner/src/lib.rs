@@ -10,79 +10,196 @@
 // The common capacity record's pool rows are one json! each (publisher::kernel), past the default macro depth.
 #![recursion_limit = "256"]
 
+#[path = "cost/agentcost.rs"]
 mod agentcost;
 pub use agentcost::stated_kind;
+#[path = "cost/helperresults.rs"]
 mod helperresults;
+#[path = "cost/transcriptrow.rs"]
 mod transcriptrow;
 pub mod accounts;
+#[path = "meters/apicredit.rs"]
 pub mod apicredit;
+#[path = "meters/agymeter.rs"]
 pub mod agymeter;
 pub mod autoswitch;
+#[path = "accounts/credhomes.rs"]
 pub mod credhomes;
 pub mod board;
+#[path = "board/budget.rs"]
+mod board_budget;
+#[path = "board/build.rs"]
+mod board_build;
+#[path = "board/hookless.rs"]
+mod board_hookless;
+#[path = "board/lines.rs"]
+mod board_lines;
+#[path = "board/load.rs"]
+mod board_load;
+#[path = "board/pools.rs"]
+mod board_pools;
+#[path = "board/serve.rs"]
+mod board_serve;
+#[path = "board/startable.rs"]
+mod board_startable;
 pub mod burn;
 pub mod capacity;
+#[path = "capacity/capexpiry.rs"]
 pub(crate) mod capexpiry;
 pub mod census;
+#[path = "census/agy.rs"]
+mod census_agy;
+#[path = "census/knobs.rs"]
+mod census_knobs;
+#[path = "census/readers.rs"]
+mod census_readers;
+#[path = "census/shells.rs"]
+mod census_shells;
+#[path = "census/state.rs"]
+mod census_state;
+#[path = "census/tail.rs"]
+mod census_tail;
+#[path = "census/transcripts.rs"]
+mod census_transcripts;
+#[path = "census/walk.rs"]
+mod census_walk;
+#[path = "capacity/ceilings.rs"]
 pub mod ceilings;
+#[path = "capacity/capverbs.rs"]
 pub mod capverbs;
 pub mod clock;
+#[path = "codex/codexbudget.rs"]
 pub mod codexbudget;
+#[path = "codex/codexautoreset.rs"]
 pub mod codexautoreset;
+#[path = "codex/codexreset.rs"]
 pub mod codexreset;
+#[path = "cost/contextcost.rs"]
 pub mod contextcost;
+#[path = "codex/codexstore.rs"]
 pub mod codexstore;
+#[path = "codex/codexverbs.rs"]
 pub mod codexverbs;
 pub mod creds;
 pub(crate) use fleetd_seats::devinlive as devin;
+#[path = "door/doorb.rs"]
 pub mod doorb;
+#[path = "door/facts.rs"]
 pub mod facts;
-mod gz;
+pub mod gz;
 mod key429;
+#[path = "plan/lend.rs"]
 pub mod lend;
+#[path = "capacity/hubroof.rs"]
 pub mod hubroof;
+#[path = "capacity/familyboard.rs"]
 pub mod familyboard;
+#[path = "meters/keyspend.rs"]
 mod keyspend;
+#[path = "meters/keybudget.rs"]
 pub mod keybudget;
+#[path = "capacity/lanes.rs"]
 pub mod lanes;
+#[path = "meters/localmeter.rs"]
 pub mod localmeter;
 pub mod meters;
 pub mod looptest;
 pub mod modes;
+#[path = "modes/agy.rs"]
+mod modes_agy;
+#[path = "modes/burn.rs"]
+mod modes_burn;
+#[path = "modes/free.rs"]
+mod modes_free;
+#[path = "modes/judge.rs"]
+mod modes_judge;
+#[path = "modes/members.rs"]
+mod modes_members;
+#[path = "modes/multiplier.rs"]
+mod modes_multiplier;
+#[path = "modes/sense.rs"]
+mod modes_sense;
+#[path = "modes/spend.rs"]
+mod modes_spend;
+#[path = "modes/table.rs"]
+mod modes_table;
+#[path = "modes/weekly.rs"]
+mod modes_weekly;
+#[path = "meters/moneyread.rs"]
 pub mod moneyread;
+#[path = "meters/orcaread.rs"]
 pub mod orcaread;
+#[path = "meters/offboard.rs"]
 pub mod offboard;
+#[path = "proxy/offpeak.rs"]
 pub mod offpeak;
 pub mod plan;
 pub mod planlead;
+#[path = "planlead/match.rs"]
+mod planlead_match;
+#[path = "planlead/morning_note.rs"]
+mod planlead_morning_note;
+#[path = "planlead/rows.rs"]
+mod planlead_rows;
+#[path = "planlead/starved.rs"]
+mod planlead_starved;
+#[path = "planlead/state.rs"]
+mod planlead_state;
+#[path = "planlead/tail.rs"]
+mod planlead_tail;
+#[path = "planlead/tick.rs"]
+mod planlead_tick;
 pub mod pools;
+#[path = "proxy/proxywall.rs"]
 pub mod proxywall;
+#[path = "proxy/proxydrift.rs"]
 pub mod proxydrift;
+#[path = "proxy/proxymgmt.rs"]
 pub mod proxymgmt;
+#[path = "proxy/proxyquota.rs"]
 mod proxyquota;
+#[path = "proxy/proxywatch.rs"]
 mod proxywatch;
 mod modetell;
 mod probe;
 pub mod publisher;
+#[path = "door/reading.rs"]
 pub mod reading;
+#[path = "capacity/machinewait.rs"]
 mod machinewait;
+#[path = "door/resident.rs"]
 pub mod resident;
+#[path = "pools/rooms.rs"]
 pub mod rooms;
+#[path = "plan/rowmove.rs"]
 pub mod rowmove;
 pub mod seatlive;
+#[path = "settings/settingends.rs"]
 pub(crate) mod settingends;
 pub mod settings;
+#[path = "capacity/stated.rs"]
 pub mod stated;
+#[path = "proxy/proxy429.rs"]
 pub mod proxy429;
+#[path = "meters/tokencost.rs"]
 pub mod tokencost;
+#[path = "meters/usagefold.rs"]
 pub mod usagefold;
+#[path = "meters/statusreading.rs"]
 pub mod statusreading;
+#[path = "meters/usageread.rs"]
 pub mod usageread;
+#[path = "capacity/width.rs"]
 pub mod width;
+#[path = "meters/vendorread.rs"]
 pub mod vendorread;
+#[path = "meters/golimits.rs"]
 pub mod golimits;
+#[path = "meters/goallowance.rs"]
 pub mod goallowance;
+#[path = "capacity/words.rs"]
 pub mod words;
+#[path = "capacity/standby.rs"]
 pub mod standby;
 
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
@@ -306,7 +423,10 @@ impl Planner {
                 body: Box::new(modetell::Pass::new(root, seams.tell.clone())),
             }),
             (planlead::PASS_ID, Mount {
-                inputs: vec![fleetd_bones::clock::Input::Event(fleetd_tasks::resident::after::FREED.into())],
+                inputs: vec![
+                    fleetd_bones::clock::Input::Event(fleetd_tasks::resident::after::FREED.into()),
+                    fleetd_bones::clock::Input::Event(fleetd_tasks::close_proposal::PUBLISHED.into()),
+                ],
                 due_in: None,
                 at_start: true,
                 doc: planlead::PASS_DOC.to_owned(),

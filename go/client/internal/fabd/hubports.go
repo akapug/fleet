@@ -31,9 +31,9 @@ const (
 	sshStderrTail = 2048
 )
 
-// HubPortRefusal is Start's refusal when the node refused the forward itself: ssh said so in its own words, so the
-// caller may ask another box without reading the words. Only the refused-forward answer is marked; a timeout and every
-// other end of ssh is not.
+// HubPortRefusal is Start's refusal when the box refused the forward itself: ssh said so in its own words, or the
+// remote proof answered REFUSED, so the caller may ask another box without reading the words. Only these refusals of
+// the forward are marked; a timeout and every other end of ssh is not.
 type HubPortRefusal struct {
 	Host string
 	Err  error
@@ -45,6 +45,8 @@ func (e *HubPortRefusal) Unwrap() error { return e.Err }
 // sshRefusesForward is ssh's own refusal of a port forward, under ExitOnForwardFailure: "Error: remote port forwarding
 // failed for listen port P". Its words are the one answer a refused forward leaves behind.
 var sshRefusesForward = regexp.MustCompile(`remote port forwarding failed`)
+
+var proofRefusesForward = regexp.MustCompile(`^REFUSED `)
 
 // tailWriter keeps the last sshStderrTail bytes of ssh's stderr, which never reaches the caller's terminal.
 type tailWriter struct {
@@ -219,8 +221,8 @@ func (c *Carrier) SSHArgv(host string) ([]string, error) {
 
 // Start opens the forward to host and waits, up to policy.Wait, for the node's proof that every port
 // listens on loopback only. Any other answer, or none, closes the carrier and refuses, naming host and the tail of
-// ssh's stderr: nothing was submitted. When ssh itself refused the forward, the refusal is a *HubPortRefusal: the
-// node forwards no port at all, and the caller may ask another box.
+// ssh's stderr: nothing was submitted. When ssh itself refused the forward, or the remote proof answered REFUSED, the
+// refusal is a *HubPortRefusal: the node forwards no port at all, and the caller may ask another box.
 func (c *Carrier) Start(host string) error {
 	c.Close()
 	argv, err := c.SSHArgv(host)
@@ -261,7 +263,7 @@ func (c *Carrier) Start(host string) error {
 			answer = "SSH ended"
 		}
 		err := fmt.Errorf("hub-port carrier to %s not confirmed: %s%s; nothing was submitted", host, answer, sshErr.said())
-		if sshRefusesForward.MatchString(err.Error()) {
+		if sshRefusesForward.MatchString(err.Error()) || proofRefusesForward.MatchString(answer) {
 			return &HubPortRefusal{Host: host, Err: err}
 		}
 		return err

@@ -663,30 +663,6 @@ pub(crate) fn is_cut_sentence(text: &str) -> bool {
     UNPUNCT_DANGLING.contains(&last_word.as_str())
 }
 
-/// "Go on", "more, please": the rest of what he was just told, and nothing beside it.
-pub(crate) fn wants_the_rest(utterance: &str) -> bool {
-    const REST: &[&str] = &[
-        "go on", "keep going", "continue", "more", "say more", "tell me more", "the rest", "tell me the rest", "give me the rest",
-        "read the rest", "read on",
-    ];
-    let norm = crate::voice::text::normalize_sentence(utterance);
-    let words: Vec<&str> = norm.split_whitespace().collect();
-    let said = words[lead_in(&words).0..].join(" ");
-    REST.contains(&said.strip_suffix(" please").unwrap_or(&said))
-}
-
-/// He asks for all of it ("tell me everything", a recap, "in detail"), so nothing of the answer is held back.
-pub(super) fn wants_it_all(utterance: &str) -> bool {
-    const ALL: &[&str] = &[
-        " recap ", " catch me up ", " tell me everything ", " everything you know ", " everything you have ", " tell me more ", " in detail ",
-        " in full ", " the details ", " all of it ", " the whole story ", " the whole thing ", " the whole list ", " full answer ", " full story ", " full report ", " walk me through ",
-        " word for word ", " long version ",
-    ];
-    const SHORT: &[&str] = &[" dont ", " not ", " no recap ", " without ", " short ", " brief ", " briefly "];
-    let norm = format!(" {} ", crate::voice::text::normalize_sentence(utterance));
-    wants_the_rest(utterance) || (ALL.iter().any(|a| norm.contains(a)) && !SHORT.iter().any(|s| norm.contains(s)))
-}
-
 /// "Remind me to ...", "let me know when ...", "keep an eye on ...": he wants to be told later. `Some(true)`: reminded.
 /// Not one that asks for something known: "remind me what ...", "tell me when it was".
 pub(crate) fn wants_telling(utterance: &str) -> Option<bool> {
@@ -987,7 +963,7 @@ mod tests {
     // danger: reached-people: a row stands in his name that he did not order, and an agent acts on it
     #[test]
     fn only_an_order_of_his_goes_out_as_his_word() {
-        let names: Vec<String> = ["fleet-demokc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
+        let names: Vec<String> = ["fleet-demolc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
         let his = [
             "Tell the fleet lead the README has to be half as long.",
             "Tell the lead I want the README shorter.",

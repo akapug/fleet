@@ -158,16 +158,19 @@ async function ask(url,init={}){busy++;try{const r=await fetch(url,init);if(!r.o
 const over=()=>{const o=D?.querySelector(".voverlay");return open&&(!o||o.hidden)};
 const hang=async ms=>{ms||=5000;if(hung)return;hung=true;try{const o=D?.querySelector(".voverlay");if(o&&!o.hidden)D.querySelector(".vclose").click()}catch(e){fault(e)}
  for(let still=0,t=Date.now();still<3&&Date.now()-t<ms;await sleep(100))still=busy?0:still+1;host.exit(0)}; // his last words are on their way
-const lane=async()=>{const r=await ask(told.lane);const p=r.ok?parse(await r.text()):null;
+// The reads and the stream name the open call, as the page of a browser does (console_chat.js).
+const named=u=>{const c=D?.body.dataset.callId;return c?u+(u.includes("?")?"&":"?")+"call="+c:u};
+const lane=async()=>{const r=await ask(named(told.lane));const p=r.ok?parse(await r.text()):null;
  // Drawn without the box to write in: the line is off, or this is not the voice front's lane.
  if(!p?.querySelector("form.post[data-write='dm'][data-seat]"))throw Object.assign(new Error,{name:"LaneClosed"});return p};
 let drawing=null;
 function pull(){return drawing??=(async()=>{try{const p=await lane(),live=p.querySelector("[data-live]"),now=D.querySelector("[data-live]");
   D.querySelector("#rows")?.replaceChildren(...(p.querySelector("#rows")?.childNodes||[]));if(live&&now)Object.assign(now.dataset,live.dataset);D.dispatchEvent(new Event("fleet:chat-drawn"))}finally{drawing=null}})()}
-async function follow(){for(let bad=0;!hung;await sleep(500)){try{const r=await ask(D.querySelector("[data-live]")?.dataset.live||told.lane+"?stream=1",{headers:{Accept:"text/event-stream"}});
+async function follow(){let line;D.addEventListener("fleet:call",()=>line?.abort());
+ for(let bad=0;!hung;await sleep(500)){line=new AbortController;const{signal}=line;try{const r=await ask(named(D.querySelector("[data-live]")?.dataset.live||told.lane+"?stream=1"),{signal,headers:{Accept:"text/event-stream"}});
   if(!r.ok)throw 0;let left="";for await(const b of r.pieces()){left+=b;let i;while((i=left.indexOf("\n\n"))>=0){const e=left.slice(0,i);left=left.slice(i+2);const k=/^event: (\w+)/m.exec(e)?.[1],d=/^data: (.*)$/m.exec(e)?.[1];bad=0;
    if(k==="change"||k==="hello"&&d!==D.querySelector("[data-live]")?.dataset.gen)await pull()}}}
-  catch(e){if(e?.name==="LaneClosed"||++bad>40){post("E");return}}}}
+  catch(e){if(signal.aborted)continue;if(e?.name==="LaneClosed"||++bad>40){post("E");return}}}}
 async function start(){
  const page=await lane(),script=async p=>{const r=await ask(p);if(!r.ok)throw new Error;return[await r.text(),p.slice(1)]};
  const scripts=await Promise.all(["/console_voice_silero.js","/console_voice.js"].map(script));

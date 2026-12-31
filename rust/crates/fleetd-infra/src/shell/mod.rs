@@ -12,15 +12,15 @@ mod model;
 pub mod py_spawns;
 
 pub use model::{
-    basename, is_py_space, normpath, py_isdigit, Assigns, Command, LoopBody,
-    OverCap, Read, ShellReadConfig, Word, DATA_LITERAL_BYTES_DEFAULT,
+    basename, is_py_space, normpath, py_isdigit, script_operand, Assigns, Command, LoopBody,
+    OverCap, Read, ShellReadConfig, Word, DATA_LITERAL_BYTES_DEFAULT, SHELLS,
 };
 use folders::{Dirs, Folders, Kind};
 use model::{
     after, ansi_c, any_expansion_at, ascii_name, ascii_name_start, assign_match, env_split,
-    join, looks_up, one_of, quoted_splits, script_operand, shell_reads_stdin,
-    shell_valued_count, slice, ssh_command, ssh_host, ssh_local_commands, starts, wrapper,
-    wrapper_short_opt, wrapper_takes_next, Wrapper, INTERPRETERS, KEYWORDS, SHELLS,
+    join, looks_up, one_of, quoted_splits, shell_reads_stdin, shell_valued_count, slice,
+    ssh_command, ssh_host, ssh_local_commands, starts, wrapper, wrapper_short_opt,
+    wrapper_takes_next, Wrapper, INTERPRETERS, KEYWORDS,
 };
 
 /// Python's `shlex.quote`: one shell word. `\w@%+=:,./-` stays bare, anything else and the empty word go in single quotes.

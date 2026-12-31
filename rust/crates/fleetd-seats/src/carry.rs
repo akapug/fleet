@@ -1,5 +1,6 @@
 
 use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::tail::read_proof;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -200,16 +201,6 @@ impl CarryCache {
         self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
         self.entries.insert(key, entry);
     }
-}
-
-fn read_proof(file: &mut fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
-    if len == 0 || offset < len as u64 {
-        return Some(Vec::new());
-    }
-    file.seek(SeekFrom::Start(offset - len as u64)).ok()?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf).ok()?;
-    Some(buf)
 }
 
 fn parse_carry_line(line: &[u8]) -> Option<CarryRow> {
@@ -585,6 +576,10 @@ impl FactsScope {
     pub fn parse(raw: Option<&str>) -> Self { if raw == Some("all") { Self::All } else { Self::Team } }
     pub fn as_str(self) -> &'static str { match self { Self::Team => "team", Self::All => "all" } }
 }
+
+/// The part of the power-compact store that an agent whose project is walled off sees (duty/projectbox.rs): the store itself
+/// holds every agent's words. The front lays the session's own carry here too, and the plugin leaves its row here.
+pub fn boxed_dir(global_dir: &Path, seat: &str) -> std::path::PathBuf { global_dir.join(".state/powercompact-boxed").join(seat) }
 
 /// Start environment for the carry plugin on a Claude seat, including `FLEET_FACTS_SCOPE` (default `"team"`).
 /// It carries no git identity: a seat commits as the identity its own `git -c user.name=...` names, and a

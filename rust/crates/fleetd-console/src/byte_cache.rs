@@ -57,6 +57,13 @@ where
         self.entries.iter().map(|(k, e)| (k, &e.value))
     }
 
+    /// How many files are kept, the bytes they count, and the budgets it was made with — for the
+    /// test-only censuses that report what a memory holds.
+    #[cfg(test)]
+    pub fn census(&self) -> (usize, usize, usize, usize) {
+        (self.entries.len(), self.bytes, self.max_files, self.max_bytes)
+    }
+
     /// Put `value` in for `key`, counting `bytes`. A value larger than the whole budget is not kept
     /// and its old one goes; the entry just put in is the last to go.
     pub fn insert(&mut self, key: K, value: V, bytes: usize) {

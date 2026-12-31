@@ -1267,6 +1267,8 @@ impl Beacons {
                         && !m.get("from").and_then(Value::as_str)
                             .is_some_and(|f| names.iter().any(|n| n.eq_ignore_ascii_case(crate::names::canonical(f).as_deref().unwrap_or(f))))
                         && crate::needs_act::needs_act(&self.settings, m, &names)
+                        && (!crate::wait::is_service_sender(&self.settings, m)
+                            || crate::wait::wake_kind_allowed(&self.settings, m.get("room").and_then(Value::as_str).unwrap_or(""), m, &names))
                         && (!restarting || crate::look::passes_restart(&self.store, &self.settings, seat, m, now))
                 })
                 .unwrap_or(true))

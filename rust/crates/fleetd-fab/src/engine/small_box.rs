@@ -5,6 +5,7 @@ use crate::probe::SensorPaths;
 use crate::requirements::{self, Evidence};
 use crate::store::{JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -70,6 +71,29 @@ pub(crate) fn local_host_cores(local_cgroup_root: Option<&Path>) -> u32 {
 }
 
 impl JobEngine {
+    /// The word that stands for this computer (crate::this_computer), when `node` is it.
+    pub(super) fn chosen(&self, snap: &StoreSnapshot, node: &NodeRecord) -> Option<crate::this_computer::Choice> {
+        let value = self.live_setting(snap, crate::this_computer::SETTING).filter(|_| self.local_for_bound(node))?;
+        crate::this_computer::parse(value).ok().flatten()
+    }
+
+    /// `node` with the threads its jobs may have: on this computer no more than the word that stands gives them.
+    pub(super) fn as_shared<'a>(&self, snap: &StoreSnapshot, node: &'a NodeRecord) -> Cow<'a, NodeRecord> {
+        match self.chosen(snap, node).and_then(|c| c.jobs) {
+            Some(j) if node.total_cores == 0 || node.total_cores > j.threads => Cow::Owned(NodeRecord { total_cores: j.threads, ..node.clone() }),
+            _ => Cow::Borrowed(node),
+        }
+    }
+
+    /// Why this computer starts no job now, by the word that stands for it; None on every other one.
+    pub(super) fn kept_for_agents(&self, snap: &StoreSnapshot, node: &NodeRecord, needs: &super::PlacementNeeds<'_>) -> Option<String> {
+        let c = self.chosen(snap, node)?;
+        let Some(j) = &c.jobs else { return crate::this_computer::takes_none(&c, needs.finish.map_or("", |f| f.project), false) };
+        let live: Vec<String> = self.live_job_ids(snap).iter(snap)
+            .filter(|l| l.assigned_host.as_deref() == Some(node.host.as_str()) && l.job_id != needs.exclude_key).map(|l| l.job_id.clone()).collect();
+        crate::this_computer::waits(j, &live, needs.mem_need.max(needs.mem_ask), crate::this_computer::free_now())
+    }
+
     // A registered row without an executor can still be this computer: LocalProcessExecutor handles its configured host.
     fn local_for_bound(&self, node: &NodeRecord) -> bool {
         Self::node_is_local_cfg(&self.config, node)
@@ -129,7 +153,11 @@ impl JobEngine {
             if !matched {
                 continue;
             }
+            if self.chosen(snap, node).is_some_and(|c| c.jobs.is_none()) {
+                continue;
+            }
             saw_any = true;
+            let node = self.as_shared(snap, node);
             if node.total_cores == 0 {
                 return None;
             }
@@ -177,7 +205,14 @@ impl JobEngine {
         if !self.config.refuse_unplaceable {
             return None;
         }
-        if let Some(node) = req.pin_host.as_deref().filter(|_| strict).and_then(|h| snap.nodes.get(h)) {
+        if let Some(node) = req
+            .pin_host
+            .as_deref()
+            .filter(|_| strict)
+            .and_then(|h| snap.nodes.get(h))
+            .filter(|n| !self.chosen(snap, n).is_some_and(|c| c.jobs.is_none()))
+        {
+            let node = &*self.as_shared(snap, node);
             if Self::too_small(node, min_cores) {
                 let (host, threads) = (node.host.as_str(), node.total_cores);
                 let words = format!("{host} has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): a strict pin to it can never start. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}) or pin another node");
@@ -399,13 +434,14 @@ impl JobEngine {
             );
             return Some((words, json!({ "reason": "pinned_host_not_found", "host": host, "known": known })));
         }
+        // An exclusion never yields, so a wish for that node waits for ever as a hard pin does.
+        if let Some(host) = req.pin_host.as_deref().filter(|host| req.exclude_hosts.iter().any(|h| h == host)) {
+            let words = format!(
+                "pinned_host_excluded: host '{host}' is both pinned and in exclude_hosts (--exclude-host, FAB_EXCLUDE_HOSTS); drop it from exclude_hosts or pin another node"
+            );
+            return Some((words, json!({ "reason": "pinned_host_excluded", "host": host })));
+        }
         if let Some(host) = req.pin_host.as_deref().filter(|_| hard) {
-            if req.exclude_hosts.iter().any(|h| h == host) {
-                let words = format!(
-                    "pinned_host_excluded: host '{host}' is both pinned and in exclude_hosts; drop it from exclude_hosts or pin another node"
-                );
-                return Some((words, json!({ "reason": "pinned_host_excluded", "host": host })));
-            }
             if let Some(node) = snap.nodes.get(host) {
                 if let Some(exec_id) = req_exec {
                     if !Self::node_matches_executor(&self.config, node, Some(exec_id)) {
@@ -450,6 +486,18 @@ impl JobEngine {
         // This computer's own record states no memory, so a wall around it (a container) is read here, as it stands now.
         // Only what was asked for: a job that names no memory carries a guess (its kind's memory_gb), and runs.
         let asked = Self::extract_u64_extra(&req.extra, "memory_bytes", "memory_bytes").unwrap_or(0);
+        // What the word for this computer (crate::this_computer) never lets start here is refused at once, unless another may take it.
+        let never_here = |n: &NodeRecord| self.chosen(snap, n).and_then(|c| match &c.jobs {
+            Some(j) => crate::this_computer::too_big(j, asked, &req.project),
+            None => crate::this_computer::takes_none(&c, &req.project, hard && req.pin_host.is_some()),
+        });
+        if let Some(words) = eligible.iter().find_map(|n| never_here(n)) {
+            if eligible.iter().all(|n| never_here(n).is_some() || (asked > 0 && n.memory_total_bytes > 0 && asked > n.memory_total_bytes)) {
+                return Some((words, json!({ "reason": "this_computer", "setting": crate::this_computer::SETTING, "memory_need_bytes": asked })));
+            }
+        }
+        let shared: Vec<Cow<'_, NodeRecord>> = eligible.iter().filter(|n| never_here(n).is_none()).map(|n| self.as_shared(snap, n)).collect();
+        let eligible: Vec<&NodeRecord> = shared.iter().map(|n| &**n).collect();
         if asked > 0 {
             let here = |n: &NodeRecord| n.host == "local" || n.executor.as_deref() == Some("local");
             if let Some(left) = super::box_memory::wall(&SensorPaths::default()).map(|w| w.left).filter(|&left| asked > left) {

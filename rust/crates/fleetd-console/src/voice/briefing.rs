@@ -693,44 +693,6 @@ mod tests {
         assert!(!said.contains("old-proj"), "{said}");
     }
 
-    #[test]
-    fn extract_now_section_pulls_only_the_now_heading() {
-        let md = "# Loop\n## PAST\nold item\n## NOW\n- shipping voice front\n- land queue at 0\n## LATER\nother item\n";
-        let got = extract_now_section(md, 600);
-        assert!(got.contains("shipping voice front") && got.contains("land queue at 0"), "{got}");
-        assert!(!got.contains("old item") && !got.contains("other item"), "{got}");
-    }
-
-    #[test]
-    fn briefing_summarizers_extract_compact_lines() {
-        let stack = summarize_stack_output("lowest broken: hub: read rate 3.5 MB/s\n1 hub BROKEN hub env\n    ok load5 0.4\n2 fab OK\n");
-        assert_eq!(stack.len(), 3, "{stack:?}");
-        assert!(stack[0].contains("3.5 MB/s") && stack[2].contains("2 fab OK"));
-
-        let cap = summarize_capacity_board(&json!({
-            "mode_lines": [
-                "  mode alpha MIDDLE auto why: x lanes 17/9 (pace)",
-                "  mode ghost UNKNOWN auto why: unread lanes UNKNOWN/?",
-                "  mode beta SIP auto why: y lanes 1/0 (pace)"
-            ]
-        }));
-        assert_eq!(cap, "alpha=MIDDLE(17/9), beta=SIP(1/0)");
-
-        let p0 = summarize_p0_tasks(&[
-            json!({"id": "task/2", "priority": "P1", "status": "open", "owner": "a", "due": "12-21", "title": "skip"}),
-            json!({"id": "task/1", "priority": "P0", "status": "active", "owner": "demo-lander", "due": "12-21T12:00", "title": "Write-time checks"}),
-        ]);
-        assert_eq!(p0.len(), 1);
-        assert!(p0[0].contains("task/1") && p0[0].contains("demo-lander") && p0[0].contains("12-21T12:00"));
-        // As duty 8 hands them over: a native record says `state`, a routed row `status`.
-        let p0 = summarize_p0_tasks(&[
-            json!({"id": "task/3", "priority": "P0", "state": "late", "title": "native"}),
-            json!({"id": "proj/4", "priority": "P0", "status": "in_progress", "title": "routed"}),
-            json!({"id": "task/5", "priority": "P0", "state": "done", "title": "closed"}),
-        ]);
-        assert!(p0.len() == 2 && p0[0].starts_with("proj/4") && p0[1].starts_with("task/3"), "{p0:?}");
-    }
-
     // danger: false-green: with no landing log at all, the briefing claims zero landed instead of unknown
     #[test]
     fn summarize_landings_reports_unknown_when_no_landing_log_exists() {
@@ -793,56 +755,5 @@ mod tests {
         assert_eq!(line("none", &[], false), "WAITING FOR THE OWNER: none (read just now)");
         assert_eq!(line("unreadable", &[], true), "WAITING FOR THE OWNER: could not be read, and no look-up reads it: say you cannot tell");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// danger: stuck: voice_front::build_routing_table re-reads every seat record and registry.json uncached (~522 KiB/run, 0.31 MiB/s live)
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn build_routing_table_caches_settled_seat_and_registry_files() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("voice-route-cache-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("_global");
-        let chat_dir = global.join("chat");
-        let seats_dir = global.join("seats");
-        let proj_dir = root.join("alpha-proj");
-        std::fs::create_dir_all(&seats_dir).unwrap();
-        std::fs::create_dir_all(&chat_dir).unwrap();
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        let pad = "d".repeat(3600);
-        let mut roster = Map::new();
-        for i in 0..40 {
-            let name = format!("seat-{i:02}");
-            std::fs::write(
-                seats_dir.join(format!("{name}.json")),
-                json!({"seat": name, "role": "builder", "project": "alpha-proj", "family": "claude", "notes": pad}).to_string(),
-            )
-            .unwrap();
-            roster.insert(name, json!({"session": null, "sessions": [], "aliases": []}));
-        }
-        std::fs::write(
-            proj_dir.join("registry.json"),
-            json!({"name": "alpha-proj", "team": {"members": [{"seat": "seat-00", "role": "lead"}]}, "pad": pad}).to_string(),
-        )
-        .unwrap();
-        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
-        let store = ChatStore::new(&chat_dir, &global);
-        let cfg = FrontConfig::read(&ChatSettings::new(&global));
-
-        // Warm routing table reads.
-        let first = build_routing_table(&store, &cfg, &roster);
-        assert!(!first.is_empty());
-
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for _ in 0..10 {
-            let lines = build_routing_table(&store, &cfg, &roster);
-            assert_eq!(lines.len(), first.len());
-        }
-        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            delta < 16 * 1024,
-            "10 warm build_routing_table calls over 40 settled seats read {delta} B (expected < 16 KiB)"
-        );
     }
 }

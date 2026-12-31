@@ -28,12 +28,9 @@ func TestAKeyTypedAsAWordIsNotSent(t *testing.T) {
 // not told that Enter keeps it.
 func TestASecondJoinIsToldThatEnterKeepsTheKey(t *testing.T) {
 	const kept = "if the project is in this room already, press Enter and the key it has stays"
-	for line, says := range map[string]bool{
-		"https://home.example.org alpha":                    false,
-		"https://home.example.org alpha callers=github:mia": true,
-	} {
+	for _, line := range []string{"https://home.example.org alpha", "https://home.example.org alpha callers=github:mia"} {
 		ask := asksProjectKey(append([]string{"room", "join"}, strings.Fields(line)...))
-		if !strings.Contains(ask, "it is not shown") || strings.Contains(ask, kept) != says {
+		if !strings.Contains(ask, "it is not shown") || !strings.Contains(ask, kept) {
 			t.Errorf("%s: asks %q", line, ask)
 		}
 	}
@@ -47,6 +44,8 @@ func TestARoomsKeyTypedAsAWordIsNotSent(t *testing.T) {
 		"alpha http://127.0.0.1:8961 key=second room=guests":             false,
 		"https://home.example.org alpha callers=github:mia,agent/proj-1": false,
 		"https://home.example.org alpha callers=github:mia," + token:     true,
+		"https://home.example.org alpha agents=kim-mill,lee-mill":        false,
+		"https://home.example.org alpha agents=kim-mill," + token:        true,
 		"https://home.example.org alpha " + token:                        true,
 		"https://home.example.org " + token:                              true,
 		"https://home.example.org alpha key=" + token:                    true,

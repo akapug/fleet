@@ -65,7 +65,9 @@ const jobFlags = `job flags:
   --again JOB [-- COMMAND]            JOB's commit, tree and command again, held to the node that ran it
   --key K | --job-id K                a rerun with the same key is the same job
   --booking ID                        run this job on a booking's CPUs; FAB_BOOKING is the same for every job of the
-                                      shell, and --booking over it. Only the booking's holder may name it
+                                      shell, and --booking over it. The job runs on the booking's node, or
+                                      waits for it. A seat's booking matches the seat the job declares; a
+                                      login's, any seat of it
   --executor EXECUTOR                 the executor the job runs under, beside --host and --role
   --kind KIND                         the job's kind, as fabd calls it: CARGO_BUILD, BUILD, LAND and the rest
   --suite NAME                        the suite the job runs, named on the submission
@@ -74,6 +76,8 @@ const jobFlags = `job flags:
   --cores N|MIN:MAX|auto|all [--exact WHY] --cores-max N --cores-exact N --memory-gb G --scratch-gb G --wall-min M
                                       N is the useful most: fabd starts it on what is free, from a least it sets per job
                                       class (fab.cores_min_share); MIN:MAX names the least; --exact WHY: exactly N, WHY recorded
+                                      a share to plan with, not a limit: idle cores are used beyond it, also with
+                                      --cores-max and --cores-exact; to time at N cores use taskset
   --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host;
                                       FAB_REQUIRE=KIND=VALUE[,KIND=VALUE] adds to it, for every job of the shell
   --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs

@@ -135,6 +135,15 @@ func TestOwnerSeatHandoffThroughReleaseFront(t *testing.T) {
 	}
 }
 
+func TestOwnerSeatRestUsageNamesWall(t *testing.T) {
+	page := ownerSeatUsage("rest")
+	for _, want := range []string{"[--until T [--wall]]", "--wall: the seat walled", "seats.wall_rest_resume"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("rest usage lacks %q:\n%s", want, page)
+		}
+	}
+}
+
 func TestOwnerSeatURLUsesOnlySelectedAddress(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("FLEET_HOME", home)
@@ -215,5 +224,49 @@ func TestOwnerDoorIPv6LoopbackURL(t *testing.T) {
 	seat, err := ownerSeatURL(&routeTable{}, nil)
 	if err != nil || seat != "http://[::1]:7435/" {
 		t.Fatalf("seat=%q err=%v", seat, err)
+	}
+}
+
+func TestOwnerDoorBusyPortSaysWhyNotLink(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLEETD_SOCK", filepath.Join(dir, "fleetd.sock"))
+	state := filepath.Join(dir, "ownerweb.json")
+	if err := os.WriteFile(state, []byte(`{"host":"127.0.0.1","port":42111,"bootstrap_token":"secret","console_bind_error":"port 7433 is taken"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link, err := ownerDoorURL(&routeTable{})
+	if err == nil {
+		t.Fatalf("printed a link for a console that is not served: %q", link)
+	}
+	said := err.Error()
+	if !strings.Contains(said, "port 7433 is taken") {
+		t.Errorf("the why is not named: %q", said)
+	}
+	if !strings.Contains(said, "fleet settings set console.port") || !strings.Contains(said, "--because") {
+		t.Errorf("the changing line is missing: %q", said)
+	}
+	if !strings.Contains(said, "start fleetd again") {
+		t.Errorf("the restart word is missing: %q", said)
+	}
+	if strings.Contains(said, "http://") {
+		t.Errorf("a dead link was printed: %q", said)
+	}
+	// The seat handoff opens the same console, so it says the same and prints no link.
+	if link, err := ownerSeatURL(&routeTable{}, url.Values{"seat": {"alice"}}); err == nil || !strings.Contains(err.Error(), "port 7433 is taken") {
+		t.Errorf("seat handoff to a console that is not served: link=%q err=%v", link, err)
+	}
+	// A bind that failed for another reason than a taken port is not cured by another port.
+	if err := os.WriteFile(state, []byte(`{"host":"127.0.0.1","port":42111,"bootstrap_token":"secret","console_bind_error":"Cannot assign requested address (os error 99)"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ownerDoorURL(&routeTable{}); err == nil || strings.Contains(err.Error(), "set console.port") || !strings.Contains(err.Error(), "web.bind") {
+		t.Errorf("an unbindable address must name web.bind, not another port: %v", err)
+	}
+	// A served console keeps its link and its file untouched.
+	if err := os.WriteFile(state, []byte(`{"host":"127.0.0.1","port":42111,"bootstrap_token":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := ownerDoorURL(&routeTable{}); err != nil || link != "http://127.0.0.1:42111/auth?token=secret" {
+		t.Fatalf("served console link changed: %q (%v)", link, err)
 	}
 }

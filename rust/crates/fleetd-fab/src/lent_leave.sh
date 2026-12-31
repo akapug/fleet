@@ -81,6 +81,12 @@ if [ "$(head -n 1 -- "$SWAP_FILE" 2>/dev/null)" = "# $FOLDER" ]; then
     printf 'removed=%s; vm.swappiness is %s\n' "$SWAP_FILE" "$(cat -- "$SWAP_NOW")"
   fi
 fi
+# The hourly root timer that reads its SATA drives, if it is this machine's.
+if grep -qxF "# fab-owner: $FOLDER" /usr/local/lib/fab-drive-wear.sh 2>/dev/null; then
+  gone='systemctl disable -q --now fab-drive-wear.timer; rm -f /usr/local/lib/fab-drive-wear.sh /etc/systemd/system/fab-drive-wear.service /etc/systemd/system/fab-drive-wear.timer /run/fab-drive-wear; systemctl daemon-reload'
+  if [ "$(id -u)" = 0 ]; then sh -c "$gone"; else sudo -n sh -c "$gone"; fi 2>/dev/null
+  if [ -e /usr/local/lib/fab-drive-wear.sh ]; then kept "the timer that reads its drives. Its administrator ends it: sudo sh -c '$gone'"; else echo "removed=the timer that read its drives"; fi
+fi
 # The line whose last word is the mark, whole: another key's name may begin with it.
 line() { awk -v t="$TAG" '$NF == t {n++} END {exit !n}' "$K"; }
 if [ -f "$K" ] && line; then

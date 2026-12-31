@@ -347,15 +347,6 @@ fn page_text(nodes: &[Value], job_min: f64, open_jobs: usize, window_s: f64, now
     lines.join("\n")
 }
 
-fn pad(s: String, width: usize, left: bool) -> String {
-    let n = s.chars().count();
-    if n >= width {
-        return s;
-    }
-    let fill = " ".repeat(width - n);
-    if left { s + &fill } else { fill + &s }
-}
-
 /// The routing page's writer: (text, room) -> whether the room took it.
 pub type Poster<'a> = &'a dyn Fn(&str, &str) -> bool;
 
@@ -404,13 +395,13 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
             v => py(v),
         };
         lines.push(format!(
-            "{} {} {}/{} cores {}%  free {} cores  load {}  mem {} MB  gpu {}",
-            pad(py(get(node, "host")), 10, true),
-            pad(py(get(node, "state")), 6, true),
-            pad(py(get(node, "running_cores")), 5, false),
-            pad(py(get(node, "claim_cores")), 5, true),
-            pad(util, 5, false),
-            pad(py(get(node, "free_cores")), 5, false),
+            "{:<10} {:<6} {:>5}/{:<5} cores {:>5}%  free {:>5} cores  load {}  mem {} MB  gpu {}",
+            py(get(node, "host")),
+            py(get(node, "state")),
+            py(get(node, "running_cores")),
+            py(get(node, "claim_cores")),
+            util,
+            py(get(node, "free_cores")),
             py(get(node, "load")),
             py(get(node, "mem_mb")),
             if gpus.is_empty() { "-".to_string() } else { gpus.join("; ") }
@@ -479,10 +470,10 @@ fn show_lines(got: &Value, as_json: bool) -> Vec<String> {
     if let Some(nodes) = got.get("nodes").and_then(Value::as_object) {
         for (host, rec) in nodes {
             lines.push(format!(
-                "  {} mean {}%  peak {}%  of {} cores  ({} samples)",
-                pad(host.clone(), 10, true),
-                pad(py(get(rec, "mean_pct")), 5, false),
-                pad(py(get(rec, "peak")), 5, false),
+                "  {:<10} mean {:>5}%  peak {:>5}%  of {} cores  ({} samples)",
+                host.clone(),
+                py(get(rec, "mean_pct")),
+                py(get(rec, "peak")),
                 py(get(rec, "cores")),
                 py(get(rec, "samples"))
             ));

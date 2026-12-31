@@ -1,4 +1,4 @@
-package main
+package fabclient
 
 
 import (
@@ -607,5 +607,112 @@ func TestHubPortMovingOffRefusedBoxesEndsWithinItsBound(t *testing.T) {
 	}
 	if starts, _ := rig.file("starts"); len(strings.Fields(starts)) != 1 {
 		t.Fatalf("ssh started %q times, want once: the bound had passed", starts)
+	}
+}
+
+func TestHubPortAProofRefusedBoxMovesToAnother(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	// The proof refuses the forward on node-a (its table shows the port on every address) and answers ready on node-b.
+	refusingProof := "#!/bin/sh\n" +
+		"d=\"$FAKE_SSH_DIR\"\n" +
+		"printf '%s\\n' \"$@\" > \"$d/argv\"\n" +
+		"echo $$ > \"$d/pid\"\n" +
+		"host=\"\"\n" +
+		"for a in \"$@\"; do case \"$a\" in node-a) host=\"$a\";; esac; done\n" +
+		"if [ \"$host\" = node-a ]; then echo 'REFUSED node forward is not loopback-only: 192.168.1.202:" + strconv.Itoa(port) + "' ; exit 2; fi\n" +
+		"eval \"remote=\\${$#}\"\n" +
+		"sh -c \"$remote\"\n" +
+		"rc=$?\n" +
+		"echo \"$rc\" > \"$d/closed\"\n" +
+		"exit $rc\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(refusingProof), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.mu.Lock()
+	fabd.hosts = []string{"node-a", "node-b"}
+	fabd.mu.Unlock()
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	if code != 0 {
+		t.Fatalf("fab test --hub-port exit = %d, want 0 (the second box took the carrier); stderr=%q", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.previews) != 2 || len(fabd.submits) != 1 {
+		t.Fatalf("previews=%d submits=%d, want 2 and 1 (order %v)", len(fabd.previews), len(fabd.submits), fabd.order)
+	}
+	firstPl, _ := fabd.previews[0]["placement"].(map[string]any)
+	if got := firstPl["exclude_hosts"]; got != nil {
+		t.Fatalf("first preview carried exclude_hosts=%#v, want none", got)
+	}
+	secondPl, _ := fabd.previews[1]["placement"].(map[string]any)
+	if got := wantNames(t, secondPl["exclude_hosts"], "node-a"); !slices.Equal(got, []string{"node-a"}) {
+		t.Fatalf("second preview exclude_hosts = %#v, want [node-a]", secondPl["exclude_hosts"])
+	}
+	subPl, _ := fabd.submits[0]["placement"].(map[string]any)
+	if subPl["host"] != "node-b" || fmt.Sprint(subPl["strict"]) == "" {
+		t.Fatalf("submit placement = %#v, want a strict pin to node-b", subPl)
+	}
+}
+
+func TestHubPortAllProofRefusedEndsNamingEach(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	refusesAll := "#!/bin/sh\necho x >> \"$FAKE_SSH_DIR/starts\"\necho 'REFUSED node forward is not loopback-only: 192.168.1.202:" + strconv.Itoa(port) + "'\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(refusesAll), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fake := &hubPortFabd{hosts: []string{"node-a", "node-b", "node-b", "node-b"}}
+	fake.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	for _, want := range []string{"carrier to node-a not confirmed", "carrier to node-b not confirmed", "named node-b again"} {
+		if code != 1 || !strings.Contains(stderr, want) {
+			t.Fatalf("exit=%d stderr=%q, want 1 saying %q", code, stderr, want)
+		}
+	}
+	if starts, _ := rig.file("starts"); len(strings.Fields(starts)) != 2 {
+		t.Fatalf("ssh started %q times, want once for each of two boxes", starts)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.submits) != 0 {
+		t.Fatalf("submits=%d, want none", len(fake.submits))
+	}
+}
+
+func TestHubPortACallerNamedBoxIsNotMovedOff(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	refusesAll := "#!/bin/sh\necho 'REFUSED node forward is not loopback-only: 192.168.1.202:" + strconv.Itoa(port) + "'\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(refusesAll), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fake := &hubPortFabd{hosts: []string{"node-a", "node-b"}}
+	fake.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--host", "node-a", "--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	if code != 1 || !strings.Contains(stderr, "not loopback-only") || !strings.Contains(stderr, "nothing was submitted") {
+		t.Fatalf("exit=%d stderr=%q, want 1 naming the refusal of the caller's own box", code, stderr)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.previews) != 1 || len(fake.submits) != 0 {
+		t.Fatalf("previews=%d submits=%d, want one preview and no submit (order %v)", len(fake.previews), len(fake.submits), fake.order)
 	}
 }

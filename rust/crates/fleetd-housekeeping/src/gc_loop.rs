@@ -90,7 +90,7 @@ pub const GC_USAGE: &str = concat!(
 pub const INSTALL_TIMER_MSG: &str = "fleet gc: no timer to install — the resident runs the pass once an hour; the standalone fleet-gc.timer is retired";
 pub const IDLE_DAYS_ERR: &str = "fleet chat retire-rooms: --idle-days wants a number of days, at least 1";
 pub const MEMORY_GC_APPLY_REFUSAL: &str = "fleet gc --step memory-gc: memory gc is report-only; archive and index writes are unavailable";
-pub const NOT_MOUNTED: &str = "fleet gc: the resident gc loop is not mounted here (gcloop.enabled is off, or this fleetd has no task fold)";
+pub const NOT_MOUNTED: &str = "fleet gc: the resident gc loop is not mounted here (gcloop.enabled is off, or the task ledger this install had is gone)";
 
 // ---------------------------------------------------------------------------
 // `--status` merger (`cli_gc_status.rs`)
@@ -570,10 +570,11 @@ impl GcHome {
         fleetd_seats::duty::pane_census(&self.global, &self.chat_root, &word)
     }
 
+    /// Whether the resident GC owner is mounted here: `gcloop.enabled` is on.
     pub fn is_mounted(&self, settings: &Settings) -> bool {
+        let ledger = self.fab_global.join("tasks.jsonl");
         settings.bool("gcloop.enabled")
-            && !self.fab_global.as_os_str().is_empty()
-            && self.fab_global.join("tasks.jsonl").is_file()
+            && (ledger.is_file() || !self.proven.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ledger))
     }
 
     pub fn scheduled_steps(&self, settings: &Settings) -> Vec<String> {
@@ -787,7 +788,17 @@ const PASS_EVERY_S: i64 = 3600;
     fn ledger_verify(&self, now: f64, force_full: bool) -> (Vec<String>, Vec<String>) {
         let (mut lines, mut errors) = (Vec::new(), Vec::new());
         let full_verify_s = LEDGER_FULL_VERIFY_S;
-        match verify_ledger(&self.fab_global.join("tasks.jsonl"), None, &self.proven, now, full_verify_s, force_full) {
+        let tasks = self.fab_global.join("tasks.jsonl");
+        let had = self.proven.lock().unwrap_or_else(|e| e.into_inner()).get(&tasks).cloned();
+        let got = verify_ledger(&tasks, None, &self.proven, now, full_verify_s, force_full);
+        let gone = !tasks.is_file();
+        if let Some(entry) = had.filter(|_| gone) {
+            // Out of reach is not "never had one": `is_mounted` holds this install by the entry until its ledger is back.
+            store_proven(&self.proven, &tasks, entry);
+            errors.push(format!("tasks UNKNOWN: the ledger this install had is gone: {}", tasks.display()));
+        }
+        match got {
+            Ok(_) if gone => {}
             Ok(VerifyMode::Cold) => lines.push("ledger-verify: tasks cold prefix verification passed".to_string()),
             Ok(VerifyMode::Incremental) => lines.push("ledger-verify: tasks incremental prefix verification passed".to_string()),
             Err(e) => errors.push(format!("tasks UNKNOWN: OSError: {e}")),
@@ -1050,6 +1061,11 @@ const PASS_EVERY_S: i64 = 3600;
                     out.extra.insert("joined".into(), json!(got.joined));
                     out.extra.insert("restated".into(), json!(got.restated));
                     out.extra.insert("registed".into(), json!(got.registed));
+                    if let (true, Some(post)) = (apply, self.post.as_ref()) {
+                        for line in &got.tell {
+                            if let Err(e) = post(GCLOOP_ROOM, line) { out.lines.push(format!("an order's closing was not told: {e}")); }
+                        }
+                    }
                     out.error = (got.errors > 0).then(|| format!("{} of the his-asks pass did not read", got.errors)).or(got.unread);
                 } else {
                     out.error = Some("no reader (superfan::ask_route) was handed to this step: nothing read or written".into());

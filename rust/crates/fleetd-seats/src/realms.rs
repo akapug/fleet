@@ -19,10 +19,10 @@ const CRATE_DIRS: &[&str] = &["rust/crates", "crates"];
 const HOLDER_WINDOW: usize = 5000;
 /// Words too common to name a keeper: in `fleet expert who` and in chat a match of these alone names nobody.
 pub const WEAK_WORDS: &[&str] = &[
-    "agent", "agents", "again", "against", "behind", "call", "capacity", "change", "chat", "check",
-    "checks", "console", "door", "files", "fleet", "given", "goes", "land", "landing", "line", "list",
-    "live", "main", "new", "now", "old", "one", "page", "row", "rows", "run", "say", "seat", "seats",
-    "stands", "system", "test", "tests", "time", "whole", "words", "work",
+    "agent", "agents", "again", "against", "before", "behind", "call", "capacity", "change", "chat", "check",
+    "checks", "console", "door", "else", "files", "fleet", "given", "goes", "land", "landing", "line", "list",
+    "live", "main", "new", "now", "old", "one", "page", "reads", "row", "rows", "run", "say", "seat", "seats",
+    "stands", "system", "test", "tests", "time", "whole", "why", "words", "work",
 ];
 /// The whole holder read, past which the lookup answers no holder (the path still names its lead).
 const HOLDER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -707,10 +707,11 @@ mod tests {
         let home = home("weak", &[]);
         let state_root = home.0.join("state");
         let realms = Realms { global: &home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
-        let claims = [Claim::of("orca-expert", "fleet orca"), Claim::of("seats-expert", "creds wake")];
+        let claims = [Claim::of("orca-expert", "fleet orca, why it reads before anything else"), Claim::of("seats-expert", "creds wake")];
         let who = |ask: &str| realms.answer(&claims, ask, None, None, &|_| None)["keeper"].clone();
         assert_eq!(who("the fleet command"), Value::Null);
         assert_eq!(who("fleet creds"), "seats-expert");
+        assert_eq!(who("why somebody else reads creds before dawn"), "seats-expert");
     }
 
     // danger: reached-people: at a tie in words the question goes to the seat holding its last word, which names the
@@ -719,7 +720,7 @@ mod tests {
     fn a_tie_in_words_goes_to_the_seat_holding_the_last_word() {
         const LIVE: &[(&str, &str)] = &[
             ("fleet-demowb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
-            ("demokd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
+            ("demold-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
         ];
         let who = |realms: &Realms, claims: &[Claim], ask: &str| match realms.keeper(claims, ask, None) {
             Keeper::One { seat, .. } => seat,
@@ -731,8 +732,8 @@ mod tests {
         let realms = Realms { global: &live_home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         assert_eq!(claims.len(), 2, "the two live records must be read");
-        for (ask, seat) in [("voice models", "demokd-claude"), ("voice", "fleet-demowb-claude"), ("voice call", "fleet-demowb-claude"),
-            ("voice page", "fleet-demowb-claude"), ("speech engine", "demokd-claude")] {
+        for (ask, seat) in [("voice models", "demold-claude"), ("voice", "fleet-demowb-claude"), ("voice call", "fleet-demowb-claude"),
+            ("voice page", "fleet-demowb-claude"), ("speech engine", "demold-claude")] {
             assert_eq!(who(&realms, &claims, ask), seat, "{ask}");
         }
 
@@ -752,7 +753,7 @@ mod tests {
             "keeps-area",
             &[
                 ("fleet-demowb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
-                ("fleet-demomc", "rust/crates/fleetd-hooks | hook facts"),
+                ("fleet-demonc", "rust/crates/fleetd-hooks | hook facts"),
                 ("no-area-seat", ""),
             ],
         );
@@ -761,8 +762,8 @@ mod tests {
         assert!(realms.keeps_area("fleet-demowb-claude", "console"));
         assert!(realms.keeps_area("FLEET-DEMOWB-CLAUDE", "console"));
         assert!(realms.keeps_area("fleet-demowb-claude", "notify"));
-        assert!(realms.keeps_area("fleet-demomc", "hooks"));
-        assert!(!realms.keeps_area("fleet-demomc", "console"));
+        assert!(realms.keeps_area("fleet-demonc", "hooks"));
+        assert!(!realms.keeps_area("fleet-demonc", "console"));
         assert!(!realms.keeps_area("no-area-seat", "console"));
         assert!(!realms.keeps_area("fleet-demowb-claude", "hooks"));
         assert!(!realms.keeps_area("fleet-demowb-claude", "../console"));

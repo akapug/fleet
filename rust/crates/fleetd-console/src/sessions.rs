@@ -11,6 +11,9 @@ use std::sync::Mutex;
 
 pub(crate) mod windows;
 
+/// How long a link the owner made for a person waits to be opened: a day.
+const LINK_TTL_S: u64 = 86_400;
+
 /// The file under the door's state root that holds the session hashes.
 pub const SESSIONS_FILE: &str = "run/owner-sessions.json";
 
@@ -92,16 +95,26 @@ impl SessionStore {
         self.mint_for(token, Some(device))
     }
 
+    /// Keep the hash of a one-use link for `person`. In the table of sessions, so that it survives a restart of the front and
+    /// is bounded and saved as they are; its key is of a kind no cookie is asked by.
+    pub fn mint_link(&self, code: String, person: &str) -> io::Result<String> { self.mint_until(code, Some(&format!("link\0{person}")), LINK_TTL_S) }
+
+    /// Spend the link `code` of `person`; true once.
+    pub fn take_link(&self, code: &str, person: &str) -> io::Result<bool> {
+        Ok(self.valid_bound(code, &format!("link\0{person}")) && self.revoke(code)?)
+    }
+
     fn mint_for(&self, token: String, device: Option<&str>) -> io::Result<String> {
+        self.mint_until(token, device, if device.is_some() { self.bound_ttl_s } else { self.ttl_s })
+    }
+
+    fn mint_until(&self, token: String, device: Option<&str>, ttl: u64) -> io::Result<String> {
         let hash = sha256_hex(token.as_bytes());
         let mut t = self.lock();
         let mut next = t.clone();
         prune(&mut next);
         next.retain(|(h, _)| !matches_token(h, &hash));
-        let (key, ttl) = match device {
-            Some(id) => (bound_key(&hash, id), self.bound_ttl_s),
-            None => (hash, self.ttl_s),
-        };
+        let key = device.map_or_else(|| hash.clone(), |id| bound_key(&hash, id));
         next.push_back((key, now_s() + ttl as f64));
         while next.len() > self.max {
             next.pop_front();
@@ -157,6 +170,15 @@ impl SessionStore {
         let mut t = self.lock();
         prune(&mut t);
         t.iter().any(|(h, _)| constant_eq(h.as_bytes(), want.as_bytes()))
+    }
+
+    /// Whether `token` is a live session of either kind, on whichever device it was made.
+    pub fn known(&self, token: &str) -> bool {
+        if token.is_empty() { return false; }
+        let want = sha256_hex(token.as_bytes());
+        let mut t = self.lock();
+        prune(&mut t);
+        t.iter().any(|(h, _)| matches_token(h, &want))
     }
 
     /// End `token`'s session; true when it was live.
@@ -219,7 +241,7 @@ pub fn page_token(state_root: &Path) -> io::Result<String> {
 }
 
 /// `bytes` as the whole of `path` (mode 0600, atomic), its directory made private first.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dirs(dir)?;
     }

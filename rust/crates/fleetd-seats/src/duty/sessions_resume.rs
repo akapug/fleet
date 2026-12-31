@@ -26,7 +26,7 @@ fn host_for(duty: &SeatsDuty) -> Result<Box<dyn crate::host::PaneHost>, String> 
     }
 }
 
-pub(super) fn resume(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+pub(super) fn resume(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (mut go, mut json_out, mut model, mut id, mut i) = (false, false, None::<String>, None::<String>, 0);
     while i < rest.len() {
         match rest[i].as_str() {
@@ -67,6 +67,9 @@ pub(super) fn resume(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             return CliAnswer::out(0, vec![json!({"cmd": line, "sid": sid}).to_string()]);
         }
         return CliAnswer::out(0, vec![line]);
+    }
+    if let Err(why) = projectbox::allow_bare_resume(duty, call, &row, home.as_deref()) {
+        return CliAnswer::refuse(1, format!("fleet sessions resume: refusing --go - {why}; use `fleet seat resume SEAT` for a managed launch (nothing was opened)"));
     }
     if let Err(why) = duty.register().names() {
         return CliAnswer::refuse(1, format!("fleet sessions resume: refusing --go - the seat register did not read ({why}), so whether a seat owns session {short} is not known (nothing was opened)"));

@@ -525,7 +525,7 @@ pub(crate) fn parse_directive_line(raw: &str) -> Option<Directive> {
             if tail.is_empty() {
                 return None;
             }
-            // Handle sloppy `SEAT|fleet-demokc-expert reason` or `project-a: project-a-lead reason`.
+            // Handle sloppy `SEAT|fleet-demolc-expert reason` or `project-a: project-a-lead reason`.
             let cleaned = strip_placeholder_prefix(tail);
             let (target, reason) = split_target_and_reason(&cleaned);
             if target.is_empty() {
@@ -633,7 +633,7 @@ mod tests {
         let mut p = TalkStreamParser::new();
         let mut ev = Vec::new();
         p.push("<think>secret plan</think>**Row a072830f** landed 3.5 MB/s.\n", &mut ev);
-        p.push("@pass SEAT|fleet-demokc-expert check backlog\n", &mut ev);
+        p.push("@pass SEAT|fleet-demolc-expert check backlog\n", &mut ev);
         p.push("@look tasks --lander\n", &mut ev);
         p.push("@look lead project-a\n", &mut ev);
         p.push("@look said voice line\n", &mut ev);
@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(
             passes[0],
             &StreamEvent::Directive(Directive::Pass(PassCmd {
-                target: "fleet-demokc-expert".into(),
+                target: "fleet-demolc-expert".into(),
                 reason: "check backlog".into(),
             }))
         );

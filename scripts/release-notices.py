@@ -114,7 +114,7 @@ def generate():
                 raise ValueError(f'{label}: locked crate source not found')
         elif 'source' not in p and name in ('rquickjs-sys', 'serde_json'):
             folder = RUST / 'patched' / name
-        elif 'source' not in p and name.startswith('fleetd-'):
+        elif 'source' not in p and name.startswith(('fleetd-', 'fleetc-')):
             own = manifest(RUST / 'crates' / name / 'Cargo.toml')['package']
             if own['name'] == name and own['license'] == {'workspace': True}:
                 continue

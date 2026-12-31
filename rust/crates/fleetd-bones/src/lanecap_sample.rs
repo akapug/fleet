@@ -2,6 +2,9 @@
 //! Utilization page draws.
 
 use fleetd_infra::fs::{open_no_follow, LockGuard};
+use fleetd_infra::outside::MEMBER_LABEL;
+
+pub mod members;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -253,15 +256,34 @@ pub struct HalfHour {
     pub at: i64,
     pub samples: i64,
     pub seats: BTreeMap<String, SeatHalf>,
+    /// One board sample belongs to at most one asker. Not on old records.
+    pub members: members::BySeat,
+    /// Every recorded sample had a successful member scan. Does not assert continuous sampling.
+    pub member_scan_complete: bool,
 }
 
 impl HalfHour {
     fn add(&mut self, row: &Value) {
+        self.member_scan_complete = (self.samples == 0 || self.member_scan_complete)
+            && row[members::COMPLETE] == true && row[MEMBER_LABEL].is_object() && row["seats"].is_array();
         self.samples += 1;
+        let mut named = 0;
         for entry in row["seats"].as_array().into_iter().flatten() {
-            let (Some(seat), Some(running)) = (entry[0].as_str(), entry[3].as_i64()) else { continue };
+            let (Some(seat), Some(running)) = (entry[0].as_str(), entry[3].as_i64()) else {
+                self.member_scan_complete = false;
+                continue;
+            };
             let s = self.seats.entry(seat.to_owned()).or_default();
-            s.project = entry[1].as_str().unwrap_or("").to_owned();
+            let project = entry[1].as_str().unwrap_or("");
+            if s.seen > 0 && s.project != project {
+                // A reassigned seat must not take members of the old project into the new one.
+                self.members.remove(seat);
+                self.member_scan_complete = false;
+            }
+            let raw = row[MEMBER_LABEL].get(seat);
+            named += usize::from(raw.is_some());
+            self.member_scan_complete &= members::fold(&mut self.members, seat, raw, running) && running >= 0 && entry[1].is_string();
+            s.project = project.to_owned();
             s.family = entry[2].as_str().unwrap_or("").to_owned();
             s.seen += 1;
             s.running += running.max(0);
@@ -274,15 +296,20 @@ impl HalfHour {
                 None => {}
             }
         }
+        self.member_scan_complete &= row[MEMBER_LABEL].as_object().is_some_and(|map| map.len() == named);
     }
 
     fn row(&self) -> Value {
         let seats: Vec<Value> = self.seats.iter().map(|(seat, s)| json!([seat, s.project, s.family, s.seen, s.running, s.limits, s.limit, s.free])).collect();
-        json!({"at": self.at, "samples": self.samples, "seats": seats})
+        let mut row = json!({"at": self.at, "samples": self.samples, "seats": seats});
+        if self.member_scan_complete || !self.members.is_empty() { row[MEMBER_LABEL] = json!(self.members); }
+        if self.member_scan_complete { row[members::COMPLETE] = Value::Bool(true); }
+        row
     }
 
     fn read(row: &Value) -> Option<HalfHour> {
-        let mut out = HalfHour { at: row["at"].as_i64()?, samples: row["samples"].as_i64()?, seats: BTreeMap::new() };
+        let mut out = HalfHour { at: row["at"].as_i64()?, samples: row["samples"].as_i64()?, ..HalfHour::default() };
+        out.member_scan_complete = out.samples > 0 && row[members::COMPLETE] == true && row[MEMBER_LABEL].is_object();
         for e in row["seats"].as_array()? {
             let n = |i: usize| e[i].as_i64().unwrap_or(0);
             let seat = SeatHalf {
@@ -294,8 +321,12 @@ impl HalfHour {
                 limit: n(6),
                 free: n(7),
             };
-            out.seats.insert(e[0].as_str()?.to_owned(), seat);
+            let name = e[0].as_str()?;
+            out.member_scan_complete &= members::fold(&mut out.members, name, row[MEMBER_LABEL].get(name), seat.running)
+                && e[4].is_i64() && seat.running >= 0 && seat.seen > 0 && seat.seen <= out.samples;
+            if out.seats.insert(name.to_owned(), seat).is_some() { out.member_scan_complete = false; }
         }
+        out.member_scan_complete &= row[MEMBER_LABEL].as_object().is_some_and(|map| map.keys().all(|k| out.seats.contains_key(k)));
         Some(out)
     }
 }
@@ -316,7 +347,19 @@ pub fn half_hours(state_dir: &Path) -> std::io::Result<BTreeMap<i64, HalfHour>> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(e),
     };
-    Ok(text.split(|b| *b == b'\n').filter_map(|l| HalfHour::read(&serde_json::from_slice(l).ok()?)).map(|h| (h.at, h)).collect())
+    // A broken line has no trustworthy timestamp. Keep the board's readable counts but
+    // do not certify a scan from a damaged batch, even when other rows have valid marks.
+    let mut damaged = false;
+    let mut halves = BTreeMap::new();
+    for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Some(half) = serde_json::from_slice(line).ok().and_then(|row| HalfHour::read(&row)) else {
+            damaged = true;
+            continue;
+        };
+        damaged |= halves.insert(half.at, half).is_some();
+    }
+    if damaged { for half in halves.values_mut() { half.member_scan_complete = false; } }
+    Ok(halves)
 }
 
 /// The ring's rows from `since` on, read back from its end as far as they reach, and the offset after the last whole one.
@@ -337,7 +380,18 @@ pub fn rows_since(file: &mut std::fs::File, len: u64, since: i64) -> std::io::Re
             back *= 4;
             continue;
         }
-        let rows = bytes[first..end].split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).filter(|r| at_of(r).is_some_and(|at| at >= since)).collect();
+        let mut damaged = false;
+        let mut rows = Vec::new();
+        for line in bytes[first..end].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else { damaged = true; continue };
+            let Some(at) = at_of(&row) else { damaged = true; continue };
+            if at >= since { rows.push(row); }
+        }
+        if damaged {
+            for row in &mut rows {
+                if let Some(map) = row.as_object_mut() { map.remove(members::COMPLETE); }
+            }
+        }
         return Ok((rows, start + end as u64));
     }
 }
@@ -504,12 +558,13 @@ pub fn free_beside_hours(ledger: &str, since: f64) -> Vec<ProjectHour> {
 
 pub fn record(state_dir: &Path, row: &Value, max_bytes: u64) -> bool {
     let path = state_dir.join(LEDGER);
-    let mut line = serde_json::to_string(row).unwrap_or_default();
-    line.push('\n');
     let lock_path = state_dir.join(format!("{LEDGER}.lock"));
     let Ok(_guard) = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(5), Duration::from_millis(20)) else {
         return false;
     };
+    let named = members::sample(state_dir, row);
+    let mut line = serde_json::to_string(named.as_ref().unwrap_or(row)).unwrap_or_default();
+    line.push('\n');
     let wrote = (|| -> std::io::Result<()> {
         let mut f = open_no_follow(&path, std::fs::OpenOptions::new().create(true).append(true), false)?;
         f.write_all(line.as_bytes())?;

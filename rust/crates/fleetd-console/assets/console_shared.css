@@ -5,3 +5,16 @@
 .rx [data-thread]{color:var(--accent)}.thread{margin:6px 0 0 10px;padding-left:8px;border-left:2px solid var(--line2)}
 /* The bar comes over a card's row, never into it: a line more would move the choices from under the mouse. */
 #rows article:has(.card){position:relative}#rows article:has(.card) .reacts{position:absolute;top:4px;right:6px;background:var(--card)}
+/* The owner keeps an agent quiet for a time: folded away until wanted. */
+.mute{margin:0;padding:0 16px 8px;font-size:var(--t-sm);color:var(--mut);border-bottom:1px solid var(--line);max-height:45%;overflow:auto;flex:none}.mute summary{font-weight:400}
+.mute form{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:8px 0}.mute b{flex-basis:100%;color:var(--ink);overflow-wrap:anywhere}.mute output{flex-basis:100%}.mute output:empty{display:none}
+/* Shared-room vote cards and the owner's ask-a-vote form beside the writing box. */
+.votes{padding:6px 16px 8px;border-bottom:1px solid var(--line);max-height:42%;overflow:auto;flex:none;display:flex;flex-direction:column;gap:8px}
+.vote-card{padding:8px 12px;background:var(--elev);border:1px solid var(--line2);border-radius:8px;font-size:var(--t-sm)}
+.vote-q{margin:0 0 6px;overflow-wrap:anywhere}.vote-meta{color:var(--mut);margin-left:6px}
+.vote-card form{display:flex;flex-wrap:wrap;gap:6px;margin:0;max-width:none}.vote-card output{flex-basis:100%}.vote-card output:empty{display:none}
+.vote-opts{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
+.vote-opts li{padding:4px 10px;border:1px solid var(--line2);border-radius:8px;background:var(--card)}.vote-opts li.win,.vote-opts li.mine{border-color:var(--accent);font-weight:600}
+.vote-who{color:var(--mut)}.vote-card>.vote-meta{display:block;margin:6px 0 0}
+.vote-there{margin:6px 0 0}
+.ask-vote{padding:4px 16px 8px;font-size:var(--t-sm);color:var(--mut);border-top:1px solid var(--line)}.ask-vote summary{cursor:pointer}.ask-vote form{margin-top:8px}

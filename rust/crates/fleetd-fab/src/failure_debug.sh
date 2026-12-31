@@ -9,6 +9,9 @@ again=$4 say=$5 asked=$6 counted=$7
 # itself, and the seconds between its TERM and its KILL.
 scope=$8 left_s=$9 kill_s=${10}
 shift 10
+# Capture the original job command before $again replaces $@ (line 327). The alone run needs the original script to
+# scan for VAR=NAME that the job set before its test commands.
+job_words=("$@")
 for tool in tee awk timeout head; do type -P "$tool" >/dev/null || exec "$@"; done
 # A command that ended can leave processes running that hold its output, so no reader of it ever reaches its end.
 # Left behind is a process of the job's own cgroup that is neither this shell, above it, nor below it: its parent
@@ -57,10 +60,10 @@ _fab_build_said() {  # $1 what sccache says as it stops; nothing where no compil
         while read -r _ _ _ line; do [[ $line != /* ]] || outs+=("$line"); done < <(tail -n 200 link-waits)
         ((${#outs[@]})) || exit 0
         timeout 5 stat -c '%.6Y %n' -- "${outs[@]}" 2>/dev/null | LC_ALL=C awk '
-            FILENAME == "own-builds" { from[$2]=$1; next }
+            FILENAME == "own-builds" { from[$2]=$1; pkg[$2]=$3; next }
             FILENAME == "link-waits" { p=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", p); link[p]=$3; next }
             { p=$0; sub(/^[^ ]+ /, "", p); b=p; sub(/.*\//, "", b); if (p in done || !(b in from) || $1 < link[p]) next
-              done[p]=1; t=$1 - from[b]; sub(/-[0-9a-f]+$/, "", b); if (t >= 2) print t, $1 - link[p], b }' own-builds link-waits - |
+              done[p]=1; t=$1 - from[b]; name=pkg[b]; sub(/-[0-9a-f]+$/, "", b); if (name == "") name=b; if (t >= 2) print t, $1 - link[p], name }' own-builds link-waits - |
             sort -rn | head -n 3 | LC_ALL=C awk '{ printf "; %s took %.0f s, %.0f s of it the link", $3, $1, $2 }'
     )
     ((hits + misses)) || { [[ -z $said ]] || printf '[fab] building: %s\n' "${said#; }"; return 0; }
@@ -109,7 +112,7 @@ summary=$(
     { "$@" 3>&-; r=$?; _fab_end_left 3>&-; exit "$r"; } 2>&1 | tee -p >(LC_ALL=C awk '
         { sub(/\r$/, ""); gsub(/\033\[[0-9;]*m/, "") }
         # The verdict of the runner itself: a pipe or a later command can hide its exit. Read to the end for it.
-        /^test result: FAILED|^error: test failed|^FAIL(\t|$)|^FAILED \(|(^|[ =])[1-9][0-9]* failed([ ,]|$)/ { red=1 }
+        /^test result: FAILED|^error: test failed|^error: [0-9]+ targets? failed:$|^FAIL(\t|$)|^FAILED \(|(^|[ =])[1-9][0-9]* failed([ ,]|$)/ { red=1 }
         /^running [0-9]+ tests?$/ { started+=$2; told=1 }
         /^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored/ { ended+=$4+$6+$8; told=1 }
         /^test result: ok|^ok  ?\t|^OK( |$)|(^|=| )[0-9]+ passed([ ,]|$)/ { green=1 }
@@ -181,6 +184,8 @@ summary=$(
         /^(ok  ?|FAIL)\t/ && name == "" { for (k in own) if (k ~ /^go /) { delete own[k]; delete full[k]; delete said_of[k]; delete blocks[k] }; mixed=0; verbose=0; go="" }
         # Cargo names each test binary as it starts it; the last before a failure is the one that failed.
         name == "" && /^ *Running .*\([^ ()]+\)$/ { exe=$NF; exe=substr(exe, 2, length(exe)-2) }
+        name == "" && /^running [0-9]+ tests?$/ { held=$2; split("", over) }
+        name == "" && /^test [^ ]+ has been running for over 60 seconds$/ { over[$2]=1 }
         # Cargo refused the command itself: no test of it ran.
         name == "" && refused == "" && /^error: no test target named `[A-Za-z0-9_-]+`( in `[A-Za-z0-9_-]+` package)?/ {
             split($0, part, "`"); refused=part[2] " " part[4]
@@ -258,6 +263,7 @@ summary=$(
             if (green) print "green:1"
             if (empty) print "empty:1"
             if (rev) print "rev:1"
+            if (held == 1 && name in over) print "long:1"
             if (told) print "ran:" (started > ended ? started : ended)
             if (length(name) <= 512 && name !~ /\.\.\// && (name == vitest && name !~ /[[:cntrl:]]/ && name ~ /^[A-Za-z0-9_]/ || name ~ /^[a-zA-Z0-9_][a-zA-Z0-9_:.\/-]*(\[[a-zA-Z0-9_:. =,\/-]+\])?$/ && name !~ /\.\./)) {
                 print "id:" name
@@ -282,9 +288,9 @@ summary=$(
 )
 exec 3>&-
 # The parser and the command may finish in either order. Never evaluate log text.
-id='' exe='' said='' red='' green='' refused='' ran='' empty='' rev='' libtest=''
+id='' exe='' said='' red='' green='' refused='' ran='' empty='' rev='' libtest='' long=''
 while IFS= read -r item; do
-    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; said:*) said=${item#said:};; red:*) red=1;; green:*) green=1;; ran:*) ran=${item#ran:};; empty:*) empty=1;; rev:*) rev=1;; refused:*) refused=${item#refused:};; libtest:*) libtest=${item#libtest:};; esac
+    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; said:*) said=${item#said:};; red:*) red=1;; green:*) green=1;; ran:*) ran=${item#ran:};; empty:*) empty=1;; rev:*) rev=1;; long:*) long=1;; refused:*) refused=${item#refused:};; libtest:*) libtest=${item#libtest:};; esac
 done <<< "$summary"
 said=${said//$'\036'/$'\n'}
 }
@@ -363,7 +369,38 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
     # Never extend the attempt. Leave a second for the worker to publish its exit.
     left=$((deadline - ${EPOCHSECONDS:-$deadline} - 1))
     alone=''
-    if [[ -n $exe && -f $exe ]] && (( left >= 5 )); then
+    # A rerun gets the job's environment, not what the command set itself in front of its test.
+    own_tmp=''
+    [[ ! $* =~ (^|[[:space:];&|\(])TMPDIR= ]] || own_tmp=1
+    # Nor a rerun without the variables of its own command: the job ran a shell's -c SCRIPT that set a variable before
+    # its test, and the rerun never had it. Only the names are said, never the values. A script the shell reads itself
+    # ($ () ` quotes < >) is not scanned: its words before the red command cannot be told for certain, so none are
+    # said.
+    own_vars=''
+    own_var_names=()
+    if ((${#job_words[@]} >= 3)) && [[ ${job_words[0]} =~ (^|/)(ba|da)?sh$ ]] && [[ ${job_words[1]} == -*c* ]]; then
+        script=${job_words[2]}
+        # Only where the script has no command substitution or backticks can the words before the red command be
+        # told for certain. Quotes, redirects, parens in [[ ]], and $? are fine: they do not hide VAR=NAME.
+        if [[ $script != *'$('* ]] && [[ $script != *'`'* ]]; then
+            # Scan the script for VAR= at a command boundary (^, space, ;, &, |); collect the names, never the values.
+            # Skip $?= assignments (rc1=$? etc.) — they are not environment variables set before a test command.
+            rest=$script
+            declare -A own_seen=()
+            while [[ $rest =~ (^|[[:space:];&|])([A-Za-z_][A-Za-z0-9_]*)= ]]; do
+                name=${BASH_REMATCH[2]}
+                after=${rest#*"${BASH_REMATCH[0]}"}
+                [[ ${after:0:2} == '$?' ]] || [[ -n ${own_seen[$name]:-} ]] || { own_seen[$name]=1; own_var_names+=("$name"); }
+                rest=$after
+            done
+        fi
+    fi
+    ((${#own_var_names[@]})) && own_vars=" ${own_var_names[*]}"
+    # Nor a test that was its program's only one and ran over 60 s: it was alone already, and 45 of 46 such reruns of
+    # one day ended at their 60 s without an answer.
+    if [[ -n $long ]]; then
+        printf '[fab.test.alone] %s: not run again: it was the only test of its program and ran over 60 s\n' "$id"
+    elif [[ -z $own_tmp && -n $exe && -f $exe ]] && (( left >= 5 )); then
         secs=$(( left - 1 ))
         (( secs <= 60 )) || secs=60
         prog=$exe
@@ -379,8 +416,13 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
             124|137) alone=ended; printf '[fab.test.alone] %s: not known, it did not end in %s s\n' "$id" "$secs" ;;
             *)
                 if grep -q '^test result: ok\. 1 passed' <<<"$block"; then
-                    alone=green
-                    printf '[fab.test.alone] %s: green alone, red in the whole run: look at load, order or a neighbour; pa debug left out: nothing would stop there\n' "$id"
+                    if [[ -z $own_vars ]]; then
+                        alone=green
+                        printf '[fab.test.alone] %s: green alone, red in the whole run: look at load, order or a neighbour; pa debug left out: nothing would stop there\n' "$id"
+                    else
+                        alone=varied
+                        printf '[fab.test.alone] %s: green alone, but without the variables of its own command %s: that says nothing\n' "$id" "${own_vars# }"
+                    fi
                 # Red is claimed only where cargo's folder is known: the run then stands where the job's own did.
                 elif [[ -n $pkg ]] && grep -q '^test result: FAILED\.' <<<"$block"; then
                     alone=red
@@ -388,14 +430,14 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
                 fi
                 ;;
         esac
-        # The alone run has the job's environment, not what the command set itself in front of its test.
-        [[ -z $alone || ! $* =~ (^|[[:space:];&|\(])TMPDIR= ]] ||
-            printf 'pa debug: that run did not have the TMPDIR the command set, so it may be another case than the red one\n'
     fi
     # The alone run took seconds of the wall: the debugger is given what is left now, never what was left before it.
     left=$((deadline - ${EPOCHSECONDS:-$deadline} - 1))
     # The program is green by itself, so nothing would stop there: the alone line above says pa debug is left out.
     if [[ $alone == green ]]; then :
+    elif [[ $alone == varied ]]; then :
+    elif [[ -n $own_tmp ]]; then
+        printf 'pa debug: left out: the command set a TMPDIR of its own, which a rerun would not have\n'
     elif [[ -z $bin ]]; then
         printf 'pa debug: left out: this job is a program%ss own pass. By hand: pa debug --test %q\n' "'" "$id"
     elif (( left < 1 )); then
@@ -405,14 +447,16 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         # too it builds the crate again with debug info: 144 core-s after a job of 48.
         [[ $said != "thread '"*$'\n'* || $said == *$'\nassertion failed: '* || $said == *' on a `None` value'* ]] || (( cap <= 10 )) || cap=10
         (( cap <= left )) || cap=$left
+        # Its copy of main's tree is read once and goes: 356 MB of a drive for each red Go test, about 34 an hour. It lies
+        # in the job's memory tmp where that keeps 2 GB beside what the job left there.
+        room=${FAB_JOB_SCRATCH:-} mb=${FAB_JOB_TMPFS_MB:-0}
+        if [[ $mb =~ ^[0-9]+$ && -d ${TMPDIR:-} ]] && (( mb >= 2048 )); then
+            used=$(timeout 5 du -sm -- "$TMPDIR" 2>/dev/null) && used=${used%%[!0-9]*} && (( mb - ${used:-$mb} >= 2048 )) && room=$TMPDIR
+        fi
         # The tool has a cooperative deadline; enforce it also if the tool hangs. A tool that answered and was ended late
         # has answered: its last line is not "not stopped".
-        code=0 block=$(FAB_FAILED_TEST_EXE=$exe FAB_FAILED_TEST_SAID=$said timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
+        code=0 block=$(FAB_JOB_SCRATCH=$room FAB_FAILED_TEST_EXE=$exe FAB_FAILED_TEST_SAID=$said timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
         [[ -z $block ]] || printf '%s\n' "$block"
-        # The rerun gets the job's environment, not what the command set itself in front of its test (job_8e9f42c0f68f2b53a59d1340:
-        # `TMPDIR="$d" go test` was red, the rerun without it passed).
-        [[ -z $block || ! $* =~ (^|[[:space:];&|\(])TMPDIR= ]] ||
-            printf 'pa debug: that run did not have the TMPDIR the command set, so it may be another case than the red one\n'
         case $block:$code in *'pa debug: '*) ;; *:124|*:137) printf 'pa debug: not stopped: time limit reached\n';; esac
     else
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"

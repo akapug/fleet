@@ -399,7 +399,13 @@ $fab_out"
   if [ -n "$fab_unread" ]; then
     echo "[fab push-checks] REFUSED (exit 1): @BLIND@ only the read of the remote failed: run the same \`git push\` again and rewrite nothing (if it stays so, \`gh auth status\`)" >&2
   elif [ "$fab_out_rc" = 1 ]; then
-    echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung" >&2
+    # A private name has no skip that passes it: the land's own measure has none either, so the row in the project's
+    # allow file or a generic word is the way, never FAB_EDIT_CHECKS_SKIP.
+    if printf '%s\n' "$fab_out" | grep -q '^REFUSED by: export-private-names'; then
+      echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). No skip passes a private name: a name this project may hold gets a row in checks/leak-allow.json (code PRIVATE_NAME, path, id, why), agreed by the project's lead; else a generic word" >&2
+    else
+      echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung" >&2
+    fi
     # The first of them once more, last: whoever reads only the end sees what is refused, and where.
     printf '%s\n' "$fab_out" | sed -n '/^REFUSED/{s/^/[fab push-checks] /p;q;}' >&2
   else

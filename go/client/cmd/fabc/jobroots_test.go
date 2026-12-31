@@ -7,12 +7,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 func TestRememberJobRootRecordsTheSubmitsBinding(t *testing.T) {
+	// What the index file itself holds after a write: every write folds.
+	defer func(d time.Duration) { jobroot.FoldEvery = d }(jobroot.FoldEvery)
+	jobroot.FoldEvery = 0
 	home := t.TempDir()
 	t.Setenv("FAB_HOME", home)
 	t.Setenv("FABD_CLIENT_ROOT", "")

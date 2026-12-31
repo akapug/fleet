@@ -5337,7 +5337,7 @@ cat <<'STREAM'
             Ok(reply_ref.lock().unwrap().clone())
         });
         let mut c = ctx_over(&global, &state_root, None, last + 60.0, None, None);
-        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demomc".into()));
+        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demonc".into()));
 
         let asked = serve(&c, &words(&["ask", "codex-land", "what holds the queue?", "--json"]));
         assert_eq!(asked.rc, 0, "{asked:?}");

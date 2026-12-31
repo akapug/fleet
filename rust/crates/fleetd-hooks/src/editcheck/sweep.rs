@@ -338,6 +338,24 @@ pub(super) fn edited_paths(sd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The first file the session `sd` edited in the checkout `root`, of the same language as `sibling`, whose modification time is after `since`; `None` when none.
+pub(super) fn edited_after_since(sd: &Path, since: f64, root: &Path, sibling: &Path) -> Option<PathBuf> {
+    let ext = sibling.extension()?;
+    let sibling = sibling.to_path_buf();
+    EDITED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .filter(|(s, p, _)| s == sd && p != &sibling && p.starts_with(root) && p.extension() == Some(ext))
+        .filter_map(|(_, p, _)| {
+            let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+            let secs = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs_f64();
+            (secs > since).then_some(p.clone())
+        })
+        .next()
+}
+
 /// Single-worker bounded queue for off-clock shell sweeps: catches panics per job so one bad job cannot kill
 /// host-wide sweeps, and respawns on `Disconnected` (or after a transient spawn failure) instead of caching a
 /// dead sender forever.

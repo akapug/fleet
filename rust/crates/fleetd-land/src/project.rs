@@ -235,6 +235,9 @@ pub struct Row {
     pub test: TestId,
     #[serde(default)]
     pub danger: bool,
+    /// The door's type check on this tree stands for it: behind main it is asked again only on a tree the door has not passed.
+    #[serde(default)]
+    pub door: bool,
     /// A digest of all it can read there.
     #[serde(default)]
     pub reads: Option<Digest>,
@@ -321,6 +324,11 @@ pub fn listed_rows(by: &str, printed: &str) -> Result<Vec<Row>, Fault> {
 
 /// How the reason begins of a job that ran no such test: it is not there any more, or it skips itself.
 pub const RAN_NOTHING: &str = "ran nothing: it ended without an error";
+
+/// Why a test asked alone could not tell on this box, in the words its command ends with beside exit 125: "ran nothing: WHY".
+pub fn ran_nothing(printed: &str) -> Option<&str> {
+    printed.lines().rev().find_map(|line| line.strip_prefix("ran nothing: ")).map(str::trim).filter(|why| !why.is_empty())
+}
 
 /// Why a test has no answer that is not there any more, deleted, renamed, or ignored: that is an answer of its own.
 /// Both older single-test runners and `--run` runners via `Row::gone` produce it; the engine reads it off their proofs.

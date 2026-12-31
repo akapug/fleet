@@ -1853,7 +1853,7 @@ mod red_over_cache_tests {
             nth: 0,
             since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demomc".into(),
+            seat: "fleet-demonc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -1887,7 +1887,7 @@ mod red_over_cache_tests {
             let landed = Entry::new(
                 30_001,
                 1_700_000_060_000,
-                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demomc".into(), fleetd_land::kinds::Place {
+                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demonc".into(), fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
                         parent: Oid::try_from("c".repeat(40)).unwrap(),

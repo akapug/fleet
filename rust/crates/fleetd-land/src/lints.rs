@@ -8,10 +8,14 @@ use crate::joined::Builds;
 use crate::kinds::{Answer, ChangeId, Check, Landed, Oid};
 use crate::log::{Entry, Event, LandedRef};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Lints {
     pub read_to: u64,
+    /// Red snapshots depend only on lint answers and landings with an answer already in hand.
+    #[serde(skip)]
+    pub(crate) snapshot_seq: u64,
     builds: Builds,
     said: BTreeMap<Oid, Said>,
 }
@@ -28,6 +32,9 @@ struct Said {
     last_began_ms: u64,
     #[serde(default)]
     runner: String,
+    /// (Job, passed) in answer order. A pass may have skipped told-only checks.
+    #[serde(default)]
+    jobs: Vec<(String, bool)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,18 +47,16 @@ pub struct Red<'a> {
     pub since: &'a [LandedRef],
 }
 
-/// One failed head in the current red stretch, with what landed after the prior answered head up to it.
+/// One answered head, with what landed after the prior answered head up to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedRun {
     pub commit: Oid,
+    /// The job of the latest failure, for the hard-red window.
     pub job: String,
-    /// `(change_id, author)` of what landed after the previous answered head up to `commit`.
+    /// (Job, passed) in answer order for told-only findings. Empty on an old checkpoint with no saved answer.
+    pub jobs: Vec<(String, bool)>,
     /// Empty for the first run when the check has never passed here (matching `RedOwned::since`).
-    pub landed: Vec<(ChangeId, String)>,
-    /// Main-line landed commits in the same order as `landed` (1-to-1 with `landed`).
-    pub landed_commits: Vec<Oid>,
-    /// The paths each landing touched, 1-to-1 with `landed`: what the landing changed on main.
-    pub landed_paths: Vec<Vec<String>>,
+    pub landed: Vec<LandedRef>,
 }
 
 /// Owned snapshot of [`Red`], for watchers sharing [`crate::heads`] incremental state.
@@ -65,8 +70,10 @@ pub struct RedOwned {
     /// The newest failed answer's commit and job.
     pub newest_commit: Oid,
     pub newest_job: String,
-    /// Failed heads in this red stretch, oldest to newest, each with what landed since the prior answered head.
-    pub runs: Vec<RedRun>,
+    /// Answered heads, oldest to newest. Told-only findings can cross a green that skipped them.
+    pub runs: Arc<[RedRun]>,
+    /// Hard findings see only this suffix: nothing before or including the last green head.
+    pub hard_start: usize,
     /// How many failed answers this red rests on: 1 is one box so far, and a second box is being asked.
     pub failed: u32,
 }
@@ -75,11 +82,20 @@ impl Lints {
     pub fn read(&mut self, entries: &[Entry]) {
         self.builds.read(entries);
         for e in entries.iter().filter(|e| e.seq > self.read_to) {
+            if let Event::Landed(l) = &e.event {
+                if self.said.get(&l.place.commit).is_some_and(|s| s.passed + s.failed > 0) {
+                    self.snapshot_seq = e.seq;
+                }
+            }
             let Event::Answered(p) = &e.event else { continue };
             if p.check != Check::Lints {
                 continue;
             }
             let said = self.said.entry(p.place.commit.clone()).or_default();
+            if !matches!(p.answer, Answer::NotAnswered(_)) {
+                self.snapshot_seq = e.seq;
+                said.jobs.push((p.job.clone(), matches!(p.answer, Answer::Passed)));
+            }
             match p.answer {
                 Answer::Passed => said.passed += 1,
                 Answer::Failed => {
@@ -175,71 +191,40 @@ impl Lints {
         Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since })
     }
 
-    /// Owned copy of [`Self::red`], including every failed head in this red stretch and its landing window.
+    /// Owned red snapshot, also carrying answered heads for the told-only attribution walk.
     pub fn red_owned(&self) -> Option<RedOwned> {
-        let mut from = None;
-        let mut failed = 0;
-        let mut failed_runs = Vec::new();
-        for (n, l, red, said) in self.answered().rev() {
-            if !red {
-                from = Some(n + 1);
-                break;
-            }
-            failed_runs.push((n, l, said));
-            failed += said.failed;
-        }
-        if failed < 1 || failed_runs.is_empty() {
-            return None;
-        }
-        failed_runs.reverse();
-        let (first_n, first_l, first_said) = failed_runs[0];
-        let (_, newest_l, newest_said) = *failed_runs.last().expect("failed_runs is non-empty");
-        let map_slice = |start: Option<usize>, end: usize| -> Vec<(ChangeId, String)> {
-            start
-                .and_then(|s| self.builds.line.get(s..=end))
-                .unwrap_or_default()
-                .iter()
-                .map(|x| (x.change.clone(), x.author.clone()))
-                .collect()
-        };
-        let map_commits = |start: Option<usize>, end: usize| -> Vec<Oid> {
-            start
-                .and_then(|s| self.builds.line.get(s..=end))
-                .unwrap_or_default()
-                .iter()
-                .map(|x| x.place.commit.clone())
-                .collect()
-        };
-        let map_paths = |start: Option<usize>, end: usize| -> Vec<Vec<String>> {
-            start
-                .and_then(|s| self.builds.line.get(s..=end))
-                .unwrap_or_default()
-                .iter()
-                .map(|x| x.touched.paths.iter().cloned().collect())
-                .collect()
-        };
-        let since = map_slice(from, first_n);
-        let mut runs = Vec::with_capacity(failed_runs.len());
-        let mut prev_end = from;
-        for (n, l, said) in failed_runs {
+        let red = self.red()?;
+        let (_, newest, _, said) = self.answered().next_back()?;
+        let mut runs = Vec::new();
+        let mut hard_start = 0;
+        let mut prev_end = None;
+        for (n, l, failed, answer) in self.answered() {
+            let jobs = if failed && answer.jobs.is_empty() {
+                vec![(answer.job.clone(), false)] // old checkpoint, which only kept the last failed job
+            } else {
+                answer.jobs.clone()
+            };
             runs.push(RedRun {
                 commit: l.place.commit.clone(),
-                job: said.job.clone(),
-                landed: map_slice(prev_end, n),
-                landed_commits: map_commits(prev_end, n),
-                landed_paths: map_paths(prev_end, n),
+                job: answer.job.clone(),
+                jobs,
+                landed: prev_end.and_then(|start| self.builds.line.get(start..=n)).unwrap_or_default().to_vec(),
             });
+            if !failed {
+                hard_start = runs.len();
+            }
             prev_end = Some(n + 1);
         }
         Some(RedOwned {
-            first: first_l.place.commit.clone(),
-            job: first_said.job.clone(),
-            since_ms: first_said.since_ms,
-            since,
-            newest_commit: newest_l.place.commit.clone(),
-            newest_job: newest_said.job.clone(),
-            runs,
-            failed,
+            first: red.first.clone(),
+            job: red.job.to_owned(),
+            since_ms: red.since_ms,
+            since: red.since.iter().map(|x| (x.change.clone(), x.author.clone())).collect(),
+            newest_commit: newest.place.commit.clone(),
+            newest_job: said.job.clone(),
+            runs: runs.into(),
+            hard_start,
+            failed: self.red_stretch_failed(),
         })
     }
 
@@ -282,7 +267,7 @@ mod tests {
         let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let place = |c: char| Place { commit: oid(c), tree: oid(c), parent: oid('f') };
 
-        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Default::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None });
+        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Default::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None });
         let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Lints, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0 });
         let mut lints = Lints::default();
         let mut seq = 0;
@@ -307,9 +292,10 @@ mod tests {
         let red = lints.red().unwrap();
         assert_eq!((red.first, red.since.iter().map(|l| l.author.as_str()).collect::<Vec<_>>()), (&oid('c'), vec!["bob", "cid"]));
         let owned = lints.red_owned().unwrap();
-        assert_eq!(owned.runs.len(), 2);
-        assert_eq!((&owned.runs[0].commit, owned.runs[0].landed.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>()), (&oid('c'), vec!["bob", "cid"]));
-        assert_eq!((&owned.runs[1].commit, owned.runs[1].landed.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>()), (&oid('d'), vec!["dan"]));
+        let runs = &owned.runs[owned.hard_start..];
+        assert_eq!(runs.len(), 2);
+        assert_eq!((&runs[0].commit, runs[0].landed.iter().map(|l| l.author.as_str()).collect::<Vec<_>>()), (&oid('c'), vec!["bob", "cid"]));
+        assert_eq!((&runs[1].commit, runs[1].landed.iter().map(|l| l.author.as_str()).collect::<Vec<_>>()), (&oid('d'), vec!["dan"]));
         assert_eq!(owned.failed, 2, "two boxes failed, so the red rests on two");
         // A head that said both is no red: the second look passing ends the red by itself.
         tell(&mut lints, said('d', Answer::Passed));

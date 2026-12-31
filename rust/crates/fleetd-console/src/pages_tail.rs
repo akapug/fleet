@@ -83,15 +83,7 @@ fn size_words(n: u64) -> String {
     else if n >= (1 << 10) { format!("{:.1} KB", f / (1u64 << 10) as f64) }
     else { format!("{n} B") }
 }
-fn count_commas(n: u64) -> String {
-    let s = n.to_string();
-    let mut o = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) { o.push(','); }
-        o.push(ch);
-    }
-    o
-}
+fn count_commas(n: u64) -> String { crate::rainbow_compact::grouped(n) }
 fn clip(s: &str, cap: usize) -> String {
     if s.chars().count() <= cap { s.to_owned() } else { format!("{} ...", s.chars().take(cap).collect::<String>().trim_end()) }
 }
@@ -287,14 +279,16 @@ fn setting_grant(key: &str) -> Option<String> {
     grant.as_str().map(str::to_owned)
 }
 
-/// A value as he types it: a list with commas when that reads back as the same list, anything else as it stands.
-fn typed_value(value: &Value) -> String {
+/// A value as he types it: a list with commas when that reads back as the same list, anything else as it stands. A key
+/// marked `"spaced": true` holds words with blanks, so its list is shown as JSON, the only form that keeps it whole.
+fn typed_value(value: &Value, spaced: bool) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Array(words) if !words.is_empty() => {
             let plain = words.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-            let same = !crate::owner_writes_b2::broken_list(&plain) && fleetd_store::settings::val::to_serde(&fleetd_store::settings::cli::parse_cli_value("words", &plain, false)) == *value;
+            let same = !crate::owner_writes_b2::broken_list(&plain)
+                && fleetd_store::settings::val::to_serde(&fleetd_store::settings::cli::parse_cli_value_marked("words", &plain, false, spaced)) == *value;
             if same { plain } else { value.to_string() }
         }
         other => other.to_string(),
@@ -306,7 +300,7 @@ fn typed_value(value: &Value) -> String {
 fn setting_form(row: &SettingRow, back: &str) -> String {
     let cat = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
     let entry = cat.resolve_key(&row.key).and_then(|k| cat.entry(k)).map(fleetd_store::settings::val::to_serde).unwrap_or(Value::Null);
-    let (now, limit) = (typed_value(&row.value), |k: &str| entry.get(k).filter(|v| v.is_number()).map_or_else(String::new, |v| format!(r#" {k}="{v}""#)));
+    let (now, limit) = (typed_value(&row.value, entry.get("spaced").and_then(Value::as_bool).unwrap_or(false)), |k: &str| entry.get(k).filter(|v| v.is_number()).map_or_else(String::new, |v| format!(r#" {k}="{v}""#)));
     let options = |all: &[String]| -> String { all.iter().map(|o| format!(r#"<option value="{0}"{1}>{0}</option>"#, esc(o), if *o == now { " selected" } else { "" })).collect() };
     let control = match sv(&entry, "type") {
         "bool" => format!(r#"<select name="value">{}</select>"#, options(&["true".to_owned(), "false".to_owned()]).replace(">true<", ">on<").replace(">false<", ">off<")),
@@ -322,7 +316,13 @@ fn setting_form(row: &SettingRow, back: &str) -> String {
     let project = if cat.resolve_key(&row.key).is_some_and(|k| cat.is_project_scoped(k)) {
         r#"<details><summary>Only for one project</summary><label>Project<input name="project" placeholder="Empty: everywhere" autocapitalize="off"></label></details>"#
     } else { "" };
-    let list = if sv(&entry, "type") == "words" { " Separate words with commas." } else { "" };
+    let list = if sv(&entry, "type") == "words" {
+        if entry.get("spaced").and_then(Value::as_bool).unwrap_or(false) {
+            " One word; several by a comma before a NAME=, or the JSON form and --add."
+        } else {
+            " Separate words with commas."
+        }
+    } else { "" };
     let warn = if row.key == "console.lan_name" { r#"<p class="notice warn">Turn this on only on a network you trust: the page sends your sign-in over plain HTTP.</p>"# } else { "" };
     format!(
         r#"{SET_ROW}{}<p class="sub">{now_is}{ships}{list}</p>{warn}<label>New value{control}</label><label>Why<input name="because" data-else="Changed on the console" placeholder="Optional"></label>{project}<button>Save</button> <a href="{}">Close</a>{}</td></tr>"#,

@@ -1,7 +1,7 @@
 //! The registered projects, and which of them a spoken name means.
 
 use super::asked_time::without_span;
-use super::names::compact_alnum;
+use super::names::{compact_alnum, levenshtein as edit_distance};
 use super::parser::{LookCmd, LookKind};
 use fleetd_chat::store::ChatStore;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +60,8 @@ pub(crate) struct ActiveNames {
     pub receivers: Vec<String>,
     /// Spoken, sorted, each once: the model is told them at the head of the prompt (Fault A: without internal suffixes).
     pub spoken: Vec<String>,
+    /// As a command takes them, each with who leads it: "alpha: alpha-claude".
+    pub led: Vec<String>,
 }
 
 impl ActiveNames {
@@ -67,6 +69,7 @@ impl ActiveNames {
         let (mut names, mut seen) = (Self::default(), BTreeSet::new());
         for p in projects.values().filter(|p| !p.retired && !p.name.starts_with('.')) {
             names.receivers.push(p.name.clone());
+            names.led.push(p.leads.first().map_or_else(|| p.name.clone(), |lead| format!("{}: {lead}", p.name)));
             let spoken = spoken_project_name(&p.name);
             if !spoken.eq_ignore_ascii_case(&p.name) {
                 names.receivers.push(spoken.clone());
@@ -80,8 +83,8 @@ impl ActiveNames {
     }
 }
 
-pub(crate) fn active_project_spoken_names(store: &ChatStore, default_fleet_demolc: &str) -> Vec<String> {
-    ActiveNames::of(&discover_projects(store, default_fleet_demolc)).spoken
+pub(crate) fn active_project_spoken_names(store: &ChatStore, default_fleet_demomc: &str) -> Vec<String> {
+    ActiveNames::of(&discover_projects(store, default_fleet_demomc)).spoken
 }
 
 /// The names as they were read when he began to speak.
@@ -109,18 +112,20 @@ impl HeldNames {
 
 /// Natural spoken label for a replying seat (Fault D: never speak raw seat IDs like
 /// `lead-seat-next` when the seat is a known project or fleet lead).
-pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_demolc: &str, seat: &str) -> String {
+pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_demomc: &str, seat: &str) -> String {
     let seat_trim = seat.trim();
     if seat_trim.is_empty() {
         return "The lead".to_owned();
     }
-    if !default_fleet_demolc.is_empty() && seat_trim.eq_ignore_ascii_case(default_fleet_demolc) {
+    if !default_fleet_demomc.is_empty() && seat_trim.eq_ignore_ascii_case(default_fleet_demomc) {
         return "The fleet lead".to_owned();
     }
-    let projects = discover_projects(store, default_fleet_demolc);
+    let projects = discover_projects(store, default_fleet_demomc);
     for info in projects.values().filter(|p| !p.retired) {
-        if info.leads.iter().any(|l| l.eq_ignore_ascii_case(seat_trim)) {
-            let proj = spoken_project_name(&info.name);
+        let proj = spoken_project_name(&info.name);
+        // A lead that is not called after its project goes by its own name: he asked for local ai claude, heard "I asked
+        // the dev lead", and asked why not the agent itself.
+        if info.leads.iter().any(|l| l.eq_ignore_ascii_case(seat_trim)) && seat_trim.starts_with(&proj) {
             if proj.eq_ignore_ascii_case("fleet") {
                 return "The fleet lead".to_owned();
             }
@@ -136,7 +141,7 @@ pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_demolc: &str, s
 
 /// The registered projects and their authored leads ([`crate::said::population`]); one retired or on the shelf is
 /// left out of what the voice names.
-pub(crate) fn discover_projects(store: &ChatStore, default_fleet_demolc: &str) -> BTreeMap<String, ProjectInfo> {
+pub(crate) fn discover_projects(store: &ChatStore, default_fleet_demomc: &str) -> BTreeMap<String, ProjectInfo> {
     let mut projects: BTreeMap<String, ProjectInfo> = crate::said::population(store)
         .into_iter()
         .map(|p| {
@@ -145,12 +150,12 @@ pub(crate) fn discover_projects(store: &ChatStore, default_fleet_demolc: &str) -
         })
         .collect();
 
-    if !default_fleet_demolc.is_empty() && !fleet_word_answers_his_project(&projects, default_fleet_demolc) {
+    if !default_fleet_demomc.is_empty() && !fleet_word_answers_his_project(&projects, default_fleet_demomc) {
         let info = projects
             .entry("fleet".to_owned())
             .or_insert_with(|| ProjectInfo { name: "fleet".to_owned(), ..Default::default() });
         if info.leads.is_empty() {
-            info.leads.push(default_fleet_demolc.to_owned());
+            info.leads.push(default_fleet_demomc.to_owned());
         }
     }
 
@@ -470,28 +475,6 @@ fn sound_key(word: &str) -> String {
     out
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let av: Vec<char> = a.chars().collect();
-    let bv: Vec<char> = b.chars().collect();
-    if av.is_empty() {
-        return bv.len();
-    }
-    if bv.is_empty() {
-        return av.len();
-    }
-    let mut prev: Vec<usize> = (0..=bv.len()).collect();
-    let mut curr = vec![0usize; bv.len() + 1];
-    for (i, &ca) in av.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in bv.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[bv.len()]
-}
-
 fn is_common_word(w: &str) -> bool {
     matches!(
         w,
@@ -622,21 +605,21 @@ mod tests {
             json!({"projects": {"fleet-dev": {"name": "fleet-dev", "path": root.join("fleet-dev")}}}).to_string(),
         )
         .unwrap();
-        let team = json!({"team": {"v": 1, "members": [{"seat": "fleet-demolc", "family": "claude", "role": "lead"}]}});
+        let team = json!({"team": {"v": 1, "members": [{"seat": "fleet-demomc", "family": "claude", "role": "lead"}]}});
         std::fs::write(global.join("registry-authored.json"), json!({"projects": {"fleet-dev": team}}).to_string()).unwrap();
         let g = global.clone();
         let store = ChatStore::new(g.join("chat"), g);
-        let one_name = discover_projects(&store, "fleet-demolc");
+        let one_name = discover_projects(&store, "fleet-demomc");
         assert_eq!(
             resolve_project_name(&one_name, "fleet").unwrap().as_deref(),
             Some("fleet-dev"),
             "the lead's own registered project is the fleet: nothing asks fleet or fleet-dev"
         );
         assert_eq!(resolve_project_name(&one_name, "fleet dev").unwrap().as_deref(), Some("fleet-dev"));
-        assert_eq!(spoken_seat_label(&store, "fleet-demolc", "fleet-demolc"), "The fleet lead");
+        assert_eq!(spoken_seat_label(&store, "fleet-demomc", "fleet-demomc"), "The fleet lead");
         // The word `fleet` is never lost: where the register holds no project the word answers, the invented one stands.
         std::fs::write(global.join("registry.json"), json!({"projects": {"wren": {"name": "wren"}}}).to_string()).unwrap();
-        let wren = discover_projects(&store, "fleet-demolc");
+        let wren = discover_projects(&store, "fleet-demomc");
         assert_eq!(wren.keys().map(String::as_str).collect::<Vec<_>>(), ["fleet", "wren"], "{wren:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -654,7 +637,7 @@ mod tests {
             assert!(same_project(&projects, "alpha", name), "{name}");
         }
         assert!(!same_project(&projects, "alpha", "beta") && !same_project(&projects, "beta", "gamma"));
-        let one_team = BTreeMap::from([project("fleet-dev", &["fleet-demolc"])]);
+        let one_team = BTreeMap::from([project("fleet-dev", &["fleet-demomc"])]);
         assert!(same_project(&one_team, "fleet-dev", "fleet-dev"));
         assert!(!same_project(&one_team, "fleet-dev", "fleet"), "one name of the team is not another");
     }

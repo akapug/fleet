@@ -6,7 +6,7 @@
 //! - `argv.guard_tail`'s refusals of unknown flags (with near-miss suggestion) and unexpected positionals;
 //! - `--page` prints `docs/what-fleet-changes-in-claude-code.md`, embedded in the binary at build time.
 //!   It takes precedence over `--json`, as in `claudewrites.serve`;
-//! - bare `fleet claude-changes` and `fleet claude-changes --json`: all 22 writer rows, settings-driven home globbing
+//! - bare `fleet claude-changes` and `fleet claude-changes --json`: all writer rows, settings-driven home globbing
 //!   and value comparisons (reading every setting from `SettingsReadMount`, never hardcoded).
 
 use std::collections::{BTreeSet, HashSet};
@@ -40,15 +40,6 @@ const ROLE_MARKER: &str = "# fleet-managed native agent recipe";
 const LISTING_WINDOW_TOKENS: i64 = 200_000;
 const LISTING_CHARS_PER_TOKEN: i64 = 4;
 
-
-fn pad(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n >= width {
-        text.to_string()
-    } else {
-        format!("{text}{}", " ".repeat(width - n))
-    }
-}
 
 fn s_py(text: &str) -> Py {
     Py::Str(text.to_owned())
@@ -176,7 +167,6 @@ fn homes_for(ctx: &Ctx<'_>, patterns_key: &str) -> Vec<(String, String)> {
         return Vec::new();
     };
     let fleet_home_str = ctx.fleet_home.to_string_lossy().into_owned();
-    let proxy_root = format!("{}/", realpath_str(&ctx.fleet_global.join("seats")).trim_end_matches('/'));
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for pattern in patterns {
@@ -185,7 +175,7 @@ fn homes_for(ctx: &Ctx<'_>, patterns_key: &str) -> Vec<(String, String)> {
         for path in glob_paths(&spelled) {
             let p = Path::new(&path);
             let real = realpath_str(p);
-            if seen.contains(&real) || !Path::new(&real).is_dir() || format!("{real}/").starts_with(&proxy_root) {
+            if seen.contains(&real) || !Path::new(&real).is_dir() {
                 continue;
             }
             seen.insert(real.clone());
@@ -533,7 +523,7 @@ fn is_fleet_hook(hook: &Py) -> bool {
     if Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:'[^']*/bin/fleet-seat-hook'|[^\s']*/bin/fleet-seat-hook)(?:\s|$)").is_ok_and(|rx| rx.is_match(cmd)) {
         return true;
     }
-    if Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*exec \S+/bin/(?:fleet-hook|fleetc) ").is_ok_and(|rx| rx.is_match(cmd)) {
+    if Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:\S+/bin/fleetc-hook )?\S+/bin/(?:fleet-hook|fleetc) ").is_ok_and(|rx| rx.is_match(cmd)) {
         return true;
     }
     if let Some(idx) = cmd.find("/bin/fleet-hook") {
@@ -719,20 +709,19 @@ fn read_flags(ctx: &Ctx<'_>) -> (String, String) {
 }
 
 fn read_alias(ctx: &Ctx<'_>) -> (String, String) {
-    let Some(raw) = ctx.setting_str("accounts.fleet_home_path").filter(|s| !s.is_empty()) else {
+    // The shipped `accounts.fleet_home_path` says `{fleet}` (shipped_fleet.json), not `{fleet_home}`: expand it the way
+    // every other reader of the setting does (`fleetd_seats::rehome::fleet_home`), or the link reads absent.
+    let Some(p) = fleetd_seats::rehome::fleet_home(ctx.setting("accounts.fleet_home_path").as_ref(), ctx.fleet_global) else {
         return ("absent".into(), "observed different".into());
     };
-    let fleet_home_str = ctx.fleet_home.to_string_lossy().into_owned();
-    let expanded = expand_tilde(&raw.replace("{fleet_home}", &fleet_home_str), &ctx.user_home);
-    let p = Path::new(&expanded);
-    if fs::symlink_metadata(p).is_err() {
+    if fs::symlink_metadata(&p).is_err() {
         return ("absent".into(), "observed different".into());
     }
-    (realpath_str(p), "observed match".into())
+    (realpath_str(&p), "observed match".into())
 }
 
 fn read_trust(_ctx: &Ctx<'_>) -> (String, String) {
-    ("only on `fleet projects move --apply`".into(), "observed match".into())
+    ("unchanged when you move a project folder".into(), "observed match".into())
 }
 
 fn read_permission(ctx: &Ctx<'_>) -> (String, String) {
@@ -753,6 +742,28 @@ fn read_shim(ctx: &Ctx<'_>) -> (String, String) {
         return (inst_str, "UNKNOWN".into());
     };
     (inst_str, if got == want { "observed match" } else { "observed different" }.into())
+}
+
+/// apiKeyHelper stands only in a project's own account folder (`<global>/accounts/claude/NAME`, `fleetd_seats::ownaccount`),
+/// written by `fleet projects account NAME --sign-in --apply` / a start on that project. Report how many of those folders
+/// hold the key command now; fleet writes nothing here, so this only reads what stands.
+fn read_api_key_helper(ctx: &Ctx<'_>) -> (String, String) {
+    let pattern = format!("{}/accounts/claude/*/settings.json", ctx.fleet_global.to_string_lossy().trim_end_matches('/'));
+    let mut held = 0usize;
+    let mut seen = 0usize;
+    for path in glob_paths(&pattern) {
+        seen += 1;
+        let dir = Path::new(&path).parent().map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+        if let Some(doc) = settings_doc(&dir) {
+            if doc.get("apiKeyHelper").is_some_and(|v| !matches!(v, Py::Null)) {
+                held += 1;
+            }
+        }
+    }
+    (
+        format!("{held} of {seen} account folder(s) hold apiKeyHelper"),
+        if held > 0 { "observed match" } else { "observed different" }.into(),
+    )
 }
 
 enum ReaderKind {
@@ -849,7 +860,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json",
         homes: Some("corpus.claude_config_globs"),
         setting: Some("corpus.claude_cleanup_days"),
-        why: "Only `fleet corpus backup` writes it: it keeps transcripts ~100 years instead of Claude's 30-day default. A home of yours is raised only when your settings name the key.",
+        why: "Raised at every start of a Claude Code agent, and again by `fleet corpus backup`: it keeps transcripts ~100 years instead of Claude's 30-day default. A home of yours is raised only when your settings name the key.",
         reader: ReaderKind::PerHome(read_retention),
     },
     WriterDef {
@@ -860,6 +871,15 @@ const WRITERS: &[WriterDef] = &[
         setting: Some("seathooks.events"),
         why: "Every hook event fleet answers runs one `fleetc hook` command; a user's own hooks are kept beside it.",
         reader: ReaderKind::PerHome(read_hooks),
+    },
+    WriterDef {
+        site: "projects:own-account",
+        key: "apiKeyHelper",
+        file: "settings.json",
+        homes: None,
+        setting: None,
+        why: "A `fleetc` command in the folder of a project you gave an API key of its own: Claude Code runs it to get that key from Fleet, so the key itself stands in no settings file.",
+        reader: ReaderKind::Machine(read_api_key_helper),
     },
     WriterDef {
         site: "seat-hooks:ensure",
@@ -1048,7 +1068,7 @@ const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::Setting("gcloop.trash_dir"),
         when: "cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest",
-        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
+        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then `rm -rf {path}/gcloop {path}/work-gc {path}/fleet-disk` and, once it is empty, `rmdir {path}`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
         off: Some("gcloop.enabled"),
     },
     OutsideDef {
@@ -1067,6 +1087,12 @@ const OUTSIDE: &[OutsideDef] = &[
         place: Place::Setting("owner_web.config_backups_dir"),
         when: "Fleet changes a settings file of an agent program: copies of the file as it was before",
         undo: "delete it if you do not want the copies",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("~/.agent-browser"),
+        when: "an agent starts and the program `agent-browser` is on this computer: a folder for that agent's web pages, with a link to the logins you saved",
+        undo: "Check `~/.agent-browser/namespaces` first. If any name like Fleet's (`a` and 16 hexadecimal digits) is yours, skip this step. Otherwise `find ~/.agent-browser -mindepth 4 -maxdepth 4 -path '*/namespaces/a????????????????/state/sessions' ! -path '*/namespaces/*[!0-9a-f]*/state/sessions' -lname ../../../sessions -delete` removes the links, not the saved logins. To remove all empty folders there too: `find ~/.agent-browser -mindepth 1 -type d -empty -delete` and `rmdir ~/.agent-browser`",
         off: None,
     },
     OutsideDef {
@@ -1237,9 +1263,9 @@ fn render_text(rows: &[ChangeRow], outside: &[String]) -> Vec<String> {
         if let Some(items) = group_rows.get(key) {
             for row in items {
                 if row.launch {
-                    lines.push(format!("    {} {}", pad("(this machine)", 46), row.value));
+                    lines.push(format!("    {:<46} {}", "(this machine)", row.value));
                 } else {
-                    lines.push(format!("    {} {}  ({})", pad(&row.homes.join(", "), 46), row.value, row.wrote));
+                    lines.push(format!("    {:<46} {}  ({})", row.homes.join(", "), row.value, row.wrote));
                 }
             }
         }

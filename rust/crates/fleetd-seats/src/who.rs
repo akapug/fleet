@@ -37,11 +37,12 @@ fn flags(rest: &[String]) -> Result<(bool, bool, bool), CliAnswer> {
 
 /// The whole `fleet who` verb, over a duty's census and register (its `SeatsDuty::who`): parse the flags, walk once,
 /// read the registered seat names and each seat's record, then [`report`]. Duty 1 owns the verb and returns this.
-pub(crate) fn serve(duty: &crate::duty::SeatsDuty, rest: &[String]) -> CliAnswer {
+pub(crate) fn serve(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
     let (json_mode, metadata, now) = match flags(rest) {
         Ok(flags) => flags,
         Err(refusal) => return as_help(rest, refusal),
     };
+    if let Err(refusal) = crate::duty::allow_who(duty, call) { return refusal }
     let census = if now { duty.walk_census() } else { duty.walk_census_cached() };
     let seats: Vec<String> = match duty.register().names() {
         Ok(names) => names.into_iter().collect(),
@@ -625,6 +626,7 @@ pub(crate) fn seat_serve(duty: &crate::duty::SeatsDuty, call: &Call<'_>, rest: &
     if seat.starts_with('-') {
         return CliAnswer::refuse(2, SEAT_USAGE.to_owned());
     }
+    if let Err(refusal) = crate::duty::allow_who(duty, Some(call)) { return refusal }
     let env: std::collections::BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)
         .map(|env| env.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned()))).collect())
         .unwrap_or_default();

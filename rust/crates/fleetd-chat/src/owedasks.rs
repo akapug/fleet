@@ -724,6 +724,10 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         let line = if invite {
             format!("[fleet chat] OWED INVITE: @{sender} invited you to a meeting in {place} {mins}m ago and you haven't joined. \
                 Join and speak: `fleet chat meld say {room} --marker YIELD \"...\"`, or `fleet chat ack {aid} done|blocked`: {text}")
+        } else if crate::store::is_person_lane(&room) {
+            format!("[fleet chat] OWED ASK: @{sender}'s [ACT] {aid} in {place}, {mins}m ago, has no answer from you. It ends with \
+                `fleet chat reply {aid} 'your answer'`, or for work shown by a sha or a task, \
+                `fleet chat ack {aid} done --reply ROWID|--sha SHA|--task ID` (`blocked --note WHY` if not done){maybe}: {text}")
         } else if room.starts_with(DM_PREFIX) {
             // A DM ask: a room reply to a private lane is always refused (postop.rs:1068), so name the lane form.
             // `fleet chat dm` takes the body on stdin and no --reply-to; the sender must be a roster address, not an agent id.
@@ -1036,7 +1040,7 @@ mod tests {
         ).unwrap();
         // Roster + live session counters.json (~8 KB, as on every live PostToolUse).
         fs::write(root.join(".roster.json"), json!({"bob": {"session": "sess-bob", "last_seen": NOW}}).to_string()).unwrap();
-        let sess_dir = store.global_dir.join(".state/reflex-state/sess-bob");
+        let sess_dir = store.fleet_global().join(".state/reflex-state/sess-bob");
         fs::create_dir_all(&sess_dir).unwrap();
         let c_pad = "c".repeat(8000);
         fs::write(sess_dir.join("counters.json"), json!({"call-at": NOW - 5.0, "_pad": c_pad}).to_string()).unwrap();
@@ -1135,7 +1139,7 @@ mod tests {
 
         let (_lines, notes, rc) = acker.render(&["1a9f66f74846".into(), "done".into()], b, Some("ok"), None);
         assert_eq!(rc, 0, "ack of shown OWED ASK must succeed: {notes:?}");
-        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: b, root: &root };
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: b, root: &root, only_reads: false };
         let read = crate::readop::read_op(&reader, json!({"id": "1a9f66f74846", "full": true}).as_object().unwrap(), false).unwrap();
         assert_eq!(read["rc"], 0, "{read:?}");
         assert!(read["lines"].to_string().contains(&format!("@{b}")), "{read:?}");

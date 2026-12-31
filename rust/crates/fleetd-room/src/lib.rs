@@ -12,6 +12,7 @@
 //! The rows are the truth: [`fold`] over them, from the first one on, gives the [`Project`] again.
 //! [`wire`] is the only file that reads or writes the JSON other programs see.
 
+pub mod people;
 mod rules;
 mod types;
 pub mod wire;
@@ -19,5 +20,8 @@ pub mod wire;
 pub use rules::carry::{back, split, CarriedBy, Move, Moved, Moving, PART_MESSAGES};
 pub use rules::edit::take_gone_words;
 pub use rules::names::{call_word, called, calls, leave_to_people, shown, word_key};
-pub use rules::{decide, fold, fold_message};
+pub use rules::owed::owed;
+pub use rules::tell::Tell;
+pub use rules::words::SearchWords;
+pub use rules::{decide, fold, fold_message, work_id};
 pub use types::*;

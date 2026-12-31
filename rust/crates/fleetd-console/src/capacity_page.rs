@@ -278,6 +278,10 @@ fn free_lanes_sum(data: &PageData, seats: &[&Value]) -> (Option<u64>, String) {
 }
 
 fn board_note(data: &PageData) -> String {
+    if let Some(age_s) = data.facts.get("board_age_s").and_then(Value::as_f64) {
+        let age = if age_s < 3600.0 { format!("{:.0} minutes", age_s / 60.0) } else { hours_words(age_s / 3600.0) };
+        return format!(r#"<p class="notice">The agents were last read {age} ago; they are being read again now.</p>"#);
+    }
     data.facts.get("board_why").and_then(Value::as_str).map_or_else(String::new, |why| format!(r#"<p class="notice warn">The agents did not read: {}.</p>"#, esc(why)))
 }
 
@@ -299,7 +303,8 @@ fn now_tab(data: &PageData) -> String {
     let place = |(p, o): &(&Value, Outlook)| { let (rank, h) = o.rank(); (rank, sopt(p, "scope") == Some("detail"), h) };
     pools.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
     if pools.is_empty() {
-        return format!(r#"<p class="lead">No AI account read yet.</p>{}{numbers}{}{}"#, board_note(data), credit(data), beyond(data));
+        let lead = if data.facts.get("own_servers").is_some_and(|own| own == true) { "Your agents use a model server of your own, so there is no AI account here." } else { "No AI account read yet." };
+        return format!(r#"<p class="lead">{lead}</p>{}{numbers}{}{}"#, board_note(data), credit(data), beyond(data));
     }
     let rows: String = pools.iter().map(|(p, o)| {
         let (word, class) = verdict(p);

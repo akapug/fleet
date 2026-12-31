@@ -322,7 +322,7 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     };
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let holds = DutyHolds { duty, register: &register, now: None, asking };
-    let gated = seat_gate(&hs, host, &holds, &record).automatic(automatic);
+    let gated = seat_gate(&hs, host, &holds, &record).automatic(automatic).lifting(left_words(duty, &hs, seat, &record));
     match send(&gated, handle) {
         crate::host::Typed::Sent => {
             if record.get(super::seatset::MOVED_AT).is_some_and(|m| m.get("typed_at").is_none()) {
@@ -339,6 +339,28 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     }
 }
 
+/// How words a person left in `seat`'s input line and forgot are lifted for a line ([`crate::host::leftwords`]). Words that could not
+/// be put back go into its project's room and its log: they are the only copy of something a person wrote.
+fn left_words<'a>(duty: &'a SeatsDuty, hs: &DutyHostSettings<'_>, seat: &'a str, record: &'a Map<String, Value>) -> crate::host::leftwords::Lift<'a> {
+    use crate::host::Settings;
+    let minutes = hs.number("seats.left_words_min").unwrap_or_else(|_| super::settings::shipped_num("seats.left_words_min"));
+    let tell = move |words: &str| {
+        let said = format!("Fleet took words somebody left in {seat}'s input line out of it, to let a message in, and could not put them back. They were not sent. They are: {words}");
+        let room = record.get("project").and_then(Value::as_str).map(str::trim).filter(|room| !room.is_empty());
+        let (Some(post), Some(room)) = (&duty.room_post, room) else { return false };
+        if let Err(why) = post(room, &said, &format!("left-words/{seat}/{}", record::now_epoch())) {
+            eprintln!("fleet: words out of {seat}'s input line wait in {}: the room did not take them ({why})", duty.state_root.join(LEFT_WORDS).display());
+            return false;
+        }
+        crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &said);
+        true
+    };
+    crate::host::leftwords::Lift { after_s: minutes * 60.0, keep: duty.state_root.join(LEFT_WORDS).join(seat), tell: Box::new(tell) }
+}
+
+/// The folder under the state root that keeps them while they are out of the box.
+const LEFT_WORDS: &str = "left-words";
+
 /// How long fleet's own lines wait for an agent's first turn to go in before them.
 const FIRST_TURN_BEFORE_WAKES_S: u64 = 300;
 
@@ -350,6 +372,14 @@ pub fn seat_type_as(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> T
         return TypeAs::Held(format!("{seat}'s first turn is not typed yet, and it goes first"));
     }
     seat_type_first(duty, seat, sender, text)
+}
+
+/// Whether a line with anybody's words in it reaches the agent of `seat` as a message whatever stands in it
+/// ([`crate::host::PaneHost::pastes`]). What does not read is no.
+pub fn seat_pastes(duty: &SeatsDuty, seat: &str) -> bool {
+    let Some(record) = duty.register().get_map(seat).ok().flatten() else { return false };
+    let Some(handle) = record.get("handle").and_then(Value::as_str) else { return false };
+    resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "type").is_ok_and(|host| host.pastes(handle).unwrap_or(false))
 }
 
 /// [`seat_type_as`] for the boot watch, whose line is that first turn.
@@ -672,6 +702,14 @@ impl SeatsDuty {
         let Some((handle, host)) = self.pane_host(seat)? else { return Ok(None) };
         let screen = host.tail(&handle, lines).map_err(|e| format!("its pane {handle} did not read: {e}"))?;
         Ok(Some(screen))
+    }
+
+    pub fn window_screen(&self, seat: &str) -> Result<String, String> {
+        let record = self.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?;
+        if record.is_some_and(|r| crate::census::remote_node(&Value::Object(r)).is_some()) {
+            return Err("It runs on another computer, so its window cannot be shown here.".to_owned());
+        }
+        self.pane_screen(seat, crate::host::SUBMIT_TAIL_LINES)?.ok_or_else(|| "No window is recorded for it.".to_owned())
     }
 
     /// ONE OBSERVATION of a seat's pane for a fenced write: its last `lines` screen lines read now, between two reads of

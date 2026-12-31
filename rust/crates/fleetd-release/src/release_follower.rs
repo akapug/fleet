@@ -141,10 +141,7 @@ fn front_drop_in(s: &ReleaseFollowerSettings) -> Result<String, String> {
 /// (scripts/stage-fleetd installs both).
 pub const CLIENT_REL: &str = "bin/fleetc";
 pub const CLIENT_SIDECAR: &str = "routes-client.json";
-/// The fab clients a --client release ships beside fleetc (scripts/stage-fleetd:8-11): fabclient, which the kept client
-/// hands every native compute call, and fabc-client, the same tree's fabd client for the other fab verbs. A release
-/// without them would activate a broken `fab` behind a green hook probe.
-pub const FAB_CLIENT_RELS: [&str; 2] = ["bin/fabclient", "bin/fabc-client"];
+pub const FAB_CLIENT_RELS: [&str; 1] = ["bin/fabc-client"];
 
 fn is_exec_file(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -1293,7 +1290,11 @@ fn watch_holds(s: &ReleaseFollowerSettings, state: &FollowState, now: u64) -> Op
 /// A version whose calls cost more is named to the land lead and stays; fab measures the two beside each other when it is asked to.
 fn name_dearer(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, d: &release_follow_watch::Dearer, now: u64) -> String {
     let (sha, before) = (short(&d.sha), short(&d.before));
-    owe_page(state, format!("release-dearer/{sha}"), format!("Release {sha} costs more than {before}, the version before it: {}. It stays live: cost takes no release back. \
+    let mut kinds: Vec<&str> = d.kinds.iter().map(String::as_str).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let tag = &fleetd_infra::crypto::sha256_hex(kinds.join("\0").as_bytes())[..12];
+    owe_page(state, format!("release-dearer/{sha}/{tag}"), format!("Release {sha} costs more than {before}, the version before it: {}. It stays live: cost takes no release back. \
         Read what it changed for that kind of call.", d.grew), now);
     format!("; {sha} costs more than {before}: {}{}", d.grew, crate::release_follow_cost::start(s, host, &d.before, &d.sha, now))
 }

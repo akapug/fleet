@@ -6,8 +6,11 @@
 // OrbitControls imports the bare specifier 'three', so it shares that single module instance.
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { buildHouse, applyVitals, updateSmoke, updateHardware, makeLabel } from './house.js';
-import { buildResidents, buildLiveFigures, animateResidents, layoutVillageTags, pressVillageTags } from './residents.js';
+import { buildHouse, applyVitals, updateSmoke, updateHardware, makeLabel, updateHouseOccupancy } from './house.js';
+import {
+  buildResidents, buildLiveFigures, buildSquareCrowd, animateResidents,
+  layoutVillageTags, pressVillageTags, selectVillageResident, getSelectedVillageResident, disposeObject,
+} from './residents.js';
 import { AVATAR_KINDS } from './avatars/index.js';
 import { buildOffice } from './office.js';
 import { wireScreen } from './screen.js';
@@ -20,6 +23,7 @@ import { plotSlot, streetPlan, PLAZA_R } from './townlayout.js';
 import { wireChat } from './chat.js';
 import {
   wireOverlays, renderHouse, openBookNook, renderSquare,
+  setSquareSelectHandler, setSquareSelectedAgent, closeSquarePanel,
   showError, clearError, wireSearch, wireFeedBoards,
 } from './book-export.js';
 
@@ -185,9 +189,20 @@ let pathRing = null;
 
 // ---- state ----
 const houseGroups = new Map(); // id -> THREE.Group
-const residentGroups = new Map(); // id -> THREE.Group (archive residents at a spoke's door)
-let liveFigures = null;           // courtyard of LIVE agents (herdr panes) around the hub
-let liveSig = '';                 // signature of the live roster, to skip needless rebuilds
+const residentGroups = new Map(); // id -> THREE.Group (legacy door packs)
+let liveFigures = null;           // active + needs_help agents standing on the central square, grouped by project
+let focusDoorMarker = null;       // floating label shown on a house door when a resting agent is selected
+let lastResidentsSig = null;      // signature of the live roster + houses, to skip needless updates
+let lastAgentsCounts = null;      // exact counts from /api/agents matching the Agents page
+let residentsMountCount = 0;
+const disposedTotals = { geometries: 0, materials: 0, textures: 0 };
+function trackDispose(obj) {
+  const stats = disposeObject(obj);
+  disposedTotals.geometries += stats.geometries;
+  disposedTotals.materials += stats.materials;
+  disposedTotals.textures += stats.textures;
+  return stats;
+}
 let hubGroup = null;              // the hub house group (the agents' office + the jumbotron)
 let screenCtl = null;            // the hub laptop's live jumbotron (chief broadcasts)
 const skyGroup = new THREE.Group();
@@ -371,7 +386,7 @@ function drawFabricCue(houses) {
   );
   pad.rotation.x = -Math.PI / 2; pad.position.set(cx, 0.016, cz); fabricGroup.add(pad);
   const banner = padLabel('▣ YOUR FABRIC', true);
-  banner.scale.set(3.2, 0.8, 1); banner.position.set(cx, 3.6, cz); fabricGroup.add(banner);
+  banner.scale.set(3.0, 0.75, 1); banner.position.set(cx, 5.5, cz); fabricGroup.add(banner);
   scene.add(fabricGroup);
 }
 
@@ -449,7 +464,7 @@ function showClaimCard(i, reserved) {
 // ---- PEOPLE: humans (operator/friends/family) gathered by the Fable statue ------------------
 let peopleGroup = null;
 function layoutPeople(ppl) {
-  if (peopleGroup) { scene.remove(peopleGroup); peopleGroup = null; }
+  if (peopleGroup) { scene.remove(peopleGroup); trackDispose(peopleGroup); peopleGroup = null; }
   const list = Array.isArray(ppl) ? ppl : [];
   if (!list.length) return;
   const records = list.map((p) => ({ agent: p.name, label: p.name, avatar: p.avatar || 'human', tint: p.tint, sessions: 0 }));
@@ -560,7 +575,7 @@ function onPointerMove(ev) {
     const h2 = raycaster.intersectObjects(t, true);
     if (h2.length) {
       let o = h2[0].object;
-      while (o && !o.userData.session && !o.userData.houseId && !o.userData.statue) o = o.parent;
+      while (o && !o.userData.agent && !o.userData.session && !o.userData.houseId && !o.userData.statue) o = o.parent;
       clickable = !!o;
     }
   }
@@ -568,6 +583,126 @@ function onPointerMove(ev) {
 }
 
 let _laidOutOnce = false;
+let _userMovedCam = false;
+let _framedHouses = false;
+let _walkToken = 0;
+controls.addEventListener('start', () => { _userMovedCam = true; _walkToken += 1; });
+
+function clearFocusDoorMarker() {
+  if (!focusDoorMarker) return;
+  if (focusDoorMarker.parent) focusDoorMarker.parent.remove(focusDoorMarker);
+  trackDispose(focusDoorMarker);
+  focusDoorMarker = null;
+}
+
+function makeFocusDoorLabel(name, stateWord, houseId) {
+  const c = document.createElement('canvas');
+  c.width = 400; c.height = 96;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 400, 96);
+  ctx.fillStyle = 'rgba(24,30,48,0.95)';
+  roundRectV(ctx, 8, 8, 384, 80, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,231,163,0.92)'; ctx.lineWidth = 2.5;
+  roundRectV(ctx, 8, 8, 384, 80, 16); ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = '700 24px system-ui, sans-serif';
+  ctx.fillStyle = '#ffe7a3';
+  ctx.fillText(String(name).slice(0, 24), 200, 34);
+  ctx.font = '600 18px system-ui, sans-serif';
+  ctx.fillStyle = '#c8d8f5';
+  ctx.fillText(`${stateWord} · inside ${houseId}`.slice(0, 36), 200, 66);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(2.3, 0.55, 1);
+  sp.renderOrder = 14;
+  sp.userData.focusAgent = name;
+  return sp;
+}
+
+// Walk the camera smoothly to a chosen agent (standing on the square OR resting in its house)
+// and pin its floating label.
+function focusAgent(rawName) {
+  const want = String(rawName || '').trim();
+  if (!want) {
+    selectVillageResident(null);
+    setSquareSelectedAgent(null);
+    clearFocusDoorMarker();
+    layoutVillageTags(scene, camera);
+    return false;
+  }
+  const rec = lastAgents.find((a) => (a.label || a.agent) === want)
+    || lastAgents.find((a) => String(a.label || a.agent || '').toLowerCase() === want.toLowerCase());
+  const exact = rec ? String(rec.label || rec.agent) : want;
+  selectVillageResident(exact);
+  setSquareSelectedAgent(exact);
+  clearFocusDoorMarker();
+
+  const figMap = liveFigures && liveFigures.userData && liveFigures.userData.figureByAgent;
+  const fig = figMap && figMap.get(exact);
+  if (fig) {
+    const p = fig.getWorldPosition(new THREE.Vector3());
+    const outLen = Math.hypot(p.x, p.z);
+    const nx = outLen > 0.2 ? p.x / outLen : 0;
+    const nz = outLen > 0.2 ? p.z / outLen : 1;
+    const toTgt = { x: p.x, y: p.y + 0.9, z: p.z };
+    const toCam = { x: p.x + nx * 3.8 + 1.4, y: p.y + 3.2, z: p.z + nz * 4.4 + 2.4 };
+    layoutVillageTags(scene, camera);
+    _userMovedCam = true;
+    _tween(toTgt, toCam, 650);
+    return true;
+  }
+
+  // Resting agent: walk to the front door of the house they live in and show their door focus tag.
+  const boxName = rec && rec.box ? String(rec.box).trim().toLowerCase() : '';
+  let house = null;
+  houseGroups.forEach((g, id) => {
+    if (!house && id.toLowerCase() === boxName) house = g;
+  });
+  if (!house) house = hubGroup || houseGroups.values().next().value || null;
+  if (!house) return false;
+  const hid = house.userData.houseId || 'house';
+  const stateWord = (rec && (rec.state || rec.status)) || 'At rest';
+  const marker = makeFocusDoorLabel(exact, stateWord, hid);
+  const fz = house.userData.frontZ || (house.userData.chassis ? 2.4 : 1.4);
+  marker.position.set(0, (house.userData.maxWallH || 2.0) + 0.35, fz + 0.35);
+  house.add(marker);
+  focusDoorMarker = marker;
+
+  const doorWorld = new THREE.Vector3(0, 1.4, fz + 0.6).applyMatrix4(house.matrixWorld);
+  const frontDir = new THREE.Vector3(0, 0, 1).applyQuaternion(house.quaternion).normalize();
+  const toTgt = { x: doorWorld.x, y: 1.4, z: doorWorld.z };
+  const toCam = { x: doorWorld.x + frontDir.x * 7.5, y: 4.8, z: doorWorld.z + frontDir.z * 7.5 };
+  layoutVillageTags(scene, camera);
+  _userMovedCam = true;
+  _tween(toTgt, toCam, 650);
+  return true;
+}
+
+function frameHousesInView() {
+  if (_userMovedCam || !houseGroups.size) return;
+  let minX = -7.5, maxX = 7.5, minZ = -7.5, maxZ = 7.5; // always include the central square
+  houseGroups.forEach((g) => {
+    minX = Math.min(minX, g.position.x - 2.6);
+    maxX = Math.max(maxX, g.position.x + 2.6);
+    minZ = Math.min(minZ, g.position.z - 2.2);
+    maxZ = Math.max(maxZ, g.position.z + 3.4);
+  });
+  const cx = (minX + maxX) / 2;
+  const cz = (minZ + maxZ) / 2;
+  const halfW = Math.max(6.0, (maxX - minX) / 2);
+  const halfH = 4.5;
+  const vFov = (camera.fov * Math.PI) / 180;
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(0.45, camera.aspect));
+  const distW = halfW / Math.tan(hFov / 2);
+  const distH = halfH / Math.tan(vFov / 2);
+  const dist = THREE.MathUtils.clamp(Math.max(distW, distH) * 1.18, 16.5, 42);
+  controls.target.set(cx, 1.2, cz + 0.5);
+  camera.position.set(cx, 2.2 + dist * 0.46, cz + dist * 0.92);
+  controls.update();
+  _framedHouses = true;
+}
+
 function layoutHouses(houses, claims) {
   const present = new Set();
   const arrivals = []; // newly-appeared REMOTE neighbours -> a join ceremony (after layout)
@@ -578,9 +713,6 @@ function layoutHouses(houses, claims) {
       g = buildHouse(h);
       houseGroups.set(h.id, g);
       scene.add(g);
-      // Spokes show their archive residents at the door; the HUB hosts the live-agent office.
-      // Remote neighbours have no local archive (their box is elsewhere) — skip the door fetch.
-      if (h.kind === 'spoke') loadResidentsFor(h.id, g);
       if (h.kind === 'remote') arrivals.push(g); // a friend's box just beaconed in
     } else {
       applyVitals(g, h.vitals);
@@ -593,6 +725,7 @@ function layoutHouses(houses, claims) {
   drawPlaza(houses.length);
   drawFabricCue(houses.filter((h) => h.kind === 'hub' || h.kind === 'spoke')); // operator boxes only
   renderClaims(houses.length, claims); // reserved (amber) + open (teal) lots around the square
+  if (!_framedHouses && houseGroups.size) frameHousesInView();
 
   // Register each physical machine as a soul-migration anchor: 'hub' = the local host (the box
   // serve.py runs on — e.g. the chassisA), plus every house by id. A cloud agent's soul can fly
@@ -612,7 +745,12 @@ function layoutHouses(houses, claims) {
   for (const [id, g] of houseGroups) {
     if (!present.has(id)) {
       houseGroups.delete(id);
-      residentGroups.delete(id);
+      const oldRes = residentGroups.get(id);
+      if (oldRes) {
+        g.remove(oldRes);
+        trackDispose(oldRes);
+        residentGroups.delete(id);
+      }
       if (g.userData.kind === 'remote') departCeremony(g);
       else scene.remove(g);
     }
@@ -685,6 +823,63 @@ function rosterNote(text) {
     _rosterNote.classList.add('hidden');
   }
 }
+let lastAgents = [];
+let lastSquare = null;
+let lastOverflow = { total: 0, byHouse: {} };
+
+function updateHudOverflow() {
+  const title = document.getElementById('hud-title');
+  if (!title) return;
+  let el = document.getElementById('hud-overflow');
+  if (!el) {
+    el = document.createElement('small');
+    el.id = 'hud-overflow';
+    title.appendChild(el);
+  }
+  if (lastOverflow.total > 0) {
+    el.textContent = `· +${lastOverflow.total} more`;
+    const parts = Object.entries(lastOverflow.byHouse).map(([id, n]) => `${id}: +${n} more`);
+    el.title = parts.join(', ');
+    el.classList.remove('hidden');
+  } else {
+    el.textContent = '';
+    el.title = '';
+    el.classList.add('hidden');
+  }
+}
+
+function updateHousesOccupancyFromAgents(agents) {
+  const counts = new Map();
+  const lookup = new Map();
+  houseGroups.forEach((g, id) => {
+    counts.set(id, { resting: 0, active: 0, help: 0 });
+    lookup.set(id.toLowerCase(), id);
+  });
+  const hubId = hubGroup ? hubGroup.userData.houseId : (houseGroups.keys().next().value || null);
+  for (const a of agents) {
+    const rawBox = String(a.box || '').trim().toLowerCase();
+    const targetId = lookup.get(rawBox) || hubId;
+    if (!targetId || !counts.has(targetId)) continue;
+    const c = counts.get(targetId);
+    if (a.needs_help === true || a.blocked === true) c.help += 1;
+    else if (a.resting === true) c.resting += 1;
+    else if (a.active === true || a.awake === true) c.active += 1;
+    else c.resting += 1;
+  }
+  houseGroups.forEach((g, id) => {
+    const old = residentGroups.get(id);
+    if (old) {
+      g.remove(old);
+      trackDispose(old);
+      residentGroups.delete(id);
+    }
+    const c = counts.get(id) || { resting: 0, active: 0, help: 0 };
+    updateHouseOccupancy(g, c.resting, c.active, c.help);
+  });
+  lastOverflow = { total: 0, byHouse: {} };
+  updateHudOverflow();
+}
+
 async function loadLiveAgents() {
   let doc;
   try { doc = await fetchJSON('/api/agents', '/api/agents'); }
@@ -699,19 +894,26 @@ async function loadLiveAgents() {
     rosterNote(null);
   }
   const agents = doc.agents || [];
-  const sig = agents.map((a) => `${a.label}:${a.status}:${a.session || ''}`).sort().join('|');
-  if (sig === liveSig && liveFigures) return;
-  liveSig = sig;
-  if (liveFigures) { scene.remove(liveFigures); }
-  // The cloud agents work at their herdr-WORKSPACE desks ON the hub laptop's keyboard (their
-  // office floor). buildOffice places desks in world space on the keyboard well + huddles each
-  // team; figure wrappers keep userData.session so click-to-chat resolves unchanged.
-  if (hubGroup) {
-    liveFigures = buildOffice(agents, hubGroup, THREE, buildLiveFigures);
-  } else {
-    liveFigures = buildLiveFigures(agents); // fallback: a courtyard if the hub isn't built yet
+  lastAgents = agents;
+  lastAgentsCounts = doc.counts || null;
+  const houseSig = Array.from(houseGroups.keys()).sort().join(',');
+  const sig = `${houseSig}::square::` + agents
+    .map((a) => `${a.label}:${a.state || a.status}:${a.active ? 1 : 0}:${a.needs_help ? 1 : 0}:${a.resting ? 1 : 0}:${a.project || a.workspace || ''}:${a.box || ''}:${a.face || ''}:${a.avatar || ''}:${a.tint || ''}:${a.session || ''}`)
+    .sort()
+    .join('|');
+  if (sig === lastResidentsSig) {
+    renderSquare(lastSquare, lastAgents, { counts: lastAgentsCounts });
+    return;
   }
+  lastResidentsSig = sig;
+  residentsMountCount += 1;
+  if (liveFigures) { scene.remove(liveFigures); trackDispose(liveFigures); liveFigures = null; }
+  liveFigures = buildSquareCrowd(agents);
   scene.add(liveFigures);
+  updateHousesOccupancyFromAgents(agents);
+  applyPresence(lastPresence);
+  layoutVillageTags(scene, camera);
+  renderSquare(lastSquare, lastAgents, { counts: lastAgentsCounts });
 }
 
 // A bb post -> a brief arc from the sender's courtyard figure up to the town beacon, labeled
@@ -858,14 +1060,14 @@ function applyDaylight(forceH) {
 
   // sun/moon position on an east->west arc, kept above the floor so shadows read sane.
   key.position.set(-Math.cos(theta) * 22, Math.max(elev, -0.15) * 24 + 2, 9);
-  key.intensity = 0.18 + day * 0.95;
+  key.intensity = 0.42 + day * 0.72;
   // colour: golden at the horizon, white-warm at noon, cool moonlight at night.
   const horizonish = 1 - THREE.MathUtils.clamp(elev / 0.55, 0, 1); // 1 near horizon, 0 high
   if (day > 0.06) key.color.copy(_SUN_DUSK).lerp(_SUN_DAY, 1 - horizonish);
   else key.color.copy(_SUN_MOON);
-  ambient.intensity = 0.22 + day * 0.85;
-  hemi.intensity = 0.14 + day * 0.5;
-  fill.intensity = 0.12 + day * 0.3;
+  ambient.intensity = 0.48 + day * 0.60;
+  hemi.intensity = 0.30 + day * 0.36;
+  fill.intensity = 0.22 + day * 0.22;
 
   // sky base: night indigo -> golden dusk band near the horizon -> warm day haze.
   if (elev > 0.16) _dayBase = _SKY_DUSK.clone().lerp(_SKY_DAY, THREE.MathUtils.clamp((elev - 0.16) / 0.6, 0, 1));
@@ -920,25 +1122,39 @@ async function refreshWorld() {
   layoutSky(world.sky);
   layoutPeople(world.people); // humans gathered by the Fable statue
   applyWeather(world.square && world.square.weather);
-  renderSquare(world.square);
+  lastSquare = world.square;
+  renderSquare(world.square, lastAgents, { counts: lastAgentsCounts });
   layoutVillageTags(scene, camera); // tags follow the freshest gathering layout at once
 
   // HUD.
   document.getElementById('hud-hub').textContent = world.hub ? `· on ${world.hub}` : '';
-  const clk = document.getElementById('hud-clock');
-  clk.textContent = world.generated ? fmtTime(world.generated) : '—';
+  updateClock();
 }
 
-// Presence -> resident glow. byHarness = { claude:'working', codex:'idle', ... }; we light
-// the residents whose harness family is currently working (or blocked). Latest snapshot is
-// stashed so newly-built residents (a house that just loaded) pick up the right state too.
+function updateClock() {
+  const clk = document.getElementById('hud-clock');
+  if (!clk) return;
+  clk.textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+}
+
+// Presence -> resident glow. byHarness = { claude:'working', codex:'idle', ... }; only override
+// residents whose harness actually reported live presence (never wipe per-agent status on empty {}).
 let lastPresence = {};
 function applyPresence(byHarness) {
   lastPresence = byHarness || {};
+  if (!Object.keys(lastPresence).length) return;
+  if (liveFigures) {
+    liveFigures.traverse((res) => {
+      if (!res.userData || !res.userData.avatar || res.userData.blocked) return;
+      const st = lastPresence[res.userData.harness];
+      if (st != null) res.userData.working = (st === 'working');
+    });
+  }
   residentGroups.forEach((pack) => {
     pack.children.forEach((res) => {
+      if (!res.userData || !res.userData.avatar || res.userData.blocked) return;
       const st = lastPresence[res.userData.harness];
-      res.userData.working = (st === 'working' || st === 'blocked');
+      if (st != null) res.userData.working = (st === 'working');
     });
   });
 }
@@ -993,15 +1209,17 @@ function onPointerUp(ev) {
   let d = hits[0].object;
   while (d && d.userData.doorbell == null) d = d.parent;
   if (d && d.userData.doorbell != null) { ringDoorbell(d.userData.doorbell); return; }
-  // Walk up to the first owner: a ember cloud-agent -> cloud chat, a live local agent -> chat,
+  // Walk up to the first owner: a figure on the square -> select & walk there (or chat when writable),
   // a statue -> epitaph, else a house -> panel.
   let obj = hits[0].object;
-  while (obj && !obj.userData.session && !obj.userData.houseId && !obj.userData.statue) obj = obj.parent;
+  while (obj && !obj.userData.agent && !obj.userData.session && !obj.userData.houseId && !obj.userData.statue) obj = obj.parent;
   if (!obj) return;
   if (!READ_ONLY && obj.userData.ember && obj.userData.session) {
     showEmberCompose(obj.userData.session, obj.userData.agent);
   } else if (!READ_ONLY && obj.userData.session && window.__openChat) {
     window.__openChat(obj.userData.session, { label: obj.userData.agent, harness: obj.userData.harness });
+  } else if (obj.userData.agent) {
+    focusAgent(obj.userData.agent);
   } else if (obj.userData.statue) {
     showStatueCard(obj.userData.statue);
   } else if (obj.userData.houseId) {
@@ -1390,6 +1608,7 @@ function onResize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
+  if (!_userMovedCam && houseGroups.size) frameHousesInView();
 }
 
 // ---- boot ----
@@ -1414,15 +1633,21 @@ function toggleLegend() {
       + 'background:rgba(28,22,16,0.94);color:#ffe7c4;border:1px solid #7a5a2f;border-radius:12px;'
       + 'padding:14px 16px;font:12.5px/1.5 system-ui;box-shadow:0 8px 28px rgba(0,0,0,0.45)';
     _legendEl.innerHTML = '<div style="font-weight:600;color:#ffd98a;margin-bottom:8px">Legend</div>'
-      + LEGEND.map(([c, t]) => `<div style="margin:5px 0"><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:${c};margin-right:8px;vertical-align:middle"></span>${t}</div>`).join('');
+      + LEGEND.map(([c, t]) => `<div style="margin:5px 0"><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:${c};margin-right:8px;vertical-align:middle"></span>${t}</div>`).join('')
+      + '<div style="margin-top:10px;display:flex;gap:8px">'
+      + '<button id="legend-tour" style="background:#3a4a66;color:#e8f2ff;border:0;border-radius:8px;padding:5px 10px;cursor:pointer;font:12px system-ui">▶ Guided tour</button>'
+      + '<button id="legend-keys" style="background:#4a3822;color:#ffe7a3;border:0;border-radius:8px;padding:5px 10px;cursor:pointer;font:12px system-ui">⌨ Controls</button>'
+      + '</div>';
     stage.appendChild(_legendEl);
+    _legendEl.querySelector('#legend-tour').onclick = () => { _legendEl.style.display = 'none'; runTour(); };
+    _legendEl.querySelector('#legend-keys').onclick = () => { _legendEl.style.display = 'none'; toggleGuide(); };
   } else { _legendEl.style.display = _legendEl.style.display === 'none' ? 'block' : 'none'; }
 }
 function ensureLegendButton() {
   if (document.getElementById('legend-btn')) return;
   const b = document.createElement('button'); b.id = 'legend-btn'; b.textContent = '❔ legend';
   b.title = 'what everything means';
-  b.style.cssText = `position:${stagePos};top:44px;left:14px;z-index:27;background:rgba(40,28,18,0.85);`
+  b.style.cssText = `position:${stagePos};top:50px;left:18px;z-index:27;background:rgba(40,28,18,0.88);`
     + 'color:#ffe7a3;border:1px solid #7a5a2f;border-radius:14px;padding:4px 11px;cursor:pointer;font:11.5px system-ui';
   b.onclick = toggleLegend;
   stage.appendChild(b);
@@ -1431,17 +1656,20 @@ function ensureLegendButton() {
 // ---- first-visit guided tour: a camera fly-through with captions ------------------------
 let _touring = false;
 function _tween(toTgt, toCam, ms) {
+  const tok = ++_walkToken;
   return new Promise((resolve) => {
     const t0 = performance.now();
     const ft = { x: controls.target.x, y: controls.target.y, z: controls.target.z };
     const fc = { x: camera.position.x, y: camera.position.y, z: camera.position.z };
     const step = () => {
+      if (tok !== _walkToken) { resolve(); return; }
       const t = Math.min(1, (performance.now() - t0) / ms);
       const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; // easeInOutQuad
       const L = (a, b) => a + (b - a) * e;
       controls.target.set(L(ft.x, toTgt.x), L(ft.y, toTgt.y), L(ft.z, toTgt.z));
       camera.position.set(L(fc.x, toCam.x), L(fc.y, toCam.y), L(fc.z, toCam.z));
       controls.update();
+      layoutVillageTags(scene, camera);
       if (t < 1) requestAnimationFrame(step); else resolve();
     };
     requestAnimationFrame(step);
@@ -1544,6 +1772,10 @@ function boot() {
   wireOverlays();
   wireSearch(); // the librarian
   wireFeedBoards(); // narrow screens: the square + ticker collapse to one button each
+  setSquareSelectHandler((a) => {
+    focusAgent(a.agent || a.label);
+    if (typeof window !== 'undefined' && window.innerWidth <= 560) closeSquarePanel();
+  });
   wireStream({ onPresence: applyPresence }); // live tool-call ticker + presence glow
   wireChat(); // talk to a live agent (the dock)
   onMsg(handleMsgArc); // bb posts -> arcs from the sender's figure to the town beacon
@@ -1556,10 +1788,12 @@ function boot() {
   renderer.domElement.addEventListener('pointermove', onPointerMove); // highlight claimable lots
   window.addEventListener('resize', onResize);
   if (typeof ResizeObserver !== 'undefined') new ResizeObserver(onResize).observe(mount);
+  if (stage && stage.dataset && stage.dataset.noStream === '1') {
+    const ticker = document.getElementById('ticker');
+    if (ticker) ticker.classList.add('hidden');
+  }
   onResize();
   requestAnimationFrame(onResize);
-  ensureGuide(); // show the control guide on first load; it self-hides, H re-toggles
-  setTimeout(() => { if (_guideEl) _guideEl.classList.add('hidden'); }, 9000);
   // Opt-in MULTIPLAYER: ?backend=ember renders ember's team LIVE (the mindmeld unlock).
   // The offline local town is untouched (this only ADDS a floating cloud-agent cohort + WS glow).
   if (new URLSearchParams(location.search).get('backend') === 'ember') {
@@ -1567,19 +1801,13 @@ function boot() {
   }
   buildNightMagic(); // stars + moon + fireflies (opacity driven by the day/night cycle)
   applyDaylight();  // set the sky/lights to the current local hour before the first frame
+  updateClock();    // real browser local time immediately on load
+  setInterval(updateClock, 1000);
   minimap = wireMinimap({ camera, controls, houseGroups }); // corner map + click-to-fly
   ensureMeButton(); // "🧍 me" — join the square with your own avatar
   ensureLegendButton(); // "❔ legend" — the iconography key
   animate();
   refreshWorld();
-  // First-visit guided tour (once; localStorage flag). Waits for the world to lay out so it
-  // flies to real anchors (the hub, a claim pad). Re-run anytime via __commons.tour().
-  try {
-    if (!localStorage.getItem('commons-toured-v1')) {
-      localStorage.setItem('commons-toured-v1', '1');
-      setTimeout(() => { runTour(); }, 2200);
-    }
-  } catch (e) { /* localStorage unavailable -> just skip the auto-tour */ }
   layoutStatues(); // the memorial — load once (seats change rarely)
   // Poll every 5s for live vitals/square (smoke + light react).
   pollTimer = setInterval(refreshWorld, 5000);
@@ -1592,7 +1820,16 @@ boot();
 try {
   window.__commons = {
     scene, camera, controls, houses: houseGroups, residents: residentGroups, sky: skyGroup,
-    msgArc: handleMsgArc, live: () => liveFigures,
+    msgArc: handleMsgArc, live: () => liveFigures, square: () => liveFigures, agents: () => lastAgents,
+    counts: () => lastAgentsCounts,
+    focusAgent: (name) => focusAgent(name),
+    selectedAgent: () => getSelectedVillageResident(),
+    focusDoorMarker: () => focusDoorMarker,
+    mountCount: () => residentsMountCount,
+    disposed: () => ({ ...disposedTotals }),
+    overflow: () => lastOverflow,
+    reloadAgents: () => loadLiveAgents(),
+    disposeObject,
     // debug: pin the wall clock to preview any hour (null resumes live). e.g. __commons.setHour(22)
     setHour: (h) => { _forcedHour = h; applyDaylight(h == null ? undefined : h); },
     nightT: () => _nightT,

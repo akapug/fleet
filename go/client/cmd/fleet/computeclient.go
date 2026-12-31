@@ -5,20 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-)
-
-var (
-	compiledComputeVerbs = []string{"test", "build", "run", "jest", "vitest", "js", "land", "agreement", "job", "config",
-		"status", "tail", "capacity", "whoami", "log", "logs", "kill", "nodes", "artifacts"}
-	nativeComputeOptions = []string{"--min-core-speed", "--isolated-limits", "--isolated-toolchain", "--isolated-sockets",
-		"--hub-port", "--fab-source", "--fab-source-repo", "--fab-source-commit", "--fab-source-tree", "--gate-authority",
-		"--gate-request-key", "--gate-expected-tree", "--gate-identity-json", "--gate-queue-s", "--gate-execution-s",
-		"--gate-label", "--gate-class"}
-	pythonComputeWords = []string{"--input", "--input-follow-outside", "--artifact", "--state", "--patch",
-		"--again", "--steps", "--only"}
 )
 
 // computeUnknownExitCode is the exit a routed call's UNKNOWN result ends on.
@@ -66,39 +54,20 @@ func computeDirect(release string, line []string, environ []string) (binary stri
 			env = append(env, name+"="+value)
 		}
 	}
-	if compiled, why := computeCompiled(tree, line, lookup); compiled != "" {
-		return compiled, append([]string{compiled}, line...), env, "", true
-	} else {
-		fmt.Fprintf(os.Stderr, "fab: %s runs the Python client (bin/fabc): %s\n", line[0], why)
+	one := filepath.Join(tree, fabcBinary)
+	if !executable(one) {
+		return "", nil, nil, fmt.Sprintf("fab: REFUSED: this release (%s) carries no executable %s; nothing was sent",
+			release, fabcBinary), true
 	}
-	shim := filepath.Join(tree, "bin", "fabc")
-	return shim, append([]string{shim}, line...), env, "", true
+	return one, append([]string{one}, line...), env, "", true
 }
 
 func computeAsksHelp(words []string) bool {
 	return asksHelp(words) || len(words) > 0 && words[0] == "help"
 }
 
-func computeCompiledPrior(tree string, line []string, lookup func(string) string) (string, string) {
-	binary := filepath.Join(tree, "bin", "fabc-client")
-	flags := line[1:]
-	if at := slices.Index(line, "--"); at >= 0 {
-		flags = line[1:at]
-	}
-	if !slices.Contains(compiledComputeVerbs, line[0]) {
-		return "", "the compiled client serves no " + line[0]
-	}
-	if lookup("FAB_MIN_CORE_SPEED") != "" {
-		return "", "FAB_MIN_CORE_SPEED is set, and only the Python client reads it"
-	}
-	for _, word := range flags {
-		name, _, _ := strings.Cut(word, "=")
-		if slices.Contains(nativeComputeOptions, name) || slices.Contains(pythonComputeWords, name) {
-			return "", name + " is served by the Python client only (fabd/clientpick.py)"
-		}
-	}
-	if info, err := os.Stat(binary); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		return "", "this release carries no executable bin/fabc-client"
-	}
-	return binary, ""
+// executable reports whether path is a regular file this process may run.
+func executable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }

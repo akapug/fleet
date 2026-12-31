@@ -11,7 +11,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::identity::{role_capabilities, valid_label, CAPABILITIES, OPT_IN, SCOPED_SET, SECRET_GRANT};
+use crate::identity::{role_capabilities, valid_label, CAPABILITIES, OPT_IN, READS_ONLY, SCOPED_SET, SECRET_GRANT};
 
 use super::code;
 use super::driver::{Driver, Sql, Tx};
@@ -129,20 +129,20 @@ pub fn validate_add(
     }
     if wanted
         .iter()
-        .any(|cap| !CAPABILITIES.contains(&cap.as_str()) && !OPT_IN.contains(&cap.as_str()))
+        .any(|cap| !CAPABILITIES.contains(&cap.as_str()) && !OPT_IN.contains(&cap.as_str()) && cap != READS_ONLY)
     {
         return refuse(
             code::INVALID_CAPABILITIES,
             "capabilities must name known catalog or opt-in capabilities",
         );
     }
-    // A caller may only give what it holds; an opt-in secret needs SECRET_GRANT instead (`:714-718`).
+    // A caller may only give what it holds; an opt-in secret needs SECRET_GRANT instead (`:714-718`), the mark nothing.
     let held: std::collections::BTreeSet<&str> = caller.capabilities.iter().map(String::as_str).collect();
     let opt_in_ok = held.contains(SECRET_GRANT);
     let mut beyond: Vec<&str> = wanted
         .iter()
         .map(String::as_str)
-        .filter(|cap| !held.contains(cap) && !(opt_in_ok && OPT_IN.contains(cap)))
+        .filter(|cap| *cap != READS_ONLY && !held.contains(cap) && !(opt_in_ok && OPT_IN.contains(cap)))
         .collect();
     beyond.sort_unstable();
     if let Some(first) = beyond.first() {
@@ -202,7 +202,7 @@ where
     sorted.sort();
     sorted.dedup();
     let secret_opt_in = sorted.iter().any(|cap| OPT_IN.contains(&cap.as_str()));
-    let delegated: Vec<String> = sorted.iter().filter(|cap| !OPT_IN.contains(&cap.as_str())).cloned().collect();
+    let delegated: Vec<String> = sorted.iter().filter(|cap| !OPT_IN.contains(&cap.as_str()) && *cap != READS_ONLY).cloned().collect();
     let mut payload = Map::new();
     payload.insert("kind".to_owned(), Value::String(add.kind.clone()));
     payload.insert("name".to_owned(), Value::String(add.name.clone()));

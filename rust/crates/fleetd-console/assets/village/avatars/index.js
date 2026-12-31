@@ -80,18 +80,53 @@ export function buildAvatar(r) {
 }
 
 // One idle animator for every kind. Reads the common userData contract.
-export function animateAvatar(group, t) {
+// Blocked residents hold an upright alert stance; sleeping residents breathe slowly with a drooped head.
+export function animateAvatar(group, t, opts) {
   const ud = group && group.userData;
   if (!ud || ud.bobPhase == null) return;
-  const bob = Math.sin(t * 1.8 + ud.bobPhase) * 0.016;
-  group.position.y = (ud.baseY || 0) + bob; // gentle breathing
+  const blocked = !!(opts && opts.blocked);
+  const asleep = !blocked && !!(opts && opts.asleep);
   const p = ud.parts || {};
-  if (p.head) p.head.rotation.z = Math.sin(t * 1.5 + ud.bobPhase) * 0.05; // curious nod
+  if (blocked) {
+    const bob = Math.sin(t * 3.2 + ud.bobPhase) * 0.012;
+    group.position.y = (ud.baseY || 0) + bob;
+    if (p.head) {
+      p.head.rotation.x = -0.06;
+      p.head.rotation.y = Math.sin(t * 7.5 + ud.bobPhase) * 0.22;
+      p.head.rotation.z = 0;
+    }
+    if (p.tail) p.tail.rotation.y = 0;
+    if (p.arms && p.arms.length) {
+      p.arms.forEach((arm, i) => {
+        arm.rotation.x = -0.65 + Math.sin(t * 5.0 + ud.bobPhase + i) * 0.12;
+      });
+    }
+    return;
+  }
+  if (asleep) {
+    const bob = Math.sin(t * 0.7 + ud.bobPhase) * 0.008;
+    group.position.y = (ud.baseY || 0) + bob;
+    if (p.head) {
+      p.head.rotation.x = 0.32;
+      p.head.rotation.y = 0;
+      p.head.rotation.z = 0.14 + Math.sin(t * 0.5 + ud.bobPhase) * 0.02;
+    }
+    if (p.tail) p.tail.rotation.y = 0;
+    if (p.arms && p.arms.length) p.arms.forEach((arm) => { arm.rotation.x = 0; });
+    return;
+  }
+  const bob = Math.sin(t * 1.8 + ud.bobPhase) * 0.018;
+  group.position.y = (ud.baseY || 0) + bob; // gentle breathing
+  if (p.head) {
+    p.head.rotation.x = 0;
+    p.head.rotation.y = 0;
+    p.head.rotation.z = Math.sin(t * 1.5 + ud.bobPhase) * 0.06; // curious nod
+  }
   if (p.tail) p.tail.rotation.y = Math.sin(t * (ud.swaySpeed || 4) + ud.bobPhase) * 0.5; // wag
   if (p.arms && p.arms.length) {
     p.arms.forEach((arm, i) => {
       const dir = i % 2 === 0 ? 1 : -1; // opposite sway reads as shifting weight
-      arm.rotation.x = Math.sin(t * (ud.swaySpeed || 1.6) + ud.bobPhase + i) * 0.12 * dir;
+      arm.rotation.x = Math.sin(t * (ud.swaySpeed || 1.6) + ud.bobPhase + i) * 0.14 * dir;
     });
   }
 }

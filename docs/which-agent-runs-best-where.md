@@ -154,4 +154,10 @@ In the last line, FAMILY is the maker of the model and NAME is the project and F
 fleet seat add app-qwen --harness vendor-cli --cli opencode --family qwen --model qwen3-30b --project app --cwd "$PWD" --room app
 ```
 
+People you let in on a project may not ask this agent for work until you say that no person's plan pays for its model. This opens every agent of that family here:
+
+```sh
+fleet settings set seat.shared_families --add qwen --because "my own model server"
+```
+
 `--auto` starts OpenCode without permission prompts. We ran these lines once, with OpenCode 2.5.1 and a Qwen model.

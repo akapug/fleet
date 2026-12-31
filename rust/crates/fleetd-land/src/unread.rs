@@ -55,6 +55,10 @@ pub struct Settings {
     /// project, the day and the commit so every asker sees the same ones. 0, or absent: none.
     #[serde(default)]
     pub sample_a_day: usize,
+    /// [family, families]: this family reads the landings of these families as well, behind the owed ones
+    /// (`fleet land unread next`). Absent or empty: as without it.
+    #[serde(default)]
+    pub second: BTreeMap<String, Vec<String>>,
 }
 
 impl Settings {
@@ -265,6 +269,9 @@ pub struct Landing {
     pub commits: Vec<Oid>,
     /// The seats of another family that read it, first word of each. Empty while it is unread by another family.
     pub read_by: Vec<String>,
+    /// The families that answered it — a ReadAfter or a `fleet land read` — of another family than its author's.
+    /// Empty while none has.
+    pub answered_by: Vec<String>,
     /// When a reader first said other than clean of it. None: nothing found.
     pub found_ms: Option<u64>,
     /// Every commit of it was read by another family.
@@ -348,7 +355,15 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     // Who of another family read each commit, and when a reader first said other than clean of it.
     let mut read_by: Vec<BTreeSet<String>> = vec![BTreeSet::new(); commits.len()];
     let mut found: Vec<Option<u64>> = vec![None; commits.len()];
+    // The families that answered each commit: `unread.second` asks whether the reader's own family already
+    // gave its verdict on a landing it reads as a second.
+    let mut answered: Vec<BTreeSet<String>> = vec![BTreeSet::new(); commits.len()];
     let bare = bare_reads(rows);
+    let mut answered_by = |i: usize, family: Option<&str>| {
+        if let Some(f) = family.filter(|f| s.family(seats[i]) != Some(*f)) {
+            answered[i].insert(f.to_owned());
+        }
+    };
     let mut says = |i: usize, family: Option<&str>, when: u64, typed: bool, who: &str, finding: bool| {
         if family.is_some_and(|f| s.family(seats[i]) != Some(f)) {
             read[i] = Some(read[i].map_or(when, |r| r.min(when)));
@@ -415,12 +430,17 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
                 held.remove(change);
                 let finding = fix.is_some() || !why.trim().is_empty();
                 commits.iter().filter_map(|c| at.get(c)).for_each(|i| says(*i, s.family(by), e.at_ms, false, by, finding));
+                commits.iter().filter_map(|c| at.get(c)).for_each(|i| answered_by(*i, s.family(by)));
             }
             // One table of families for builder and reader: a seat record names some models by their seat.
             // Accept either a commit of the lane (groups) OR the merge commit on main (via its second parent).
             Event::Read { tip, by,.. } => {
                 let typed = bare.contains(&(by.split(' ').next().unwrap_or(by), tip.as_str()));
-                groups_of(tip, e.seq).into_iter().flat_map(|g| &groups[g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
+                let fam = s.family(by);
+                groups_of(tip, e.seq).into_iter().flat_map(|g| &groups[g]).for_each(|i| {
+                    says(*i, fam, e.at_ms, typed, by, false);
+                    answered_by(*i, fam);
+                });
             }
             Event::Beat { did, .. } => {
                 if let Some(no) = crate::words::no(did) {
@@ -581,6 +601,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             rank,
             commits: named_commits,
             read_by: alive.iter().flat_map(|i| read_by[*i].iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
+            answered_by: alive.iter().flat_map(|i| answered[*i].iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
             found_ms: alive.iter().filter_map(|i| found[*i]).min(),
             read: alive.iter().all(|i| read[*i].is_some()),
         });
@@ -850,10 +871,32 @@ pub fn sample<'a>(count: &'a Count, s: &Settings, project: &str, now_ms: u64) ->
     out
 }
 
-/// What this reader may be given, in order: never a change of its own family.
-pub fn offers(count: &Count, s: &Settings, reader: &str) -> Result<Vec<Offer>, Fault> {
+/// What this reader may be given, in order: never a change of its own family; then, when the project's `unread.second` names this family, the landings of the last week by the families it reads as well that no seat of this family has answered.
+pub fn offers(count: &Count, s: &Settings, reader: &str, now_ms: u64) -> Result<Vec<Offer>, Fault> {
     let family = s.family(reader).ok_or_else(|| Fault(format!("the family of {reader:?} is not known. Next: name it in unread.families of the project's settings")))?;
-    Ok(count.unread.iter().filter(|c| s.family(&c.seat) != Some(family)).map(|c| (c.id.clone(), c.commits.clone())).collect())
+    let owed: Vec<&Change> = count.unread.iter().filter(|c| s.family(&c.seat) != Some(family)).collect();
+    let Some(seconds) = s.second.get(family).filter(|seconds| !seconds.is_empty()) else {
+        return Ok(owed.iter().map(|c| (c.id.clone(), c.commits.clone())).collect());
+    };
+    let have: HashSet<Oid> = owed.iter().map(|c| c.id.clone()).collect();
+    let mut second: Vec<&Landing> = count
+        .landings
+        .iter()
+        .filter(|l| {
+            now_ms.saturating_sub(l.came_ms) <= 7 * DAY_MS
+                && s.family(&l.seat) != Some(family)
+                && seconds.iter().any(|g| s.family(&l.seat) == Some(g.as_str()))
+                && !l.answered_by.iter().any(|f| f == family)
+                && !have.contains(&l.id)
+        })
+        .collect();
+    second.sort_by(|a, b| b.came_ms.cmp(&a.came_ms).then_with(|| b.id.as_str().cmp(a.id.as_str())));
+    let split = owed.iter().rposition(|c| c.rank == 0).map_or(0, |i| i + 1);
+    let mut merged: Vec<Offer> = Vec::with_capacity(owed.len() + second.len());
+    merged.extend(owed[..split].iter().map(|c| (c.id.clone(), c.commits.clone())));
+    merged.extend(second.into_iter().map(|l| (l.id.clone(), l.commits.clone())));
+    merged.extend(owed[split..].iter().map(|c| (c.id.clone(), c.commits.clone())));
+    Ok(merged)
 }
 
 /// The one line for the board. Only the first rank is owed a reading and the rest is a sample of the day, so the

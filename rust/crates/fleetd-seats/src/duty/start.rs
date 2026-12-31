@@ -6,6 +6,9 @@ const START_USAGE: &str = "usage: fleet seat start <seat> [--model M] [--effort 
 const LAUNCH_USAGE: &str = "usage: fleet seat launch <seat> [-i N] [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]\n  Runs the seat in THIS shell: its process takes the caller's place. `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane of its own.";
 /// What every refused `fleet seat launch` adds.
 const LAUNCH_PANE_NOTE: &str = "fleet seat launch runs the seat in this shell; `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane";
+fn takeover_note(seat: &str) -> String {
+    format!("fleet seat launch: {seat} takes over this terminal - this shell becomes its own until it exits; `fleet seat start {seat}` or `fleet seat resume {seat}` opens it in a pane of its own instead")
+}
 const LAUNCH_SPEC_USAGE: &str = "usage: fleet launch --seat S [--cwd DIR] [--model M] [--effort LEVEL] [--room R] [--print] [--dry-run] [--] [claude args]";
 const SPAWN_USAGE: &str = "usage: fleet seat spawn <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]\n  Opens a window with a new talk: it mints a new session id and carries the fresh-start first turn.\nexample: fleet seat spawn my-agent --print";
 const RESUME_USAGE: &str = "usage: fleet seat resume <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]\n  Opens a window that goes on with the agent's last talk: it resumes the session the record names.\nexample: fleet seat resume my-agent";
@@ -117,6 +120,23 @@ pub(super) fn seat_caller<'a>(duty: &SeatsDuty, caller: Option<&'a str>) -> Opti
     let name = caller.map(str::trim).filter(|n| !n.is_empty() && crate::record::valid_name(n))?;
     // A register that does not read proves nothing, so no opener is named rather than guessed.
     duty.register().get_map(name).ok().flatten().map(|_| name)
+}
+
+/// The folder a start works in and, for a person who typed it in another checkout of the same repository, the lines that have
+/// it work there. The record's folder wins ([`start_cwd`]) and the answer did not say so: a reader of public 0.1.14 took the
+/// lane after `fleet seat add`, started the agent standing in it, and the agent committed on main.
+fn works_in(seat: &str, folder: &str, typed_in: Option<&str>, words: &[String]) -> Vec<String> {
+    let mut said = vec![format!("  it works in {folder}")];
+    let top = |at: &str| fleetd_infra::revlist_cache::show_toplevel_no_spawn(Path::new(at));
+    let repo = |at: &Path| fleetd_infra::routeread::common_gitdir(at);
+    if let (Some(here), Some(there)) = (typed_in.and_then(top), top(folder)) {
+        if here != there && repo(&here).is_some() && repo(&here) == repo(&there) {
+            let here = here.display().to_string();
+            said.push(format!("  you are in another folder of this repository: {here}. To have {seat} work there: fleet seat stop {seat} && fleet seat set {seat} --cwd {} && fleet {}",
+                crate::recipe::quote(&here), crate::recipe::join(words)));
+        }
+    }
+    said
 }
 
 pub(super) const START_CONFIRM_POLL_S: f64 = 0.5;
@@ -656,6 +676,20 @@ pub(super) fn join_opened(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     })
 }
 
+impl SeatsDuty {
+    /// Where the streams of `seat`'s own browser sessions stand (crate::agentbrowser), or why its web page cannot be shown.
+    pub fn browser_folders(&self, seat: &str) -> Result<Vec<std::path::PathBuf>, &'static str> {
+        const NOT_YET: &str = "Its web page is not shown before its next start.";
+        let record = self.register().get_map(seat).ok().flatten().ok_or("There is no such agent.")?;
+        if self.guest_sessions(seat).is_some() || super::observations::is_remote_node(&record) { return Err("It runs on another computer, so its web page cannot be shown here."); }
+        let settings = read_settings_map(&self.global_dir).unwrap_or_default();
+        let word = match own_key_file(&self.global_dir, &settings, seat) { Ok(OwnKey::File(key)) => crate::agentbrowser::word(Path::new(&key)), _ => None };
+        let named = record.get("agent_cmd").and_then(Value::as_str).and_then(|c| crate::devinstore::launch_env(c).remove("HOME"));
+        let home = named.or_else(|| std::env::var("HOME").ok()).filter(|h| h.starts_with('/'));
+        word.zip(home).and_then(|(word, home)| crate::agentbrowser::folders(Path::new(&home), &word)).ok_or(NOT_YET)
+    }
+}
+
 /// The key words of a start's environment: FLEETD_KEY_FILE when the seat has a key file, and [`crate::recipe::KEY_PLACE_ENV`]
 /// always, so a seat keyed after its start is found, and a shell of another seat never lends its own.
 fn key_env(global_dir: &Path, settings: &Map<String, Value>, seat: &str) -> Result<Vec<(String, String)>, String> {
@@ -719,7 +753,8 @@ pub(super) struct StartReq<'a> { pub(super) flags: &'a BTreeMap<&'a str, &'a str
     /// Whether THIS start is the headless helper's own ([`launch_headless_helper_with_fab`]): it alone stamps
     /// [`start_env::HELPER_AGENT_ENV`]. Every other start sheds an inherited one, so the mark names the helper and
     /// nothing else (see the shed in [`build_start`]).
-    pub(super) helper: bool }
+    pub(super) helper: bool,
+    pub(super) restores: bool }
 
 /// Whether `record` runs Claude Code (its harness `claude`, `claude-native` or `claude-proxy`; a record naming none is a
 /// native Claude seat): every start, relaunch and home preparation asks this one reading.
@@ -1330,16 +1365,19 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     // The release this start runs is resolved now, from the record's own program (start_release), never pinned by it.
     let (filled, _) = start_release(duty, &filled);
     let record = &filled;
-    let session = resume_session(seat, record, flags, mode, is_claude)?;
+    let session = resume_session(seat, record, flags, mode, is_claude, req.restores)?;
     // The conversation it had on the account it left is not opened on its project's own: a new one begins, and its first turn
     // names the old.
     let left = super::rehome::left_session(record);
     let session = session.filter(|s| left.as_ref().is_none_or(|(sid, _)| sid != s));
-    // FLEET CHOOSES THE ID for a family whose row carries a mint shape (opencode2 picks its own at launch and no
-    // hook reports it): a FRESH start mints it here, so the resume words below carry it and the record's one
-    // start write names it. A resume keeps the recorded id, a plan mints nothing (it writes nothing), and a
-    // start that fails writes nothing.
-    let minted = if !req.dry && session.is_none() && mode != StartMode::Resume { mint_session(seat, record)? } else { None };
+    let fresh_resume = req.restores && mode == StartMode::Resume && session.is_none();
+    let minted = if req.dry || session.is_some() || (mode == StartMode::Resume && !fresh_resume) { None }
+        else if is_claude {
+            let adopted = record.get("launch_args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
+            let words: Vec<String> = adopted.chain(tail.iter().cloned()).collect();
+            (prints(record, flags) && !req.helper).then(crate::fold::uuid4).filter(|id| passthrough_resume(seat, Some(id), &words, false).is_ok())
+        }
+        else { mint_session(seat, record)? };
     let session = minted.clone().or(session);
     // A seat whose launcher resumes its own session file needs no resume words: its recorded line IS the resume.
     let launcher_owned = !is_claude && crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some());
@@ -1390,9 +1428,10 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         dont_ask_turn = permission == fleetd_infra::startmode::DONT_ASK;
         let chosen = start_args::chosen_model(flags.get("--model").copied(), record, &settings_map);
         // The seat's launch_flags ride ahead of the caller's own words, which still come last.
-        let extra: Vec<String> = launch_words.iter().cloned().chain(tail.iter().cloned()).collect();
+        let begins = minted.iter().flat_map(|id| ["--session-id".to_owned(), id.clone()]);
+        let extra: Vec<String> = begins.chain(launch_words.iter().cloned()).chain(tail.iter().cloned()).collect();
         let (effort, replace_effort) = start_effort(duty, seat, record, &settings_map, flags.get("--effort").copied(), &extra)?;
-        let resume = passthrough_resume(seat, session.as_deref(), tail, false)?;
+        let resume = passthrough_resume(seat, session.as_deref().filter(|_| minted.is_none()), tail, false)?;
         // `claude --resume` finds a session by its plain transcript alone, so one a cold-file cleaner packed is put back
         // first; the packed copy stays, so nothing is lost when the start then fails.
         if let (false, Some(home), Some(sess)) = (req.dry, record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty()), session.as_deref()) {
@@ -1448,19 +1487,17 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         crate::recipe::named_model_guard(&rsettings, record, &argv, &[]).map_err(|e| e.to_string())?;
     }
     let reopened = !is_claude && !launcher_owned && session.is_some() && minted.is_none();
-    // A relaunch that reopens no conversation (a Devin one past seat.devin_resume_max_nodes, duty/relaunch.rs `outgrown`;
-    // a `--fresh` one, the only Claude Code relaunch with no session) starts fresh, so it takes the spawn's first turn,
-    // never "back after a restart".
-    let begins = (mode == StartMode::Relaunch && !launcher_owned && !reopened && (!is_claude || session.is_none())) || (left.is_some() && session.is_none());
+    let goes_on = session.as_deref().filter(|_| minted.is_none());
+    let begins = (mode == StartMode::Relaunch && !launcher_owned && !reopened && (!is_claude || goes_on.is_none())) || (left.is_some() && goes_on.is_none()) || fresh_resume;
     let turn_mode = if begins && mode != StartMode::Launch { StartMode::Spawn } else { mode };
     let open_rows = duty.open_rows.get().cloned();
     // A start of a Claude Code seat that resumes a session names the timers and watches its last process held
     // (duty/relaunch.rs `stopped_timers`).
-    let resumes = mode == StartMode::Relaunch || (session.is_some() && minted.is_none());
-    let timers = if req.timers && resumes && is_claude { session.as_deref().and_then(|s| super::relaunch::stopped_timers(record, s, Some((&duty.state_root.join("seats").join(format!("{seat}.relaunch.timers")), req.dry)))) } else { None };
+    let resumes = mode == StartMode::Relaunch || goes_on.is_some();
+    let timers = if req.timers && resumes && is_claude { goes_on.and_then(|s| super::relaunch::stopped_timers(record, s, Some((&duty.state_root.join("seats").join(format!("{seat}.relaunch.timers")), req.dry)))) } else { None };
     // A start that resumes a session names the helpers its last process cut, with the calls that continue each
     // (crate::helperdoor); a `--fresh` relaunch opens another conversation, so its list is that of the session it leaves.
-    let helpers = if req.timers && resumes { super::relaunch::cut_helpers(duty, seat, record, session.as_deref()) } else { None };
+    let helpers = if req.timers && resumes { super::relaunch::cut_helpers(duty, seat, record, goes_on) } else { None };
     let timers = match (timers, &helpers) { (Some(t), Some(h)) => Some(format!("{h}\n\n{t}")), (t, h) => h.clone().or(t) };
     let (first_turn, ride) = first_turn_of(&waiting_words(&duty.waiting_asks.get().and_then(|asks| asks(seat).ok()).unwrap_or_default()), &duty.global_dir, seat, harness, record, flags, turn_mode, &settings_map, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s), open_rows.as_ref(), timers.as_deref(), cwd)?;
     // A family whose argv carries no first turn has it typed into its new pane (TurnRide::Typed); it never rides argv too.
@@ -1537,6 +1574,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             start_env::PluginDirs::Unset => shed_names.push(start_env::PLUGIN_DIRS_ENV.into()),
             start_env::PluginDirs::Leave => {}
         }
+        env.extend([("PLAYWRIGHT_MCP_HEADLESS".into(), "1".into()), ("PLAYWRIGHT_MCP_ISOLATED".into(), "1".into())]);
         let mut adopted = crate::recipe::adopted_env(record);
         pre_shed.extend(start_env::shed_home_windows(record, &mut adopted));
         // A CLAUDE_CODE_PLUGIN_DIRS the record saved is not a refused name, so the adopted word replaced the list computed
@@ -1680,12 +1718,33 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             let _ = crate::recipe::extra_model_rows(&extra, &named, &[]);
         }
     }
+    if !env.contains_key(crate::agentbrowser::ENV) {
+        let word = if super::observations::is_remote_node(record) { None } else {
+            match own_key_file(&duty.global_dir, &settings_map, seat)? { OwnKey::File(key) => crate::agentbrowser::word(Path::new(&key)), _ => None }
+        };
+        let home = env.get("HOME").cloned().or_else(|| std::env::var("HOME").ok()).filter(|h| h.starts_with('/'));
+        let word = word.filter(|w| req.dry || home.as_deref().is_some_and(|h| {
+            crate::agentbrowser::keep_logins(Path::new(h), w, crate::recipe::which_on_path("agent-browser").is_some()).map_err(|e| eprintln!("{seat}: its saved browser logins were not linked ({e}), so it starts with no browser word of its own")).is_ok()
+        }));
+        match word {
+            Some(word) => {
+                env.insert(crate::agentbrowser::ENV.into(), word);
+                env.entry("AGENT_BROWSER_STREAM_QUALITY".into()).or_insert_with(|| "40".into());
+            }
+            None if std::env::var_os(crate::agentbrowser::ENV).is_some() || inherited.is_some_and(|m| m.contains_key(crate::agentbrowser::ENV)) => pre_shed.push(crate::agentbrowser::ENV.into()),
+            None => {}
+        }
+    }
+    // After every word is set, for the box is made of them.
+    let boxed = projectbox::of(duty, seat, record, cwd, &settings_map, &mut env, &crate::recipe::which_on_path).map_err(|why| format!("{seat}: {why}"))?;
+    if let Some(boxed) = boxed.as_ref().filter(|_| !req.dry) { boxed.prepare().map_err(|why| format!("{seat}: {why}"))?; }
     let mut unset = start_env::unset_names(&settings_map, record);
     for n in pre_shed.into_iter().chain(shed_names) { if !unset.iter().any(|u| u == &n) { unset.push(n); } }
     // A name the start sets is never also unset (a proxy's ANTHROPIC_BASE_URL): the line's `env -u` would be a no-op, and an
     // in-place exec that applied its unset list after its env would drop it.
     unset.retain(|n| !env.contains_key(n));
-    let argv = sandboxed(duty, seat, record, cwd, argv, &env)?;
+    let mut argv = sandboxed(duty, seat, record, cwd, argv, &env, boxed.as_ref().map(|b| b.mounts.clone()))?;
+    if let Some(boxed) = &boxed { argv = boxed.bare(argv, env.keys().chain(prepend.iter().map(|(name, _)| name)))?; }
     if let Some(sid) = session.as_deref().filter(|_| mode == StartMode::Resume && shell_line && reopened) {
         // Use the relaunch store proof on the actual command. A wrapped or remote start cannot prove its local HOME.
         let probe = crate::recipe::Start { argv: argv.clone(), session: Some(sid.to_owned()),
@@ -1702,6 +1761,10 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     // first turn, so [`Start::add_to_turn`] leaves it as it is and the mode still rides the notes).
     if dont_ask_turn { start.append_line_to_turn(start_permission::DONT_ASK_TURN_LINE); }
     if let Some((sid, _)) = left { start.append_line_to_turn(&format!("Your project now has a Claude account of its own, so this is a new conversation; the one before it is session {sid}, and `cv show {sid}` reads it.")); }
+    if let Some(path) = duty.program_path.as_deref().filter(|_| mode != StartMode::Launch && !super::observations::is_remote_node(record)) {
+        let pinned = start.pin_pane_program(Some(path));
+        if mode == StartMode::Spawn && !req.helper { pinned.map_err(|why| format!("REFUSED - {why}"))?; }
+    }
     Ok((start, is_claude))
 }
 
@@ -1846,8 +1909,10 @@ fn beside_program(cmd: &str, cli: Option<&str>, words: &str, deep: bool) -> Opti
     let mut rest = spans[from..].iter().skip_while(|s| word(s) == "env" || (word(s).contains('=') && !word(s).starts_with('-')));
     let program = rest.next()?;
     let name = word(program);
-    let base = name.rsplit('/').next();
-    if base == Some(cli) && !name.contains(['\'', '"', '=']) {
+    // A path the start wrote quoted (a home with a space in it) is that program still.
+    let path = crate::recipe::split_words(name).ok().and_then(|mut w| w.pop()).filter(|p| p.starts_with('/') && crate::recipe::quote(p) == name);
+    let base = path.as_deref().unwrap_or(name).rsplit('/').next();
+    if base == Some(cli) && (path.is_some() || !name.contains(['\'', '"', '='])) {
         return Some(format!("{} {words}{}", &cmd[..program.1], &cmd[program.1..]));
     }
     if !deep || !matches!(base, Some("sh" | "bash")) || rest.next().map(word) != Some("-c") { return None; }
@@ -1867,7 +1932,7 @@ fn mint_session(seat: &str, record: &Map<String, Value>) -> Result<Option<String
     Ok(port.minted(&fleetd_infra::crypto::hex_encode(&bytes)))
 }
 
-fn resume_session(seat: &str, record: &Map<String, Value>, flags: &BTreeMap<&str, &str>, mode: StartMode, is_claude: bool) -> Result<Option<String>, String> {
+fn resume_session(seat: &str, record: &Map<String, Value>, flags: &BTreeMap<&str, &str>, mode: StartMode, is_claude: bool, restore: bool) -> Result<Option<String>, String> {
     let verb = match mode { StartMode::Start => "start", StartMode::Launch => "launch", StartMode::Spawn => "spawn", StartMode::Resume => "resume", StartMode::Relaunch => "relaunch" };
     let named = match flags.get("--resume").map(|n| n.trim()) {
         Some("") => return Err(format!("{seat}: --resume names an empty session; no session was started")),
@@ -1887,6 +1952,12 @@ fn resume_session(seat: &str, record: &Map<String, Value>, flags: &BTreeMap<&str
     if !recorded.is_empty() && (!is_claude || recorded.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
         return Ok(Some(recorded.to_owned()));
     }
+    let absent = match record.get("session") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
+    if restore && absent { return Ok(None); }
     Err(format!("refusing to resume {seat} — seat session UNKNOWN: its record names no session to resume, and a resume never starts a fresh conversation in its place; `fleet seat spawn {seat}` starts a fresh one. No session was started"))
 }
 
@@ -1927,10 +1998,10 @@ fn put_seat_rec(duty: &SeatsDuty, seat: &str, rec: &Value) {
 /// the timers or runs the start for real sets those fields itself and stands its own `StartReq`.
 #[cfg(test)]
 fn dry_start_req<'a>(flags: &'a BTreeMap<&'a str, &'a str>, mode: StartMode, helper: bool) -> StartReq<'a> {
-    StartReq { flags, tail: &[], mode, inherited: None, exec: false, dry: true, timers: false, helper }
+    StartReq { flags, tail: &[], mode, inherited: None, exec: false, dry: true, timers: false, helper, restores: false }
 }
 
-fn sandboxed(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, argv: Vec<String>, env: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+fn sandboxed(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, argv: Vec<String>, env: &BTreeMap<String, String>, boxed: Option<crate::recipe::Listed>) -> Result<Vec<String>, String> {
     let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let req = crate::recipe::BwrapRequest {
         seat: seat.to_owned(),
@@ -1943,6 +2014,7 @@ fn sandboxed(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Pa
             release_dir: None,
         },
         user_home: std::env::var("HOME").ok().filter(|s| !s.is_empty()),
+        boxed,
         ..Default::default()
     };
     let harness = record.get("harness").and_then(Value::as_str);
@@ -2005,7 +2077,7 @@ pub(super) fn seat_recipe(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat recipe: the register did not read: {err}")),
     };
     let cwd = start_cwd(cwd_flag, &record, call).unwrap_or_else(|| duty.global_dir.parent().unwrap_or(&duty.global_dir).to_path_buf());
-    let (start, _) = match build_start(duty, seat, &record, &cwd, StartReq { flags: &BTreeMap::new(), tail: &[], mode: StartMode::Launch, inherited: None, exec: false, dry: true, timers: true, helper: false }) { Ok(b) => b, Err(e) => return CliAnswer::refuse(1, format!("fleet seat recipe: {e}")) };
+    let (start, _) = match build_start(duty, seat, &record, &cwd, StartReq { flags: &BTreeMap::new(), tail: &[], mode: StartMode::Launch, inherited: None, exec: false, dry: true, timers: true, helper: false, restores: false }) { Ok(b) => b, Err(e) => return CliAnswer::refuse(1, format!("fleet seat recipe: {e}")) };
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE);
     let smap = read_settings_map(&duty.global_dir).unwrap_or_default();
     let pane_host_owned = record
@@ -2181,7 +2253,7 @@ fn launch_headless_helper_with_fab_for(
     let mut helper_rec = record.clone();
     helper_rec.insert("worktree".to_owned(), json!(room.to_string_lossy()));
     helper_rec.insert("pane_host".to_owned(), json!("headless"));
-    let (mut start, _) = build_start(duty, seat, &helper_rec, &room, StartReq { flags: &flags, tail: &tail, mode: StartMode::Spawn, inherited: None, exec: false, dry: false, timers: true, helper: true })?;
+    let (mut start, _) = build_start(duty, seat, &helper_rec, &room, StartReq { flags: &flags, tail: &tail, mode: StartMode::Spawn, inherited: None, exec: false, dry: false, timers: true, helper: true, restores: false })?;
     start.env.insert(start_env::HELPER_AGENT_ENV.to_owned(), helper_agent_id(seat, &own));
     if claude_harness(&record) { start_env::mark_runner(&mut start.env, &own); }
     start.title = helper_title(seat, row);
@@ -2237,7 +2309,7 @@ fn helper_slug(text: &str) -> String {
 }
 
 /// The agent id a helper's start carries ([`start_env::HELPER_AGENT_ENV`]): `helper-<seat>-<row>`, one per seat and row.
-fn helper_agent_id(seat: &str, row: &str) -> String {
+pub fn helper_agent_id(seat: &str, row: &str) -> String {
     format!("helper-{}-{}", helper_slug(seat), helper_slug(row))
 }
 
@@ -3069,17 +3141,12 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         if let Some(ensure) = &duty.proxy_ensure { if let Err(err) = ensure(&record) { return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - proxy config: {err}; no session was started"))); } }
     }
     let inherited = call.request.get("env").and_then(Value::as_object);
-    let (mut start, _) = match build_start(duty, &seat, &record, &cwd, StartReq { flags, tail, mode, inherited, exec: mode == StartMode::Launch && !dry, dry, timers: true, helper: false }) {
+    // A host's pane handle is not proof of an agent: a spawn's program is looked up in the build, before a plan is
+    // printed, a home prepared or a pane asked for.
+    let (start, _) = match build_start(duty, &seat, &record, &cwd, StartReq { flags, tail, mode, inherited, exec: mode == StartMode::Launch && !dry, dry, timers: true, helper: false, restores }) {
         Ok(built) => built,
         Err(err) => return reply(CliAnswer::refuse(1, format!("{label}: {err}"))),
     };
-    // A host's pane handle is not proof of an agent. Check the command before printing a plan, preparing a home,
-    // or asking any adapter for a pane. A pane on another node has that node's programs, which are not looked up here.
-    if let Some(path) = duty.program_path.as_deref().filter(|_| mode == StartMode::Spawn && !super::observations::is_remote_node(&record)) {
-        if let Err(why) = start.pin_pane_program(Some(path)) {
-            return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {why}")));
-        }
-    }
     // A start never runs beside the seat's own live process. `fleet seat relaunch` replaces a live seat; `fleet seat
     // close` sets it down first. A dry run of the seat is refused here too; `fleet launch --print` only prints a line.
     let census = duty.walk_census();
@@ -3142,9 +3209,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
             &format!("{label} by {asked_by}: launched{sess_note} in {}{}", start.cwd, start.mode_note()),
         );
         let inherited_path = call.request.get("env").and_then(|e| e.get("PATH")).and_then(Value::as_str);
-        // A launch execs in the caller's shell, so the warning rides the answer's notes: the client prints them before it
-        // execs (go/client/cmd/fleet/seat.go cliFinishEnd), and a trusted folder still prints nothing.
-        let notes: Vec<String> = start.mode_said.clone().into_iter().chain(duty.start_trust_warning(&seat, &record, &cwd, false)).chain(crate::team::join_at_open(&duty.global_dir, &seat, &record, call.caller)).chain(desk).chain(account.clone()).collect();
+        let notes: Vec<String> = std::iter::once(takeover_note(&seat)).chain(start.mode_said.clone()).chain(duty.start_trust_warning(&seat, &record, &cwd, false)).chain(crate::team::join_at_open(&duty.global_dir, &seat, &record, call.caller)).chain(desk).chain(account.clone()).collect();
         return json!({"lines": [], "notes": notes, "rc": 0, "exec": {"argv": start.argv, "env": start.exec_env(inherited_path), "cwd": start.cwd, "unset": start.exec_unset()}});
     }
     let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), verb) { Ok(h) => h, Err(e) => return reply(CliAnswer::refuse(1, e)) };
@@ -3197,9 +3262,12 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
             // Looked at once the start is confirmed and recorded: a CLI draws its page a second or so after its pane opens.
             // One drawn later still is the prompt watch's to say. The rc stays 0, as a relaunch's does: the start went in, and
             // the boot pass, the wall door and `fleet fleet wake` count any other rc as a failed start and ask again.
-            let waits = waits_at_page(duty, host.as_ref(), &seat, &handle);
+            let waits = waits_at_page(duty, host.as_ref(), &seat, &handle, &record);
             duty.live_set_due.store(true, std::sync::atomic::Ordering::Release);
             let mut lines = vec![format!("fleet seat {verb} {seat}: {}", waits.unwrap_or_else(|| format!("started handle={handle}")))];
+            // A seat starts others from its own room, so only a person is told how to bring the agent to where they are.
+            let typed_in = call.request.get("cwd").and_then(Value::as_str).filter(|_| !restores && !flags.contains_key("--cwd") && seat_caller(duty, call.caller_text("name")).is_none() && !super::observations::is_remote_node(&record));
+            lines.extend(works_in(&seat, &start.cwd, typed_in, full_words));
             lines.extend(join_note);
             note_test(duty, &seat, test_value.as_ref(), &mut lines);
             lines.extend(start.mode_said.clone().into_iter().chain(moved).chain(desk).map(|line| format!("  {line}")));
@@ -3239,10 +3307,11 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     }
 }
 
-/// The page the pane a start made waits at, in the words the start answers with ([`crate::cliprompt::waits`]).
-pub(super) fn waits_at_page(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, handle: &str) -> Option<String> {
+/// The page the pane a start made waits at, in the words the start answers with ([`crate::cliprompt::waits`]). `record` is
+/// the seat's record just written, read for the program whose own sign-in page the pane may be standing at.
+pub(super) fn waits_at_page(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, handle: &str, record: &Map<String, Value>) -> Option<String> {
     let rows = crate::cliprompt::guarding(&super::DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root });
-    crate::cliprompt::waits(&host.tail(handle, 40).ok()?, &rows, seat, handle)
+    crate::cliprompt::waits(&host.tail(handle, 40).ok()?, &rows, seat, handle, record)
 }
 
 pub(super) fn pane_quota_line(duty: &SeatsDuty, record: &Map<String, Value>, seat: &str, handle: &str) -> Option<String> {
@@ -3512,7 +3581,7 @@ mod sandboxed_socket_tests {
         std::fs::write(global.join("settings.json"), json!({"seats.sandbox_mode": "bwrap"}).to_string()).unwrap();
         let duty = SeatsDuty::new(&global, &state_root, None);
         let record = json!({"harness": "claude-native"}).as_object().unwrap().clone();
-        let out = sandboxed(&duty, "seat-a", &record, &work, vec!["claude".to_owned()], &BTreeMap::new())
+        let out = sandboxed(&duty, "seat-a", &record, &work, vec!["claude".to_owned()], &BTreeMap::new(), None)
             .expect("bwrap is on PATH, so the start wraps");
         let sock = state_root.join("run").join("fleetd.sock").to_string_lossy().into_owned();
         assert!(
@@ -3554,7 +3623,7 @@ mod sandboxed_socket_tests {
         .clone();
         let duty = SeatsDuty::new(&global, &state_root, None);
         let (start, _) = build_start(&duty, "g5-sandboxed-live", &record, &work, StartReq {
-            flags: &BTreeMap::new(), tail: &[], mode: StartMode::Launch, inherited: None, exec: false, dry: false, timers: false, helper: false,
+            flags: &BTreeMap::new(), tail: &[], mode: StartMode::Launch, inherited: None, exec: false, dry: false, timers: false, helper: false, restores: false,
         })
         .expect("the confined start builds: bwrap is on this node's PATH");
         let want = sock.to_string_lossy().into_owned();
@@ -4297,9 +4366,9 @@ mod headless_helper_tests {
         for d in [&global.join("seats"), &state, &wt] { std::fs::create_dir_all(d).unwrap(); }
         let duty = SeatsDuty::new(&global, &state, None);
 
-        // Case 1: live fleet-demomc.json shape (no "cli" field, agent_cmd carries --model gemini-4-neon-high).
+        // Case 1: live fleet-demonc.json shape (no "cli" field, agent_cmd carries --model gemini-4-neon-high).
         let rec_no_cli = json!({
-            "seat": "fleet-demomc",
+            "seat": "fleet-demonc",
             "harness": crate::recipe::VENDOR_CLI,
             "family": "gemini-agy",
             "model": "gemini-4-neon-high",
@@ -4308,7 +4377,7 @@ mod headless_helper_tests {
         });
         let flags = BTreeMap::from([("--model", "claude-sonnet-5-5-high")]);
         let req = || dry_start_req(&flags, StartMode::Spawn, true);
-        let (start, _) = build_start(&duty, "fleet-demomc", rec_no_cli.as_object().unwrap(), &wt, req()).expect("build_start succeeds");
+        let (start, _) = build_start(&duty, "fleet-demonc", rec_no_cli.as_object().unwrap(), &wt, req()).expect("build_start succeeds");
         let line = start.argv.last().unwrap();
         assert!(line.contains("--model claude-sonnet-5-5-high"), "must rewrite --model in agent_cmd: {line}");
         assert!(!line.contains("gemini-4-neon-high"), "old model must not remain in agent_cmd: {line}");
@@ -4317,34 +4386,34 @@ mod headless_helper_tests {
         // Case 2: agent_cmd carries no --model flag yet -> must splice --model claude-sonnet-5-5-high.
         let mut rec_bare = rec_no_cli.clone();
         rec_bare["agent_cmd"] = json!("env HOME=/h/acct2 /usr/bin/agy --dangerously-skip-permissions");
-        let (start_bare, _) = build_start(&duty, "fleet-demomc", rec_bare.as_object().unwrap(), &wt, req()).expect("build_start bare succeeds");
+        let (start_bare, _) = build_start(&duty, "fleet-demonc", rec_bare.as_object().unwrap(), &wt, req()).expect("build_start bare succeeds");
         let line_bare = start_bare.argv.last().unwrap();
         assert!(line_bare.contains("--model claude-sonnet-5-5-high"), "must splice --model when absent: {line_bare}");
 
         // Case 3: catalog seat with "cli": "agy" launched as a helper with a 3p Claude model.
         let mut rec_cli = rec_no_cli.clone();
         rec_cli["cli"] = json!("agy");
-        let (start_cli, _) = build_start(&duty, "fleet-demomc", rec_cli.as_object().unwrap(), &wt, req()).expect("agy helper accepts 3p model");
+        let (start_cli, _) = build_start(&duty, "fleet-demonc", rec_cli.as_object().unwrap(), &wt, req()).expect("agy helper accepts 3p model");
         let line_cli = start_cli.argv.last().unwrap();
         assert!(line_cli.contains("--model claude-sonnet-5-5-high"), "cli=agy helper must rewrite --model: {line_cli}");
 
         // Case 4: launch_headless_helper_with_fab_for passes HelperTarget.model through to argv + FLEET_LAUNCH_MODEL.
-        let lane = "helper-fleet-demomc-task-14882";
+        let lane = "helper-fleet-demonc-task-14882";
         let (repo, hwt) = init_repo_with_standing_helper_wt(&user, lane);
         std::fs::write(global.join("settings.json"), json!({"seats.headless_state_root": state}).to_string()).unwrap();
         let agy_stub = write_stub_fab(&user, "agy", "printf 'LAUNCH_MODEL=%s\\n' \"$FLEET_LAUNCH_MODEL\"; printf 'ARG=%s\\n' \"$@\"");
         let helper_rec = json!({
-            "seat": "fleet-demomc",
+            "seat": "fleet-demonc",
             "harness": crate::recipe::VENDOR_CLI,
             "family": "gemini-agy",
             "model": "gemini-4-neon-high",
             "worktree": repo,
             "agent_cmd": format!("env HOME={} {} --dangerously-skip-permissions --model gemini-4-neon-high", user.display(), agy_stub.display()),
         });
-        put_seat_rec(&duty, "fleet-demomc", &helper_rec);
+        put_seat_rec(&duty, "fleet-demonc", &helper_rec);
         let fab = write_stub_fab(&user, "fab-claim-model", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", hwt.display()));
         let target = HelperTarget { model: Some("claude-sonnet-5-5-high".into()), ..Default::default() };
-        let handle = launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, Some(&target), fab.as_os_str())
+        let handle = launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, Some(&target), fab.as_os_str())
             .expect("launch_headless_helper with model succeeds");
         let log_path = state.join("panes").join(format!("{handle}.log"));
         let log = crate::testwait::until("helper model launch output", || {
@@ -4362,7 +4431,7 @@ mod headless_helper_tests {
     fn agy_3p_helper_stops_at_five_hour_wall_and_resumes_after_reset() {
         let user = std::env::temp_dir().join(format!("g5-agy-3p-5h-wall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&user);
-        let (global, lane) = (user.join("fleet/_global"), "helper-fleet-demomc-task-14882");
+        let (global, lane) = (user.join("fleet/_global"), "helper-fleet-demonc-task-14882");
         let (state, dot_state) = (global.join("fleetd-front"), global.join(".state"));
         let (repo, hwt) = init_repo_with_standing_helper_wt(&user, lane);
         let (a1h, a2h) = (user.join("agy-homes/acct1"), user.join("agy-homes/acct2"));
@@ -4375,10 +4444,10 @@ mod headless_helper_tests {
         let agy_stub = write_stub_fab(&user, "agy", "printf 'RAN=%s\\n' \"$FLEET_LAUNCH_MODEL\"");
         let fab_flag = user.join("fab-called.txt");
         let fab = write_stub_fab(&user, "fab-claim-3p", &format!("echo 1 >> '{}'; printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", fab_flag.display(), hwt.display()));
-        let rec_path = duty.register().own_path("fleet-demomc");
+        let rec_path = duty.register().own_path("fleet-demonc");
         std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
         let write_seat = |home: &Path| std::fs::write(&rec_path, json!({
-            "seat": "fleet-demomc", "harness": crate::recipe::VENDOR_CLI, "family": "gemini-agy",
+            "seat": "fleet-demonc", "harness": crate::recipe::VENDOR_CLI, "family": "gemini-agy",
             "model": "gemini-4-neon-high", "worktree": repo,
             "agent_cmd": format!("env HOME={} {} --dangerously-skip-permissions --model gemini-4-neon-high", home.display(), agy_stub.display())
         }).to_string()).unwrap();
@@ -4400,22 +4469,22 @@ mod headless_helper_tests {
         };
         let t_3p = HelperTarget { model: Some("claude-sonnet-5-5-high".into()), ..Default::default() };
         write_meter(0.0, now + 3600.0, 0.95, 0.80);
-        let err = launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
+        let err = launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
         assert!(err.contains("3p-5h") && err.contains("acct2") && !fab_flag.exists(), "{err}");
-        let rec_map = duty.register().get_map("fleet-demomc").unwrap().unwrap();
+        let rec_map = duty.register().get_map("fleet-demonc").unwrap().unwrap();
         let flags = BTreeMap::from([("--model", "claude-sonnet-5-5-high")]);
-        let req_live = StartReq { flags: &flags, tail: &[], mode: StartMode::Spawn, inherited: None, exec: false, dry: false, timers: false, helper: true };
-        let err_s = build_start(&duty, "fleet-demomc", &rec_map, &repo, req_live).unwrap_err();
+        let req_live = StartReq { flags: &flags, tail: &[], mode: StartMode::Spawn, inherited: None, exec: false, dry: false, timers: false, helper: true, restores: false };
+        let err_s = build_start(&duty, "fleet-demonc", &rec_map, &repo, req_live).unwrap_err();
         assert!(err_s.contains("3p-5h") && err_s.contains("acct2"), "{err_s}");
-        launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, None, fab.as_os_str()).expect("gemini unaffected");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, None, fab.as_os_str()).expect("gemini unaffected");
         write_meter(0.0, now - 5.0, 0.95, 0.80);
-        launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("resumes after reset");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("resumes after reset");
         write_meter(0.50, now + 3600.0, 0.0, 0.80);
-        let err_w = launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
+        let err_w = launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
         assert!(err_w.contains("3p-weekly") && err_w.contains("acct2"), "{err_w}");
         write_meter(0.0, now + 3600.0, 0.95, 0.80);
         write_seat(&a1h);
-        launch_headless_helper_with_fab_for(&duty, "fleet-demomc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("pinned acct1 allowed");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demonc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("pinned acct1 allowed");
         let _ = std::fs::remove_dir_all(&user);
     }
 

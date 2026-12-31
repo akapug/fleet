@@ -19,6 +19,8 @@ fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-land = { path = "../fleetd-land" }
+# The one reader of a word of chat.join_rooms (`Join::read`), for the Guards page's line on members.
+fleetd-line = { path = "../fleetd-line" }
 fleetd-room = { path = "../fleetd-room" }
 # A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
 # and writes it there, never a store of its own.
@@ -35,13 +37,16 @@ serde_json.workspace = true
 rustls.workspace = true
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
+[build-dependencies]
+# build.rs reads src/write_routes.rs, whose rows name a right.
+fleetd-room = { path = "../fleetd-room" }
+serde_json.workspace = true
+
 [dev-dependencies]
 fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 # Self dev-dep keeps fleetd-console's test-build feature set unified with `--workspace` for warm-slot reuse.
 fleetd-console = { path = ".", features = ["test-support"] }
 # The one test that asks the public-push rule what a press on the Guards page did.
 fleetd-hooks = { path = "../fleetd-hooks" }
-# What he types on his page reaches an agent over the line to ourselves; the test goes the whole way.
-fleetd-line = { path = "../fleetd-line" }
 rusqlite.workspace = true
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

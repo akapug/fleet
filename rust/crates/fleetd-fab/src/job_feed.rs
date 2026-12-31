@@ -183,6 +183,7 @@ impl FabStore for FedStore {
         self.feed.publish(self.inner.snapshot());
         done
     }
+    fn finished_db(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> { self.inner.finished_db() }
     fn job_beyond_snapshot(&self, job_id: &str) -> Result<Option<StoreSnapshot>, FabError> { self.inner.job_beyond_snapshot(job_id) }
     fn read_back_job(&self, job_id: &str) -> Result<Option<crate::store::JobRecord>, FabError> { self.inner.read_back_job(job_id) }
     fn persist_job_extra(

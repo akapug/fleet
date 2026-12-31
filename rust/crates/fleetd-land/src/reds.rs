@@ -273,6 +273,14 @@ impl Reds {
             _ => false,
         }
     }
+
+    /// Its last hunt ended with no change to take out and it was never green on main since: a pass on the newest head
+    /// still owes the log the row that closes it ([Engine::main_first]), or nothing ever says it is over.
+    pub fn told_no_change(&self, red: &Red) -> bool {
+        red.last_green.is_none()
+            && red.old_words.is_none()
+            && self.ended.get(&red.test).is_some_and(|e| e.how == Ending::NoChange && e.first_red == red.first_red.commit)
+    }
 }
 
 #[cfg(test)]
@@ -297,7 +305,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=6 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None }));
         }
         say(Event::Listed { place: place(6), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let words = |p: &Proof| {
@@ -353,7 +361,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=3 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None }));
         }
         say(Event::Listed { place: place(3), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let red = |n: u64| {
@@ -377,7 +385,7 @@ mod tests {
     /// A head landed on main, and one of its tests answered red on it.
     fn landed_and_answered(log: &mut Rows, n: u64, test: &TestId, job: &str) {
         let touched = Touched::default();
-        log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
         let check = Check::Test(test.clone());
         log.append(1, Event::Answered(Proof { check, place: place(n), answer: Answer::Failed, inputs: None, runner: "box".into(), job: job.into(), started_ms: 1, ended_ms: 1, core_ms: 1, tests_ms: 0 })).unwrap();
     }
@@ -405,7 +413,7 @@ mod tests {
         log.append(1, Event::Listed { place: place(1), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] }).unwrap();
         for n in 2..=4 {
             let touched = Touched::default();
-            log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+            log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
         }
         // The listing of c2 no longer holds it: it is gone from main, and an answer that came after is no red of main.
         log.append(1, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone: vec![test.clone()] }).unwrap();
@@ -434,7 +442,7 @@ mod tests {
         let mut reds = Reds::default();
         reds.follow(&log).unwrap();
         assert_eq!(reds.open().len(), 1);
-        log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
         // behind.rs computes gone only from previously listed names, and there were none.
         log.append(3, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone: vec![] }).unwrap();
         reds.follow(&log).unwrap();
@@ -457,7 +465,7 @@ mod tests {
             if listed {
                 log.append(1, Event::Listed { place: place(1), reads: reads(), guards: vec![], gone: vec![] }).unwrap();
             }
-            log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+            log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
             landed_and_answered(&mut log, 3, &t, "new");
             let gone = if listed { vec![t.clone()] } else { vec![] };
             log.append(4, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone }).unwrap();

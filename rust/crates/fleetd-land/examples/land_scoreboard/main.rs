@@ -977,7 +977,7 @@ impl Shop for Toy {
         }
         let mut bodies: HashMap<usize, String> = HashMap::new();
         let mut body = |f: usize| bodies.entry(f).or_insert_with(|| self.read(place.commit.as_str(), f)).clone();
-        Ok(self.known.iter().enumerate().map(|(t, k)| Listed { test: k.id.clone(), reads: Some(self.digest(t, place.tree.as_str(), &mut body).into()), danger: true }).collect())
+        Ok(self.known.iter().enumerate().map(|(t, k)| Listed { test: k.id.clone(), reads: Some(self.digest(t, place.tree.as_str(), &mut body).into()), danger: true, door: false }).collect())
     }
     /// Each answer as it comes, as the boxes of a real project hand them over.
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
@@ -1539,7 +1539,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
     };
     // The log begins with the seed on main and every test green there.
     let first = Place { commit: oid(&seed), tree: oid(&git(&toy.repo, &["rev-parse", &format!("{seed}^{{tree}}")])), parent: oid(&seed) };
-    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None };
     if left.is_none() {
         toy.append(0, Event::Landed(landed)).expect("the log takes the seed");
     }

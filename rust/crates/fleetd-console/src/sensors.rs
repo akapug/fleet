@@ -2,16 +2,17 @@
 //! exchanges, its status line, and where a live lane is followed from.
 
 use crate::backing::{
-    read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document,
+    read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document, whole_tail_lines,
     FileStamp, ReadError, ReadLimits,
 };
+use crate::byte_cache::ByteCache;
 use crate::owner_reads::mask_dotted_email;
 use crate::roster::epoch_secs;
 use fleetd_infra::filecache::AppendProbe;
 use fleetd_infra::fs::{open_no_follow, read_no_follow};
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
@@ -28,6 +29,8 @@ struct SeatEntry {
     room: Option<String>,
     session: Option<String>,
     config_home: Option<String>,
+    /// Its whole record, where its program is OpenCode, whose own store holds what was said ([`own_talk`]).
+    opencode: Option<Map<String, Value>>,
 }
 
 struct Scope {
@@ -96,6 +99,7 @@ fn read_seat_records(root: &Path, limits: &ReadLimits) -> Result<(BTreeMap<Strin
             room: str_field(&val, "room"),
             session: str_field(&val, "session"),
             config_home: str_field(&val, "config_home"),
+            opencode: val.as_object().filter(|r| fleetd_seats::recipe::program_row(r).is_some_and(|p| p.name == "opencode")).cloned(),
         });
     }
     Ok((map, total_bytes))
@@ -475,14 +479,16 @@ fn line_visible_in_tail(line_start: u64, file_len: u64, cap: u64) -> bool {
     file_len <= cap || line_start > file_len - cap
 }
 
+/// The `[start, end)` of the whole lines in a tail read's `bytes`: `end` stops before a trailing
+/// partial line, and a `cut` read's torn first line is skipped by [`whole_tail_lines`].
+fn whole_lines_span(bytes: &[u8], cut: bool) -> (usize, usize) {
+    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+    (end - whole_tail_lines(&bytes[..end], cut).len(), end)
+}
+
 /// An agent's newest words and the file byte offset where that line starts.
 fn newest_said_at(bytes: &[u8], base_offset: u64, cut: bool, scope: &Scope) -> Option<(u64, Value)> {
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let start = if cut {
-        bytes[..end].iter().position(|&b| b == b'\n').map_or(end, |nl| nl + 1)
-    } else {
-        0
-    };
+    let (start, end) = whole_lines_span(bytes, cut);
     let mut cursor = end;
     while cursor > start {
         let line_end = cursor - 1;
@@ -559,6 +565,15 @@ type Find = fn(&SeatEntry) -> (Option<PathBuf>, Option<String>);
 
 const NO_TRANSCRIPT: &str = "keeps no transcript this page can read";
 
+/// What `seat`'s window shows, as a page may show it: no control character, and then masked and sealed as its own words
+/// are. A screen wrapped by its pane is read line by line, so a secret broken over two rows is not found.
+pub(crate) fn screened(seat: &str, text: &str, root: &Path, global: &Path, limits: &ReadLimits) -> Result<String, String> {
+    let (members, _) = read_seat_records(root, limits).map_err(|why| format!("seat records: {why}"))?;
+    let scope = build_scope(root, global, limits, &members);
+    if scope.is_seat_closed(seat) { return Err("sealed: it belongs to a project outside this page's".into()); }
+    Ok(scope.screen(&fleetd_infra::text::dsan(text)))
+}
+
 /// Rooms and rows of each that one agent's page reads for its last posts.
 const POST_ROOMS: usize = 4;
 const POST_ROWS: usize = 400;
@@ -605,6 +620,29 @@ fn own_transcript(entry: &SeatEntry, program: &str, scope: &Scope, find: Find) -
     }
 }
 
+/// What was said in the session of an agent whose program is OpenCode: the lines of a transcript, as [`words_in`] and [`typed`] read
+/// them, whether earlier ones are not here, and the mark a [`Follow`] goes on from. None for another program's, for a closed one, and
+/// for one whose record names no session.
+fn own_talk(entry: &SeatEntry, scope: &Scope, global: &Path) -> Option<Result<(Vec<u8>, bool, u64), String>> {
+    let store = fleetd_seats::opencodestore::store_of(global, &entry.seat, entry.opencode.as_ref()?).filter(|_| !scope.is_seat_closed(&entry.seat))?;
+    let session = entry.session.as_ref()?;
+    // An agent that never ran has none yet.
+    if !store.exists() { return Some(Ok((Vec::new(), false, 0))); }
+    Some(fleetd_seats::opencodestore::talk(&store, session).map_err(|_| "its program's own store did not read".to_owned()).map(|talk| {
+        let mut lines = Vec::new();
+        for s in &talk.spoke {
+            let line = if s.agent {
+                json!({"type": "assistant", "timestamp": s.at, "message": {"content": [{"type": "text", "text": s.text}], "stop_reason": if s.ended { "end_turn" } else { "tool_use" }}})
+            } else {
+                json!({"type": "user", "timestamp": s.at, "message": {"content": s.text}})
+            };
+            lines.extend_from_slice(line.to_string().as_bytes());
+            lines.push(b'\n');
+        }
+        (lines, talk.earlier, talk.mark)
+    }))
+}
+
 /// The end of a transcript, and whether an earlier part is not here.
 fn tail_of(path: &Path, tail: u64) -> Result<(Arc<[u8]>, bool), String> {
     match read_opt(path, tail, true) {
@@ -644,41 +682,46 @@ pub(crate) type SaidEntry = HeldEntry<SaidIncremental>;
 type SaidKey = (PathBuf, u64, u64);
 
 /// What a front holds of the transcripts it read, keyed and stamped: the answer serves while its file stands as it was
-/// read, the append probe serves a file that has grown since, and the oldest tick goes at the cap.
-struct HeldCache<K, I> {
+/// read, the append probe serves a file that has grown since, and the longest unused goes at the cap. The order and the
+/// cap are `crate::byte_cache::ByteCache`'s now; `tick` only feeds the stamp the kept entries carry between fronts.
+struct HeldCache<K, I>
+where
+    K: Clone + Eq + std::hash::Hash,
+{
     tick: u64,
-    entries: HashMap<K, HeldEntry<I>>,
+    entries: ByteCache<K, HeldEntry<I>>,
 }
 
-impl<K, I> Default for HeldCache<K, I> { fn default() -> Self { Self { tick: 0, entries: HashMap::new() } } }
-
 impl<K: Clone + Eq + std::hash::Hash, I: Clone> HeldCache<K, I> {
-    /// The answer held for `key` while its file stands at `stamp`, its tick moved to now.
+    fn new(max: usize) -> Self {
+        // The cap was always a count; no byte bound was ever kept here.
+        Self { tick: 0, entries: ByteCache::new(max, usize::MAX) }
+    }
+
+    /// The answer held for `key` while its file stands at `stamp`, the entry marked as used.
     fn hit(&mut self, key: &K, stamp: FileStamp) -> Option<Value> {
-        if self.entries.get(key)?.stamp != stamp { return None; }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.entries.get_mut(key).map(|slot| { slot.tick = tick; slot.val.clone() })
+        if self.entries.peek(key)?.stamp != stamp { return None; }
+        self.entries.get(key).map(|e| e.val.clone())
     }
 
     /// The value and append probe held at another stamp, for a file that has grown past them.
-    fn grew(&mut self, key: &K, stamp: FileStamp) -> Option<(Value, I)> {
-        let held = self.entries.get(key)?;
+    fn grew(&self, key: &K, stamp: FileStamp) -> Option<(Value, I)> {
+        let held = self.entries.peek(key)?;
         if held.stamp == stamp { return None; }
         Some((held.val.clone(), held.inc.clone()?))
     }
 
-    /// Hold what a read proved at `stamp`: a key not held yet costs the oldest ticks up to `max`, then this one goes in.
-    fn put(&mut self, key: K, stamp: FileStamp, val: Value, inc: Option<I>, max: usize) {
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= max {
-                let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else { break };
-                self.entries.remove(&oldest);
-            }
-        }
+    /// Hold what a read proved at `stamp`; the entry just put in is the last to go at the cap.
+    fn put(&mut self, key: K, stamp: FileStamp, val: Value, inc: Option<I>) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        self.entries.insert(key, HeldEntry { tick, stamp, val, inc });
+        // The byte count bounds nothing here; it is the entry's own size as a floor for the census.
+        self.entries.insert(key, HeldEntry { tick, stamp, val, inc }, std::mem::size_of::<HeldEntry<I>>());
+    }
+
+    /// One entry a previous front kept, whole as it was serialized.
+    fn hold(&mut self, key: K, entry: HeldEntry<I>) {
+        self.entries.insert(key, entry, std::mem::size_of::<HeldEntry<I>>());
     }
 }
 
@@ -686,12 +729,18 @@ impl<K: Clone + Eq + std::hash::Hash, I: Clone> HeldCache<K, I> {
 pub(crate) fn said_kept() -> Value { said_cache().lock().map_or(Value::Null, |c| json!(c.entries.iter().collect::<Vec<_>>())) }
 
 pub(crate) fn hold_said(kept: Vec<(SaidKey, SaidEntry)>) {
-    if let Ok(mut c) = said_cache().lock() { c.entries.extend(kept.into_iter().take(SAID_CACHE_MAX_ENTRIES)); }
+    if let Ok(mut c) = said_cache().lock() {
+        for (key, entry) in kept.into_iter().take(SAID_CACHE_MAX_ENTRIES) {
+            c.hold(key, entry);
+        }
+    }
 }
 
 static SAID_CACHE: OnceLock<Mutex<HeldCache<SaidKey, SaidIncremental>>> = OnceLock::new();
 
-fn said_cache() -> &'static Mutex<HeldCache<SaidKey, SaidIncremental>> { SAID_CACHE.get_or_init(Default::default) }
+fn said_cache() -> &'static Mutex<HeldCache<SaidKey, SaidIncremental>> {
+    SAID_CACHE.get_or_init(|| Mutex::new(HeldCache::new(SAID_CACHE_MAX_ENTRIES)))
+}
 
 type OffsetValue = (u64, Value);
 
@@ -705,7 +754,9 @@ type StatusKey = (PathBuf, u64, String, u64);
 
 static STATUS_CACHE: OnceLock<Mutex<HeldCache<StatusKey, StatusIncremental>>> = OnceLock::new();
 
-fn status_cache() -> &'static Mutex<HeldCache<StatusKey, StatusIncremental>> { STATUS_CACHE.get_or_init(Default::default) }
+fn status_cache() -> &'static Mutex<HeldCache<StatusKey, StatusIncremental>> {
+    STATUS_CACHE.get_or_init(|| Mutex::new(HeldCache::new(STATUS_CACHE_MAX_ENTRIES)))
+}
 
 /// The append probe of a full read's end: the last complete line of the bytes it read, on a plain transcript that still
 /// stands at the stamp the read started from. None for a file that is not a plain transcript, or that moved meanwhile.
@@ -765,7 +816,13 @@ fn scope_fingerprint(scope: &Scope) -> u64 {
 }
 
 /// `said` for one seat: `{text, at, cut}`, its newest words, or `{why}` when there are none to show.
-fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits, find: Find) -> Value {
+fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, global: &Path, limits: &ReadLimits, find: Find) -> Value {
+    match own_talk(entry, scope, global) {
+        Some(Err(why)) => return json!({"why": why}),
+        // One that has said nothing there is as one with no transcript to read: its own page shows its posts ([`own_posts`]).
+        Some(Ok((lines, ..))) => if let Some((_, said)) = newest_said_at(&lines, 0, false, scope) { return said },
+        None => {}
+    }
     let path = match own_transcript(entry, program, scope, find) {
         Ok(path) => path,
         Err(why) => return json!({"why": why}),
@@ -777,7 +834,7 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
     let mut cached_inc: Option<(Value, SaidIncremental)> = None;
     if let Some(st) = stamp {
         if let Some(val) = said_cache().lock().ok().and_then(|mut c| c.hit(&key, st)) { return val; }
-        if plain(&path) { cached_inc = said_cache().lock().ok().and_then(|mut c| c.grew(&key, st)); }
+        if plain(&path) { cached_inc = said_cache().lock().ok().and_then(|c| c.grew(&key, st)); }
     }
 
     // Incremental O(delta) fast path for growing plain `.jsonl` transcripts: verify prefix with AppendProbe
@@ -805,7 +862,7 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
                                 .then(|| AppendProbe::capture(&mut file, post_stamp, new_complete_end).ok())
                                 .flatten()
                                 .map(|probe| SaidIncremental { probe, said_line_start: new_line_start });
-                            if let Ok(mut c) = said_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc, SAID_CACHE_MAX_ENTRIES); }
+                            if let Ok(mut c) = said_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc); }
                         }
                         return out;
                     }
@@ -840,11 +897,13 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
     if let Some(st) = stamp {
         if FileStamp::of_file(&path) == Some(st) {
             let inc = probe_of_read(&path, st, last_read).map(|probe| SaidIncremental { probe, said_line_start: found_line_start });
-            if let Ok(mut c) = said_cache().lock() { c.put(key, st, out.clone(), inc, SAID_CACHE_MAX_ENTRIES); }
+            if let Ok(mut c) = said_cache().lock() { c.put(key, st, out.clone(), inc); }
         }
     }
     out
 }
+
+fn no_talk() -> Value { json!({"why": "it wrote no words in its session lately"}) }
 
 fn no_words(read: usize) -> Value { json!({"why": format!("it wrote no words in the newest {} KB of its transcript", read.div_ceil(1024))}) }
 
@@ -854,6 +913,16 @@ pub(crate) fn lane_said(seat: &str, root: &Path, global: &Path, limits: &ReadLim
     let members = match read_seat_records(root, limits) { Ok((members, _)) => members, Err(why) => return json!({"why": format!("seat records: {why}")}) };
     let scope = build_scope(root, global, limits, &members);
     let Some(entry) = members.get(seat) else { return json!({"why": "it has no seat record to find its transcript by"}) };
+    // The newest answer is the agent's own newest words: a turn written to it is not an answer.
+    let told = |turns: Vec<Value>, over: bool, read_to: Option<u64>| {
+        let newest = turns.iter().find(|t| t["kind"] == "said")?;
+        Some(json!({"text": newest["text"], "at": newest["at"], "cut": newest["cut"] == json!(true), "turns": turns, "turns_earlier": over, "read_to": read_to}))
+    };
+    if let Some(talk) = own_talk(entry, &scope, global) {
+        let (lines, earlier, mark) = match talk { Ok(talk) => talk, Err(why) => return json!({"why": why}) };
+        let (turns, over, _) = recent_turns(&lines, false, &scope);
+        return told(turns, over || earlier, Some(mark)).unwrap_or_else(|| { let mut none = no_talk(); none["read_to"] = json!(mark); none });
+    }
     let path = match own_transcript(entry, "its program", &scope, seat_transcript) { Ok(path) => path, Err(why) => return json!({"why": why}) };
     // Taken before the read: what is written in between is told twice, never missed.
     let read_to = Some(&path).filter(|p| plain(p)).and_then(|p| regular_meta(p)).map(|m| m.len());
@@ -865,9 +934,7 @@ pub(crate) fn lane_said(seat: &str, root: &Path, global: &Path, limits: &ReadLim
         };
         let (turns, over, full) = recent_turns(&bytes, cut, &scope);
         if full || !cut || step >= TAIL_BYTES {
-            // The newest answer is the agent's own newest words: a turn written to it is not an answer.
-            let Some(newest) = turns.iter().find(|t| t["kind"] == "said") else { return no_words(bytes.len()) };
-            return json!({"text": newest["text"], "at": newest["at"], "cut": newest["cut"] == json!(true), "turns": turns, "turns_earlier": over, "read_to": read_to});
+            return told(turns, over, read_to).unwrap_or_else(|| no_words(bytes.len()));
         }
         // One lane alone reads this far back, and only while what every page reads holds too few exchanges.
         step = TAIL_BYTES;
@@ -880,8 +947,8 @@ fn plain(path: &Path) -> bool { path.extension().is_some_and(|e| e == "jsonl") }
 /// How much of new transcript one look reads; past it there are words for certain.
 const FOLLOW_MAX: u64 = 1 << 20;
 
-/// An open lane's place in its agent's own transcript.
-pub(crate) struct Follow { path: PathBuf, at: u64 }
+/// An open lane's place in its agent's own transcript, or in the talk of its program's store.
+pub(crate) enum Follow { File { path: PathBuf, at: u64 }, Talk { store: PathBuf, session: String, at: u64 } }
 
 /// Follow the transcript of the agent that owns `lane`, from `at`. None for a sealed agent, and for one without a transcript
 /// that grows. The seat records are read here and never again: a new session is found when the page asks anew.
@@ -889,25 +956,33 @@ pub(crate) fn follow(lane: &str, at: u64, root: &Path, global: &Path, limits: &R
     let (members, _) = read_seat_records(root, limits).ok()?;
     let entry = members.values().find(|e| fleetd_chat::store::dm_room(&e.seat) == lane)?;
     if build_scope(root, global, limits, &members).is_seat_closed(&entry.seat) { return None; }
-    seat_transcript(entry).0.filter(|p| plain(p)).map(|path| Follow { path, at })
+    if let Some(store) = entry.opencode.as_ref().and_then(|record| fleetd_seats::opencodestore::store_of(global, &entry.seat, record)) {
+        return Some(Follow::Talk { store, session: entry.session.clone()?, at });
+    }
+    seat_transcript(entry).0.filter(|p| plain(p)).map(|path| Follow::File { path, at })
 }
 
 impl Follow {
     /// Whether somebody's words were written since the last look. One stat when nothing was, else only what is new is read:
     /// a tool that answers is no reason to draw the page again.
     pub(crate) fn spoke(&mut self) -> bool {
-        let Some(len) = regular_meta(&self.path).map(|m| m.len()) else { return false };
-        if len == self.at { return false; }
-        if len < self.at || len - self.at > FOLLOW_MAX { self.at = len; return true; }
+        let (path, place) = match self {
+            // A store that does not read says nothing new, and the next look asks it again.
+            Self::Talk { store, session, at } => return fleetd_seats::opencodestore::talk(store, session).is_ok_and(|talk| std::mem::replace(at, talk.mark) != talk.mark),
+            Self::File { path, at } => (path, at),
+        };
+        let Some(len) = regular_meta(path).map(|m| m.len()) else { return false };
+        if len == *place { return false; }
+        if len < *place || len - *place > FOLLOW_MAX { *place = len; return true; }
         let mut new = Vec::new();
         // fail-open-allow: a look that did not read says nothing new and keeps its place, so the next one reads it again
-        let read = fs::File::open(&self.path).and_then(|mut f| {
+        let read = fs::File::open(&*path).and_then(|mut f| {
             use std::io::{Read, Seek};
-            f.seek(std::io::SeekFrom::Start(self.at))?;
-            f.take(len - self.at).read_to_end(&mut new)
+            f.seek(std::io::SeekFrom::Start(*place))?;
+            f.take(len - *place).read_to_end(&mut new)
         });
         let Some(end) = read.ok().and_then(|_| new.iter().rposition(|&b| b == b'\n')) else { return false };
-        self.at += end as u64 + 1;
+        *place += end as u64 + 1;
         // A line whose start was read before does not parse here: it counts as words.
         let spoke = parse_jsonl_lines(&new, false).filter(|l| may_hold_words(l)).any(|l| serde_json::from_slice::<Value>(l).map_or(true, |rec| {
             words_in(&rec).is_some() || rec.get("isSidechain").and_then(Value::as_bool) != Some(true) && typed(&rec).is_some_and(|t| t.by().is_some())
@@ -934,12 +1009,7 @@ struct Newest { status: Option<OffsetValue>, text: Option<OffsetValue>, ends: Ve
 impl Newest {
     fn read(bytes: &[u8], base_offset: u64, cut: bool, face: &str, scope: &Scope) -> Self {
         let holds = |line: &[u8], word: &str| std::str::from_utf8(line).is_ok_and(|l| l.contains(word));
-        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-        let start = if cut {
-            bytes[..end].iter().position(|&b| b == b'\n').map_or(end, |nl| nl + 1)
-        } else {
-            0
-        };
+        let (start, end) = whole_lines_span(bytes, cut);
         let mut found = Self::default();
         let mut cursor = end;
         while cursor > start && (found.status.is_none() || found.ends.len() < TURNS_BACK) {
@@ -997,7 +1067,7 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
     let mut cached_inc: Option<StatusIncremental> = None;
     if let Some(st) = stamp {
         if let Some(val) = status_cache().lock().ok().and_then(|mut c| c.hit(&key, st)) { return val; }
-        if plain(path) { cached_inc = status_cache().lock().ok().and_then(|mut c| c.grew(&key, st)).map(|(_, inc)| inc); }
+        if plain(path) { cached_inc = status_cache().lock().ok().and_then(|c| c.grew(&key, st)).map(|(_, inc)| inc); }
     }
 
     if let Some(inc) = cached_inc {
@@ -1017,7 +1087,7 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
                                 .then(|| AppendProbe::capture(&mut file, post_stamp, new_complete_end).ok())
                                 .flatten()
                                 .map(|probe| StatusIncremental { probe, found });
-                            if let Ok(mut c) = status_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc, STATUS_CACHE_MAX_ENTRIES); }
+                            if let Ok(mut c) = status_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc); }
                         }
                         return out;
                     }
@@ -1049,7 +1119,7 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
     if let Some(st) = stamp {
         if FileStamp::of_file(path) == Some(st) {
             let inc = probe_of_read(path, st, last_read).map(|probe| StatusIncremental { probe, found });
-            if let Ok(mut c) = status_cache().lock() { c.put(key, st, out.clone(), inc, STATUS_CACHE_MAX_ENTRIES); }
+            if let Ok(mut c) = status_cache().lock() { c.put(key, st, out.clone(), inc); }
         }
     }
     out
@@ -1108,7 +1178,7 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
             Ok((members, scope)) => match members.get(seat) {
                 Some(entry) => {
                     let program = str_field(rec, "program").or_else(|| str_field(rec, "harness")).unwrap_or_else(|| "its program".into());
-                    let mut said = said_of(entry, &program, scope, limits, if known { known_transcript } else { seat_transcript });
+                    let mut said = said_of(entry, &program, scope, global, limits, if known { known_transcript } else { seat_transcript });
                     // The agent's own page alone reads rooms: the table draws every seat.
                     if only.is_some() && said["why"].as_str().is_some_and(|why| why.ends_with(NO_TRANSCRIPT)) {
                         let posts = own_posts(root, global, entry, scope);
@@ -1125,10 +1195,8 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
 }
 
 fn parse_jsonl_lines(bytes: &[u8], cut: bool) -> impl DoubleEndedIterator<Item = &[u8]> {
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let mut slice = &bytes[..end];
-    if cut { slice = slice.iter().position(|&b| b == b'\n').map_or(&[], |nl| &slice[nl + 1..]); }
-    slice.split(|&b| b == b'\n').filter(|l| !l.is_empty())
+    let (start, end) = whole_lines_span(bytes, cut);
+    bytes[start..end].split(|&b| b == b'\n').filter(|l| !l.is_empty())
 }
 
 #[cfg(test)]
@@ -1451,15 +1519,15 @@ mod asked_speaker_tests {
 
     #[test]
     fn one_cache_holds_an_answer_while_its_file_stands_and_drops_the_oldest_tick() {
-        let mut cache: HeldCache<String, u32> = HeldCache::default();
+        let mut cache: HeldCache<String, u32> = HeldCache::new(2);
         let at = |len: u64| FileStamp { len, ..FileStamp::default() };
         let key = |name: &str| name.to_owned();
-        cache.put(key("a"), at(10), json!("one"), Some(1), 2);
-        cache.put(key("b"), at(20), json!("two"), Some(2), 2);
+        cache.put(key("a"), at(10), json!("one"), Some(1));
+        cache.put(key("b"), at(20), json!("two"), Some(2));
         assert_eq!(cache.hit(&key("a"), at(10)), Some(json!("one")), "a file that stands serves what it was read at");
         assert_eq!(cache.grew(&key("b"), at(21)), Some((json!("two"), 2)), "a file that grew hands back its probe");
         assert!(cache.grew(&key("a"), at(10)).is_none(), "a file that stands has nothing to grow from");
-        cache.put(key("c"), at(30), json!("three"), None, 2);
+        cache.put(key("c"), at(30), json!("three"), None);
         assert_eq!(cache.hit(&key("b"), at(20)), None, "the cap dropped the oldest tick, b, and a was hit since");
         assert_eq!(cache.hit(&key("a"), at(10)), Some(json!("one")), "a is held still");
         assert_eq!(cache.hit(&key("c"), at(31)), None, "a moved stamp is read again, not served");

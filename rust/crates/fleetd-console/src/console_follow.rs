@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use fleetd_infra::json::truthy;
+use fleetd_infra::release_same::same_release;
 
 const MAX_JSON_BYTES: u64 = 4 << 20;
 
@@ -213,6 +214,47 @@ pub fn console_surface_changed(repo: &str, old_release: &str, new_release: &str)
 
 /// Run one walk command bounded by `timeout_s`, appending command and output to `log`.
 pub fn run_walk(argv: &[String], log: &Path, artifact_dir: &Path, work: &Path, timeout_s: u64) -> Option<i32> {
+    let copy = std::env::var_os("XDG_RUNTIME_DIR").and_then(|ram| stripped_input(argv, Path::new(&ram), "strip"));
+    let argv = copy.as_ref().map_or(argv, |(argv, _)| argv);
+    let code = run_step(argv, log, artifact_dir, work, timeout_s);
+    if let Some((_, dir)) = &copy {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    code
+}
+
+const WALK_COPY: &str = "fleet-walk-input-";
+
+/// `argv` with its `--input` program swapped for a copy without symbols, and the folder to remove after the job. A fifth
+/// of fleetd is names that nothing on the node reads (a panic keeps file:line). The copy stands in `ram` (a tmpfs): on a
+/// drive it would write more than it saves. The same program strips to the same bytes, so fabd's input store still keeps
+/// one copy of a release. None, and the walk sends the program as it is, when there is no input or `strip` fails.
+fn stripped_input(argv: &[String], ram: &Path, strip: &str) -> Option<(Vec<String>, PathBuf)> {
+    let at = argv.iter().position(|a| a == "--input")? + 1;
+    let from = Path::new(argv.get(at)?);
+    // A walk killed midway leaves its copy behind: the next one takes it away.
+    for left in std::fs::read_dir(ram).into_iter().flatten().flatten() {
+        let gone = left.file_name().to_str().and_then(|n| n.strip_prefix(WALK_COPY)).is_some_and(|pid| !Path::new("/proc").join(pid).exists());
+        if gone {
+            let _ = std::fs::remove_dir_all(left.path());
+        }
+    }
+    let dir = ram.join(format!("{WALK_COPY}{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    // The job finds the program by its file name.
+    let to = dir.join(from.file_name()?);
+    let mut cmd = Command::new(strip);
+    cmd.arg("-s").arg("-o").arg(&to).arg(from);
+    if !capped(&mut cmd, None, Duration::from_secs(60), 1 << 16).is_ok_and(|got| got.finished() && got.code() == Some(0)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    let mut argv = argv.to_vec();
+    argv[at] = to.to_string_lossy().into_owned();
+    Some((argv, dir))
+}
+
+fn run_step(argv: &[String], log: &Path, artifact_dir: &Path, work: &Path, timeout_s: u64) -> Option<i32> {
     let (prog, rest) = argv.split_first()?;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -297,22 +339,6 @@ fn build_receipt(
     }
     doc.insert("detail".into(), Value::Object(detail_out));
     Value::Object(doc)
-}
-
-fn same_release(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    let is_hex_sha = |s: &str| s.len() >= 7 && s.bytes().all(|c| c.is_ascii_hexdigit());
-    if is_hex_sha(a) && is_hex_sha(b) {
-        let (al, bl) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-        return al.starts_with(&bl) || bl.starts_with(&al);
-    }
-    false
 }
 
 fn preserves_same_release_browser(
@@ -697,7 +723,7 @@ fn find_browser_binary(browser_build: Option<&str>) -> Option<(PathBuf, String)>
     use fleetd_seats::optional_programs as programs;
     if let Ok(explicit) = std::env::var("FLEET_CONSOLE_BROWSER_BIN") {
         let p = PathBuf::from(explicit.trim());
-        if programs::is_executable(&p) {
+        if fleetd_infra::assistant::is_executable_file(&p) {
             return Some((p, browser_build.unwrap_or("env").to_string()));
         }
     }
@@ -797,7 +823,7 @@ fn spawn_headless_chromium(bin: &Path, extra: &[&str]) -> Result<(BrowserGuard, 
     Ok((guard, port))
 }
 
-struct CdpClient {
+pub(crate) struct CdpClient {
     stream: TcpStream,
     buf: Vec<u8>,
     next_id: u64,
@@ -807,7 +833,7 @@ struct CdpClient {
 }
 
 impl CdpClient {
-    fn connect(port: u16, ws_path: &str) -> Result<Self, String> {
+    pub(crate) fn connect(port: u16, ws_path: &str) -> Result<Self, String> {
         if !is_safe_request_target(ws_path) {
             return Err(format!("invalid CDP websocket path: {ws_path:?}"));
         }
@@ -846,7 +872,7 @@ impl CdpClient {
         Ok(Self { stream, buf, next_id: 1, mask_seq: 1, stopped: None })
     }
 
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(0x80 | (opcode & 0x0f));
         let len = payload.len();
@@ -892,7 +918,7 @@ impl CdpClient {
         Ok(())
     }
 
-    fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+    pub(crate) fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         let mut msg = Vec::new();
         loop {
             self.fill_buf_until(2, deadline)?;
@@ -1344,9 +1370,6 @@ mod presses;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/hands.rs"]
 pub mod hands;
-
-#[cfg(test)]
-mod browser_tests;
 
 #[cfg(test)]
 mod hardening_tests {

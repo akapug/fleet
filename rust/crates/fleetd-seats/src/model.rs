@@ -5,6 +5,7 @@ use super::{
 };
 use crate::host::{keys, Gated, PaneHost, Settings as _, Typed};
 use fleetd_infra::duty::{Call, CliAnswer};
+use fleetd_infra::seat_name::valid_model;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -146,16 +147,6 @@ impl crate::recipe::Settings for FoldSettings<'_> {
 /// Python `str(x)` of an optional window or token count: `None` when absent.
 fn py_num(n: Option<i64>) -> String { n.map_or_else(|| "None".to_owned(), |n| n.to_string()) }
 fn shown(n: Option<i64>) -> String { n.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string()) }
-
-// -- the model grammar ---------------------------------------------------------------------------------------------------
-
-fn valid_model(model: &str) -> bool {
-    let body = model.strip_suffix("[1m]").unwrap_or(model);
-    let mut chars = body.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && body.len() <= 100
-        && chars.all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c))
-}
 
 pub(super) fn tier(words: &[String], model: &str) -> Option<usize> {
     let hay = model.to_lowercase();

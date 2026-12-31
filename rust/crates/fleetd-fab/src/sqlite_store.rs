@@ -68,6 +68,8 @@ const SCHEMA_SQL: &str = include_str!("schema16.sql");
 
 /// The `record_extras` kind of a node's tool readings (probe::kept_tools): a restarted fabd does not ask them all again.
 const NODE_TOOLS: &str = "node_tools";
+/// The same of a node's drive wear (engine::drive_wear): its samples of a week and what was already told.
+const NODE_DRIVES: &str = "node_drives";
 /// An additive table (see the module doc): one document per record, by kind and id, in the order they were first written.
 const RECORD_EXTRAS_SQL: &str = "CREATE TABLE IF NOT EXISTS record_extras (
     kind TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
@@ -291,6 +293,7 @@ struct Written {
     room_ops: usize,
     pending_ends: PendingEnds,
     removed_projects: BTreeMap<String, Value>,
+    drive_wear: BTreeMap<String, Value>,
 }
 
 impl Written {
@@ -300,7 +303,7 @@ impl Written {
             grants: snap.grants.iter().map(|g| (g.id.clone(), g.clone())).collect(),
             nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(), red_holds: snap.red_holds.clone(), under_holds: snap.under_holds.clone(),
             bookings: snap.bookings.clone(), displaced: snap.displaced_bookings.clone(), ends: snap.booking_ends.len(), pending_ends,
-            room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(), removed_projects: snap.removed_projects.clone(),
+            room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(), removed_projects: snap.removed_projects.clone(), drive_wear: snap.drive_wear.clone(),
         }
     }
 }
@@ -743,6 +746,7 @@ impl SqliteStore {
         s.principals = w.principals.clone();
         s.projects = w.projects.clone();
         s.removed_projects = w.removed_projects.clone();
+        s.drive_wear = w.drive_wear.clone();
         s.repos = w.repos.clone();
         s.grants = w.grants.values().cloned().collect();
         s.nodes = w.nodes.clone();
@@ -915,9 +919,13 @@ fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String
                 if doc[FORMER_KEY].is_array() { p.extra.insert(FORMER_KEY.to_owned(), doc[FORMER_KEY].clone()); }
             },
             REMOVED_PROJECT => { snap.removed_projects.insert(id, doc); }
-            "repo" => if let Some(r) = snap.repos.get_mut(&id) { (r.default_branch, r.created_ms) = (text("default_branch"), created_ms); },
+            "repo" => if let Some(r) = snap.repos.get_mut(&id) {
+                (r.default_branch, r.created_ms) = (text("default_branch"), created_ms);
+                if doc["origin"].is_string() { r.extra.insert(crate::project_config::REPO_ORIGIN_KEY.to_owned(), doc["origin"].clone()); }
+            },
             "grant" => if let Some(g) = grants.get_mut(&id) { (g.shared, g.granted_by, g.created_ms) = (doc["shared"] == true, text("granted_by"), created_ms); },
             NODE_TOOLS => if let Some(n) = snap.nodes.get_mut(&id) { crate::probe::restore_tools(n, doc); },
+            NODE_DRIVES => { snap.drive_wear.insert(id, doc); }
             "room_grant" => snap.room_grants.push(serde_json::from_value(doc).map_err(bad)?),
             "room_op" => snap.room_ops.push(serde_json::from_value(doc).map_err(bad)?),
             "room_post" => { posts.insert(id.clone(), serde_json::from_value(doc).map_err(bad)?); }
@@ -1257,7 +1265,7 @@ fn load_jobs(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_
 }
 
 /// One job row as `read_job_rows` reads it, before its WHERE.
-const JOB_SELECT: &str = "SELECT j.project_id, j.job_id, j.repo_id, j.state, j.revision, j.kind, j.cpu_millicores, j.scratch_bytes,
+pub(crate) const JOB_SELECT: &str = "SELECT j.project_id, j.job_id, j.repo_id, j.state, j.revision, j.kind, j.cpu_millicores, j.scratch_bytes,
                 j.wall_ms, j.selected_node_id, j.op_id, s.spec, s.created_at, o.principal_id,
                 r.exit_code, r.reason, r.log_ref, r.finished_at, q.tries, q.last_reason,
                 (SELECT COUNT(*) FROM attempts a WHERE a.project_id=j.project_id AND a.job_id=j.job_id
@@ -1292,7 +1300,7 @@ pub fn whole_spec(conn: &Connection, spec: &mut Value) -> rusqlite::Result<(bool
     failed.map(|()| (was_cut, missing))
 }
 
-fn read_job_rows(conn: &Connection, mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+pub(crate) fn read_job_rows(conn: &Connection, mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
     while let Some(r) = rows.next()? {
         let mut spec: Value = serde_json::from_slice(&r.get::<_, Vec<u8>>(11)?).unwrap_or(Value::Null);
         whole_spec(conn, &mut spec)?;
@@ -1814,7 +1822,7 @@ impl Tx<'_> {
                 let display = r.extra.get("display_name").and_then(Value::as_str).unwrap_or(&r.name);
                 self.exec("INSERT INTO repos VALUES (?,?,?) ON CONFLICT(project_id, repo_id) DO UPDATE SET display_name=excluded.display_name",
                     params![r.project, r.name, display])?;
-                self.keep("repo", &format!("{}/{}", r.project, r.name), &json!({"default_branch": r.default_branch, "created_ms": r.created_ms}))
+                self.keep("repo", &format!("{}/{}", r.project, r.name), &json!({"default_branch": r.default_branch, "created_ms": r.created_ms, "origin": r.extra.get(crate::project_config::REPO_ORIGIN_KEY)}))
             }
         }
     }
@@ -1867,8 +1875,7 @@ impl Tx<'_> {
             Change::Put(prev, n) => {
                 if prev.map_or(n.extra.contains_key(crate::probe::TOOLS_READ), |p| tools_asked_since(p, n)) {
                     self.keep(NODE_TOOLS, &n.host, &crate::probe::kept_tools(n))?;
-                }
-                let now = node_persisted_row(n, self.now);
+                }                let now = node_persisted_row(n, self.now);
                 let refused = crate::probe::unreachable(n);
                 if let Some(old) = prev.filter(|p| crate::probe::unreachable(p) && (!refused || p.executor != n.executor)) {
                     let (executor, host, ..) = node_persisted_row(old, self.now);
@@ -2470,6 +2477,10 @@ impl FabStore for SqliteStore {
         load_job(&self.conn, &self.root, job_id).map_err(sql_err("read a job beyond the load window"))
     }
 
+    fn finished_db(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        Some((std::path::PathBuf::from(self.conn.path()?), self.root.clone()))
+    }
+
     fn read_back_job(&self, job_id: &str) -> Result<Option<JobRecord>, FabError> {
         Ok(load_job(&self.conn, &self.root, job_id)
             .map_err(sql_err("durable read-back of job record"))?
@@ -2587,6 +2598,7 @@ impl FabStore for SqliteStore {
         let principals = changes(&w.principals, &snap.principals);
         let projects = changes(&w.projects, &snap.projects);
         let removals = changes(&w.removed_projects, &snap.removed_projects);
+        let drives = changes(&w.drive_wear, &snap.drive_wear);
         let repos = changes(&w.repos, &snap.repos);
         let grant_changes = grants.as_ref().map(|now| changes(&w.grants, now)).unwrap_or_default();
         let jobs = changes_among(&jobs_before, &snap.jobs);
@@ -2646,6 +2658,7 @@ impl FabStore for SqliteStore {
             && room_grants.is_empty()
             && room_ops.is_empty()
             && posts.is_empty()
+            && drives.is_empty()
         {
             let (_, _, _, _, nk, _) = touched;
             sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
@@ -2663,6 +2676,12 @@ impl FabStore for SqliteStore {
                 match change {
                     Change::Put(_, record) => tx.keep(REMOVED_PROJECT, name, record)?,
                     Change::Gone(_) => { tx.exec("DELETE FROM record_extras WHERE kind=? AND id=?", params![REMOVED_PROJECT, name])?; }
+                }
+            }
+            for (node, change) in drives {
+                match change {
+                    Change::Put(_, record) => tx.keep(NODE_DRIVES, node, record)?,
+                    Change::Gone(_) => { tx.exec("DELETE FROM record_extras WHERE kind=? AND id=?", params![NODE_DRIVES, node])?; }
                 }
             }
             repos.into_iter().try_for_each(|(_, c)| tx.repo(c))?;
@@ -2717,6 +2736,7 @@ impl FabStore for SqliteStore {
         sync(&mut self.written.principals, &self.snapshot.principals, pk);
         sync(&mut self.written.projects, &self.snapshot.projects, prk);
         self.written.removed_projects.clone_from(&self.snapshot.removed_projects);
+        self.written.drive_wear.clone_from(&self.snapshot.drive_wear);
         sync(&mut self.written.repos, &self.snapshot.repos, rk);
         if let Some(now) = &grants { sync(&mut self.written.grants, now, gk); }
         sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
@@ -3160,7 +3180,8 @@ mod restart_agrees_tests {
         for name in ["seat-a", "seat-b", "seat-c"] { ask(&svc, "admin.principal.add", json!({"principal": name})); }
         ask(&svc, "admin.credential.revoke", json!({"principal": "seat-b"}));
         ask(&svc, "admin.project.add", json!({"project": "p", "description": "the first one"}));
-        ask(&svc, "admin.repo.add", json!({"project": "p", "repo": "r", "default_branch": "trunk"}));
+        ask(&svc, "admin.repo.add", json!({"project": "p", "repo": "r", "default_branch": "trunk", "origin": "git@h:o/r.git"}));
+        assert!(svc.dispatch("root", "admin.repo.add", json!({"project": "p", "repo": "r", "origin": "https://tok@h/o/r"})).is_err(), "a token in the address");
         legacy_share(&svc, "seat-a", "seat-c", "job.read");
         legacy_share(&svc, "seat-a", "root", "source.read");
         ask(&svc, "admin.grant.revoke", json!({"grant_id": "old-source.read"}));
@@ -3170,7 +3191,7 @@ mod restart_agrees_tests {
             let s = guard.snapshot();
             let mut out: Vec<String> = s.principals.values().filter(|p| p.name != "root").map(|p| format!("{} active={} revoked={:?} made={}", p.name, p.active, p.extra.get(REVOKED_KEY), p.created_ms)).collect();
             out.extend(s.projects.values().map(|p| format!("{} {:?} made={}", p.name, p.description, p.created_ms)));
-            out.extend(s.repos.iter().map(|(id, r)| format!("{id} on {} made={}", r.default_branch, r.created_ms)));
+            out.extend(s.repos.iter().map(|(id, r)| format!("{id} on {} made={} main at {:?}", r.default_branch, r.created_ms, r.extra.get("origin"))));
             out.extend(s.grants.iter().map(|g| format!("{} shared={} by={} revoked={} made={}", g.id, g.shared, g.granted_by, g.revoked, g.created_ms)));
             out
         };

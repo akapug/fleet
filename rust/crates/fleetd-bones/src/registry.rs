@@ -205,6 +205,7 @@ mod tests {
             "timer:kernel:tick:reserve-park",
             "timer:pass:landmeter",
             "timer:kernel:tick:wall-door",
+            "timer:kernel:sub:wall-custody-handoff",
             "timer:kernel:tick:lane-capacity",
             "timer:kernel:source:trunk",
             "timer:pass:goal-rearm",

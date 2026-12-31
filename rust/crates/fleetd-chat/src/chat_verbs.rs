@@ -62,7 +62,8 @@ pub fn serve_retire_rooms(seam: Option<&RetireRoomsFn>, args: &[String]) -> CliA
 const MACHINE_KEY_USAGE: &str = "usage: fleet chat machine-key    (prints this machine's public key)";
 
 const MACHINE_KEY_HINT: &str = "This is the public key of this machine. Give it to the owner of the other Fleet yourself, \
-    not through the room. They add the word LINE/FLEET=KEY NAME to the setting chat.room_machines.";
+    not through the room. They say `fleet room knows PROJECT FLEET=KEY NAME`. \
+    Where the home of the room names computers, nobody needs it: `fleet room knows PROJECT` shows six groups to compare.";
 
 /// `fleet chat machine-key`: the resident's own PUBLIC key, 64 hex letters, so a person can hand it to a friend by hand.
 pub fn serve_machine_key(store: &crate::store::ChatStore, args: &[String]) -> CliAnswer {
@@ -87,7 +88,7 @@ pub fn chat_words_writes(request: &Map<String, Value>) -> bool {
     match refs.as_slice() {
         ["beacons", rest @ ..] => rest.contains(&"--post"),
         ["chat", "retire-rooms", rest @ ..] => !rest.contains(&"--dry-run") && rest.contains(&"--apply"),
-        ["room", "join" | "leave" | "knows", ..] => true,
+        ["room", "join" | "agents" | "leave" | "knows" | "forgets", ..] => true,
         ["room", ..] => crate::fleets::writes(&refs),
         ["chat", "log-flush", ..] => false,
         ["chat", "restore-journal", ..] => false,

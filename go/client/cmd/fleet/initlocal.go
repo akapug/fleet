@@ -3,7 +3,7 @@ package main
 // `fab init-local`: one Fab set-up command for a fresh install, replacing the seven admin steps
 // (fabd init, serve, project.add, repo.add, client-init, principal.add/key.add, grant.add).
 //
-//	fab init-local [--project NAME] [--state-root DIR]
+//	fab init-local [--project NAME] [--state-root DIR] [--as hub|both|node|none]
 //
 // It keeps a fresh install's Fab where everything else of a fresh install lives, under ~/.fab:
 //
@@ -18,18 +18,22 @@ package main
 //     empty -> <fab home>/<project>/fabd-client), so `fab test -- CMD` works from the checkout at once.
 //
 // Running it twice changes nothing: a host already set up (the marker <client root>/.init-local.json is
-// there and fabd answers) only checks that fabd answers.
+// there and fabd answers) only checks that fabd answers, and says which word stands for this computer. --as says the
+// word: what the computer is for (fabd fit --as, rust/crates/fleetd-fab/src/this_computer.rs).
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,15 +41,21 @@ import (
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/proto"
-	"github.com/akapug/fleet/client/internal/terminal"
 )
 
-const initLocalUsage = `usage: fab init-local [--project NAME] [--state-root DIR] [--yes]
+const initLocalUsage = `usage: fab init-local [--project NAME] [--state-root DIR] [--as hub|both|node|none [--jobs-memory GB]]
 Sets up Fab on this machine in one command: creates fabd's data folder (~/.fab/fabd), starts it, adds this
 checkout's project and a client key for it under ~/.fab/<project>/fabd-client, and prints the command that runs
-a job. The first time it also looks at this computer (Linux) and says what it is good for: your yes, or --yes, sets how
-much memory and how many threads Fab leaves to you and your agents. Safe to run again: nothing changes when the set up is
-already there.`
+a job. The first time it also says "both" (below) for this computer (Linux). Safe to run again: nothing changes when the set
+up is already there.
+
+--as says what this computer is for, now or at any later time, and asks nothing (Linux):
+  hub    Fleet and its agents only. No test or build job runs here.
+  both   Fleet and its agents, and jobs run here behind them: few at once, held to a part of the memory, on processor time
+         nobody else wants. --jobs-memory GB gives them more or less of the memory.
+  node   this computer runs jobs for a Fleet on another computer: says the line to type there, and sets nothing up here.
+  none   takes the word back, with all it set.
+Without --as it says which one stands.`
 
 // Test seams: the release this binary runs from, the process runner, the detached start and the clock.
 var (
@@ -62,6 +72,21 @@ func initLocalExec(env []string, name string, args ...string) (string, error) {
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// addressHoldsSecret: a password or token may stand in it. Such an address is not handed to a command: its arguments stand
+// in /proc/PID/cmdline for every user to read, before fabd could refuse it. In doubt it does; a plain ssh user does not.
+func addressHoldsSecret(address string) bool {
+	if strings.ContainsAny(address, "?#") || strings.Contains(address, "::") {
+		return true
+	}
+	scheme, rest, ok := strings.Cut(address, "://")
+	if !ok {
+		_, path, _ := strings.Cut(address, ":")
+		return strings.Contains(path, "@")
+	}
+	at := strings.LastIndex(rest, "@")
+	return at >= 0 && (!strings.EqualFold(scheme, "ssh") || strings.ContainsAny(rest[:at], ":/"))
 }
 
 // initLocalServe starts `fabd --state-root ROOT serve` detached (its own session, output to log), or nil when
@@ -152,43 +177,140 @@ func olderFabd(root, release string) (pid, runs string) {
 	return "", ""
 }
 
-// initLocalFit says what this computer is good for and, on a yes, has fabd's first start keep the plan's settings. A computer
-// it cannot read keeps the shipped ones: no plan stops a set up.
-func initLocalFit(fabdBin, root string, yes bool, stdout, stderr io.Writer) {
-	read := func(more ...string) (plan struct {
-		Lines []string       `json:"lines"`
-		Sets  map[string]any `json:"sets"`
-	}, ok bool) {
-		out, err := initLocalRun(os.Environ(), fabdBin, append([]string{"fit"}, more...)...)
-		return plan, err == nil && json.Unmarshal([]byte(out), &plan) == nil && len(plan.Lines) > 0
-	}
-	plan, ok := read()
-	if !ok {
+// initLocalFirst is the first set up's own word: "both", for a computer that Fleet, its agents and their tests share is what
+// nearly every new one is, and jobs beside agents with no limit starve them. It can be said again at any time, so nobody is
+// asked. A computer that cannot hold a job to a limit keeps Fab as shipped, and the words say so.
+func initLocalFirst(fabdBin, root string, stdout io.Writer) {
+	if initLocalWord(fabdBin, root, "both", "", stdout, stdout) != 0 {
+		fmt.Fprintln(stdout, "So nothing is set: Fab runs jobs on this computer with no limit of their own beside you and your agents.")
 		return
 	}
-	fmt.Fprintln(stdout, "This computer:")
-	for _, line := range plan.Lines {
-		fmt.Fprintln(stdout, "  "+line)
-	}
-	const question = "Leave that much to you and your agents?"
-	if !yes {
-		if terminal.CanAsk() {
-			yes = terminal.Yes(question)
-		} else {
-			fmt.Fprintln(stdout, question)
+	fmt.Fprintln(stdout, "No jobs here at all: fab init-local --as hub. All of this taken back: fab init-local --as none.")
+}
+
+// initLocalFleet are Fleet's own settings that go with "hub" and "both": the agents' windows in Orca weigh as much
+// as Fleet itself (shipped as 1, for a desktop where a person types), and each command of an agent runs in a group
+// of its own, so that one which takes too much ends alone. Not at the 2 GB from which our own hub slows one down:
+// with no swap a test that needs 3 GB came to a halt there instead.
+var initLocalFleet = [][2]string{{"box_weight.pane_slices", "orca_ptys_*.slice=100"}, {"box_weight.tool_memory_high_mb", "0"}, {"hub_compute.scope", "limits"}}
+
+func initLocalFleetSettings(fleet, word string, stdout io.Writer) {
+	const because = "fab init-local --as"
+	for _, want := range initLocalFleet {
+		key, value := want[0], want[1]
+		out, err := initLocalRun(os.Environ(), fleet, "settings", "get", key, "--json")
+		var is struct {
+			Value  any    `json:"value"`
+			Source string `json:"source"`
+		}
+		if err != nil || json.Unmarshal([]byte(out), &is) != nil {
+			fmt.Fprintf(stdout, "Fleet's server did not answer, and it keeps a part of this. Once fleetd runs: fab init-local --as %s\n", word)
+			return
+		}
+		ours := strings.Trim(fmt.Sprint(is.Value), "[]") == value
+		on := word == "hub" || word == "both"
+		switch {
+		case on && is.Source == "default":
+			out, err = initLocalRun(os.Environ(), fleet, "settings", "set", key, value, "--replace", "--because", because+" "+word)
+		case on && !ours:
+			fmt.Fprintf(stdout, "Fleet's own setting %s = %v was there before and stays.\n", key, is.Value)
+		case !on && ours && is.Source != "default":
+			out, err = initLocalRun(os.Environ(), fleet, "settings", "revert", key, "--default", "--because", because+" "+word)
+		}
+		if err != nil {
+			fmt.Fprintf(stdout, "Fleet's own setting %s was not changed: %s\n", key, strings.TrimSpace(out))
 		}
 	}
-	if !yes {
-		// A second init-local skips fit once fabd.json exists. Give the actual opt-in instead.
-		fmt.Fprintf(stdout, "Fab keeps its own defaults. To recalculate and use the plan at Fab's next start, run:\n  %s fit --state-root %s --apply\n", shellWord(fabdBin), shellWord(root))
-		return
+}
+
+// initLocalWord is "--as": fabd fit works out what the word means on this computer and sets it. The exit status.
+func initLocalWord(fabdBin, root, word, jobsMemory string, stdout, stderr io.Writer) int {
+	args := []string{"fit", "--state-root", root, "--as", word, "--apply"}
+	if jobsMemory != "" {
+		args = append(args, "--jobs-memory", jobsMemory)
 	}
-	sets, _ := json.Marshal(plan.Sets)
-	if _, ok := read("--state-root", root, "--apply"); !ok {
-		fmt.Fprintln(stderr, "fab init-local: the plan's settings were not written; Fab keeps its own defaults")
-		return
+	out, err := initLocalRun(os.Environ(), fabdBin, args...)
+	var said struct {
+		Lines []string `json:"lines"`
 	}
-	fmt.Fprintf(stdout, "Set: %s, in %s.\n", sets, filepath.Join(root, "fabd.json"))
+	if err != nil || json.Unmarshal([]byte(out), &said) != nil || len(said.Lines) == 0 {
+		fmt.Fprintf(stderr, "fab init-local --as %s: %s\n", word, strings.TrimPrefix(strings.TrimSpace(out), "fabd: fit: "))
+		return 1
+	}
+	var more strings.Builder
+	initLocalFleetSettings(filepath.Join(filepath.Dir(filepath.Dir(fabdBin)), "entry-points", "fleet"), word, &more)
+	initLocalKept(&more)
+	for _, line := range said.Lines {
+		fmt.Fprintln(stdout, line)
+	}
+	fmt.Fprint(stdout, more.String())
+	return 0
+}
+
+// initLocalSync puts what was written on the drive itself (a test seam).
+var initLocalSync = func() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	return exec.CommandContext(ctx, "sync").Run()
+}
+
+// initLocalKept comes before every "done": a computer whose plug was pulled right after the word had none of it in
+// force, for new folders and Fleet's own settings were still only in memory.
+func initLocalKept(stdout io.Writer) {
+	if err := initLocalSync(); err != nil {
+		fmt.Fprintf(stdout, "The drive did not confirm that it keeps this (sync: %v): do not cut the power for the next minute.\n", err)
+	}
+}
+
+// initLocalStands is the line that says which word stands for this computer, "" where none can (a Mac, an older fabd).
+func initLocalStands(fabdBin, root string) string {
+	var said struct {
+		Stands struct {
+			Line string `json:"line"`
+		} `json:"stands"`
+	}
+	if out, err := initLocalRun(os.Environ(), fabdBin, "fit", "--state-root", root); err != nil || json.Unmarshal([]byte(out), &said) != nil {
+		return ""
+	}
+	return said.Stands.Line
+}
+
+// initLocalAddress is this computer's address as another one in the same house reaches it, else its name (a test seam).
+var initLocalAddress = func() string {
+	// No packet goes out: connecting a UDP socket only asks the kernel which of its addresses it would use.
+	if c, err := net.Dial("udp4", "192.0.2.1:9"); err == nil {
+		defer c.Close()
+		if a, ok := c.LocalAddr().(*net.UDPAddr); ok && !a.IP.IsLoopback() {
+			return a.IP.String()
+		}
+	}
+	name, _ := os.Hostname()
+	return name
+}
+
+// initLocalNode says how another Fleet takes this computer as a node. A Fab of its own that is here already must run no job
+// beside that Fleet's, so it gets the word; where none is, nothing is set up.
+func initLocalNode(fabdBin, root string, stdout, stderr io.Writer) int {
+	if _, err := os.Stat(filepath.Join(root, "fabd.json")); err == nil {
+		if code := initLocalWord(fabdBin, root, "node", "", stdout, stderr); code != 0 {
+			return code
+		}
+	} else {
+		fmt.Fprintln(stdout, "This computer will run jobs for a Fleet on another computer. Nothing was set up or changed here.")
+	}
+	name, _ := os.Hostname()
+	name, _, _ = strings.Cut(name, ".")
+	if !initLocalAtom.MatchString(name) {
+		name = "NAME"
+	}
+	fmt.Fprintf(stdout, "Type this on the computer where that Fleet runs, in the folder of your project:\n  fab node add %s --ssh %s@%s\n", name, loginUser(), initLocalAddress())
+	fmt.Fprintln(stdout, "It looks at this computer over ssh, says what it is good for, and asks before it sets anything up.")
+	if c, err := net.DialTimeout("tcp", "127.0.0.1:22", time.Second); err != nil {
+		fmt.Fprintln(stdout, "First let it in: no ssh server answers here yet (on Ubuntu: sudo apt install openssh-server).")
+	} else {
+		c.Close()
+	}
+	return 0
 }
 
 // initLocal is the command body: returns the exit status (never os.Exit itself, so tests drive it).
@@ -197,7 +319,9 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	projectFlag := fs.String("project", "", "")
 	stateRootFlag := fs.String("state-root", "", "")
-	yesFlag := fs.Bool("yes", false, "")
+	fs.Bool("yes", false, "") // said by scripts from when the first set up asked
+	asFlag := fs.String("as", "", "")
+	jobsMemory := fs.String("jobs-memory", "", "")
 	help := fs.Bool("help", false, "")
 	fs.BoolVar(help, "h", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -210,6 +334,16 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "fab init-local: unexpected argument %q\n%s\n", fs.Arg(0), initLocalUsage)
+		return 2
+	}
+	switch *asFlag {
+	case "", "hub", "both", "node", "none":
+	default:
+		fmt.Fprintf(stderr, "fab init-local: --as takes hub, both, node or none, not %q\n%s\n", *asFlag, initLocalUsage)
+		return 2
+	}
+	if gb, err := strconv.Atoi(*jobsMemory); *jobsMemory != "" && (err != nil || gb < 1 || *asFlag != "both") {
+		fmt.Fprintln(stderr, "fab init-local: --jobs-memory takes a whole number of GB, with --as both")
 		return 2
 	}
 	release, err := initLocalRelease()
@@ -253,6 +387,9 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	}
 	repo := project
 	principal := principalName(loginUser())
+	if *asFlag == "node" {
+		return initLocalNode(fabdBin, root, stdout, stderr)
+	}
 
 	// 1. fabd's data folder: init --if-absent when no config is there yet (each step prints nothing on a rerun).
 	if _, err := os.Stat(filepath.Join(root, "fabd.json")); err != nil {
@@ -260,7 +397,15 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "fab init-local: fabd init failed: %v\n%s\n", err, strings.TrimSpace(out))
 			return 1
 		}
-		initLocalFit(fabdBin, root, *yesFlag, stdout, stderr)
+		if *asFlag == "" {
+			initLocalFirst(fabdBin, root, stdout)
+		}
+	}
+	// Before fabd starts, so that its first start knows the word; one that runs takes it at once.
+	if *asFlag != "" {
+		if code := initLocalWord(fabdBin, root, *asFlag, *jobsMemory, stdout, stderr); code != 0 {
+			return code
+		}
 	}
 	sock := filepath.Join(root, "run", "fabd.sock")
 	token := filepath.Join(root, "credentials", "domain-admin.token")
@@ -309,7 +454,40 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	}
 	clientRoot := filepath.Join(fabHome, project, "fabd-client")
 	marker := filepath.Join(clientRoot, ".init-local.json")
+	grant := func() (string, error) {
+		if out, err := admin("grant.add", fmt.Sprintf(`{"principal":%q,"project":%q,"repos":[%q],"capabilities":["*"]}`, principal, project, repo)); err != nil {
+			return out, err
+		}
+		// Named with no repository: a right to the settings that is held for one repository does not reach them.
+		return admin("grant.add", fmt.Sprintf(`{"principal":%q,"project":%q,"capabilities":%s}`, principal, project, initLocalRights))
+	}
+	// Its client file may name another repository than this set up's: every test is refused then, and "set up" is not true.
+	var names struct{ Project, Repo string }
+	if raw, err := os.ReadFile(filepath.Join(clientRoot, "fabd-client.json")); err == nil && json.Unmarshal(raw, &names) == nil &&
+		(names.Repo != "" && names.Repo != repo || names.Project != "" && names.Project != project) {
+		if _, err := os.Stat(marker); err != nil {
+			fmt.Fprintf(stderr, "fab init-local: Fab is NOT set up for this project: %s names project %q and repository %q, not %q and %q, so its tests would be refused.\nThis command did not write that file, so it stays as it is. If nothing uses it: mv %s %s.old, then run this again.\n",
+				filepath.Join(clientRoot, "fabd-client.json"), names.Project, names.Repo, project, repo, clientRoot, clientRoot)
+			return 1
+		}
+		if out, err := initLocalRun(os.Environ(), fabdBin, "client-init", clientRoot, "--socket", sock, "--project", project, "--repo", repo); err != nil {
+			fmt.Fprintf(stderr, "fab init-local: fabd client-init failed: %v\n%s\n", err, strings.TrimSpace(out))
+			return 1
+		}
+		fmt.Fprintf(stdout, "Put right: %s named project %q and repository %q; it names %q and %q again.\n",
+			filepath.Join(clientRoot, "fabd-client.json"), names.Project, names.Repo, project, repo)
+	}
 	if _, err := os.Stat(marker); err == nil {
+		if *asFlag != "" {
+			if out, err := grant(); err != nil {
+				fmt.Fprintf(stderr, "fab init-local: fabd admin grant.add failed: %v\n%s\n", err, strings.TrimSpace(out))
+				return 1
+			}
+			return 0
+		}
+		if line := initLocalStands(fabdBin, root); line != "" {
+			fmt.Fprintln(stdout, line)
+		}
 		fmt.Fprintf(stdout, "Fab is already set up: fabd at %s, project %s, client root %s; nothing changed.\n", root, project, clientRoot)
 		if pid, runs := olderFabd(root, release); pid != "" {
 			fmt.Fprintf(stdout, "It still runs the release from before your update (%.12s). Once its jobs have ended: kill %s, then run this again.\n", runs, pid)
@@ -326,6 +504,20 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	if out, err := admin("repo.add", fmt.Sprintf(`{"project":%q,"name":%q}`, project, repo)); err != nil {
 		fmt.Fprintf(stderr, "fab init-local: fabd admin repo.add failed: %v\n%s\n", err, strings.TrimSpace(out))
 		return 1
+	}
+	// Where Fab may read this project's main by itself (ci.shared_base). A second call: an address fabd refuses, one with a
+	// password in it, must not stop the set up.
+	if from, err := initLocalRun(os.Environ(), "git", "remote", "get-url", "origin"); err == nil && strings.TrimSpace(from) != "" {
+		body, _ := json.Marshal(map[string]string{"project": project, "name": repo, "origin": strings.TrimSpace(from)})
+		sent := !addressHoldsSecret(strings.TrimSpace(from))
+		if sent {
+			_, err = admin("repo.add", string(body))
+		}
+		if sent && err == nil {
+			fmt.Fprintf(stdout, "Fab reads this project's main from its origin: on build machines you add (fab node add), Rust jobs with memory to spare share one folder of it (fab config set ci.shared_base false --client-root %s turns that off).\n", clientRoot)
+		} else {
+			fmt.Fprintln(stdout, "Fab keeps no address of this project's main: origin is not one it takes (no password or token in it).")
+		}
 	}
 
 	// 4. the client root and its key (client-init makes the key once and writes fabd-client.json).
@@ -364,7 +556,7 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	if out, err := admin("grant.add", fmt.Sprintf(`{"principal":%q,"project":%q,"repos":[%q],"capabilities":["*"]}`, principal, project, repo)); err != nil {
+	if out, err := grant(); err != nil {
 		fmt.Fprintf(stderr, "fab init-local: fabd admin grant.add failed: %v\n%s\n", err, strings.TrimSpace(out))
 		return 1
 	}
@@ -377,11 +569,16 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	_ = os.MkdirAll(clientRoot, 0o700)
 	rec, _ := json.MarshalIndent(map[string]any{"fabd": root, "project": project, "repo": repo, "principal": principal}, "", " ")
 	_ = os.WriteFile(marker, append(rec, '\n'), 0o600)
+	initLocalKept(stdout)
 
 	fmt.Fprintf(stdout, "Fab is set up: fabd at %s, project %s, principal %s, client root %s.\n", root, project, principal, clientRoot)
 	fmt.Fprintf(stdout, "Run a job from this checkout: fab test -- sh -c 'echo hello from fab'\n")
 	return 0
 }
+
+// initLocalRights are the person's own who set this Fab up, whose files and admin key it is anyway: the project's, and with
+// them Fab's own settings and its list of computers, which "*" leaves out.
+const initLocalRights = `["config.read","config.write","settings.write","node.operate"]`
 
 // initLocalWhoami asks the new binding who it is through the same transport `fab whoami` uses (a test seam).
 var initLocalWhoami = whoamiThroughBinding

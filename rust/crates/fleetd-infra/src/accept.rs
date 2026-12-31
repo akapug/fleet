@@ -144,6 +144,43 @@ pub fn connect(socket: &Path) -> io::Result<UnixStream> {
     via_dir(socket, |p| UnixStream::connect(p))
 }
 
+/// A connect that never blocks, for a client that has another way: a full backlog or no listener is an error at once.
+#[cfg(not(target_os = "linux"))]
+pub fn connect_now(_: &Path) -> io::Result<UnixStream> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A connect that never blocks, for a client that has another way: a full backlog or no listener is an error at once.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is plain bytes, and all zero is a valid one.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: a new descriptor, owned here from the next line on.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is open and nothing else holds it.
+    let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: addr is a whole sockaddr_un and size is its size.
+    if unsafe { libc::connect(fd, std::ptr::addr_of!(addr).cast(), size) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 /// Who dialled, by the kernel's word (SO_PEERCRED, captured when the connection was made): the served uid (the acceptor's own effective one) or another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {

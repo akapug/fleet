@@ -209,6 +209,10 @@ struct AnsweredState {
     close: Option<one::Close>,
     not_answered: HashSet<(u32, u32)>,
     secrets_by_place: HashMap<(u32, u32), History>,
+    /// For a landing put on a newer main after its checks: the `(tree, parent)` of the place its secrets look was made at,
+    /// keyed by the landed commit. A green secrets answer there satisfies the landed commit's secrets check. Absent: the look
+    /// was made at the landed place itself. See [`Landed::looked_at`].
+    looked_at: HashMap<u32, (u32, u32)>,
 }
 
 impl AnsweredState {
@@ -293,6 +297,11 @@ impl AnsweredState {
                 self.landed.insert(c);
                 if !parts::built(&l.touched.parts) {
                     self.landed_not_built.insert(c);
+                }
+                if let Some(looked) = l.looked_at.as_ref() {
+                    let tree = self.intern_oid(&looked.tree);
+                    let parent = self.intern_oid(&looked.parent);
+                    self.looked_at.insert(c, (tree, parent));
                 }
                 if let Some(close) = &mut self.close {
                     let (stretch, early) = close.landed(c, l);
@@ -473,9 +482,24 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
             (CHECK_SECRETS, SECRETS, required.secrets),
         ] {
             let told = c_oid.map(|id| state.here.get(id, key)).unwrap_or_default();
-            match told.verdict() {
+            let (verdict, red_at_ms) = if check_name == CHECK_SECRETS {
+                let own = told.verdict();
+                match own {
+                    Verdict::Open => {
+                        c_oid
+                            .and_then(|id| state.looked_at.get(&id).copied())
+                            .and_then(|(tr, pa)| state.secrets_by_place.get(&(tr, pa)))
+                            .map(|h| (h.verdict(), h.red_at_ms))
+                            .unwrap_or((own, told.red_at_ms))
+                    }
+                    other => (other, told.red_at_ms),
+                }
+            } else {
+                (told.verdict(), told.red_at_ms)
+            };
+            match verdict {
                 Verdict::Red => {
-                    stand.red_at_ms = stand.red_at_ms.max(told.red_at_ms);
+                    stand.red_at_ms = stand.red_at_ms.max(red_at_ms);
                     stand.red.push(check_name.to_owned());
                 }
                 Verdict::Green => {}
@@ -484,13 +508,13 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
                         && match check_name {
                             CHECK_TYPES => not_built && state.builds.built_through(&place.commit),
                             CHECK_SECRETS => {
-                                let pair = state
+                                let own = state
                                     .oid_idx
                                     .get(&place.tree)
                                     .zip(state.oid_idx.get(&place.parent))
                                     .and_then(|(&tr, &pa)| state.secrets_by_place.get(&(tr, pa)).copied())
                                     .unwrap_or_default();
-                                pair.verdict() == Verdict::Green
+                                own.verdict() == Verdict::Green
                             }
                             _ => false,
                         };
@@ -939,12 +963,22 @@ mod tests {
         let sha = |ch: char| ch.to_string().repeat(40);
         let (p0, base, doc_ok, swapped, direct_push, na_doc, unbuilt_parent, doc_unbuilt) =
             (sha('f'), sha('1'), sha('2'), sha('3'), sha('4'), sha('5'), sha('6'), sha('7'));
-        let (same_place, same_tree_diff_parent, diff_tree_same_parent) = (sha('8'), sha('9'), sha('a'));
+        let (same_place, same_tree_diff_parent, diff_tree_same_parent, swap_checked, swap_no_answer, swap_red) =
+            (sha('8'), sha('9'), sha('a'), sha('b'), sha('c'), sha('d'));
+        let swap_own_red = sha('e');
+        // A valid place for the red secrets look: a sha is 40 lower-hex digits and not all zero, so no single repeated
+        // digit is free here (0..9,a..f all taken, and 0 repeated is the null oid). 39 zeros then a 1 is a distinct valid one.
+        let red_look = "0".repeat(39) + "1";
         let place_with = |c: &str, t: &str, p: &str| json!({"commit": c, "tree": t, "parent": p});
         let land = |c: &str, p: &str, change: &str, parts: &[&str], waited: &[&str]| json!({
             "landed": {"change": change, "author": "a", "place": place_of(c, p),
                 "touched": {"paths": [], "parts": parts}, "chosen": [], "asked_at_ms": 1,
                 "waited": waited.iter().map(|w| json!({"on": w, "ms": 1})).collect::<Vec<_>>(), "undoes": null}
+        });
+        let land_look = |c: &str, p: &str, change: &str, parts: &[&str], looked: &Value| json!({
+            "landed": {"change": change, "author": "a", "place": place_of(c, p),
+                "touched": {"paths": [], "parts": parts}, "chosen": [], "asked_at_ms": 1,
+                "waited": [{"on": "swap", "ms": 1}], "undoes": null, "looked_at": looked}
         });
         let mut events = Vec::new();
         let add = |events: &mut Vec<Value>, c: &str, p: &str, change: &str, parts: &[&str], waited: &[&str], checks: &[(Value, Value)]| {
@@ -969,27 +1003,64 @@ mod tests {
                 events.push(json!({"answered": {"check": chk, "place": pl, "answer": "passed", "inputs": null, "runner": "r", "job": "j", "started_ms": 1, "ended_ms": 2, "core_ms": 1}}));
             }
         }
+        events.push(land_look(&swap_checked, &doc_ok, "lane/swap-checked", &["rust/crates/a"], &place_with(&doc_ok, &doc_ok, &base)));
+        events.push(json!({"listed": {"place": place_of(&swap_checked, &doc_ok), "reads": [[test_id("one"), null]]}}));
+        events.push(proof_row(&swap_checked, &doc_ok, json!({"test": test_id("one")}), json!("passed"), None));
+        events.push(proof_row(&swap_checked, &doc_ok, ty.clone(), ok.clone(), None));
+        events.push(proof_row(&swap_checked, &doc_ok, lin.clone(), ok.clone(), None));
+        // The green secrets answer at doc_ok's place, which is what `swap_checked`'s look ran at.
+        events.push(proof_row(&doc_ok, &base, sec.clone(), ok.clone(), None));
+        // `swap_no_answer`'s look ran at a place that has no secrets answer: stays open.
+        events.push(land_look(&swap_no_answer, &doc_ok, "lane/swap-no-answer", &["rust/crates/a"], &place_with(&sha('e'), &sha('e'), &base)));
+        events.push(json!({"listed": {"place": place_of(&swap_no_answer, &doc_ok), "reads": [[test_id("one"), null]]}}));
+        events.push(proof_row(&swap_no_answer, &doc_ok, json!({"test": test_id("one")}), json!("passed"), None));
+        events.push(proof_row(&swap_no_answer, &doc_ok, ty.clone(), ok.clone(), None));
+        events.push(proof_row(&swap_no_answer, &doc_ok, lin.clone(), ok.clone(), None));
+        // `swap_red`'s look ran at a place whose secrets answer is red: stays red.
+        events.push(land_look(&swap_red, &doc_ok, "lane/swap-red", &["rust/crates/a"], &place_with(&red_look, &red_look, &base)));
+        events.push(json!({"listed": {"place": place_of(&swap_red, &doc_ok), "reads": [[test_id("one"), null]]}}));
+        events.push(proof_row(&swap_red, &doc_ok, json!({"test": test_id("one")}), json!("passed"), None));
+        events.push(proof_row(&swap_red, &doc_ok, ty.clone(), ok.clone(), None));
+        events.push(proof_row(&swap_red, &doc_ok, lin.clone(), ok.clone(), None));
+        events.push(proof_row(&red_look, &base, sec.clone(), json!("failed"), None));
+        // `swap_own_red`'s OWN place is red for secrets, and its look ran at a place that is green: the own red stands.
+        events.push(land_look(&swap_own_red, &doc_ok, "lane/swap-own-red", &["rust/crates/a"], &place_with(&doc_ok, &doc_ok, &base)));
+        events.push(json!({"listed": {"place": place_of(&swap_own_red, &doc_ok), "reads": [[test_id("one"), null]]}}));
+        events.push(proof_row(&swap_own_red, &doc_ok, json!({"test": test_id("one")}), json!("passed"), None));
+        events.push(proof_row(&swap_own_red, &doc_ok, ty.clone(), ok.clone(), None));
+        events.push(proof_row(&swap_own_red, &doc_ok, lin.clone(), ok.clone(), None));
+        // Its own secrets answer at its own place is red.
+        events.push(proof_row(&swap_own_red, &doc_ok, sec.clone(), json!("failed"), None));
         events.push(land(&unbuilt_parent, &na_doc, "lane/unbuilt", &["rust/crates/a"], &[]));
-        add(&mut events, &doc_unbuilt, &unbuilt_parent, "lane/doc2", &["."], &[], &[(sec, ok.clone()), (lin, ok)]);
+        add(&mut events, &doc_unbuilt, &unbuilt_parent, "lane/doc2", &["."], &[], &[(sec.clone(), ok.clone()), (lin.clone(), ok.clone())]);
         let rows: Vec<(u64, Value)> = events.into_iter().enumerate().map(|(n, e)| ((n as u64 + 1) * 1000, e)).collect();
         let (dir, log) = write_log("req", &rows, None);
         let req = RequiredChecks { types: true, lints: true, secrets: true };
         let wanted = vec![base.clone(), doc_ok.clone(), swapped.clone(), direct_push.clone(), na_doc.clone(), doc_unbuilt.clone(),
-            same_place.clone(), same_tree_diff_parent.clone(), diff_tree_same_parent.clone()];
+            same_place.clone(), same_tree_diff_parent.clone(), diff_tree_same_parent.clone(),
+            swap_checked.clone(), swap_no_answer.clone(), swap_red.clone(), swap_own_red.clone()];
         let said = on_with_checks(&log, &wanted, 100_000, req, &[]).unwrap().stands;
         let _ = std::fs::remove_dir_all(&dir);
-        for (commit, open) in [
-            (&base, vec![]),
-            (&doc_ok, vec![]),
-            (&swapped, vec![CHECK_SECRETS.into()]),
-            (&direct_push, vec![CHECK_SECRETS.into()]),
-            (&na_doc, vec![CHECK_TYPES.into()]),
-            (&doc_unbuilt, vec![CHECK_TYPES.into()]),
-            (&same_place, vec![]),
-            (&same_tree_diff_parent, vec![CHECK_SECRETS.into()]),
-            (&diff_tree_same_parent, vec![CHECK_SECRETS.into()]),
+        for (commit, open, red, red_at_ms) in [
+            (&base, vec![], vec![], 0),
+            (&doc_ok, vec![], vec![], 0),
+            (&swapped, vec![CHECK_SECRETS.into()], vec![], 0),
+            (&direct_push, vec![CHECK_SECRETS.into()], vec![], 0),
+            (&na_doc, vec![CHECK_TYPES.into()], vec![], 0),
+            (&doc_unbuilt, vec![CHECK_TYPES.into()], vec![], 0),
+            (&same_place, vec![], vec![], 0),
+            (&same_tree_diff_parent, vec![CHECK_SECRETS.into()], vec![], 0),
+            (&diff_tree_same_parent, vec![CHECK_SECRETS.into()], vec![], 0),
+            // Its look's place passed the secrets look: the secrets check is satisfied.
+            (&swap_checked, vec![], vec![], 0),
+            // Its look's place has no answer: the secrets check stays open.
+            (&swap_no_answer, vec![CHECK_SECRETS.into()], vec![], 0),
+            // Its look's place is red: the secrets check stays red; red_at_ms from that history.
+            (&swap_red, vec![], vec![CHECK_SECRETS.into()], 56000),
+            // Its OWN place is red and its look's place is green: the own red stands.
+            (&swap_own_red, vec![], vec![CHECK_SECRETS.into()], 62000),
         ] {
-            assert_eq!(said.get(commit), Some(&Stand { tests: 1, open, ..Stand::default() }), "commit {commit}");
+            assert_eq!(said.get(commit), Some(&Stand { tests: 1, open, red, red_at_ms, ..Stand::default() }), "commit {commit}");
         }
     }
 

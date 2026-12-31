@@ -1774,18 +1774,21 @@ fn slot(name: &str, base: &str, holders: usize) -> Option<usize> {
 
 pub type Canon = Result<(String, String), String>;
 
-/// Whether `seat` is a Claude agent's name, `<project>-<area>-claude`, for the pair `<project>-claude`: it says
-/// what the agent does. The bare pair and a number say nothing.
+/// Whether `seat` names an area for the pair `<project>-<family>`, `<project>-<area>-<family>`: it says what the agent does.
 pub fn area_named(seat: &str, pair: &str) -> bool {
-    pair.strip_suffix("claude")
-        .and_then(|project| seat.strip_prefix(project))
-        .and_then(|rest| rest.strip_suffix("-claude"))
+    let Some((project, family)) = pair.rsplit_once('-') else { return false };
+    if project.is_empty() || family.is_empty() { return false; }
+    seat.strip_prefix(project)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(family))
+        .and_then(|rest| rest.strip_suffix('-'))
         .is_some_and(|area| area.chars().any(char::is_alphabetic))
 }
 
-/// names.py `assign`: canonical name per seat, with `new` judged as the last holder. A Claude agent's is its own name
-/// when that names an area ([`area_named`]), or is the pair `<project>-claude` while the project has no other Claude
-/// agent (`app-claude`); else the pattern itself: no number is ever proposed for one.
+/// names.py `assign`: canonical name per seat, with `new` judged as the last holder. An agent whose name names an area
+/// keeps its own name, of every family ([`area_named`]), and is not counted among the numbered ones. A Claude agent's is
+/// the pair `<project>-claude` while the project has no other Claude agent (`app-claude`); else the pattern itself: no
+/// number is ever proposed for one.
 pub fn assign_names(records: &[(String, NameFacts)], words: &BTreeMap<String, String>, new: Option<(&str, &NameFacts)>) -> BTreeMap<String, Canon> {
     let mut sorted: Vec<(&str, &NameFacts)> = records.iter().map(|(s, f)| (s.as_str(), f)).collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -1801,8 +1804,17 @@ pub fn assign_names(records: &[(String, NameFacts)], words: &BTreeMap<String, St
             Err(why) => { out.insert(seat.to_owned(), Err(why)); }
             Ok((base, detail)) if base.ends_with("-claude") => {
                 let alone = seat == base && claudes.get(&base) == Some(&1);
-                let name = if alone || area_named(seat, &base) { seat.to_owned() } else { base.replace("-claude", "-<area>-claude") };
+                let name = if alone || area_named(seat, &base) {
+                    seat.to_owned()
+                } else if let Some(project) = base.strip_suffix("-claude") {
+                    format!("{project}-<area>-claude")
+                } else {
+                    base.clone()
+                };
                 out.insert(seat.to_owned(), Ok((name, detail)));
+            }
+            Ok((base, detail)) if area_named(seat, &base) => {
+                out.insert(seat.to_owned(), Ok((seat.to_owned(), detail)));
             }
             Ok((base, detail)) => match groups.iter_mut().find(|(b, _)| *b == base) {
                 Some((_, members)) => members.push((seat, detail)),
@@ -3058,15 +3070,43 @@ pub fn seat_project_counts_at(state_root: &Path, global: &Path) -> Option<std::c
 }
 
 /// The standing seats of `project`, which is its name or its key: none put away, none that runs on another person's computer.
-/// None: the register does not read, which says nothing about anybody.
-pub fn standing_seats_of(state_root: &Path, global: &Path, project: &str) -> Option<BTreeSet<String>> {
+/// A home where no register was ever written has an empty one; None: a register stands but does not read, or the registry
+/// does not — which says nothing about anybody. Beside them those of other projects that `named` names, each with its project;
+/// one that was renamed answers to the name it had.
+pub fn standing_seats_of(state_root: &Path, global: &Path, project: &str, named: &[String]) -> Option<BTreeMap<String, Option<String>>> {
     let registry = crate::team::registered(global).ok()?;
     let asked = crate::team::led_on(&registry, project);
     let own = |r: &Map| r.get("project").and_then(serde_json::Value::as_str).is_some_and(|name| crate::team::led_on(&registry, name) == asked);
-    let members = register_of(state_root, global)?.members_map().ok()?;
+    let members = match register_of(state_root, global) {
+        Some(register) => register.members_map().ok()?,
+        // No register was ever written: an empty one. One whose records dir stands but does not read stays None.
+        None => match records_unreadable(state_root) {
+            true => return None,
+            false => BTreeMap::new(),
+        },
+    };
     // Who is archived stands in a book of its own, not in the seat's record.
     let archived = archive_live_map(global).ok()??;
-    Some(members.into_iter().filter(|(seat, r)| own(r) && !put_away(r) && !archived.contains_key(seat) && !crate::guest::is_guest(global, seat)).map(|(seat, _)| seat).collect())
+    let holds = |name: &String| members.keys().find(|seat| seat.eq_ignore_ascii_case(name)).cloned();
+    let also: BTreeSet<String> = named.iter().filter_map(|name| holds(name).or_else(|| holds(current_names(global).get(&name.to_lowercase())?))).collect();
+    let stands = |seat: &String, r: &Map| (own(r) || also.contains(seat)) && !put_away(r) && !archived.contains_key(seat) && !crate::guest::is_guest(global, seat);
+    let of = |r: &Map| r.get("project").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    Some(members.iter().filter(|(seat, r)| stands(seat, r)).map(|(seat, r)| (seat.clone(), (!own(r)).then(|| of(r)))).collect())
+}
+
+/// Whether the seat register at `state_root` stands: a records dir that holds seat records, as `register_of` finds one.
+/// [`standing_seats_of`] answers the empty set where none stands — right for `fleet room join`, which says the project
+/// has no agent; a line tells its home of agents only where a register can say who they are.
+pub fn seat_register_stands(state_root: &Path) -> bool {
+    let front = state_root.join("fleetd-front");
+    holds_records(&front.join("seats")) || holds_records(&state_root.join("seats"))
+}
+
+/// Whether a records dir of the register at `state_root` stands but does not read: `register_of` answers None for it as
+/// for an absent one, and only the absent one is an empty register.
+fn records_unreadable(state_root: &Path) -> bool {
+    let front = state_root.join("fleetd-front").join("seats");
+    [front, state_root.join("seats")].iter().any(|records| read_dir_names(records).is_err())
 }
 
 fn seat_projects_by(register: &Register, global: &Path) -> Option<BTreeSet<String>> {
@@ -3153,6 +3193,78 @@ mod model_family_tests {
         ] {
             assert_eq!(model_family(model, &words).as_deref(), family, "{model}");
         }
+    }
+
+    #[test]
+    fn area_named_and_assign_names_require_dash_claude_suffix() {
+        assert!(area_named("proj-area-claude", "proj-claude"));
+        assert!(area_named("foo-claude-seats-claude", "foo-claude-claude"));
+        assert!(!area_named("proj-claude", "proj-claude"));
+        assert!(!area_named("proj-2-claude", "proj-claude"));
+        assert!(!area_named("myarea-claude", "myclaude"));
+        assert!(!area_named("area-claude", "claude"));
+        assert!(!area_named("-area-claude", "-claude"));
+
+        let words = name_families_of(None);
+        let facts = NameFacts {
+            project: Some("foo-claude".into()),
+            family: Some("claude".into()),
+            ..NameFacts::default()
+        };
+        let records = vec![
+            ("foo-claude-claude".to_owned(), facts.clone()),
+            ("foo-claude-claude-2".to_owned(), facts.clone()),
+            ("foo-claude-seats-claude".to_owned(), facts),
+        ];
+        let assigned = assign_names(&records, &words, None);
+        assert_eq!(
+            assigned["foo-claude-claude"].as_ref().map(|(n, _)| n.as_str()),
+            Ok("foo-claude-<area>-claude"),
+        );
+        assert_eq!(
+            assigned["foo-claude-claude-2"].as_ref().map(|(n, _)| n.as_str()),
+            Ok("foo-claude-<area>-claude"),
+        );
+        assert_eq!(
+            assigned["foo-claude-seats-claude"].as_ref().map(|(n, _)| n.as_str()),
+            Ok("foo-claude-seats-claude"),
+        );
+    }
+
+    // danger: reached-people: a stranger's second computer could not add its agent under the README's form:
+    // app-review-qwen was refused as off the canon for every family but Claude
+    #[test]
+    fn an_agent_of_any_family_may_carry_a_name_after_its_area() {
+        // The pair is cut at its last dash: a project may hold dashes, the family word is one word.
+        for (seat, pair) in [("app-review-qwen", "app-qwen"), ("app-review-codex", "app-codex"), ("some-project-review-qwen", "some-project-qwen"), ("foo-claude-seats-claude", "foo-claude-claude")] {
+            assert!(area_named(seat, pair), "{seat} for {pair}");
+        }
+        // The bare pair, a number for an area, another project and another family say nothing.
+        for (seat, pair) in [("app-qwen", "app-qwen"), ("app-qwen-2", "app-qwen"), ("app-2-qwen", "app-qwen"), ("apple-review-qwen", "app-qwen"), ("app-review-codex", "app-qwen"), ("app-review-qwen", "codex"), ("app-review-qwen", "app-")] {
+            assert!(!area_named(seat, pair), "{seat} for {pair}");
+        }
+
+        let words = name_families_of(None);
+        let qwen = NameFacts { project: Some("app".into()), family: Some("qwen".into()), ..NameFacts::default() };
+        // The one named after its area stands; the numbered names beside it keep theirs and do not count it.
+        let records = vec![
+            ("app-review-qwen".to_owned(), qwen.clone()),
+            ("app-qwen".to_owned(), qwen.clone()),
+            ("app-qwen-2".to_owned(), qwen.clone()),
+        ];
+        let assigned = assign_names(&records, &words, None);
+        for seat in ["app-review-qwen", "app-qwen", "app-qwen-2"] {
+            assert_eq!(assigned[seat].as_ref().map(|(n, _)| n.as_str()), Ok(seat), "{seat}");
+        }
+        // An area with a number after the family is no name, as it is not for Claude: it is numbered as any other.
+        let odd = assign_names(&[], &words, Some(("app-review-qwen-2", &qwen)));
+        assert_eq!(odd["app-review-qwen-2"].as_ref().map(|(n, _)| n.as_str()), Ok("app-qwen"), "{odd:?}");
+        let next = assign_names(&records, &words, Some(("app-qwen-3", &qwen)));
+        assert_eq!(next["app-qwen-3"].as_ref().map(|(n, _)| n.as_str()), Ok("app-qwen-3"), "the next number is not moved by the area-named ones");
+        // A Qwen agent whose name says another family is not named after its area: its canonical name is not its own.
+        let wrong = NameFacts { project: Some("app".into()), family: Some("qwen".into()), ..NameFacts::default() };
+        let said = assign_names(&[], &words, Some(("app-review-codex", &wrong)));
+        assert_ne!(said["app-review-codex"].as_ref().map(|(n, _)| n.as_str()), Ok("app-review-codex"), "{said:?}");
     }
 }
 

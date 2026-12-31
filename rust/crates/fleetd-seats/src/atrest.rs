@@ -1,5 +1,5 @@
 
-use crate::host::{attended, draft_counts, gate_send, BoxClock, Draft, Gate, HostError, PaneHost};
+use crate::host::{attended, draft_counts, gate_send, pane_turn, BoxClock, Draft, Gate, HostError, PaneHost, PANE_BUSY};
 use crate::wake::rest::TurnState;
 use crate::SeatsDuty;
 use serde_json::{json, Map, Value};
@@ -210,6 +210,9 @@ fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door:
     let pane = host.list(Some(5.0)).map_err(|e| format!("its pane host did not answer ({e})"))?
         .into_iter().find(|p| p.handle == handle).ok_or_else(|| format!("its pane {handle} is not listed"))?;
     if !pane.alive { return Err(format!("the pane {handle} is listed but dead")); }
+    // A line fleet itself is still typing there moves the box too, and was taken for a person: written to and then
+    // rested, an agent worked on.
+    let typing = pane_turn(handle).ok_or_else(|| format!("no key was typed: {PANE_BUSY}"))?;
     let mut read = || -> Draft { host.draft(handle).unwrap_or_else(|| Err(HostError::unreadable("the host reads no input box"))) };
     let person = if draft_counts(pane.agent.as_deref()) { None } else { attended(&mut read, door.settle_s, door.clock.sleep) };
     match gate_send(&read(), pane.agent.as_deref(), person) {
@@ -220,6 +223,7 @@ fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door:
     if let Err(e) = host.send(handle, ESCAPE, false) {
         return Ok(Interrupt::Unconfirmed(e));
     }
+    drop(typing);
     let deadline = (door.clock.now)() + door.bound.1.max(0.0);
     loop {
         match session_turn(duty, session, crate::record::now_epoch(), record).0 {

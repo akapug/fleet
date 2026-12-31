@@ -234,6 +234,9 @@ struct Board {
     named: Mutex<HashMap<ChangeId, (u32, bool)>>,
     /// Found guilty for this test, and not gone because the hour had no room.
     kept: Mutex<HashMap<TestId, Found>>,
+    /// The tests the rounds' clocks still call red after the last round that ran, or none before the first.
+    /// A hunt in search or a kept finding hurries a round only while its own test is among them.
+    red_now: Mutex<Option<HashSet<TestId>>>,
     /// What the hunts wait for, each since when.
     waits: Waits,
     /// Reds that are not of this landing, though another red of their part is.
@@ -256,6 +259,12 @@ struct Board {
     looking: Mutex<HashMap<TestId, usize>>,
     /// Which looks were said to have been held back, by red and rule: each is said once.
     held_said: Mutex<BTreeSet<(TestId, Oid, &'static str)>>,
+    /// The earliest moment the remote may be asked again ([Engine::follow]): the one place that decides how often the engine
+    /// asks of main. At rest, with no change at the door, in a take-out or in a hunt, the remote is asked at most once in
+    /// `REST_LOOK_MS`; a commit that came past the door is seen at the latest after that long. What our own push told us of
+    /// main counts as an answer: a push sets this to `now + REST_LOOK_MS`, so the next rest does not ask again at once.
+    /// Defaults to 0 (never asked), so the first beat asks whatever the clock reads.
+    asked: Asked,
 }
 
 impl Board {
@@ -634,7 +643,7 @@ const LINTS_AGAIN_MS: u64 = 300_000;
 const LINTS_ASKING: &str = "asking the check of main at ";
 const LINTS_REST: &str = " and is asked again at ";
 pub const BUILD_WORD: &str = "the type check of main";
-pub(crate) const FALL_WORD: &str = "the landing system";
+pub const FALL_WORD: &str = "the landing system";
 const STANDS_ON: &str = "it stands on ";
 const SAME_LANE: &str = "it is a later landing of the same lane as ";
 const WHICH_GOES_OUT: &str = ", which goes out: ";
@@ -705,6 +714,21 @@ const NAP: Duration = Duration::from_millis(5);
 
 /// So long after each refusal with the same answer a named take-out is asked again, the last one from then on.
 const AGAIN_AFTER_MIN: [u64; 4] = [1, 5, 15, 60];
+
+/// While nothing is at the door, in a take-out or in a hunt, the remote is asked at most this often: the engine's own pace,
+/// not a setting of the project's files. An engine at rest asks `ls-remote` once a minute and no more.
+const REST_LOOK_MS: u64 = 60_000;
+
+/// The earliest moment the remote may be asked again ([Engine::follow]): while `now` is below it the engine is at rest and
+/// does not ask. Defaults to 0 (never asked), so the first beat asks whatever the clock reads. A push sets it to
+/// `now + REST_LOOK_MS`: our own push counts as an answer, so the next rest does not ask again at once.
+struct Asked(Mutex<u64>);
+
+impl Default for Asked {
+    fn default() -> Self {
+        Self(Mutex::new(0))
+    }
+}
 
 /// What of a refusal stays when it is asked again: not the commits, jobs, boxes and times in it.
 fn same_answer(not: &str) -> String {
@@ -802,6 +826,8 @@ impl Engine<'_> {
                             self.stand("the way in", || {
                                 if matches!(self.enter.enter(&c)?, Entered::Landed(_)) {
                                     board.hunts_nudge.store(true, Ordering::SeqCst);
+                                    // Our own push told us of main: counts as an answer, so the next rest does not ask again at once.
+                                    self.pushed(board);
                                 }
                                 Ok(())
                             })
@@ -962,9 +988,47 @@ impl Engine<'_> {
     }
 
     fn any_hunt_active(&self, board: &Board) -> bool {
-        held(&board.hunts).values().any(|h| matches!(h, Hunted::Now(_) | Hunted::Asked { .. } | Hunted::StillRed { .. }))
+        // A hunt or a kept finding hurries only while the test it is for is still red: a green in a whole
+        // round since ends it. Before the first round ends every entry counts. A take-out still named to go
+        // out is no test's hunt: it hurries as it did.
+        let red = held(&board.red_now);
+        let hunted = |t: &TestId| red.as_ref().is_none_or(|r| r.contains(t));
+        held(&board.hunts).iter().any(|(t, h)| hunted(t) && matches!(h, Hunted::Now(_) | Hunted::Asked { .. } | Hunted::StillRed { .. }))
             || !held(&board.named).is_empty()
-            || !held(&board.kept).is_empty()
+            || held(&board.kept).keys().any(|t| hunted(t))
+    }
+
+    /// True where the engine has work at the door, in a take-out, or in a hunt: then main is asked of as it always was.
+    fn busy(&self, board: &Board) -> bool {
+        self.enter.waiting() > 0
+            || self.any_hunt_active(board)
+            || !held(&board.named).is_empty()
+            || self.enter.blind(None).is_some()
+    }
+
+    /// Follows main: writes down what others pushed, and asks the remote of it. One place decides how often the remote is
+    /// asked ([REST_LOOK_MS]): where the engine has work at the door, in a take-out or in a hunt, it is asked as it always was,
+    /// and what our own push told us of main counts as an answer ([Self::pushed]). At rest it is asked at most once in
+    /// `REST_LOOK_MS`, and a commit that came past the door is seen at the latest after that long.
+    fn follow(&self, board: &Board) -> Result<(), Fault> {
+        let now = self.time.now_ms();
+        if now < *held(&board.asked.0) && !self.busy(board) {
+            return Ok(());
+        }
+        self.follow_raw()?;
+        *held(&board.asked.0) = now.saturating_add(REST_LOOK_MS);
+        Ok(())
+    }
+
+    /// Asks the remote of main, however the clock stands: the work paths (a hunt's look, a push, a take-out) ask every time,
+    /// and only the idle polling behind ([Self::follow]) rests between asks.
+    fn follow_raw(&self) -> Result<(), Fault> {
+        (self.follow)()
+    }
+
+    /// Our own push told us of main: counts as an answer, so the next rest does not ask again at once.
+    fn pushed(&self, board: &Board) {
+        *held(&board.asked.0) = self.time.now_ms().saturating_add(REST_LOOK_MS);
     }
 
     fn behind(&self, board: &Board) -> Result<(), Fault> {
@@ -973,7 +1037,7 @@ impl Engine<'_> {
             // Said at once, not only when the beat it began with is a minute old.
             held(&board.beats).remove(&Part::Behind);
             while !(self.over)() {
-                (self.follow)()?;
+                self.follow(board)?;
                 board.rounds.fetch_add(1, Ordering::SeqCst);
                 self.beat(board, Part::Behind, behind::OWN);
                 self.pause(self.conf.look_ms);
@@ -984,10 +1048,11 @@ impl Engine<'_> {
         let notify_log = NotifyLog { inner: self.log, board };
         let mut silent = 0u32;
         let mut seen_ask = 0u64;
+        *held(&board.red_now) = None;
         // The second looks at reds go on beside the rounds: a newer head does not wait for one.
         runner.beside(&notify_log, self.time, || {
             while !(self.over)() {
-                (self.follow)()?;
+                self.follow(board)?;
                 board.rounds.fetch_add(1, Ordering::SeqCst);
                 let ask = board.round_ask.load(Ordering::SeqCst);
                 let hurry = self.conf.behind.apart_ms > 0 && (ask != seen_ask || self.any_hunt_active(board));
@@ -996,9 +1061,13 @@ impl Engine<'_> {
                         (self.say)(&format!("many reds: {why}"));
                     }
                 })?;
-                if round.listed_new {
+                // An ask is spent by the first round that begins after it was made, its head the newest
+                // landing or not. A pass that only waited out the pause, found nothing to run, or failed
+                // spends nothing.
+                if round.head.is_some() && round.waiting_until.is_none() {
                     seen_ask = ask;
                 }
+                *held(&board.red_now) = Some(runner.red_tests());
                 // A place that answers nothing is asked again, later each time.
                 silent = round.silent.as_ref().map_or(0, |_| silent + 1);
                 if round.silent.is_some() {
@@ -1188,6 +1257,8 @@ impl Engine<'_> {
             let mut says: HashMap<(TestId, Oid), Option<Said>> = HashMap::new();
             // By open red: the newest landing (index in `builds.line`) there was when it was last asked, or found to need none.
             let mut watched: HashMap<TestId, usize> = HashMap::new();
+            // Those of them marked so only because their hunt began: one told no change is asked once it has ended.
+            let mut deferred: HashSet<TestId> = HashSet::new();
             // By open red whose look is held back though a landing reaches it: its first red, the rule, and since when.
             let mut held_back: HashMap<TestId, (Oid, &'static str, u64)> = HashMap::new();
             let key = |r: &Red| (r.test.clone(), r.first_red.commit.clone());
@@ -1361,6 +1432,14 @@ impl Engine<'_> {
                     // undo or a landing that can reach it came after the head it was last asked on, and no look of it is out. What may
                     // be its cure does not wait for a look on an older head: it is asked beside that one, once at a time.
                     watched.retain(|t, _| is_open(t).is_some());
+                    deferred.retain(|t| {
+                        let out = matches!(hunts.get(t), Some(Hunted::Now(_)));
+                        // The hunt wrote its end before it left, and the log was read under this lock.
+                        if !out && is_open(t).is_some_and(|r| reds.told_no_change(r)) {
+                            watched.remove(t);
+                        }
+                        out
+                    });
                     let mut watch_only: BTreeSet<TestId> = BTreeSet::new();
                     let mut maybe_cured: BTreeSet<TestId> = BTreeSet::new();
                     let mut holds: HashMap<TestId, (Oid, &'static str)> = HashMap::new();
@@ -1403,6 +1482,12 @@ impl Engine<'_> {
                                     continue;
                                 }
                                 watched.insert(red.test.clone(), tip);
+                                // A hunt spawned for it this round has not said its piece: the tip counts as asked only while
+                                // it runs, so no look goes beside it for that tip. A hunt that ends with no change writes no row when
+                                // a cure that already landed closes its red, so then the tip is asked after all.
+                                if last.is_none() && in_spawn.contains(&red.test) && !in_ask.contains(&red.test) {
+                                    deferred.insert(red.test.clone());
+                                }
                                 if cure {
                                     maybe_cured.insert(red.test.clone());
                                 }
@@ -1460,7 +1545,8 @@ impl Engine<'_> {
                     for (ask, pace) in asks {
                         let part = parts.pop().unwrap();
                         let said: HashMap<TestId, Said> = ask.iter().filter_map(|r| Some((r.test.clone(), says.get(&key(r))?.clone()?))).collect();
-                        hs.spawn(move || self.main_first(ctx_ref, part, &ask, &said, now, pace));
+                        let no_change: HashSet<TestId> = ask.iter().filter(|r| reds.told_no_change(r)).map(|r| r.test.clone()).collect::<HashSet<_>>();
+                        hs.spawn(move || self.main_first(ctx_ref, part, &ask, &said, &no_change, now, pace));
                     }
                     (open.len(), running, waiting)
                 };
@@ -1528,7 +1614,7 @@ impl Engine<'_> {
 
     /// What passes on main's newest head is spared its hunt. One pass closes no red, for some are red only now and then: it is
     /// no answer in the log, so the red stays open with all its suspects, and is hunted when it comes back.
-    fn main_first(&self, ctx: &HuntCtx<'_>, part: Participant<'_>, reds: &[Red], said: &HashMap<TestId, Said>, since_ms: u64, pace: Pace) {
+    fn main_first(&self, ctx: &HuntCtx<'_>, part: Participant<'_>, reds: &[Red], said: &HashMap<TestId, Said>, no_change: &HashSet<TestId>, since_ms: u64, pace: Pace) {
         let _over = LookOver(ctx.board, reds);
         let look = || match self.look(ctx.board, ctx.broker, &part, reds, pace)? {
             Look::Checked(spared) => Ok(spared),
@@ -1557,7 +1643,10 @@ impl Engine<'_> {
                 }
                 // A follower, say: nothing was written of it since it went red, and once closed nothing else ever would be.
                 // A fresh `Now::Gone` also writes the close row after a take-out so Clocks and `q main` drop the gone test.
-                if was_asked || self.unwritten(red) || matches!(now, Now::Gone { news: true, .. }) {
+                // A red told no change and never green since reaches a mend pass only through the watch: it was never
+                // marked asked and its NoChange row stands written, so without this arm its green pass closes it with
+                // no row for the green line to read.
+                if was_asked || self.unwritten(red) || matches!(now, Now::Green(..)) && no_change.contains(&red.test) || matches!(now, Now::Gone { news: true, .. }) {
                     match self.spare(red, now, same.map(|r| &r.test)) {
                         Ok(true) => drop(hunts.remove(&red.test)),
                         Ok(false) => {
@@ -1634,7 +1723,7 @@ impl Engine<'_> {
                 if (self.over)() {
                     return Err(Fault("the engine is ending".into()));
                 }
-                (self.follow)()?;
+                self.follow_raw()?;
                 self.sync_builds(board)?;
             }
         })
@@ -1670,7 +1759,7 @@ impl Engine<'_> {
         if reds.is_empty() {
             return Ok(Look::Checked(spared));
         }
-        part.away(|| (self.follow)())?;
+        part.away(|| self.follow_raw())?;
         self.sync_builds(board)?;
         let began = now_ms;
         let head = if pace == Pace::BeforeOut || pace.after() {
@@ -2851,6 +2940,7 @@ mod tests {
                 none_owed: None,
                 reader_ms: 0,
                 lines: None,
+                looked_at: None,
             };
             log.append(n as u64, Event::Landed(l)).unwrap();
             log.append(
@@ -2923,6 +3013,7 @@ mod tests {
                 none_owed: None,
                 reader_ms: 0,
                 lines: None,
+                looked_at: None,
             }),
         )
         .unwrap();
@@ -2977,6 +3068,7 @@ mod tests {
                     none_owed: None,
                     reader_ms: 0,
                     lines: None,
+                    looked_at: None,
                 }),
             )
             .unwrap()
@@ -3057,7 +3149,7 @@ mod tests {
         let place = |n: usize| Place { commit: oid(n), tree: oid(n + 100), parent: oid(n.saturating_sub(1)) };
         let log = Rows::default();
         let at = 1_000_000;
-        log.append(at, Event::Landed(Landed { change: ChangeId("c1".into()), author: "ann".into(), place: place(1), touched: Default::default(), chosen: vec![], asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        log.append(at, Event::Landed(Landed { change: ChangeId("c1".into()), author: "ann".into(), place: place(1), touched: Default::default(), chosen: vec![], asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
         let (clock, idle, shop) = (Idle, Idle, SecondLooks { log: &log, said: AtomicUsize::new(0) });
         let turns = AtomicUsize::new(0);
         let over = || turns.fetch_add(1, Ordering::SeqCst) >= 4;
@@ -3112,7 +3204,7 @@ mod tests {
         let place = |n: usize| Place { commit: oid(n), tree: oid(n + 100), parent: oid(n.saturating_sub(1)) };
         let log = Rows::default();
         let land = |n: usize, at_ms: u64| {
-            log.append(at_ms, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+            log.append(at_ms, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None })).unwrap();
         };
 
         let now = Arc::new(AtomicU64::new(1_000_000));
@@ -3366,6 +3458,219 @@ mod tests {
         board.round_ask.store(1, Ordering::SeqCst);
         engine.behind(&board).unwrap();
         assert_eq!(looks.load(Ordering::SeqCst), 1, "the clock stands, so it looks once and rests");
+    }
+
+    /// A shop that lists nothing, or the one test it is given, and counts its listings; `run` answers nothing.
+    #[derive(Default)]
+    struct Lister(std::sync::atomic::AtomicUsize, Option<TestId>);
+    impl Run for Lister {
+        fn run(&self, _asks: &[Ask]) -> Vec<Proof> {
+            Vec::new()
+        }
+    }
+    impl Shop for Lister {
+        fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(self.1.iter().map(|t| Listed { test: t.clone(), reads: None, danger: false, door: false }).collect())
+        }
+    }
+
+    /// A clock that stands still: `apart_ms` never runs out inside the test.
+    struct Fixed(u64);
+    impl Time for Fixed {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn oid(n: usize) -> Oid {
+        Oid::try_from(format!("{:040x}", n + 1)).unwrap()
+    }
+    fn place(n: usize) -> Place {
+        Place { commit: oid(n), tree: oid(n + 100), parent: oid(n.saturating_sub(1)) }
+    }
+    fn land(log: &Rows, n: usize, at_ms: u64) {
+        log.append(
+            at_ms,
+            Event::Landed(Landed {
+                change: ChangeId(format!("c{n}")),
+                author: "ann".into(),
+                place: place(n),
+                touched: Default::default(),
+                chosen: vec![],
+                asked_at_ms: at_ms,
+                waited: vec![],
+                undoes: None,
+                unread: false,
+                none_owed: None,
+                reader_ms: 0,
+                lines: None,
+                looked_at: None,
+            }),
+        )
+        .unwrap();
+    }
+    fn answer(log: &Rows, n: usize, check: Check, answer: Answer, at_ms: u64) {
+        log.append(
+            at_ms,
+            Event::Answered(Proof {
+                check,
+                place: place(n),
+                answer,
+                inputs: None,
+                runner: "box-a".into(),
+                job: format!("j{n}"),
+                started_ms: at_ms,
+                ended_ms: at_ms,
+                core_ms: 1,
+                tests_ms: 0,
+            }),
+        )
+        .unwrap();
+    }
+
+    /// danger: reached-people: a "fleet land round" ask spent only by a round that listed the newest landing
+    /// stayed live across rounds on older heads, so every landing during `apart_ms` ran a full round at once.
+    #[test]
+    fn a_round_ask_is_spent_by_the_first_round_that_begins() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (idle, log, lister, still) = (Idle, Rows::default(), Lister::default(), Fixed(1_000_000));
+        land(&log, 1, 1_000_000);
+        let board = Board::default();
+        // `over` is asked once a turn, before the round: the script lands there, the round reads it after.
+        let turns = AtomicUsize::new(0);
+        let over = || {
+            match turns.fetch_add(1, Ordering::SeqCst) {
+                // The ask comes after the first round, while main still stands on the head it listed.
+                1 => board.round_ask.store(1, Ordering::SeqCst),
+                // A round on that same head begins and spends the ask; then a landing during `apart_ms`.
+                2 => land(&log, 2, 1_000_000),
+                _ => {}
+            }
+            turns.load(Ordering::SeqCst) >= 10
+        };
+        let mut conf = test_conf();
+        conf.behind.apart_ms = 3_600_000;
+        let engine = Engine {
+            conf,
+            enter: &idle,
+            follow: &|| Ok(()),
+            shop: &lister,
+            types: &idle,
+            types_wall_ms: 60_000,
+            lints: false,
+            trees: &idle,
+            reach: &idle,
+            log: &log,
+            time: &still,
+            over: &over,
+            say: &|_| {},
+        };
+        engine.behind(&board).unwrap();
+        assert_eq!(
+            lister.0.load(Ordering::SeqCst),
+            1,
+            "the ask was spent by the round that began on the head already listed; the landing after it waits out apart_ms"
+        );
+    }
+
+    /// danger: reached-people: a hunt entry outlived its red, so `any_hunt_active` hurried every `apart_ms`
+    /// round for a test green a whole round and the pause never held while the hunts map still named it.
+    #[test]
+    fn a_hunt_hurries_only_until_its_test_has_a_green_in_a_whole_round() {
+        use std::sync::atomic::AtomicUsize;
+
+        let t = TestId::try_from(["pkg", "suite", "hunt-one"].map(String::from)).unwrap();
+        // The test is on the listing, or a listing without it ends its red before the hunt can matter.
+        let (idle, log, lister, still) = (Idle, Rows::default(), Lister(AtomicUsize::new(0), Some(t.clone())), Fixed(1_000_000));
+        land(&log, 1, 1_000_000);
+        answer(&log, 1, Check::Test(t.clone()), Answer::Failed, 1_000_000);
+        let board = Board::default();
+        // `over` is asked once a turn, before the round: the script lands there, the round reads it after.
+        let turns = AtomicUsize::new(0);
+        let over = || {
+            match turns.fetch_add(1, Ordering::SeqCst) {
+                // The hunt stands named for the red test; a landing and its green come in the same step.
+                1 => {
+                    held(&board.hunts).insert(t.clone(), Hunted::Asked { since_ms: 1_000_000 });
+                    land(&log, 2, 1_000_000);
+                    answer(&log, 2, Check::Test(t.clone()), Answer::Passed, 1_000_000);
+                }
+                2 => land(&log, 3, 1_000_000),
+                _ => {}
+            }
+            turns.load(Ordering::SeqCst) >= 10
+        };
+        let mut conf = test_conf();
+        conf.behind.apart_ms = 3_600_000;
+        let engine = Engine {
+            conf,
+            enter: &idle,
+            follow: &|| Ok(()),
+            shop: &lister,
+            types: &idle,
+            types_wall_ms: 60_000,
+            lints: false,
+            trees: &idle,
+            reach: &idle,
+            log: &log,
+            time: &still,
+            over: &over,
+            say: &|_| {},
+        };
+        engine.behind(&board).unwrap();
+        assert_eq!(
+            lister.0.load(Ordering::SeqCst),
+            2,
+            "the round that saw the green still counted the hunt; the landing after it waits out apart_ms"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::needless_return)]
+    fn ten_beats_at_rest_ask_the_remote_once_and_an_entry_asks_it_at_once() {
+        /// A clock that stands still: ten beats inside one 60 s rest, with the engine's own pace of the remote.
+        struct Still;
+        impl Time for Still {
+            fn now_ms(&self) -> u64 {
+                1_000_000
+            }
+        }
+        let (log, looks) = (Rows::default(), AtomicU64::new(0));
+        let engine = Engine {
+            conf: Conf { look_ms: 0, ..test_conf() },
+            enter: &Idle,
+            follow: &|| {
+                looks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            shop: &Idle,
+            types: &Idle,
+            types_wall_ms: 60_000,
+            lints: false,
+            trees: &Idle,
+            reach: &Idle,
+            log: &log,
+            time: &Still,
+            over: &|| false,
+            say: &|_| {},
+        };
+        let board = Board::default();
+        // Ten beats at rest, all inside one 60 s: the remote is asked once, not ten times.
+        for _ in 0..10 {
+            engine.follow(&board).unwrap();
+        }
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "ten beats at rest inside 60 s ask the remote once");
+        // An entry in between: the engine is busy, so the remote is asked at once.
+        held(&board.named).insert(ChangeId("c1".into()), (0, false));
+        engine.follow(&board).unwrap();
+        assert_eq!(looks.load(Ordering::SeqCst), 2, "an entry in between asks the remote at once");
+        // Our own push told us of main: counts as an answer, so the next rest does not ask again at once.
+        engine.pushed(&board);
+        held(&board.named).clear();
+        engine.follow(&board).unwrap();
+        assert_eq!(looks.load(Ordering::SeqCst), 2, "what our own push told us of main counts as an answer");
     }
 
     pub(super) fn test_conf() -> Conf {

@@ -168,7 +168,7 @@ impl Console {
             let token = auth.split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map_or("", |(_, token)| token.trim());
             let fleet = shared.fleet(token).map_err(|why| failed(&why))?.ok_or_else(|| refuse(Refusal::SignIn))?;
             let id = &fleet.id;
-            let caller = Caller { id: id.clone(), name: id.clone(), sort: Sort::Fleet, by: By::Key, via: Via::Fleet, caller: Some(id.clone()) };
+            let caller = Caller { id: id.clone(), name: id.clone(), sort: Sort::Fleet, by: By::Key, via: Via::Fleet, caller: Some(id.clone()), visit: fleet.visit.clone() };
             return Ok((Who::Fleet(fleet), caller));
         }
         let who = Who::Owner(session, device.map(|d| d.binding.clone()));
@@ -177,8 +177,8 @@ impl Console {
         let his = request.header("x-fleet-window").is_none() && (on_hub || device.is_some() || listener == ListenerKind::Lan);
         if !his || !self.let_in(shared, &who) { return Err(refuse(Refusal::SignIn)); }
         if request.method != "GET" {
-            let refused = if on_hub { self.write_refusal(request, peer) }
-                else if device.is_some_and(|d| self.device_write_no_renew(request, d, listener)) { None }
+            let refused = if on_hub { self.write_refusal(request, peer, Some(To::Chat)) }
+                else if device.is_some_and(|d| self.device_write_no_renew(request, d, listener, Some(To::Chat))) { None }
                 else { Some("Sign in on an enrolled owner device and reload.") };
             if let Some(why) = refused { return Err(Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error": why, "code": "not_the_owners_page"})))); }
         }
@@ -190,8 +190,7 @@ impl Console {
     fn let_in(&self, shared: &Shared, who: &Who) -> bool {
         match who {
             Who::Fleet(fleet) => shared.entry(fleet).is_ok_and(|now| now.as_ref() == Some(fleet)),
-            Who::Owner(session, Some(device)) => self.authority.valid_device_cookie(session, device),
-            Who::Owner(session, None) => self.authority.valid_owner_session(session),
+            Who::Owner(session, device) => holds(self.session(session, device.as_deref()).ok().flatten().as_ref(), Some(To::Chat)),
         }
     }
 
@@ -203,6 +202,13 @@ impl Console {
     }
 
     fn shared_answer(&self, shared: &Shared, request: &HttpRequest, words: &str, who: Who, caller: &Caller) -> Result<Dispatch, String> {
+        if request.method == "GET" && request.target == "/v1/fleet/move" {
+            let Who::Fleet(fleet) = &who else { return Ok(refuse(Refusal::NotFound)) };
+            return Ok(match shared.move_word(fleet)? {
+                Some(body) => answer(Http { status: 200, body }),
+                None => refuse(Refusal::NotFound),
+            });
+        }
         let asked = match wire::read(&request.method, &request.target, request.header("fleet-core"), words, caller) {
             Ok(asked) => asked,
             Err(why) => return Ok(refuse(why)),
@@ -225,9 +231,9 @@ impl Console {
                 if open.is_empty() { return Ok(shut.map_or_else(|| refuse(Refusal::NotFound), refuse_newer)); }
                 return Ok(Dispatch::Line(Box::new(OpenLine { who, line: Line::open(caller.clone(), place.clone(), &open), projects: open })));
             }
-            Asked::Agents(agents) => {
+            Asked::Agents { agents, machine } => {
                 let Who::Fleet(fleet) = &who else { return Ok(refuse(Refusal::NotFound)) };
-                return Ok(match shared.name_agents(fleet, caller, agents)? {
+                return Ok(match shared.name_agents(fleet, caller, agents, machine.as_deref())? {
                     Ok(view) => answer(Http { status: 200, body: serde_json::to_value(view).map_err(|e| e.to_string())? }),
                     Err(why) => match shared.home.shut(&fleet.project) {
                         Some(said) if why == Refusal::NewerRules => refuse_newer(said),
@@ -264,7 +270,15 @@ impl Console {
                 let when = |ms: u64| fleetd_infra::time::epoch_ts((ms / 1000) as i64);
                 let mut said = wire::with_not_called(wire::reply(&asked, caller, &answers), &answers, &when);
                 // A room's page here is called by the room alone.
-                if matches!(asked, Asked::Home) { said.body["page"] = "/chat/{room}".into(); }
+                if matches!(asked, Asked::Home) {
+                    said.body["page"] = "/chat/{room}".into();
+                    // To a Fleet: with this word it believes the `only` of each room, which the rules name to it. The word is kept
+                    // here: whom a joined Fleet has rung is no person this home knows, so nobody is rung for him a second time.
+                    if matches!(who, Who::Fleet(_)) { said.body["reads_marks"] = serde_json::json!(["rung"]); }
+                    // A Fleet's token opens one project. The rooms are read without this too.
+                    let machines = match &who { Who::Fleet(fleet) => shared.machines(fleet).unwrap_or_else(|why| { eprintln!("console: no computers are shown to {}: {why}", fleet.id); vec![] }), Who::Owner(..) => vec![] };
+                    if let Some(project) = said.body["projects"].get_mut(0).filter(|_| !machines.is_empty()) { project["machines"] = serde_json::json!(machines); }
+                }
                 answer(said)
             },
         })
@@ -292,7 +306,9 @@ impl Console {
             // Read before the rows: what is committed meanwhile is asked for once more.
             let change = shared.home.change();
             let news = seen != Some(change);
-            if news || looked.elapsed() >= LET_IN_ASKED_EVERY {
+            // A visit ends at its moment, not at the next look.
+            let over = matches!(&open.who, Who::Fleet(fleet) if fleet.over());
+            if news || over || looked.elapsed() >= LET_IN_ASKED_EVERY {
                 looked = Instant::now();
                 if !self.let_in(shared, &open.who) {
                     return Self::turned_away(shared, &open.who, &mut open.line, &open.projects[0], stream);

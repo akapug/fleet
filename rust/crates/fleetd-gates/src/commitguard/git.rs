@@ -99,27 +99,44 @@ impl Repo {
         self.git_bounded(args, stdin, drop, max_bytes, GIT_TIMEOUT)
     }
 
-    fn can_read_files(&self, drop: &[&str]) -> bool {
-        const STEERING: [&str; 10] = [
+    /// Whether the files under `root` answer the rev-parse questions below as git would under this environment, `var`
+    /// the process's part of it.
+    ///
+    /// git gives every commit hook `GIT_INDEX_FILE` and `GIT_PREFIX`, and a linked worktree's hook `GIT_DIR` too: the
+    /// first two move none of these answers, and the third moves none while it names the git dir the files lead to and
+    /// `root` is the work tree's top (with `GIT_DIR` set git takes the directory it runs in for the top).
+    fn can_read_files(&self, drop: &[&str], var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+        const STEERING: [&str; 8] = [
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
             "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "GIT_NAMESPACE",
-            "GIT_PREFIX",
             "GIT_CEILING_DIRECTORIES",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM",
         ];
-        !STEERING.iter().any(|k| {
-            self.env.iter().any(|(ek, _)| ek == k)
-                || (std::env::var_os(k).is_some() && !drop.contains(k))
+        STEERING.iter().all(|k| {
+            if self.env.iter().any(|(ek, _)| ek == k) {
+                return false;
+            }
+            match var(k).filter(|_| !drop.contains(k)) {
+                None => true,
+                Some(dir) if *k == "GIT_DIR" => self.is_the_top_of(Path::new(&dir)),
+                Some(_) => false,
+            }
         })
     }
 
+    fn is_the_top_of(&self, git_dir: &Path) -> bool {
+        let found = fleetd_infra::revlist_cache::gitdirs_no_spawn(&self.root);
+        let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(&self.root);
+        found.is_some_and(|(found, _)| std::fs::canonicalize(self.root.join(git_dir)).is_ok_and(|named| named == found))
+            && top.is_some_and(|top| std::fs::canonicalize(&self.root).is_ok_and(|root| root == top))
+    }
+
     fn git_bounded(&self, args: &[&str], stdin: Option<&[u8]>, drop: &[&str], max_bytes: usize, timeout: Duration) -> Out {
-        if stdin.is_none() && self.can_read_files(drop) {
+        if stdin.is_none() && self.can_read_files(drop, |k| std::env::var_os(k)) {
             let hit: Option<String> = match args {
                 ["rev-parse", "--show-toplevel"] => {
                     fleetd_infra::revlist_cache::show_toplevel_no_spawn(&self.root)
@@ -356,29 +373,70 @@ pub fn own_entries(repo: &Repo, mut entries: Vec<Entry>, parents: &[String]) -> 
     Ok(entries)
 }
 
+/// Where a `git cat-file --batch` stream breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BatchGap {
+    /// No LF ends the header line.
+    Head,
+    /// The size field is no number.
+    Size,
+    /// The size plus its position overflows.
+    Overflow,
+    /// The declared body or its trailing LF is not all there.
+    Body,
+}
+
+impl BatchGap {
+    /// The words [`parse_batch_blobs`] has always given each break.
+    fn text(self) -> String {
+        match self {
+            BatchGap::Head => "truncated git cat-file header".into(),
+            BatchGap::Size => "git cat-file named no size".into(),
+            BatchGap::Overflow => "git cat-file size overflow".into(),
+            BatchGap::Body => "truncated git cat-file body".into(),
+        }
+    }
+}
+
+/// One step of a `git cat-file --batch` answer at `at` of `out`.
+pub(super) enum BatchStep<'a> {
+    /// `<oid> <type> <size>`: the header's first two fields, the body without its
+    /// trailing LF, and where the next record starts.
+    Record { oid: &'a [u8], kind: &'a [u8], body: &'a [u8], next: usize },
+    /// Any other header line — `<oid> missing` among them — as its bytes without
+    /// the LF, and where the next record starts.
+    Line { head: &'a [u8], next: usize },
+}
+
+/// One record (or one bare header line) of a `git cat-file --batch` answer, read at `at`.
+pub(super) fn batch_step(out: &[u8], at: usize) -> Result<BatchStep<'_>, BatchGap> {
+    let nl = out[at..].iter().position(|b| *b == b'\n').map(|p| at + p).ok_or(BatchGap::Head)?;
+    let head: Vec<&[u8]> = out[at..nl].split(|b| *b == b' ').collect();
+    let next = nl + 1;
+    if head.len() != 3 {
+        return Ok(BatchStep::Line { head: &out[at..nl], next });
+    }
+    let size: usize = String::from_utf8_lossy(head[2]).parse().map_err(|_| BatchGap::Size)?;
+    let end = next.checked_add(size).ok_or(BatchGap::Overflow)?;
+    if out.get(end) != Some(&b'\n') {
+        return Err(BatchGap::Body);
+    }
+    Ok(BatchStep::Record { oid: head[0], kind: head[1], body: &out[next..end], next: end + 1 })
+}
+
 fn parse_batch_blobs(out: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut found = BTreeMap::new();
     let mut at = 0usize;
     while at < out.len() {
-        let nl = out[at..].iter().position(|b| *b == b'\n').map(|p| at + p)
-            .ok_or_else(|| "truncated git cat-file header".to_owned())?;
-        let head: Vec<&[u8]> = out[at..nl].split(|b| *b == b' ').collect();
-        at = nl + 1;
-        if head.len() == 2 && head[1] == b"missing" {
-            continue;
+        match batch_step(out, at).map_err(BatchGap::text)? {
+            BatchStep::Record { oid, kind, body, next } => {
+                if kind == b"blob" {
+                    found.insert(String::from_utf8_lossy(oid).into_owned(), body.to_vec());
+                }
+                at = next;
+            }
+            BatchStep::Line { next, .. } => at = next,
         }
-        if head.len() != 3 {
-            continue;
-        }
-        let size: usize = String::from_utf8_lossy(head[2]).parse().map_err(|_| "git cat-file named no size".to_owned())?;
-        let end = at.checked_add(size).ok_or_else(|| "git cat-file size overflow".to_owned())?;
-        if out.get(end) != Some(&b'\n') {
-            return Err("truncated git cat-file body".to_owned());
-        }
-        if head[1] == b"blob" {
-            found.insert(String::from_utf8_lossy(head[0]).into_owned(), out[at..end].to_vec());
-        }
-        at = end + 1;
     }
     Ok(found)
 }
@@ -769,5 +827,54 @@ mod tests {
         assert_eq!(COMMITGUARD_GIT_EXECS.with(std::cell::Cell::get) - before, 0, "commitguard rev-parse queries must spawn 0 git processes");
 
         let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// danger: refusal: a commit hook's environment reads the files only where git would answer the same.
+    #[test]
+    fn a_commit_hooks_environment_reads_the_files_only_where_git_answers_the_same() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("g5-cg-hookenv-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(base.join("main")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (main, linked) = (base.join("main"), base.join("linked"));
+        let git = |dir: &Path, env: &[(&str, &Path)], args: &[&str]| -> String {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args);
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.envs(env.iter().copied());
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&main, &[], &["init", "-q", "-b", "main"]);
+        git(&main, &[], &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&main, &[], &["worktree", "add", "-q", "-b", "lane", linked.to_str().unwrap()]);
+        std::fs::create_dir(linked.join("sub")).unwrap();
+        let linked_dir = main.join(".git/worktrees/linked");
+        let index = linked_dir.join("index");
+        let main_dir = main.join(".git");
+        let asks = |root: &Path, set: &[(&str, &Path)]| {
+            Repo::at(root).can_read_files(&[], |k| set.iter().find(|(name, _)| *name == k).map(|(_, v)| v.as_os_str().to_owned()))
+        };
+        let hook: [(&str, &Path); 3] = [("GIT_DIR", &linked_dir), ("GIT_INDEX_FILE", &index), ("GIT_PREFIX", Path::new(""))];
+        assert!(asks(&linked, &hook), "a linked worktree's hook at its top");
+        assert!(asks(&main, &hook[1..]), "a main checkout's hook");
+        assert_eq!(git(&linked, &hook, &["rev-parse", "--show-toplevel"]), linked.to_str().unwrap());
+        assert_eq!(git(&linked, &hook, &["rev-parse", "--absolute-git-dir"]), linked_dir.to_str().unwrap());
+        // Below the top git answers the directory it runs in; the files would answer the top.
+        assert!(!asks(&linked.join("sub"), &hook));
+        // Another repository's GIT_DIR, or anything else that steers git.
+        assert!(!asks(&linked, &[("GIT_DIR", &main_dir)]));
+        assert!(!asks(&linked, &[("GIT_WORK_TREE", &linked)]));
+        assert!(!asks(&linked, &[("GIT_COMMON_DIR", &main_dir)]));
+        // A linked checkout can use Git's own symbolic-link format. Its parent is never the main checkout's HEAD.
+        git(&linked, &[], &["commit", "-q", "--allow-empty", "-m", "lane parent"]);
+        git(&linked, &[], &["-c", "core.preferSymlinkRefs=true", "symbolic-ref", "HEAD", "refs/heads/lane"]);
+        let mut repo = Repo::at(&linked);
+        repo.env.push(("GIT_INDEX_FILE".into(), index.to_string_lossy().into_owned()));
+        let lane = git(&linked, &hook, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        assert_ne!(lane, git(&main, &[], &["rev-parse", "HEAD"]));
+        assert_eq!(commit_parents(&repo), vec![lane]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

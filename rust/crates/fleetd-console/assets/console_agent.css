@@ -7,6 +7,7 @@
 .words{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch;max-height:46vh;overflow:auto;padding:8px 12px;border-left:3px solid var(--accent);background:var(--bg)}
 @media (min-width:2000px){.pg{grid-template-columns:minmax(0,82ch) minmax(0,1fr)}.words{max-height:66vh}.sheet .lane{max-height:15em}}
 .pane .button{background:none;font:inherit;cursor:pointer}
+.pane .window{grid-column:1/-1;min-width:0;margin:0 0 6px}.window pre{margin:6px 0 0;max-height:60vh;overflow:auto;white-space:pre;font:12px/1.35 var(--mono);padding:8px 12px;border-left:3px solid var(--accent);background:var(--bg)}.window pre{scroll-margin-top:calc(var(--bar) + 4px)}.pane .window .press{margin-top:6px;max-width:46rem}.window .press :is(button,label input){min-height:44px}.window .press button{min-width:44px}@media (max-width:960px){.window pre{max-height:32vh}}
 .sheet .lane{margin:4px 0;font-size:var(--t-sm);white-space:pre-wrap;overflow-wrap:anywhere;max-height:7.5em;overflow:hidden}
 .setup p{overflow-wrap:anywhere}
 .pane .at{margin:6px 0 14px;font-size:var(--t-sm)}.pane .at p{margin:3px 0;max-width:none;overflow-wrap:anywhere}.pane .at .ag-act>a:first-child{display:none}

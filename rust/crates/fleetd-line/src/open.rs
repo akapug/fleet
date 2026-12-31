@@ -1,6 +1,5 @@
 //! What waits for an answer of an agent here, for the post door: read from the files the lines keep, never written.
 
-use crate::line::ANSWER_END_S;
 use crate::state::{State, BIGGEST};
 use crate::QUESTIONS;
 use fleetd_chat::{names, post, postop::Question, store::slug};
@@ -30,7 +29,8 @@ pub fn open_questions(global: &Path, room: &str, seat: &str) -> Option<Vec<Quest
             // A damaged one is in doubt where it names the room, and where questions come by default: it may be cut off before that.
             if room.ends_with(QUESTIONS) || String::from_utf8_lossy(&bytes).contains(room) { return None } else { continue }
         };
-        open.extend(state.items.into_iter().filter(|i| slug(&i.place) == slug(room) && names::recipient_matches(&i.seat, seat) && now - i.at < ANSWER_END_S).filter_map(|i| {
+        let limit = state.local_limit_s();
+        open.extend(state.items.into_iter().filter(|i| slug(&i.place) == slug(room) && names::recipient_matches(&i.seat, seat) && limit.is_none_or(|limit| now - i.at < limit)).filter_map(|i| {
             let row = i.row?;
             Some((i.at, Question { his: post::home_row_id(&i.asker, &i.event).as_ref() == Some(&row), row, asker: i.asker, asked: i.asked }))
         }));

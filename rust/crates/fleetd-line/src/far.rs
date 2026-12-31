@@ -4,11 +4,12 @@
 
 use crate::wire::{self, enc, Curl, Got};
 use crate::Join;
-use fleetd_chat::fleets::{Away, ReadHome, OWNER};
+use fleetd_chat::fleets::{Away, Lent, Memory, ReadHome, OWNER};
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::outside::LetInBy;
 use fleetd_infra::time::now_epoch;
-use fleetd_room::wire::{HomeView, PageView, ProjectView, Shown, PAGE_OF_A_ROOM};
-use fleetd_room::{ActorSort, Agent, Answer, Caller, Entry, Home, Kind, Look, Op, Page, Reply, Room, Rows};
+use fleetd_room::wire::{HomeView, PageView, ProjectView, RoomView, Shown, PAGE_OF_A_ROOM};
+use fleetd_room::{ActorSort, Agent, Answer, Caller, Entry, Home, Kind, Look, Op, Page, Reply, Room, Rows, Sort, VoteStatus};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,8 @@ const PATIENCE: Duration = Duration::from_secs(4);
 const BURST: Duration = Duration::from_millis(400);
 /// Nobody looks when no page has asked for changes this long: then the next draw asks the home.
 const LOOKED: Duration = Duration::from_secs(30);
+/// How long between two questions for the end of a vote.
+const VOTE_END: Duration = Duration::from_secs(5);
 /// How often one question is put to a home that does not answer, later and later.
 const TRIES: u32 = 8;
 
@@ -55,9 +58,10 @@ impl Joined {
         Arc::new(Joined { global: global.to_path_buf(), change: Arc::default(), homes: Mutex::default() })
     }
 
-    pub(crate) fn begin(&self, join: &Join) -> Arc<Far> {
+    pub(crate) fn begin(&self, join: &Join, own: bool) -> Arc<Far> {
         let far = Arc::new(Far {
             join: join.clone(),
+            own,
             change: Arc::clone(&self.change),
             marks: self.global.join(".state/room-line").join(format!("{}.{READ}", join.name)),
             // A page drawn before this program began is another one than any drawn by it.
@@ -89,11 +93,20 @@ impl ReadHome for Joined {
         self.far(project).ok_or("no line of that name")?.ask(op)
     }
     fn away(&self, project: &str, room: &str) -> Option<Away> { Some(self.far(project)?.away(room)) }
+    fn memory(&self, project: &str, until: Instant) -> Option<Memory> { Some(self.far(project)?.memory(until)) }
+    fn lent(&self, project: &str, seat: Option<&str>, room: Option<&str>, asked_by: Option<&LetInBy>, until: Instant) -> Result<Option<Lent>, String> {
+        let Some(far) = self.far(project) else { return Ok(None) };
+        // Where two lines lead to the own home, no mark tells which of its projects he is of.
+        if asked_by == Some(&LetInBy::OwnHome) && lock(&self.homes).values().filter(|far| far.own).count() != 1 { return Ok(None); }
+        far.lent(seat, room, asked_by, until)
+    }
 }
 
 /// One home far away.
 pub(crate) struct Far {
     join: Join,
+    /// [`crate::OwnHome`]
+    own: bool,
     change: Arc<AtomicU64>,
     marks: PathBuf,
     held: Mutex<Held>,
@@ -123,6 +136,10 @@ struct Held {
     /// The line's own way there; none before it has its key, and after the home took the right away.
     curl: Option<Curl>,
     view: Option<ProjectView>,
+    /// The seats that the line brings there, each with its id at that home; and whether the home says who reads a private
+    /// room: it shows the line its rooms as to a Fleet, and says a mark that it reads, as homes do from when they name them.
+    seats: BTreeMap<String, String>,
+    says_who: bool,
     /// Where people read a room there, as the home says it.
     path: Option<String>,
     /// Who he is there, as the home says it. It is for the drawing alone.
@@ -130,6 +147,8 @@ struct Held {
     /// His cards there that wait, and whether the view has changed since.
     cards: Vec<Entry>,
     old: bool,
+    /// When a vote's end was asked for last.
+    ended_at: Option<Instant>,
     pages: BTreeMap<Place, Kept>,
     /// What is to be asked, since when, and what is asked now by the one that asks.
     wants: VecDeque<(Want, Instant)>,
@@ -178,9 +197,10 @@ impl Far {
     pub(crate) fn open(&self, curl: Curl) { lock(&self.held).curl = Some(curl); }
 
     /// The home knows our agents, so it shows its rooms: what they hold is read before anybody looks.
-    pub(crate) fn named(self: &Arc<Self>) {
+    pub(crate) fn named(self: &Arc<Self>, seats: BTreeMap<String, String>) {
         let mut held = lock(&self.held);
-        (held.old, held.dumb) = (true, None);
+        held.seats = seats;
+        (held.old, held.dumb, held.ended) = (true, None, false);
         held.want(Want::Home);
         self.work(&mut held);
     }
@@ -217,13 +237,20 @@ impl Far {
             if let Some(asked) = held.asking.take() { held.wants.push_front(asked); }
             held.pages.values_mut().for_each(|kept| kept.rows.retain(|(e, _)| e.id != *gone && e.said.target.as_ref() != Some(gone)));
         }
-        // A card that waits, and the names, stand in the view.
-        held.old |= !known || row.is_none_or(|r| matches!(r.kind, Kind::Card | Kind::Answer) || !r.cards.is_empty());
+        // Cards, ballot counts and names stand in the view.
+        held.old |= !known || row.is_none_or(|r| matches!(r.kind, Kind::Card | Kind::Answer | Kind::Vote | Kind::Ballot) || !r.cards.is_empty());
         let mut wants: Vec<Want> = if held.old { vec![Want::Home] } else { vec![] };
         for (place, kept) in held.pages.iter_mut().filter(|(place, _)| room.is_none_or(|room| place.0 == *room)) {
             kept.old = true;
             kept.behind.get_or_insert_with(now_epoch);
             wants.push(Want::Newest(place.clone()));
+        }
+        // A first read under way has no rows to mark yet, and what it brings may be from before this: asked once more.
+        if let Some((Want::Newest(place), _)) = &held.asking {
+            if !held.pages.contains_key(place) && room.is_none_or(|room| place.0 == *room) {
+                let again = Want::Newest(place.clone());
+                held.want(again);
+            }
         }
         if held.looked.is_some_and(|at| at.elapsed() < LOOKED) {
             wants.into_iter().for_each(|want| held.want(want));
@@ -251,7 +278,7 @@ impl Far {
     fn ask(self: &Arc<Self>, op: Op) -> Result<Reply, String> {
         let place = |room: String, root| (room.strip_prefix(&self.key()).unwrap_or_default().to_owned(), root);
         Ok(Reply::Said(match op {
-            Op::Home => Answer::Home(self.home()?),
+            Op::Home => Answer::Home(Box::new(self.home()?)),
             Op::Page { room: Some(room), page, .. } => Answer::Page(self.page(place(room, None), page)?.1),
             Op::Thread { room, root, page } => {
                 let (top, answers) = self.page(place(room, Some(root)), page)?;
@@ -293,19 +320,105 @@ impl Far {
 
     fn home(self: &Arc<Self>) -> Result<Home, String> {
         let mut held = lock(&self.held);
+        // No row tells the end of a vote. A home whose clock is behind ours still says it is open: it is asked again, not at once.
+        let now = (now_epoch() * 1000.0) as u64;
+        if held.view.iter().flat_map(|v| &v.votes).any(|v| v.status == VoteStatus::Open && v.until <= now) && held.ended_at.is_none_or(|at| at.elapsed() >= VOTE_END) {
+            (held.old, held.ended_at) = (true, Some(Instant::now()));
+        }
         if held.old || held.view.is_none() {
             let wait = held.view.is_none();
             held = self.get(held, Want::Home, wait);
         }
         let view = held.view.as_ref().ok_or_else(|| format!("{} has not shown its rooms yet", self.host()))?;
+        Ok(self.as_home(&held, view))
+    }
+
+    fn as_home(&self, held: &Held, view: &ProjectView) -> Home {
         let mark = self.key();
-        Ok(Home {
+        Home {
             id: view.id.clone(), team_id: view.team_id.clone(), name: view.name.clone(),
             rooms: view.rooms.iter().map(|r| Room { id: format!("{mark}{}", r.id), name: r.name.clone(), only: None, meld: r.meld.clone() }).collect(),
-            agents: view.agents.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: a.runs_on.clone().unwrap_or_default(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone(), reads_answers: false }).collect(),
+            agents: view.agents.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: a.runs_on.clone().unwrap_or_default(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone(), reads_answers: false, visit: None }).collect(),
             calls: view.who_is_called(), cards: held.cards.clone(),
+            call_ends_after_hours: view.call_ends_after_hours,
+            votes: view.votes.iter().cloned().map(|mut vote| {
+                vote.room_id.insert_str(0, &mark);
+                vote
+            }).collect(),
+            // A home far away says nothing of it, and his page draws no mute there.
+            quiet: Default::default(),
             head: held.moves, start: 0,
-        })
+        }
+    }
+
+    /// The rows held now. The places that changed there since they were read are asked for first.
+    fn memory(self: &Arc<Self>, until: Instant) -> Memory {
+        let mut held = lock(&self.held);
+        let mut stale: Vec<Want> = held.pages.iter().filter(|(_, kept)| kept.old).map(|(place, _)| Want::Newest(place.clone())).collect();
+        if held.old || held.view.is_none() { stale.push(Want::Home); }
+        stale.iter().for_each(|want| held.want(want.clone()));
+        held.waits += 1;
+        self.work(&mut held);
+        let going = |held: &mut Held| stale.iter().any(|want| held.pending(want).is_some()) && held.dumb.is_none() && held.curl.is_some();
+        held = self.told.wait_timeout_while(held, until.saturating_duration_since(Instant::now()), going).unwrap_or_else(PoisonError::into_inner).0;
+        held.waits = held.waits.saturating_sub(1);
+        let behind = held.cut.is_some() || held.dumb.is_some() || stale.iter().any(|want| held.pending(want).is_some());
+        let rows = held.pages.values().flat_map(|kept| kept.top.iter().chain(&kept.rows).cloned()).collect();
+        // The page's own note of a far home already says only its newest messages are searched; `truncated` stands for
+        // what the held rows left out beside it.
+        let truncated = held.pages.values().any(|kept| kept.older.is_some());
+        Memory { home: held.view.as_ref().map(|view| self.as_home(&held, view)), rows, behind, truncated }
+    }
+
+    /// `want`, asked of the home from now on and waited for. Err: it gave no answer, and what is held may be old.
+    fn fresh<'a>(self: &'a Arc<Self>, mut held: MutexGuard<'a, Held>, want: Want, until: Instant) -> Result<MutexGuard<'a, Held>, String> {
+        held.want(want.clone());
+        held.waits += 1;
+        self.work(&mut held);
+        let going = |held: &mut Held| held.pending(&want).is_some() && held.curl.is_some();
+        held = self.told.wait_timeout_while(held, until.saturating_duration_since(Instant::now()), going).unwrap_or_else(PoisonError::into_inner).0;
+        held.waits = held.waits.saturating_sub(1);
+        if held.curl.is_none() || held.dumb.is_some() || held.pending(&want).is_some() {
+            return Err(format!("{} does not answer now, and what was held may be old, so nothing is shown", self.host()));
+        }
+        Ok(held)
+    }
+
+    /// The rooms there that this seat may read, as the home says who reads them.
+    fn open_to<'h>(&self, held: &'h Held, seat: &str, asked_by: Option<&LetInBy>) -> Vec<&'h RoomView> {
+        let Some((view, agent)) = held.view.as_ref().zip(held.seats.get(seat)).filter(|_| held.says_who) else { return Vec::new() };
+        if !view.agents.iter().any(|a| a.id == *agent) || asked_by.is_some_and(|by| match by { LetInBy::Word(word) => *word != self.join.pair(&view.id), LetInBy::OwnHome => !self.own }) { return Vec::new(); }
+        view.rooms.iter().filter(|r| r.only.as_ref().is_none_or(|only| asked_by.is_none() && only.contains(agent))).collect()
+    }
+
+    /// [`ReadHome::lent`]. Who reads what is asked anew each time: a name taken out of a room writes no row that would tell.
+    fn lent(self: &Arc<Self>, seat: Option<&str>, room: Option<&str>, asked_by: Option<&LetInBy>, until: Instant) -> Result<Option<Lent>, String> {
+        let held = lock(&self.held);
+        if seat.is_some_and(|seat| !held.seats.contains_key(seat)) { return Ok(None); }
+        let mut held = self.fresh(held, Want::Home, until)?;
+        if seat.is_some() && !held.says_who { return Err(format!("{}: this home does not say yet who may read its rooms, so none of them is shown", self.host())); }
+        let mark = self.key();
+        let open_to = |held: &Held| -> Vec<(String, String)> {
+            let rooms = match seat {
+                Some(seat) => self.open_to(held, seat, asked_by),
+                None => held.view.iter().flat_map(|view| &view.rooms).collect(),
+            };
+            rooms.into_iter().map(|r| (r.id.clone(), r.name.clone())).collect()
+        };
+        let open = open_to(&held);
+        let Some(room) = room else {
+            let rooms = open.into_iter().map(|(id, name)| (format!("{mark}{id}"), name)).collect();
+            return Ok(Some(Lent { host: self.host().to_owned(), rooms, rows: Vec::new() }));
+        };
+        let named = |by_id: bool| open.iter().filter(move |(id, name)| if by_id { id == room } else { name == room });
+        // Its id there, or a name that one room alone has.
+        let Some(id) = named(true).next().or_else(|| named(false).next().filter(|_| named(false).count() == 1)).map(|(id, _)| id.clone()) else { return Ok(None) };
+        let place = (id.clone(), None);
+        held = self.fresh(held, Want::Newest(place.clone()), until)?;
+        // The view may be another one by now.
+        let Some(name) = open_to(&held).into_iter().find(|r| r.0 == id).map(|r| r.1) else { return Ok(None) };
+        let rows = held.pages.get(&place).map(|kept| kept.rows.clone()).unwrap_or_default();
+        Ok(Some(Lent { host: self.host().to_owned(), rooms: vec![(format!("{mark}{id}"), name)], rows }))
     }
 
     /// Of a thread the message it stands under comes first.
@@ -438,7 +551,9 @@ impl Far {
             (None, 200, Some(Came::Home(mut view))) => {
                 // It knows our key, and none of our agents yet.
                 let mut project = wire::joined(&view.projects, &self.join.project).map(|at| view.projects.swap_remove(at)).ok_or(404u16)?;
+                project.rooms.retain(|r| r.away.is_none());
                 project.rooms.truncate(ROOMS);
+                held.says_who = view.me.sort == Sort::Fleet && view.reads_marks.iter().any(|mark| mark == "rung");
                 if held.person != view.me.person {
                     // What is held was read as if he were another one.
                     held.person = view.me.person.take();

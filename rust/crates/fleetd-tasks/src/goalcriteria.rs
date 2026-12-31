@@ -12,6 +12,7 @@ use crate::verbs::{self, said, Say};
 use crate::Tasks;
 use fleetd_chat::owner_cards::{card_rev, By, Cards, Refused};
 use fleetd_infra::duty::Roster;
+use fleetd_infra::ownerwords::of_another;
 use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -248,10 +249,12 @@ fn approved_at(goal: &Map<String, Value>, cards: &Cards) -> Option<f64> {
     let g_rev = goal.get("card_rev")?.as_i64()?;
     let decided = card.get("status").and_then(Value::as_str) == Some("decided");
     let door = truthy(verdict.get("door"));
-    let by_owner = verdict
-        .get("by")
-        .and_then(Value::as_str)
-        .is_some_and(|b| cards.is_owner(b));
+    // A person of a project may bear one of his names.
+    let by_owner = !of_another(verdict)
+        && verdict
+            .get("by")
+            .and_then(Value::as_str)
+            .is_some_and(|b| cards.is_owner(b));
     let yes = verdict.get("choice").and_then(Value::as_str) == Some("yes");
     if decided && door && by_owner && yes && v_rev == revision && g_rev == revision {
         verdict.get("ts").and_then(Value::as_str).and_then(parse_stamp)
@@ -544,7 +547,7 @@ fn propose_card(
         }
         let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
         let rev = card_rev(c);
-        match cards.revise(t.chat_port(), &cid, &context, options, &title, rev, By::seat(Some(by)), Some(refs)) {
+        match cards.revise(t.chat_port(), &cid, &context, options, &title, rev, By::seat(Some(by)), Some(refs), &Map::new()) {
             Ok((updated, _)) => updated,
             Err(Refused::Same(_)) => c.clone(),
             Err(why) => return Err(why.text().to_owned()),
@@ -1277,4 +1280,25 @@ fn execute(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // danger: refusal: a goal counts as approved by the owner although another person of his name pressed
+    #[test]
+    fn a_goal_is_approved_by_the_owner_and_by_nobody_who_bears_his_name() {
+        let mut cards = Cards::new(std::env::temp_dir().join(format!("goal-by-{}", std::process::id())), Default::default());
+        cards.set_owner_names(["sam".to_owned()]);
+        let goal = json!({"card": "c1", "card_rev": 1});
+        let mut approved = |more: Value| {
+            let mut verdict = json!({"choice": "yes", "by": "sam", "door": "web", "ts": "2026-12-30T10:00:00Z", "rev": 1});
+            verdict.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            cards.book.rows.insert("c1".to_owned(), json!({"id": "c1", "status": "decided", "rev": 1, "verdict": verdict}).as_object().unwrap().clone());
+            approved_at(goal.as_object().unwrap(), &cards).is_some()
+        };
+        assert!(approved(json!({})));
+        assert!(!approved(json!({"person": {"id": "sam", "name": "Sam", "role": "member", "by": "local_project"}, "project": "lantern"})));
+    }
 }

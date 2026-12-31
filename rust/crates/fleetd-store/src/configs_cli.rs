@@ -27,12 +27,6 @@ const MAX_ORIG_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const DEFAULT_BACKUPS_DIR: &str = "~/.cache/fleet/config-backups";
 
-struct Classified {
-    path: PathBuf,
-    typ: &'static str,
-    revision: String,
-}
-
 fn usage_ok() -> CliAnswer {
     CliAnswer::out(0, USAGE.split('\n').map(String::from).collect())
 }
@@ -140,8 +134,8 @@ fn read_orig(backup: &Path) -> Option<String> {
     orig.starts_with('/').then(|| orig.to_string())
 }
 
-/// The config families Configs opens, by extension. The console's page asks this too.
-pub fn config_kind(path: &Path) -> Option<&'static str> {
+/// The config families Configs opens, by extension.
+pub(crate) fn config_kind(path: &Path) -> Option<&'static str> {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -158,7 +152,7 @@ pub fn config_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn is_project_modules_json(fleet_home: &Path, path: &Path) -> bool {
+fn is_project_modules_json(root: &Path, path: &Path) -> bool {
     if path.file_name().and_then(|n| n.to_str()) != Some("modules.json") {
         return false;
     }
@@ -169,9 +163,9 @@ fn is_project_modules_json(fleet_home: &Path, path: &Path) -> bool {
     if project.is_empty() || project.starts_with('.') || project == "_global" {
         return false;
     }
-    let canon_home = fs::canonicalize(fleet_home).ok();
-    parent.parent() == Some(fleet_home)
-        || canon_home
+    let canon_root = fs::canonicalize(root).ok();
+    parent.parent() == Some(root)
+        || canon_root
             .as_deref()
             .is_some_and(|ch| parent.parent() == Some(ch))
 }
@@ -180,11 +174,23 @@ fn is_under_run_dir(root: &Path, path: &Path) -> bool {
     path.starts_with(root.join("run"))
 }
 
-fn classify_and_read(
-    state_root: &Path,
-    front_state_root: Option<&Path>,
-    raw_path: &str,
-) -> Result<Classified, String> {
+/// A config file the estate fence let through, as [`estate_config`] read it.
+#[derive(Debug)]
+pub struct EstateConfig {
+    /// The file where it lands: absolute, canonical, `..` and symlinks resolved.
+    pub path: PathBuf,
+    /// Its family by extension ([`config_kind`]).
+    pub kind: &'static str,
+    /// The file as the config writer reads it — the revision a save must name. A file that is not
+    /// there yet reads as [`configwrite::MISSING`], which is what a new file is created at.
+    pub read: configwrite::Read,
+    /// Why this file must not be written, in the words the writer refuses in. `None` when it may.
+    pub readonly: Option<&'static str>,
+}
+
+/// `roots` are the directories that are the estate: the state root, the fleet home and any front
+/// state root a caller knows.
+pub fn estate_config(roots: &[PathBuf], raw_path: &str) -> Result<EstateConfig, String> {
     if raw_path.is_empty()
         || raw_path.len() > MAX_PATH_BYTES
         || raw_path.contains(['\n', '\r', '\0'])
@@ -193,24 +199,16 @@ fn classify_and_read(
         return Err("say which file: its full path as Configs lists it".into());
     }
     let path = PathBuf::from(raw_path);
-    let Some(typ) = config_kind(&path) else {
+    let Some(kind) = config_kind(&path) else {
         return Err("Not opened: path is not a recognized config file".into());
     };
     if is_secret_filename(&path) {
         return Err("Not opened: credential or secret files are refused".into());
     }
-    let fleet_home = store_obs::fleet_home(state_root);
-    let roots: Vec<&Path> = [Some(state_root), Some(fleet_home.as_path()), front_state_root]
-        .into_iter()
-        .flatten()
-        .collect();
     if roots.iter().any(|r| is_under_run_dir(r, &path)) {
         return Err("Not opened: runtime auth files are refused".into());
     }
-    let canon_roots: Vec<PathBuf> = roots
-        .iter()
-        .filter_map(|r| fs::canonicalize(r).ok())
-        .collect();
+    let canon_roots: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
     let canon = match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -240,21 +238,34 @@ fn classify_and_read(
     {
         return Err("Not opened: credential or secret files are refused".into());
     }
-    if is_project_modules_json(&fleet_home, &path) || is_project_modules_json(&fleet_home, &canon) {
-        return Err(
-            "read-only: fleet's per-project module config; use `fleet modules apply` for its schema and change log"
-                .into(),
+    let read = configwrite::read(&canon).map_err(|e| format!("Not opened: {}", e.message))?;
+    // Read-only is said here once and every writer refuses on it; the console's page shows the
+    // same sentence as `editable: false` instead of refusing the read.
+    let readonly = readonly_reason(roots, &path, &canon, &read);
+    Ok(EstateConfig { path: canon, kind, read, readonly })
+}
+
+/// Why this file must not be written: fleet's per-project module config, or mixed newline styles
+/// (`configwrite::encode` refuses those). Checked against both the path as asked and where it
+/// lands, so a symlinked folder cannot carry one past.
+fn readonly_reason(roots: &[PathBuf], path: &Path, canon: &Path, read: &configwrite::Read) -> Option<&'static str> {
+    if roots.iter().any(|r| is_project_modules_json(r, path) || is_project_modules_json(r, canon)) {
+        return Some(
+            "read-only: fleet's per-project module config; use `fleet modules apply` for its schema and change log",
         );
     }
-    let read = configwrite::read(&canon).map_err(|e| format!("Not opened: {}", e.message))?;
-    if read.newline == configwrite::Newline::Mixed {
-        return Err("read-only: a file with mixed newline styles is read only".into());
+    (read.newline == configwrite::Newline::Mixed)
+        .then(|| "read-only: a file with mixed newline styles is read only")
+}
+
+/// The estate roots a `cli.run` on this state root knows: the state root, the fleet home it sits
+/// in, and any front state root this process also serves.
+pub fn estate_roots(state_root: &Path, front_state_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![state_root.to_path_buf(), store_obs::fleet_home(state_root)];
+    if let Some(front) = front_state_root {
+        roots.push(front.to_path_buf());
     }
-    Ok(Classified {
-        path: canon,
-        typ,
-        revision: read.revision,
-    })
+    roots
 }
 
 fn read_backup_content(
@@ -335,6 +346,7 @@ pub(crate) fn serve(
     }
     let backups = backups_dir(state_root, settings, now);
     let user_home = user_home_for(state_root);
+    let roots = estate_roots(state_root, front_state_root);
     if verb == "edit" {
         let body = stdin.unwrap_or("");
         if body.is_empty() {
@@ -347,11 +359,14 @@ pub(crate) fn serve(
             );
         }
         let target = full_path(cwd, &args[1], user_home.as_deref());
-        let got = match classify_and_read(state_root, front_state_root, &target) {
+        let got = match estate_config(&roots, &target) {
             Ok(g) => g,
             Err(why) => return refuse_lines(1, &format!("{who}: {why}")),
         };
-        return match configwrite::write(&got.path, body, &got.revision, got.typ, &backups) {
+        if let Some(why) = got.readonly {
+            return refuse_lines(1, &format!("{who}: {why}"));
+        }
+        return match configwrite::write(&got.path, body, &got.read.revision, got.kind, &backups) {
             Ok(wrote) => {
                 let bak = wrote
                     .backup
@@ -375,15 +390,18 @@ pub(crate) fn serve(
     let Some(orig) = read_orig(backup) else {
         return refuse_lines(1, &format!("{who}: unknown backup"));
     };
-    let got = match classify_and_read(state_root, front_state_root, &orig) {
+    let got = match estate_config(&roots, &orig) {
         Ok(g) => g,
         Err(why) => return refuse_lines(1, &format!("{who}: {why}")),
     };
+    if let Some(why) = got.readonly {
+        return refuse_lines(1, &format!("{who}: {why}"));
+    }
     let content = match read_backup_content(backup, &got.path, &backups) {
         Ok(c) => c,
         Err(why) => return refuse_lines(1, &format!("{who}: {why}")),
     };
-    match configwrite::write(&got.path, &content, &got.revision, got.typ, &backups) {
+    match configwrite::write(&got.path, &content, &got.read.revision, got.kind, &backups) {
         Ok(wrote) => {
             let bak = wrote
                 .backup

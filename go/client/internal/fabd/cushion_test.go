@@ -202,7 +202,7 @@ func testArtifactDoorOverridesAndLocalSinkErrors(t *testing.T) {
 
 func TestArtifactSinkFullFromExchange(t *testing.T) {
 	input := strings.NewReader("123456789")
-	sink := sinkTo{filepath.Join(t.TempDir(), "artifact"), 3}
+	sink := sinkTo{path: filepath.Join(t.TempDir(), "artifact"), limit: 3}
 	if full, err := sink.drain(input); !full || err != nil {
 		t.Fatalf("overrun: full=%t err=%v", full, err)
 	}
@@ -230,7 +230,7 @@ func TestArtifactCushionDefaultAndSizeBounds(t *testing.T) {
 	}
 	// Adding a probe byte to MaxInt64 would turn the download bound negative.
 	path := filepath.Join(t.TempDir(), "artifact")
-	if full, err := (sinkTo{path, math.MaxInt64}).drain(strings.NewReader("abc")); full || err != nil {
+	if full, err := (sinkTo{path: path, limit: math.MaxInt64}).drain(strings.NewReader("abc")); full || err != nil {
 		t.Fatalf("large limit: full=%t err=%v", full, err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "abc" {
@@ -255,6 +255,41 @@ func TestArtifactCushionDefaultAndSizeBounds(t *testing.T) {
 	}
 	if got, err := tarPayload(path); err == nil || !strings.Contains(err.Error(), "invalid size at \"huge\"") {
 		t.Fatalf("overflowing tar: bytes=%d err=%v", got, err)
+	}
+}
+
+// A small download never lies on the delivery's drive; a longer one moves there, and both arrive byte for byte.
+func TestArtifactDownloadStaysInMemoryOrMovesToDisk(t *testing.T) {
+	body := strings.Repeat("synthetic result\n", 4096)
+	wire := delivery(t, map[string]string{"report": digestOf(body)}, map[string]string{"report": body})
+	b := fakeFabd(t, func(_ map[string]any) (map[string]any, []byte) { return map[string]any{"ok": true}, wire })
+	free, keep, room, root := artifactDiskFree, artifactKeep, artifactKeepRoom, memoryRoot
+	t.Cleanup(func() { artifactDiskFree, artifactKeep, artifactKeepRoom, memoryRoot = free, keep, room, root })
+	artifactKeepRoom = 0 // the test's folder lies on a job's /tmp, which can be smaller than the room a real download asks
+	for _, most := range []int64{int64(len(wire)) + 1, int64(len(wire)), 7} {
+		base := filepath.Join(t.TempDir(), ArtifactBase)
+		t.Setenv("FAB_ARTIFACT_DIR", base)
+		memoryRoot, artifactKeep = t.TempDir(), most
+		reads, onDisk := 0, false
+		artifactDiskFree = func(path string) (int64, error) {
+			if reads++; reads == 2 { // downloaded, not yet unpacked
+				_, err := os.Stat(filepath.Join(path, "artifacts.tar"))
+				onDisk = err == nil
+			}
+			return 1 << 40, nil
+		}
+		if !FetchArtifacts(b, "p", "job_synthetic", nil) {
+			t.Fatalf("keep=%d: not delivered", most)
+		}
+		if want := most <= int64(len(wire)); onDisk != want {
+			t.Fatalf("keep=%d of %d bytes: on disk=%t, want %t", most, len(wire), onDisk, want)
+		}
+		if got, err := os.ReadFile(filepath.Join(base, "job_synthetic", "report")); err != nil || string(got) != body {
+			t.Fatalf("keep=%d: delivered %d bytes, err=%v", most, len(got), err)
+		}
+		if left, err := os.ReadDir(memoryRoot); err != nil || len(left) != 0 {
+			t.Fatalf("keep=%d: memory holds %v (%v)", most, left, err)
+		}
 	}
 }
 

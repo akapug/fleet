@@ -2570,6 +2570,20 @@ function hasHiddenEnvMutation(text: string): boolean {
   return false;
 }
 
+/** Whether the whole typed line, trimmed, is exactly `env --version` or `env --help`: the program's own version or usage,
+ *  nothing of the environment. `shellread` unwraps `env` as a wrapper and drops its options, so the parsed argv reads the
+ *  same empty one for `env`, `env --version` and `env --help` alike; the words a caller typed are the only place the
+ *  distinction stands. The whole line is the only safe reading: a segment index can be matched to a quoted word inside
+ *  another command's string (`echo ";env --version"; env` splits at the `;` without minding quotes), which would excuse a
+ *  bare `env` that dumps. A trailing `NAME=VALUE`, a dynamic word, or any other flag (`-0`, `-u`, `-i`, `--chdir`) still
+ *  runs `env` to print, so it stays false and the dump refusal stands. */
+function envAsksVersionOrHelp(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === "env --version" || trimmed === "env --help" ||
+    trimmed === "/usr/bin/env --version" || trimmed === "/usr/bin/env --help" ||
+    trimmed === "/bin/env --version" || trimmed === "/bin/env --help";
+}
+
 /** Whether the bare `env` at `at` prints only variables it names: `env | grep NAME` where neither NAME nor any variable of
  *  the caller's whose line it would print is a credential's (host.d.ts `env.grep`: names only, never a value). The guard
  *  was made for a whole environment in a transcript, tokens with it; anything this cannot read plainly stays that. */
@@ -2662,7 +2676,9 @@ export function judge(facts: Facts, host: Host): Verdict {
   for (const [at, command] of commands.entries()) {
     const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
     const dumpsEnvironment = (command.program === "env" ||
-      (command.words.length === 0 && command.wrapped.includes("env"))) && args.length === 0;
+      (command.words.length === 0 && command.wrapped.includes("env"))) && args.length === 0 &&
+      !(command.words.length === 0 && command.wrapped.includes("env") &&
+        envAsksVersionOrHelp(facts.command ?? ""));
     const secretArg = command.program === "printenv" ? args.find((name: string) => SECRET_NAME.test(name)) : undefined;
     const readsSecret = command.program === "printenv" && (args.length === 0 || secretArg !== undefined);
     if ((dumpsEnvironment && !namesItsVariables(host, facts.command ?? "", shell, at)) || readsSecret) {

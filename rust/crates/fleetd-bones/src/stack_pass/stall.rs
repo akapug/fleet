@@ -41,7 +41,7 @@ pub struct StallSettings {
     pub timer_wake_p99_ms: f64,
     pub timer_wake_max_ms: f64,
     pub echo_p99_ms: f64,
-    /// So many readings running over `echo_p99_ms` break the item; one or two are shown.
+    /// So many readings running over the p99 bar break the item; one or two are shown.
     pub echo_p99_runs: usize,
     pub echo_tail_ms: f64,
     pub echo_tail_trips_max: u64,
@@ -335,18 +335,22 @@ struct WakeRunEval {
     state: LayerState,
     worst_p99: Option<f64>,
     worst_max: Option<f64>,
+    /// Its p99 is over the bar: broken when it stands, or at once when it is over the hard max too.
+    slow: bool,
     reasons: Vec<String>,
 }
 
 fn judge_wake_run(run: &Value, s: &StallSettings) -> WakeRunEval {
     let mut reasons = Vec::new();
     let mut fail = false;
+    let mut slow = false;
     let mut unknown = false;
     let Some(place) = run.get("placement").and_then(Value::as_object) else {
         return WakeRunEval {
             state: LayerState::Unmeasured,
             worst_p99: None,
             worst_max: None,
+            slow: false,
             reasons: vec!["missing placement metadata".into()],
         };
     };
@@ -379,6 +383,7 @@ fn judge_wake_run(run: &Value, s: &StallSettings) -> WakeRunEval {
             state: LayerState::Unmeasured,
             worst_p99: None,
             worst_max: None,
+            slow: false,
             reasons: vec!["no wake phases recorded".into()],
         };
     };
@@ -404,7 +409,7 @@ fn judge_wake_run(run: &Value, s: &StallSettings) -> WakeRunEval {
         worst_p99 = Some(worst_p99.map_or(p99, |w| w.max(p99)));
         worst_max = Some(worst_max.map_or(max, |w| w.max(max)));
         if p99 >= s.timer_wake_p99_ms {
-            fail = true;
+            slow = true;
             reasons.push(format!("{pname}: wake p99 {p99:.2}ms >= {}ms", fmt_g(s.timer_wake_p99_ms)));
         }
         if max >= s.timer_wake_max_ms {
@@ -419,7 +424,7 @@ fn judge_wake_run(run: &Value, s: &StallSettings) -> WakeRunEval {
     } else {
         LayerState::Ok
     };
-    WakeRunEval { state, worst_p99, worst_max, reasons }
+    WakeRunEval { state, worst_p99, worst_max, slow, reasons }
 }
 
 fn echo_trips_over(shape: &Map<String, Value>, tail_ms: f64, max_ms: f64) -> u64 {
@@ -596,6 +601,9 @@ fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
     }
     let (mut any_broken, mut any_unmeasured, mut pass_n) = (false, false, 0usize);
     let (mut worst_p99, mut worst_max) = (None::<f64>, None::<f64>);
+    // The readings running, up to the newest, whose p99 is over the bar; one that measured nothing neither counts
+    // nor ends them. Composed with the echo setting: the same number of running readings breaks this item too.
+    let (mut slow, stands) = (0usize, s.echo_p99_runs.clamp(1, s.runs_judged.max(1)));
     let mut notes = Vec::new();
     let mut names = Vec::new();
     for (name, run) in &window {
@@ -607,6 +615,7 @@ fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
         if let Some(v) = ev.worst_max {
             worst_max = Some(worst_max.map_or(v, |w| w.max(v)));
         }
+        if ev.slow { slow += 1; } else if ev.state != LayerState::Unmeasured { slow = 0; }
         match ev.state {
             LayerState::Broken => {
                 any_broken = true;
@@ -616,13 +625,17 @@ fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
                 any_unmeasured = true;
                 notes.push(format!("{name}: {}", ev.reasons.join("; ")));
             }
+            LayerState::Ok | LayerState::Amber if ev.slow => notes.push(format!("{name}: {}", ev.reasons.join("; "))),
             LayerState::Ok | LayerState::Amber => pass_n += 1,
         }
     }
-    let state = if any_broken {
+    let state = if any_broken || slow >= stands {
         LayerState::Broken
     } else if any_unmeasured {
         LayerState::Unmeasured
+    } else if slow > 0 {
+        notes.push(format!("shown, not broken: slow in the last {slow}, broken at {stands} running"));
+        LayerState::Amber
     } else {
         LayerState::Ok
     };
@@ -811,5 +824,52 @@ mod tests {
         assert!(sample_at(&s, None, None, Some(&dir), future).runs.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One steady run with the placement and self cost the judge accepts, and the wake metrics under test.
+    fn steady_run(p99: f64, max_ms: f64) -> Value {
+        json!({
+            "placement": {"in_app_slice": true, "nice": 0, "cgroup": "app.slice"},
+            "self_cost_pct": 0.5,
+            "phases": [{"phase": "steady", "wake": {"wakes": 60000, "p99_ms": p99, "max_ms": max_ms}}]
+        })
+    }
+
+    #[test]
+    fn one_wake_p99_over_the_bar_is_shown_and_breaks_only_when_it_stands() {
+        let s = StallSettings::read(&Map::new()).expect("the named defaults");
+        let now = epoch_utc(2026, 12, 31, 6, 0, 0).expect("a fixed now");
+        let stands = s.echo_p99_runs.clamp(1, s.runs_judged.max(1));
+        let read = |runs: Vec<(&str, Value)>| -> StackItem {
+            let map: BTreeMap<String, Value> = runs.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
+            let items = items(&s, &StallReading { runs: Some(Arc::new(map)), ..Default::default() }, now);
+            items.iter().find(|i| i.item == "timer-wake p99").expect("the wake item").clone()
+        };
+
+        let red = read(vec![
+            ("steady_1231_0550Z", steady_run(0.9, 3.1)),
+            ("steady_1231_0551Z", steady_run(0.8, 3.0)),
+            ("steady_1231_0552Z", steady_run(2.43, 3.45)),
+            ("steady_1231_0553Z", steady_run(0.9, 3.1)),
+        ]);
+        assert_eq!(red.state, LayerState::Ok, "one run over the bar is not broken: {}", red.reading);
+        assert!(
+            red.reading.contains("wake p99 2.43ms"),
+            "the single reading over the bar is shown in the text: {}",
+            red.reading
+        );
+
+        // Green: the standing count reached — RUNNING over the bar — breaks at once.
+        let standing_names: Vec<String> = (0..stands).map(|i| format!("steady_1231_055{i}Z")).collect();
+        let standing: Vec<(&str, Value)> = standing_names
+            .iter()
+            .map(|n| (n.as_str(), steady_run(2.43, 3.45)))
+            .collect();
+        let green = read(standing);
+        assert_eq!(green.state, LayerState::Broken, "{stands} running over the bar break it: {}", green.reading);
+
+        // Green: one run over the hard max (16.7 ms) breaks at once, whatever the p99 bar.
+        let hard = read(vec![("steady_1231_0550Z", steady_run(0.9, 17.0))]);
+        assert_eq!(hard.state, LayerState::Broken, "one run over the hard max breaks at once: {}", hard.reading);
     }
 }

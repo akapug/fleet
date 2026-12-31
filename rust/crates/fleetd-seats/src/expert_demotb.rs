@@ -13,6 +13,8 @@ const CONTENTS_BYTES: usize = 9_000;
 pub(crate) const HEAD_BYTES: usize = 60_000;
 /// Claude Code's Read cuts a line past 2,000 characters.
 const LINE_BYTES: usize = 1_800;
+/// One read of a memory file holds at most this many bytes of its lines; the message names the ranges.
+const READ_BYTES: usize = 25_000;
 
 const MUST: [&str; 8] = ["must not", "must stay", "must keep", "never ", "do not ", "not to be ", "only when", "must be "];
 const TRIED: [&str; 23] = ["refuted", "dropped", "reverted", "taken out", "taken back", "took back", "did not help", "does not help", "no gain", "not worth",
@@ -55,15 +57,57 @@ fn of_seat(state_root: Option<&Path>, global: &Path, seat: &str, session: &str) 
     all.find(|p| p.is_file())
 }
 
+/// The reads that each fit one read: the `(first, last)` line numbers, 1-based and both ends in, of runs of `lines`
+/// whose lengths and newlines stay within `READ_BYTES`. A line past that is a range of its own.
+fn read_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    let (mut ranges, mut from, mut used) = (Vec::new(), 0usize, 0usize);
+    for (at, line) in lines.iter().enumerate() {
+        let cost = line.len() + 1;
+        if cost > READ_BYTES {
+            if used > 0 {
+                ranges.push((from + 1, at));
+            }
+            ranges.push((at + 1, at + 1));
+            from = at + 1;
+            used = 0;
+            continue;
+        }
+        if used + cost > READ_BYTES {
+            ranges.push((from + 1, at));
+            from = at;
+            used = 0;
+        }
+        used += cost;
+    }
+    if used > 0 {
+        ranges.push((from + 1, lines.len()));
+    }
+    ranges
+}
+
 /// What the start after a summary says to an agent that has a memory file; None for any other.
 pub fn after_summary(global: &Path, seat: &str, session: &str) -> Option<String> {
     let path = of_seat(None, global, seat, session)?;
     let text = fleetd_infra::fs::read_regular(&path).ok()?;
-    let part = match String::from_utf8_lossy(&text).lines().position(|l| l == HEAD_END) {
+    let whole = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = whole.lines().collect();
+    let head = lines.iter().position(|l| *l == HEAD_END);
+    let part = match head {
         Some(at) => format!("lines 1 to {} whole; where they do not hold a whole answer, read the lines their list and their [N] marks name before you answer or change anything", at + 1),
         None => "it whole".to_owned(),
     };
-    Some(format!("[fleet expert] FIRST, before other work: your memory of your area is a file, and your summary does not hold it. Read {} again: {part}. Read in slices of at most 25,000 characters, so nothing is cut. Where your own later work says otherwise, that holds.", path.display()))
+    // The reads are of the head the message names; the whole texts below it are read where a question needs them.
+    let reads = read_ranges(&lines[..head.map_or(lines.len(), |at| at + 1)]);
+    let slices = if reads.is_empty() {
+        "Read in slices of at most 25,000 characters, so nothing is cut.".to_owned()
+    } else {
+        let named = reads.iter().enumerate().map(|(i, (a, b))| {
+            let range = format!("{a}-{b}");
+            if i == 0 { format!("lines {range}") } else { range }
+        }).collect::<Vec<_>>().join(", ");
+        format!("Read in these reads: {named}, each a slice of at most 25,000 characters, so nothing is cut.")
+    };
+    Some(format!("[fleet expert] FIRST, before other work: your memory of your area is a file, and your summary does not hold it. Read {} again: {part}. {slices} Where your own later work says otherwise, that holds.", path.display()))
 }
 
 /// What the summary itself is asked of an agent that has a memory file.
@@ -173,6 +217,73 @@ pub(crate) fn with_head(title: &str, words: &[String], stands: &[String], rest: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        /// A scratch dir holding `seat`'s memory file `text` at `<dir>/.state/experts/memory/<seat>.md`.
+        fn with_memory(label: &str, seat: &str, text: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("fleetd-seats-memory-{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            let dir = path.join(".state/experts/memory");
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            std::fs::write(dir.join(format!("{seat}.md")), text).expect("write memory file");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// The `(first, last)` line numbers the message's "in these reads" names.
+    fn named_reads(said: &str) -> Vec<(usize, usize)> {
+        let list = said.split("in these reads: ").nth(1).and_then(|s| s.split(", each a slice").next()).expect("the reads are named");
+        list.split(", ").map(|r| {
+            let (a, b) = r.trim_start_matches("lines ").split_once('-').expect("a line range");
+            (a.parse().unwrap(), b.parse().unwrap())
+        }).collect()
+    }
+
+    #[test]
+    fn the_reads_name_the_ranges_that_each_fit_one_read() {
+        // A 60,000-character head: three reads that touch and cover the file to its end.
+        let head = format!("{}\n", "l".repeat(999)).repeat(60);
+        assert_eq!(head.len(), 60_000);
+        let td = TempDir::with_memory("sixty", "box", &head);
+        let said = after_summary(&td.path, "box", "s1").expect("a memory file gives a message");
+        assert_eq!(named_reads(&said), vec![(1, 25), (26, 50), (51, 60)], "{said}");
+    }
+
+    #[test]
+    fn a_short_memory_is_one_read_and_no_file_is_nothing() {
+        let td = TempDir::with_memory("short", "box", "alpha\nbeta\ngamma\n");
+        let said = after_summary(&td.path, "box", "s1").expect("a memory file gives a message");
+        assert_eq!(named_reads(&said), vec![(1, 3)], "{said}");
+        assert!(after_summary(&td.path, "ghost", "s2").is_none(), "an agent without a file gets nothing");
+    }
+
+    #[test]
+    fn the_reads_stop_at_the_head_when_whole_texts_stand_below() {
+        // The head is lines 1 to 31 (HEAD_END on 31); 40 whole-text lines stand below it and no read passes 31.
+        let line = format!("{}\n", "l".repeat(999));
+        let mut text = line.repeat(30);
+        text.push_str(HEAD_END);
+        text.push('\n');
+        text.push_str(&line.repeat(40));
+        let td = TempDir::with_memory("below", "box", &text);
+        let said = after_summary(&td.path, "box", "s1").expect("a memory file gives a message");
+        assert!(said.contains("lines 1 to 31 whole"), "{said}");
+        assert_eq!(named_reads(&said), vec![(1, 25), (26, 31)], "{said}");
+    }
 
     #[test]
     fn the_head_names_the_lines_the_whole_texts_stand_on() {

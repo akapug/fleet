@@ -161,11 +161,12 @@ func recordJobRootAt(idxPath, jobID, root, project, repo string) error {
 	if err != nil {
 		return err
 	}
-	kept = append(kept, jobroot.Entry{Key: jobID, Value: val})
+	added := jobroot.Entry{Key: jobID, Value: val}
+	kept = append(kept, added)
 	if len(kept) > jobIndexMax {
 		kept = kept[len(kept)-jobIndexMax:]
 	}
-	return jobroot.Replace(idxPath, kept)
+	return jobroot.Store(idxPath, kept, added)
 }
 
 func decodeJobRecord(raw json.RawMessage) (JobRootRecord, bool) {
@@ -211,26 +212,8 @@ func lookupJobRootFreshAt(idxPath, jobID string) (JobRootRecord, bool, bool) {
 }
 
 func lookupJobRootAt(idxPath, jobID string) (JobRootRecord, bool) {
-	if jobID == "" || strings.ContainsAny(jobID, "\r\n\x00") {
-		return JobRootRecord{}, false
-	}
-	data, err := readRegularBounded(idxPath, jobIndexMaxBytes)
-	if err != nil {
-		return JobRootRecord{}, false
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var table map[string]json.RawMessage
-	if err := dec.Decode(&table); err != nil || table == nil {
-		return JobRootRecord{}, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return JobRootRecord{}, false
-	}
-	raw, ok := table[jobID]
-	if !ok {
-		return JobRootRecord{}, false
-	}
-	return decodeJobRecord(raw)
+	rec, ok, _ := lookupJobRootFreshAt(idxPath, jobID)
+	return rec, ok
 }
 
 func validProjectSegment(project string) bool {
@@ -297,6 +280,16 @@ func BindForJob(clientRoot, project, jobID string) (*Binding, error) {
 }
 
 func readOrderedJobIndex(path string) []jobroot.Entry {
+	var pending []jobroot.Entry
+	for _, e := range jobroot.Pending(path) {
+		if _, ok := decodeJobRecord(e.Value); ok {
+			pending = append(pending, e)
+		}
+	}
+	return jobroot.Apply(readIndexFile(path), pending)
+}
+
+func readIndexFile(path string) []jobroot.Entry {
 	data, err := readRegularBounded(path, jobIndexMaxBytes)
 	if err != nil {
 		return nil

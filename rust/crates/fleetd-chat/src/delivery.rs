@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::render::{py_str, truthy, Row};
 use crate::settings::Settings;
 use crate::store::{canonical_json_bytes, seat_key, ChatStore};
+use fleetd_seats::duty::TypeAs;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -275,19 +276,14 @@ pub fn record_room_deliveries(
         return;
     }
     let settings = store.settings();
-    if fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) {
-        let rooms: BTreeSet<&String> = entries.iter().map(|(room, _)| room).collect();
-        for room in rooms {
-            let ids: Vec<String> = entries.iter().filter(|(r, _)| r == room).map(|(_, id)| id.clone()).collect();
-            let mut rows = Vec::new();
-            if let Err(why) = crate::span_index::visit_receipt(&crate::shared_rooms::effective_room_path(store, &settings, room), &ids, |_, row| rows.push(row.clone())) {
-                // One from outside may be among them.
-                eprintln!("fleetd: the rows of {room} handed to {seat} did not read ({why}); its turn counts as asked from outside");
-                let _ = fleetd_infra::outside::hand(store.fleet_global(), seat, fleetd_infra::outside::unknown(room, path == "wait"), false);
-            }
-            hand_outside(store, &settings, seat, room, &rows, path == "wait", false);
-            if path == "wait" { own_opens(store, &settings, seat, &rows); }
+    for (room, rows, unread) in where_reached(store, &settings, entries) {
+        if let Some(why) = unread {
+            // One from outside may be among them.
+            eprintln!("fleetd: the rows of {room} handed to {seat} did not read ({why}); its turn counts as asked from outside");
+            let _ = fleetd_infra::outside::hand(store.fleet_global(), seat, fleetd_infra::outside::unknown(room, path == "wait"), false);
         }
+        hand_outside(store, &settings, seat, room, &rows, path == "wait", false);
+        if path == "wait" { own_opens(store, &settings, seat, &rows); }
     }
     let log_path = delivery_log_path(store);
     if let Some(dir) = log_path.parent() {
@@ -316,47 +312,210 @@ pub fn record_room_deliveries(
     }
 }
 
+/// The rows `entries` name, room by room, and why some of a room did not read. None where nobody outside can reach an agent.
+fn where_reached<'e>(store: &ChatStore, settings: &Settings, entries: &'e [(String, String)]) -> Vec<(&'e str, Vec<Map<String, Value>>, Option<String>)> {
+    if !fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) { return Vec::new(); }
+    let rooms: BTreeSet<&str> = entries.iter().map(|(room, _)| room.as_str()).collect();
+    rooms.into_iter().map(|room| {
+        let ids: Vec<String> = entries.iter().filter(|(r, _)| r == room).map(|(_, id)| id.clone()).collect();
+        let mut rows = Vec::new();
+        let read = crate::span_index::visit_receipt(&crate::shared_rooms::effective_room_path(store, settings, room), &ids, |_, row| rows.push(row.clone()));
+        (room, rows, read.err().map(|why| why.to_string()))
+    }).collect()
+}
+
+/// The line of a ring leaves for the waiter that prints it: its rows from outside are marked before that
+/// (`fleetd_infra::outside::offer`), and `chat.rung` hands them over. The marks new by it, for [`not_offered`].
+pub(crate) fn offered(store: &ChatStore, seat: &str, entries: &[(String, String)]) -> Vec<String> {
+    let settings = store.settings();
+    let marks = where_reached(store, &settings, entries).into_iter().flat_map(|(room, rows, _)| marks_of(store, &settings, seat, room, &rows, true));
+    marks.filter_map(|mark| {
+        let id = mark.row.clone();
+        match fleetd_infra::outside::offer(store.fleet_global(), seat, mark) { Ok(new) => new.then_some(id), Err(why) => { unmarked(seat, &why); None } }
+    }).collect()
+}
+
+/// The line did not leave.
+pub(crate) fn not_offered(store: &ChatStore, seat: &str, marks: &[String]) {
+    for id in marks {
+        if let Err(why) = fleetd_infra::outside::take_back(store.fleet_global(), seat, id) {
+            eprintln!("fleetd: the line of a row from outside did not go to {seat}, and its mark stays ({why})");
+        }
+    }
+}
+
+/// Whose wish `row` is as it counts now: a member's whom the owner lets in no more is a guest's ([`crate::members`]).
+fn wished(settings: &Settings, row: &Map<String, Value>) -> Option<fleetd_infra::outside::Wish> {
+    let wish = fleetd_infra::outside::wished(row)?;
+    Some(fleetd_infra::outside::Wish { member: wish.member && crate::members::let_in(settings, row), ..wish })
+}
+
 pub(crate) fn hand_outside<'r>(
     store: &ChatStore, settings: &Settings, seat: &str, room: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>, opens: bool, again: bool,
 ) -> bool {
-    use fleetd_infra::outside;
-    let (mut names, mut new) = (None, false);
-    for row in rows {
-        let (Some(wish), Some(id)) = (outside::wished(row), row.get("id").and_then(Value::as_str)) else { continue };
-        let names = names.get_or_insert_with(|| crate::deliverable::seat_names(seat, &seat_scope(store, seat)));
-        // A shared room keeps whom a row calls beside its words.
-        let called = row.get("to").and_then(Value::as_array).is_some_and(|to| to.iter().filter_map(Value::as_str).any(|n| names.iter().any(|m| m.eq_ignore_ascii_case(n))));
-        if !called && !crate::needs_act::addresses(settings, row, names) { continue; }
-        let mark = outside::Handed { row: id.to_owned(), who: wish.who, member: wish.member, room: room.to_owned(), at: now_secs(), live: true, opens, over_at: 0.0 };
-        // One that could not be written reads as an error at the seat's next tool call, never as no mark.
-        match outside::hand(store.fleet_global(), seat, mark, again) {
-            Ok(added) => new |= added,
-            Err(why) => eprintln!("fleetd: {seat} was given a row from outside and its mark was not written ({why}); its calls count as marked"),
-        }
+    let mut new = false;
+    for mark in marks_of(store, settings, seat, room, rows, opens) {
+        match fleetd_infra::outside::hand(store.fleet_global(), seat, mark, again) { Ok(added) => new |= added, Err(why) => unmarked(seat, &why) }
     }
     new
+}
+
+/// A mark that could not be written reads as an error at the seat's next tool call, never as no mark.
+fn unmarked(seat: &str, why: &str) { eprintln!("fleetd: {seat} was given a row from outside and its mark was not written ({why}); its calls count as marked"); }
+
+fn marks_of<'r>(store: &ChatStore, settings: &Settings, seat: &str, room: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>, opens: bool) -> Vec<fleetd_infra::outside::Handed> {
+    use fleetd_infra::outside;
+    let mut names = None;
+    rows.into_iter().filter_map(|row| {
+        let (wish, id) = (wished(settings, row)?, row.get("id")?.as_str()?);
+        let names = names.get_or_insert_with(|| crate::deliverable::seat_names(seat, &seat_scope(store, seat)));
+        calls(settings, row, names).then(|| outside::Handed { attribution: outside::Member::from_room(row), row: id.to_owned(), who: wish.who, member: wish.member, let_in: wish.let_in, room: room.to_owned(), at: now_secs(), live: true, opens, over_at: 0.0 })
+    }).collect()
+}
+
+/// Whether a row calls the seat of these `names`. A shared room keeps whom a row calls beside its words.
+fn calls(settings: &Settings, row: &Map<String, Value>, names: &[String]) -> bool {
+    row.get("to").and_then(Value::as_array).is_some_and(|to| to.iter().filter_map(Value::as_str).any(|n| names.iter().any(|m| m.eq_ignore_ascii_case(n))))
+        || crate::needs_act::addresses(settings, row, names)
+}
+
+/// Whether a row from outside calls the seat of these `names`: it opens a turn of its own where [`outside_turn`] tells one.
+pub(crate) fn calls_from_outside(settings: &Settings, row: &Map<String, Value>, names: &[String]) -> bool {
+    fleetd_infra::outside::wished(row).is_some() && calls(settings, row, names)
+}
+
+/// Who asks in `row`, as a sentence begins with him: a member of a project calls the seat of these `names`, by his own row or
+/// by one of our agents' that wants something of it for him. None for a guest's, and for one that only tells.
+pub(crate) fn member_asks(settings: &Settings, row: &Map<String, Value>, names: &[String]) -> Option<String> {
+    let wish = wished(settings, row).filter(|wish| wish.member && calls(settings, row, names))?;
+    let source = row.get("foreign").filter(|f| !f.is_null());
+    if source.is_none() && !crate::needs_act::needs_act(settings, row, names) { return None; }
+    let of = source.and_then(|f| f.get("project")?.as_str()).filter(|p| !p.trim().is_empty()).map_or(String::new(), |p| format!(" of {}", fleetd_infra::outside::plain_name(p)));
+    Some(format!("{}, a member{of},", wish.who.strip_suffix(", room").unwrap_or(&wish.who)))
+}
+
+/// The turns of `seat` as a row from outside waits by them (`fleetd_infra::outside::turn`); None: today's way.
+pub(crate) fn outside_turn(store: &ChatStore, settings: &Settings, seat: &str) -> Option<fleetd_infra::outside::Turn> {
+    fleetd_infra::outside::turn(store.fleet_global(), seat, &|key| settings.lookup(key))
+}
+
+/// The rows of `room` this session was shown past one that waits for a turn of its own (`done` of its wake position, which stands
+/// before that one): no ring brings them again. Empty where no row waits so ([`outside_turn`]).
+pub(crate) fn shown_past(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: Option<&str>) -> BTreeSet<String> {
+    if outside_turn(store, settings, seat).is_none() { return BTreeSet::new(); }
+    let wake = cursor::checked(store, room, seat, session, true).0;
+    wake.as_ref().and_then(|wake| wake.get("done")?.as_array()).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// A row of this Fleet's own, or a member's in his project's own room, opens a turn of `seat`: what a program without turn events ends a mark by.
 fn own_opens<'r>(store: &ChatStore, settings: &Settings, seat: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>) {
     let names = crate::deliverable::seat_names(seat, &seat_scope(store, seat));
-    if !rows.into_iter().any(|row| fleetd_infra::outside::wished(row).is_none_or(|wish| wish.member) && crate::needs_act::addresses(settings, row, &names)) { return; }
+    if !rows.into_iter().any(|row| wished(settings, row).is_none_or(|wish| wish.member) && crate::needs_act::addresses(settings, row, &names)) { return; }
     if let Err(why) = fleetd_infra::outside::ours(store.fleet_global(), seat) { eprintln!("fleetd: {seat} was given a row of ours, and that is not noted ({why})"); }
 }
 
-/// Type a row's line in the seat's pane. The mark of one from outside is written before the first key, since the line may open
-/// the turn at once, and goes again when nothing was sent.
-pub(crate) fn typing_row<T>(store: &ChatStore, seat: &str, id: &str, type_it: impl FnOnce() -> T, sent: impl FnOnce(&T) -> bool) -> T {
-    let settings = store.settings();
-    let found = if fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) { crate::locate::row_by_id_for_seat(store, id, seat) } else { None };
-    let marked = found.as_ref().is_some_and(|(room, row)| hand_outside(store, &settings, seat, room, [row], true, true));
-    let typed = type_it();
-    if let (Some((_, row)), true) = (&found, sent(&typed)) { own_opens(store, &settings, seat, [row]); }
-    else if marked {
-        if let Err(why) = fleetd_infra::outside::take_back(store.fleet_global(), seat, id) {
-            eprintln!("fleetd: the line of a row from outside was not typed to {seat}, and its mark stays ({why})");
-        }
+/// Whose question `seat` has before it, as the next asker's waits behind it: one asker at a time, else the marks of both stand
+/// over one turn and the member's work is refused as a guest's. Where no turn is told, his answer ends it.
+pub(crate) struct AskedFirst {
+    by: Vec<(fleetd_infra::outside::Handed, Option<Map<String, Value>>)>,
+    given: BTreeSet<String>,
+    /// What the seat has neither answered nor acked.
+    open: BTreeSet<String>,
+    /// Asked by a member, and the seat has said something there since, if not as a reply to it.
+    said_since: BTreeSet<String>,
+}
+
+impl AskedFirst {
+    /// None: nobody from outside is before the next one.
+    pub(crate) fn of(store: &ChatStore, settings: &Settings, seat: &str) -> Option<Self> {
+        let asking = fleetd_infra::outside::asking(store.fleet_global(), seat)?;
+        let open: BTreeSet<String> = crate::pending::Pending { store, settings }.turn_rows(seat).into_iter().map(|row| row.id).collect();
+        let by: Vec<_> = asking.marks.into_iter().filter(|mark| asking.told || open.contains(&mark.row))
+            .map(|mark| { let row = crate::locate::row_by_id_for_seat(store, &mark.row, seat).map(|(_, row)| row); (mark, row) }).collect();
+        let said_since = by.iter().map(|(mark, _)| mark).filter(|mark| !asking.told && mark.member
+            && crate::postop::last_post_at(&store.room_key_path(&mark.room), seat).is_some_and(|at| at >= mark.at.floor())).map(|mark| mark.row.clone()).collect();
+        (!by.is_empty()).then_some(Self { by, given: asking.given, open, said_since })
     }
+
+    /// Whether `row`, which calls the seat, is another asker's and was not given to it yet. The next words of the same one wait
+    /// no longer than ours do, nor do those of another member once the seat has spoken: an agent answers in a room with a plain
+    /// message too, and the marks of two members refuse neither's work.
+    pub(crate) fn before(&self, settings: &Settings, row: &Map<String, Value>) -> bool {
+        let Some(wish) = wished(settings, row) else { return false };
+        !row.get("id").and_then(Value::as_str).is_some_and(|id| self.given.contains(id))
+            && self.by.iter().any(|(mark, theirs)| !(wish.member && self.said_since.contains(&mark.row)) && !theirs.as_ref().map_or(mark.who == wish.who, |theirs| one_asker(settings, theirs, row)))
+    }
+
+    /// [`Self::before`] of a row the seat meets while it works: one that is done is read as ever.
+    pub(crate) fn keeps(&self, settings: &Settings, row: &Map<String, Value>) -> bool {
+        row.get("id").and_then(Value::as_str).is_some_and(|id| self.open.contains(id)) && self.before(settings, row)
+    }
+
+    fn said(&self) -> String {
+        format!("{} asks first, and a row of another from outside opens a turn of its own", self.by.first().map_or("another", |(mark, _)| &mark.who))
+    }
+}
+
+/// Whether one person, or one name where no id came with it, wrote both rows from outside, over the same home. What an agent of ours
+/// says in his turn is his by the name it bears: the answer his work waits for does not wait for that work.
+fn one_asker(settings: &Settings, a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let of = |row: &Map<String, Value>| wished(settings, row).map_or(String::new(), |wish| wish.who);
+    if [a, b].iter().any(|row| row.get("foreign").is_none_or(Value::is_null)) { return of(a) == of(b); }
+    let word = |row: &Map<String, Value>, at: &str| row.get("foreign").and_then(|f| f.pointer(at)).and_then(Value::as_str).unwrap_or("").to_owned();
+    let who = |row: &Map<String, Value>| {
+        let id = word(row, "/person/id");
+        if id.is_empty() { (word(row, "/channel"), of(row), false) } else { (word(row, "/home"), id, true) }
+    };
+    who(a) == who(b)
+}
+
+/// Of rows that would open one turn together: ours, and those from outside of the asker who comes first. `row` finds an entry's
+/// row; one that is not found goes on as before.
+pub(crate) fn first_asker<T>(settings: &Settings, entries: Vec<T>, row: impl Fn(&T) -> Option<Map<String, Value>>) -> (Vec<T>, Vec<T>) {
+    let mut first: Option<Map<String, Value>> = None;
+    entries.into_iter().partition(|entry| {
+        let Some(row) = row(entry).filter(|row| wished(settings, row).is_some()) else { return true };
+        one_asker(settings, first.get_or_insert_with(|| row.clone()), &row)
+    })
+}
+
+/// Type a row's line in the seat's pane. The mark of one from outside is written before the first key, since the line may open
+/// the turn at once, and goes again when nothing was sent. One from outside is held while a turn runs that it would stop, and
+/// while another asker's question is before the agent ([`AskedFirst`]).
+pub(crate) fn typing_row(store: &ChatStore, seat: &str, id: &str, type_it: impl FnOnce() -> TypeAs) -> TypeAs {
+    let settings = store.settings();
+    if !fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) || !from_outside(store, &settings, seat, id) {
+        return typing_rows(store, seat, &[id.to_owned()], type_it);
+    }
+    if crate::look::told_turn_runs(store, &settings, seat, now_secs()) {
+        return TypeAs::Held("a turn of it runs, and a row from outside opens one of its own".to_owned());
+    }
+    // Two that come at once are asked one after the other, until the mark of the first stands.
+    let alone = match store.named_lock(&format!("asker.{}.lock", seat_key(seat))) {
+        Ok(alone) => alone,
+        Err(why) => return TypeAs::Held(format!("whether another asks it first did not read: {why}")),
+    };
+    if let Some(first) = AskedFirst::of(store, &settings, seat) {
+        if crate::locate::row_by_id_for_seat(store, id, seat).is_some_and(|(_, row)| first.before(&settings, &row)) { return TypeAs::Held(first.said()); }
+    }
+    typing_rows(store, seat, &[id.to_owned()], || { drop(alone); type_it() })
+}
+
+/// Whether the row `id` names came from outside and calls `seat`.
+pub(crate) fn from_outside(store: &ChatStore, settings: &Settings, seat: &str, id: &str) -> bool {
+    crate::locate::row_by_id_for_seat(store, id, seat).is_some_and(|(_, row)| calls_from_outside(settings, &row, &crate::deliverable::seat_names(seat, &seat_scope(store, seat))))
+}
+
+/// [`typing_row`] of one line that names several rows, typed where no turn runs.
+pub(crate) fn typing_rows(store: &ChatStore, seat: &str, ids: &[String], type_it: impl FnOnce() -> TypeAs) -> TypeAs {
+    let settings = store.settings();
+    let reached = fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key));
+    let found: Vec<(&String, String, crate::render::Row)> = ids.iter().filter(|_| reached)
+        .filter_map(|id| crate::locate::row_by_id_for_seat(store, id, seat).map(|(room, row)| (id, room, row))).collect();
+    let marked: Vec<String> = found.iter().filter(|(_, room, row)| hand_outside(store, &settings, seat, room, [row], true, true)).map(|(id, ..)| (*id).clone()).collect();
+    let typed = type_it();
+    if matches!(typed, TypeAs::Sent(_)) { if !found.is_empty() { own_opens(store, &settings, seat, found.iter().map(|(.., row)| row)); } return typed; }
+    not_offered(store, seat, &marked);
     typed
 }
 
@@ -485,10 +644,19 @@ pub(crate) fn handed_ids(store: &ChatStore, seat: &str) -> BTreeSet<String> {
 }
 
 pub fn record_handed(store: &ChatStore, seat: &str, rows: &[(String, String)]) -> std::io::Result<()> {
+    edit_handed(store, seat, |ids| ids.extend(rows.iter().map(|(_, id)| id.clone())))
+}
+
+/// Row `id` was not handed over after all.
+pub(crate) fn take_back_handed(store: &ChatStore, seat: &str, id: &str) -> std::io::Result<()> {
+    edit_handed(store, seat, |ids| ids.retain(|kept| kept != id))
+}
+
+fn edit_handed(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut Vec<String>)) -> std::io::Result<()> {
     let path = handed_path(store, seat);
     let kept = read_last_bytes(&path, 1 << 16);
     let mut ids: Vec<String> = kept.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    ids.extend(rows.iter().map(|(_, id)| id.clone()));
+    edit(&mut ids);
     let ids = &ids[ids.len().saturating_sub(200)..];
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     crate::store::atomic_write(&path, &serde_json::to_vec(ids)?).map_err(std::io::Error::other)
@@ -1869,7 +2037,7 @@ mod tests {
         fs::create_dir_all(&store.global_dir).unwrap();
         fs::write(store.global_dir.join("settings.json"), br#"{"chat.owner_names":["boss"]}"#).unwrap();
         let settings = store.settings();
-        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir };
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir, only_reads: false };
         let result = crate::readop::read_op(&reader, json!({"dm":true}).as_object().unwrap(), false).unwrap();
         let r = &result["receipts"][0];
         let ids: Vec<String> = serde_json::from_value(r["whole_ids"].clone()).unwrap();
@@ -1900,7 +2068,7 @@ mod tests {
             .collect();
         fs::write(store.room_path(&room), log).unwrap();
         let settings = store.settings();
-        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir };
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir, only_reads: false };
         let result = crate::readop::read_op(&reader, json!({"dm":true, "last":n}).as_object().unwrap(), false).unwrap();
         let lines: Vec<&str> = result["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let seen = crate::render::whole(&lines.iter().map(|l| Some(*l)).collect::<Vec<_>>());

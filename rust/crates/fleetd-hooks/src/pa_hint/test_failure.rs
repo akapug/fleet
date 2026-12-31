@@ -5,6 +5,7 @@
 //! Only a failure from the runner that was actually invoked, or from a fab job's log read back by its job id
 //! (`fab tail`, `fab job log`, a grep or script over the attempt log), counts. A log that was only read counts only for the
 //! seat that submitted the job or a caller who stands in its project (whose_red::owner): else the call is silent.
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -455,7 +456,20 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
     let texts: Vec<String> = fields.into_iter().filter_map(Value::as_str).map(red::plain).collect();
     // fab names its own job in the run's output, whatever script ran in it.
     let own: Vec<&str> = texts.iter().flat_map(|t| window(t)).filter_map(|l| job_ids(l.strip_prefix("fab: job ")?).next()).collect();
-    let (runner, own_exit) = runner(command, trap_root).or_else(|| (!own.is_empty()).then_some((Runner::JobLog, false)))?;
+    let wrapped = crate::hubcost::trap_payload(trap_root, command);
+    let typed: Cow<'a, str> = match wrapped {
+        Some(inner) => unmoved(&inner).into_owned().into(),
+        None => unmoved(command),
+    };
+    let command: &str = &typed;
+    let found = runner(command, trap_root);
+    // A `| tail` cuts fab's submit line and the runner's summary and keeps fab's closing line, which names the job and the
+    // command's own exit. Read only for a runner's own run: other commands show old closing lines as text.
+    let closed: Vec<&str> = match found {
+        Some(_) if !names_a_job(command) => texts.iter().flat_map(|t| window(t)).filter_map(failed_job).collect(),
+        _ => Vec::new(),
+    };
+    let (runner, own_exit) = found.or_else(|| (!own.is_empty()).then_some((Runner::JobLog, false)))?;
     // A command that runs no runner and names a job reads it, whatever lines of fab its output repeats.
     let ran = !matches!(runner, Runner::JobLog) || !names_a_job(command);
     // The runner's own exit decides when the command returns it; a success is never overridden.
@@ -463,9 +477,9 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
         return None;
     }
     // A hidden exit counts as failed only on the runner's own failure summary, never on a name line alone.
-    let proved = own_exit && exit > 0 || texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line));
+    let proved = own_exit && exit > 0 || !closed.is_empty() || texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line));
     let mut jobs: Vec<String> = Vec::new();
-    for job in own.into_iter().chain(job_ids(command)) {
+    for job in own.into_iter().chain(closed).chain(job_ids(command)) {
         if jobs.len() < MAX_JOBS && !jobs.iter().any(|j| j == job) {
             jobs.push(job.to_owned());
         }
@@ -477,9 +491,39 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
         texts,
         proved,
         jobs,
-        command: crate::hubcost::trap_payload(trap_root, command).map_or(command.into(), Into::into),
+        command: typed,
         ran,
     })
+}
+
+/// The command as the seat wrote it where rules/hub_cost.ts moved its test run to a node in place: the rule puts a shell
+/// function's definition above the command and the function's name before the run, then `sh -c` into the run's folder when
+/// that is below the checkout's root, then `env` before assignments. Read as sent, a moved run has no runner, and the rerun
+/// prints no line of fab's either.
+fn unmoved(command: &str) -> Cow<'_, str> {
+    const NAME: &str = "__fleet_fab_test";
+    const INTO: &str = r#"sh -c 'cd "$1" && shift && exec "$@"' _ "#;
+    let Some((before, body)) = command.split_once(&format!("{NAME}() {{ ")).and_then(|(before, def)| Some((before, def.split_once('\n')?.1))) else {
+        return command.into();
+    };
+    let call = format!("{NAME} ");
+    let mut parts = body.split(call.as_str());
+    let mut typed = [before, parts.next().unwrap_or_default()].concat();
+    for part in parts {
+        let run = part.strip_prefix(INTO).and_then(|folder| folder.split_once(' ')).map_or(part, |(_, run)| run);
+        typed.push_str(run.strip_prefix("env ").unwrap_or(run));
+    }
+    typed.into()
+}
+
+/// The job of fab's closing line `fab: exit=N  LOG: NODE:fabd/JOB  id=JOB` when its command failed. 90 is a result fab could
+/// not read, 130 a cancel.
+fn failed_job(line: &str) -> Option<&str> {
+    let (code, rest) = line.strip_prefix("fab: exit=")?.split_once(' ')?;
+    if ["0", "90", "130"].contains(&code) {
+        return None;
+    }
+    job_ids(rest.split_once(" id=")?.1).next()
 }
 
 fn tail(text: &str) -> &str {

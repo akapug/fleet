@@ -105,6 +105,9 @@ func workClone(argv []string, release string, out, errw io.Writer) int {
 		if upstream != "" {
 			if rc, _, _ := cloneGit(dst, "remote", "add", "source", path); rc == 0 {
 				cloneGit(dst, "remote", "set-url", "origin", upstream)
+				if rc, _, e := cloneGit(dst, "fetch", "-q", path, "+refs/remotes/origin/*:refs/remotes/origin/*"); rc != 0 {
+					fmt.Fprintf(errw, "fab work clone: fetching the source's origin refs failed: %s\n", e)
+				}
 				fmt.Fprintf(out, "fab work clone: origin is %s (the source's own); the source checkout is the remote `source`\n", upstream)
 			}
 		}

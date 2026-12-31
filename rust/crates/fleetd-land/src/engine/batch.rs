@@ -1784,7 +1784,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None, looked_at: None };
         let mut part = whole.clone();
         part.place.parent = oid(8);
         let trees = SharedTrees::new(&ByParent);

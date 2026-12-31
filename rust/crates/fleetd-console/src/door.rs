@@ -8,16 +8,18 @@
 
 use crate::door_pages::SIGN_OUT_PAGE;
 use crate::http::{
-    cookie_value, is_doubled_header, parse_request, read_http_head, token_equal, url_decode,
+    cookie_value, holds, is_doubled_header, parse_request, person_binding, person_cookie, read_http_head, token_equal, url_decode,
     write_http_response, HeadRead, HttpRequest, HttpResponse, OwnerAuthority,
 };
 use crate::listen::{host_printable, is_loopback_peer};
-use crate::registry::{KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS};
+use crate::registry::{post, KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS};
 use crate::sessions::SessionStore;
 use crate::settings::OwnerDoorSettings;
+use fleetd_chat::fleets::local_owner;
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_room::people::{Of, Person, To};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -32,7 +34,7 @@ const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const LOOPBACK_ONLY: &str = "the owner's door answers on loopback only";
 
 
-const SESSION_COOKIE: &str = "fleet_owner";
+pub(crate) const SESSION_COOKIE: &str = "fleet_owner";
 
 /// Result of executing one owner-door domain read or write.
 #[derive(Clone, Debug)]
@@ -82,6 +84,7 @@ pub struct OwnerDoor {
     auth: Arc<Mutex<AuthTables>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     sessions: SessionStore,
+    linked: Option<Arc<crate::linked::Linked>>,
     backend: Arc<dyn OwnerDoorBackend>,
 }
 
@@ -124,9 +127,13 @@ impl OwnerDoor {
             auth,
             stop: Arc::new((Mutex::new(false), Condvar::new())),
             sessions,
+            linked: None,
             backend,
         })
     }
+
+    #[must_use]
+    pub fn with_linked(mut self, linked: crate::linked::Linked) -> Self { self.linked = Some(Arc::new(linked)); self }
 
     /// Publish the private CLI discovery files once (`run/ownerweb.json` + `run/ownerweb.token`),
     /// then keep them fresh on exchange-token rotation. A door with no state root publishes nothing.
@@ -294,7 +301,7 @@ impl OwnerDoor {
             let canon = self.settings.canonical_name();
             if name != canon && (self.settings.host_name.is_empty()
                 || (crate::listen::is_navigation(req.header("sec-fetch-mode"))
-                    && !self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE)))) {
+                    && self.session(req).is_none())) {
                 let q = if query_raw.is_empty() { String::new() } else { format!("?{query_raw}") };
                 let location = format!("http://{}:{}{path}{q}", host_printable(&canon), self.settings.port);
                 return redirect_302(b"Use the owner's canonical loopback address.\n", format!("Location: {location}\r\n"));
@@ -313,7 +320,7 @@ impl OwnerDoor {
             "/" | "/forms" => self.door_page(query, req, host),
             _ if KNOWN_GET_API_ENDPOINTS.contains(&path) => {
                 // They answer from the owner's own files, so all of them are his; nothing probes one.
-                if !self.is_owner(req) {
+                if !holds(self.who(req).as_ref(), Some(To::ReadPage)) {
                     return crate::signed::refusal();
                 }
                 let param_val = query.get(get_api_param_name(path)).and_then(Value::as_str).unwrap_or("");
@@ -353,7 +360,7 @@ impl OwnerDoor {
             return json_err(403, "expired, spent or invalid sign-in token");
         }
         let main = r#"<section class="asked-form"><h2>This sign-in link no longer works</h2><p>A link signs in once, and only for a short while.</p><p>Run <code>fleet door</code> again on that computer and open the new link.</p></section>"#;
-        let page = crate::render::door_shell("Sign-in link", &self.console_url_on(host).unwrap_or_default(), main);
+        let page = crate::render::door_shell("Sign-in link", &self.console_url_on(host).unwrap_or_default(), &self.settings.name, main);
         HttpResponse { status: 403, ..html_ok(page) }
     }
 
@@ -377,7 +384,7 @@ impl OwnerDoor {
 
     fn owner_html(&self, console: String) -> String {
         let main = SIGN_OUT_PAGE.replacen("@@SLOT0@@", &script_json(&Value::String(console.clone())), 1);
-        crate::render::door_shell("Sign out", &console, &main)
+        crate::render::door_shell("Sign out", &console, &self.settings.name, &main)
     }
 
     /// GET / on the loopback door keeps its own sign-in and origin.
@@ -385,7 +392,7 @@ impl OwnerDoor {
     /// session he has here keeps the name he came by, for its cookie is that name's alone; without one every link uses
     /// the console's own name.
     fn door_page(&self, query: &Map<String, Value>, req: &HttpRequest, host: &str) -> HttpResponse {
-        let signed_in = self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE));
+        let signed_in = holds(self.session(req).as_ref(), Some(To::ReadPage));
         let console = if signed_in { self.console_url_on(host) } else { self.console_url_on(&self.settings.canonical_name()) };
         if let (Some(console), Some(to)) = (&console, crate::press::moved(query)) {
             return redirect_302(b"This is on its own page now.\n", format!("Location: {}{to}\r\n", console.trim_end_matches('/')));
@@ -393,13 +400,13 @@ impl OwnerDoor {
         // Signed out already: nothing to press, so say so, and how to come back.
         if !signed_in {
             let main = r#"<section class="asked-form"><h2>You are signed out</h2><p>Sign in with <code>fleet door</code> to change things again.</p><p><a class="lone" href="/">Back to the console</a></p></section>"#;
-            return html_ok(crate::render::door_shell("Signed out", &console.unwrap_or_default(), main));
+            return html_ok(crate::render::door_shell("Signed out", &console.unwrap_or_default(), &self.settings.name, main));
         }
         html_ok(self.owner_html(console.unwrap_or_default()))
     }
 
     fn post(&self, path: &str, req: &HttpRequest, body: &[u8], host_name: &str) -> HttpResponse {
-        if path == "/api/owner/auth" {
+        if path == post::AUTH {
             if host_name != self.settings.canonical_name() {
                 return json_err(403, format!("sign in on {}", self.base_url()));
             }
@@ -419,18 +426,18 @@ impl OwnerDoor {
                 Err(resp) => resp,
             };
         }
-        if matches!(path, "/api/owner/signout" | "/api/owner/revoke" | "/api/owner/handoff") {
-            if let Some(why) = self.allowed_write(req) {
+        if matches!(path, post::SIGNOUT | post::REVOKE | post::HANDOFF) {
+            if let Some(why) = self.allowed_write(req, path) {
                 return json_coded(403, why, "not_the_owners_page");
             }
             let payload = match parse_json_object(body) {
                 Ok(p) => p,
                 Err(msg) => return json_err(400, msg),
             };
-            if path == "/api/owner/handoff" {
+            if path == post::HANDOFF {
                 return HttpResponse::json(200, serde_json::json!({"ok": true, "once": self.mint_handoff()}));
             }
-            if path == "/api/owner/revoke" {
+            if path == post::REVOKE {
                 let Some(tok) = payload.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                     return json_err(400, "session is required");
                 };
@@ -442,7 +449,7 @@ impl OwnerDoor {
         if !KNOWN_POST_ENDPOINTS.contains(&path) {
             return json_err(404, "no such page");
         }
-        if let Some(why) = self.allowed_write(req) {
+        if let Some(why) = self.allowed_write(req, path) {
             return json_coded(403, why, "not_the_owners_page");
         }
         let payload = match parse_json_object(body) {
@@ -610,17 +617,22 @@ impl OwnerDoor {
         None
     }
 
-    fn allowed_write(&self, req: &HttpRequest) -> Option<&'static str> {
+    fn allowed_write(&self, req: &HttpRequest, path: &str) -> Option<&'static str> {
         if let Some(why) = self.auth_origin_error(req) {
             return Some(why);
         }
-        (!self.is_owner(req)).then_some("a write carries the owner's bearer or session cookie")
+        (!holds(self.who(req).as_ref(), post::right(path))).then_some("a write carries the owner's bearer or session cookie")
     }
 
-    /// Whether the request carries the door's bearer or a live session.
-    fn is_owner(&self, req: &HttpRequest) -> bool {
-        req.header("authorization").is_some_and(|auth| token_equal(auth, &format!("Bearer {}", self.bearer)))
-            || self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE))
+    /// Who brings the request: the door's bearer is the owner's own, a session is whoever signed in.
+    fn who(&self, req: &HttpRequest) -> Option<Person> {
+        let bearer = req.header("authorization").is_some_and(|auth| token_equal(auth, &format!("Bearer {}", self.bearer)));
+        if bearer { Some(local_owner()) } else { self.session(req) }
+    }
+
+    /// A sign-in nobody answers for is none.
+    fn session(&self, req: &HttpRequest) -> Option<Person> {
+        self.signed_in(&cookie_value(req.header("cookie"), SESSION_COOKIE), Of::Computer).ok().flatten()
     }
 
     fn take_exchange(&self, token: &str) -> bool {
@@ -708,7 +720,14 @@ fn redirect_302(body: &[u8], extra_headers: String) -> HttpResponse {
 }
 
 fn publish_with_settings(s: &OwnerDoorSettings, token: &str) -> io::Result<()> {
-    publish_bootstrap_files(&s.state_root, &s.canonical_name(), s.port, s.console_port, token)
+    publish_bootstrap_files(
+        &s.state_root,
+        &s.canonical_name(),
+        s.port,
+        s.console_port,
+        &s.console_bind_error,
+        token,
+    )
 }
 
 fn rotate_tables(s: &OwnerDoorSettings, tables: &mut AuthTables) {
@@ -741,6 +760,17 @@ impl OwnerAuthority for OwnerDoor {
         self.revoke_session(token).then(|| session_cookie("", 0))
     }
 
+    fn link_for(&self, person: &str) -> Option<String> { self.sessions.mint_link(token_urlsafe().ok()?, person).ok() }
+
+    fn come_in(&self, code: &str, person: &str) -> Option<String> {
+        if !self.sessions.take_link(code, person).ok()? { return None; }
+        let token = self.sessions.mint_bound(token_urlsafe().ok()?, &person_binding(person)).ok()?;
+        Some(person_cookie(&token, self.settings.device_ttl_s))
+    }
+
+    /// Asking keeps it, as with a device of the owner's.
+    fn is_person(&self, token: &str, person: &str) -> bool { self.sessions.renew_bound(token, &person_binding(person)).unwrap_or(false) }
+
     fn mint_device_cookie(&self, binding: &str) -> Option<String> {
         let token = self.sessions.mint_bound(token_urlsafe().ok()?, binding).ok()?;
         Some(device_cookie(&token, self.settings.device_ttl_s))
@@ -759,6 +789,10 @@ impl OwnerAuthority for OwnerDoor {
         self.sessions.valid(token)
     }
 
+    fn owner_session(&self, token: &str) -> bool { self.sessions.known(token) }
+
+    fn linked(&self) -> Option<&crate::linked::Linked> { self.linked.as_deref() }
+
     fn door_url(&self) -> Option<String> {
         (self.settings.port != 0).then(|| self.base_url())
     }
@@ -776,7 +810,7 @@ fn token_urlsafe() -> io::Result<String> {
     Ok(base64_url(&bytes))
 }
 
-fn base64_url(bytes: &[u8]) -> String {
+pub(crate) fn base64_url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
     for chunk in bytes.chunks(3) {
@@ -900,6 +934,7 @@ fn publish_bootstrap_files(
     host: &str,
     port: u16,
     console_port: u16,
+    console_bind_error: &str,
     token: &str,
 ) -> io::Result<()> {
     let run_dir = state_root.join("run");
@@ -912,6 +947,9 @@ fn publish_bootstrap_files(
     });
     if console_port > 0 {
         doc["console_port"] = serde_json::json!(console_port);
+    }
+    if !console_bind_error.is_empty() {
+        doc["console_bind_error"] = serde_json::json!(console_bind_error);
     }
     let options = ReplaceOptions { mode: 0o600 };
     let json_path = run_dir.join("ownerweb.json");
@@ -996,121 +1034,47 @@ fn req_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, String
         .ok_or_else(|| format!("{key} is required"))
 }
 
-fn req_strs(map: &Map<String, Value>, keys: &[&str]) -> Result<(), String> {
-    for &key in keys {
-        req_str(map, key)?;
-    }
-    Ok(())
-}
-
-fn req_key(map: &Map<String, Value>, key: &str, msg: &str) -> Result<(), String> {
-    if map.contains_key(key) { Ok(()) } else { Err(msg.into()) }
-}
-
-/// Validate the JSON payload shape for every one of the 50 domain POST routes.
+/// The table names required strings in order. Check other types and alternatives here.
 pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(), String> {
-    let keys: &[&str] = match path {
-        "/api/decisions/verdict" => &["id", "choice"],
-        "/api/decisions/comment" | "/api/owner/task/comment" => &["id", "text"],
-        "/api/decisions/deliver"
-        | "/api/decisions/withdraw"
-        | "/api/decisions/dismiss"
-        | "/api/decisions/revise"
-        | "/api/owner/store/confirm"
-        | "/api/owner/store/reject" => &["id"],
-        "/api/decisions/file" => &["title"],
-        "/api/owner/chat" | "/api/owner/chat/open" => &["room", "text"],
-        "/api/owner/chat/read" => {
-            // task/357: one room's mark, or the whole open tab up to the drawing of the page (`tab` + `drawn`).
-            if payload.get("tab").is_some() {
-                req_str(payload, "tab")?;
-                return req_key(payload, "drawn", "drawn is required: the time the page was drawn");
-            }
-            &["room"]
+    for &key in post::required(path).ok_or_else(|| format!("unknown route {path}"))? {
+        req_str(payload, key)?;
+    }
+    let present = |key: &str, why: &str| payload.contains_key(key).then_some(()).ok_or_else(|| why.to_owned());
+    match path {
+        post::CHAT_READ if payload.contains_key("tab") => {
+            req_str(payload, "tab")?;
+            present("drawn", "drawn is required: the time the page was drawn")
         }
-        "/api/owner/chat/signs" => {
-            req_str(payload, "room")?;
-            req_key(payload, "rows", "rows is required")?;
-            &[]
+        post::CHAT_READ => req_str(payload, "room").map(|_| ()),
+        post::CHAT_QUIET => present("for", "for is required: how many minutes, 0 to end"),
+        post::CHAT_VOTE if payload.contains_key("vote_id") => {
+            req_str(payload, "vote_id")?;
+            req_str(payload, "choice").map(|_| ())
         }
-        "/api/owner/meld/open" => {
-            req_str(payload, "topic")?;
+        post::CHAT_VOTE => {
+            req_str(payload, "body")?;
+            present("choices", "choices is required: 2 to 10 choices")?;
+            if payload.contains_key("until") { Ok(()) } else { present("for", "until or for is required") }
+        }
+        post::CHAT_SIGNS => present("rows", "rows is required"),
+        post::CAPACITY_SET => present("n", "n is required"),
+        post::SETTINGS => present("value", "value is required"),
+        post::CWD => present("cwd", "cwd is required (path or null)"),
+        post::MELD_OPEN => {
             let seats_ok = match payload.get("seats") {
                 Some(Value::Array(items)) => !items.is_empty() && items.iter().all(|seat| seat.as_str().is_some_and(|n| !n.trim().is_empty())),
                 Some(Value::String(list)) => list.split(',').any(|n| !n.trim().is_empty()),
                 _ => false,
             };
-            return if seats_ok { Ok(()) } else { Err("seats is a nonempty list of seat names".into()) };
+            if seats_ok { Ok(()) } else { Err("seats is a nonempty list of seat names".into()) }
         }
-        "/api/owner/dm" => &["seat", "text"],
-        "/api/owner/react" => &["room", "id", "emoji"],
-        "/api/owner/reply" => &["room", "to", "text"],
-        "/api/owner/break-glass" => &["sha", "reason"],
-        "/api/owner/kudos" => &["seat", "sticker"],
-        "/api/owner/land/keep" | "/api/owner/land/take-out" => &["project", "commit"],
-        "/api/owner/seat" => &["seat", "action"],
-        "/api/owner/agents" => &["action"],
-        "/api/owner/seat/rename" => &["seat", "new"],
-        "/api/owner/launch" => &["session"],
-        "/api/owner/burn/declare" => &["family", "colour"],
-        "/api/owner/projects/state" => &["name", "colour"],
-        "/api/owner/projects/add" => &["folder"],
-        "/api/owner/projects/lead" => &["name"],
-        "/api/owner/projects/account" => &["name", "ask"],
-        "/api/owner/projects/team" | "/api/owner/modules/preset" => &["name"],
-        "/api/owner/ship/mode" => &["project", "mode"],
-        "/api/owner/models"
-        | "/api/owner/experts"
-        | "/api/owner/reboot-plan"
-        | "/api/owner/modules/loo"
-        | "/api/owner/homes" => &["action"],
-        "/api/owner/toggle" | "/api/owner/piece" => &["name", "action"],
-        "/api/owner/skill" => &["path", "action"],
-        "/api/owner/accounts" => &["action", "id"],
-        "/api/owner/config/restore" => &["path", "backup"],
-        "/api/owner/force-move" => &["row", "to", "reason"],
-        "/api/owner/codex-reset" => &["member"],
-        "/api/owner/furlough/recall" => &[],
-        "/api/owner/modules/switch" => &["piece", "state", "expected"],
-        "/api/owner/guard" => &["id", "mode", "expected"],
-        "/api/owner/outward" => &["project", "mode", "expected"],
-        "/api/owner/prune" => &["sid"],
-        "/api/owner/node" => {
-            req_strs(payload, &["node", "action"])?;
-            return match payload.get("action").and_then(Value::as_str) {
-                Some("free" | "down" | "up") => Ok(()),
-                _ => Err("action must be \"free\", \"down\" or \"up\"".into()),
-            };
-        }
-        "/api/owner/posture" => {
-            if !matches!(req_str(payload, "action")?, "away" | "back" | "notice" | "clear") {
-                return Err("action must be \"away\", \"back\", \"notice\" or \"clear\"".into());
-            }
-            return Ok(());
-        }
-        "/api/owner/capacity/set" => {
-            req_str(payload, "name")?;
-            return req_key(payload, "n", "n is required");
-        }
-        "/api/owner/settings" => {
-            req_str(payload, "key")?;
-            return req_key(payload, "value", "value is required");
-        }
-        "/api/owner/actuators" => {
-            return if payload.is_empty() { Err("actuator update payload is required".into()) } else { Ok(()) };
-        }
-        "/api/owner/config" => {
-            req_str(payload, "path")?;
-            return if payload.get("content").is_some_and(Value::is_string) { Ok(()) } else { Err("content string is required".into()) };
-        }
-        "/api/owner/friction/dial" => {
-            return if payload.get("value").is_some_and(Value::is_number) { Ok(()) } else { Err("numeric value is required".into()) };
-        }
-        "/api/owner/cwd" => {
-            req_str(payload, "sid")?;
-            return req_key(payload, "cwd", "cwd is required (path or null)");
-        }
-        _ => return Err(format!("unknown route {path}")),
-    };
-    req_strs(payload, keys)
+        post::NODE if !matches!(req_str(payload, "action")?, "free" | "down" | "up") =>
+            Err("action must be \"free\", \"down\" or \"up\"".into()),
+        post::POSTURE if !matches!(req_str(payload, "action")?, "away" | "back" | "notice" | "clear") =>
+            Err("action must be \"away\", \"back\", \"notice\" or \"clear\"".into()),
+        post::ACTUATORS if payload.is_empty() => Err("actuator update payload is required".into()),
+        post::CONFIG if !payload.get("content").is_some_and(Value::is_string) => Err("content string is required".into()),
+        post::FRICTION_DIAL if !payload.get("value").is_some_and(Value::is_number) => Err("numeric value is required".into()),
+        _ => Ok(()),
+    }
 }

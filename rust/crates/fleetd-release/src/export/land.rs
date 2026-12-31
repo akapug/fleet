@@ -106,7 +106,7 @@ fn read_allow_with_raw(repo: &Path, base: &str, p: &LeakPolicy) -> Result<(Vec<A
         } else if a.token.is_empty() == a.id.is_empty() {
             "needs exactly one of token and id"
         } else if a.code == "PRIVATE_NAME" && !a.token.is_empty() {
-            "admits a private name by its id, never the name"
+            "admits a private name by its id, never the name (first 12 hex digits of sha256 of the word in small letters: printf NAME | sha256sum | cut -c1-12)"
         } else if !a.id.is_empty() && (a.id.len() < min || a.id.len() > 64 || !a.id.bytes().all(|b| b.is_ascii_hexdigit())) {
             "has an id that is not hex of the policy's length"
         } else {

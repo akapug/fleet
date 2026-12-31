@@ -32,12 +32,17 @@ static DRIVES_STYLE: LazyLock<String> = LazyLock::new(|| shipped_css(&[
 const HOMEGRID_CSS: &[u8] = include_bytes!("../../assets/console_homegrid.css");
 const HOMEGRID_JS: &[u8] = include_bytes!("../../assets/console_homegrid.js");
 const VOICE_CSS: &[u8] = include_bytes!("../../assets/console_voice.css");
+/// The voice page: the rules that another product of ours runs too, in front of the page that uses them. One answer at the one address, for
+/// the program of a phone call asks for this file by name and may be older than the console that answers it.
+pub static VOICE_JS: LazyLock<String> = LazyLock::new(|| include_str!("../../assets/console_voice_rules.js").replacen("export const", "const", 1) + include_str!("../../assets/console_voice.js"));
 /// On Home and On you, the pages whose first line says who is signed in.
 pub(super) static SHELL_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js")]));
 /// The script every console page asks for by address, so it weighs the page nothing: the press is busy at once and its
 /// script comes when the page is there (console_hold.js), the card for the home screen (console_install.js), then the line
 /// that sends this device messages.
-static PUSH_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console_hold.js"), include_str!("../../assets/console_install.js"), include_str!("../../assets/console_push.js")]));
+static PUSH_SCRIPT: LazyLock<String> = LazyLock::new(|| HOLD_SCRIPT.clone() + &shipped_js(&[include_str!("../../assets/console_install.js"), include_str!("../../assets/console_push.js")]));
+/// The first of these by itself, for a page of somebody else than the owner: Chat draws anew only with it (`off`).
+static HOLD_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console_hold.js")]));
 /// The Agents page, and Home where an agent said something: a press on a row's act or its Send has console_seats.js, so the
 /// page's own script stays in budget.
 pub(super) static SEATS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), SEATS_PRESS, BOX_PRESS]));
@@ -59,14 +64,15 @@ const SEND_KEY: &str = r#"function sendKey(k){const n=Date.now();return n-k?.sli
 static SEATS_MODULE: LazyLock<String> = LazyLock::new(|| shipped_js(&[SEND_KEY, include_str!("../../assets/console_seats.js")]));
 static DECIDE_MODULE: LazyLock<String> = LazyLock::new(|| shipped_js(&[SEND_KEY, include_str!("../../assets/console_decide.js")]));
 pub(super) static CHAT_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_renew.js"), SEND_KEY, include_str!("../../assets/console_chat.js"), BOX_PRESS]));
+/// Chat for somebody the owner let in: his page has no other script (`person_shell`).
+pub(super) static PERSON_SCRIPT: LazyLock<String> = LazyLock::new(|| CHAT_SCRIPT.clone() + &shipped_js(&[include_str!("../../assets/console_person.js")]));
+pub(super) static PERSON_STYLE: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../../assets/console_person.css")]));
 pub(super) static DECIDE_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), &DECIDE_MODULE]));
 pub(super) static HOME_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_renew.js"), include_str!("../../assets/console_homegrid.js")]));
 /// What tells a Home on which an agent said something.
 const HOME_SAID: &str = "<details class=\"saying";
 /// What loads a page's parts, and an agent's opened row, is one file such a page asks for.
 const PARTS_LOAD: &str = "import(\"/console_parts.js\")\n";
-pub(super) static ACTUATORS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_actuators.js")]));
-pub(super) static MODELS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_models.js")]));
 
 const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -74,7 +80,7 @@ const KEPT_A_YEAR: &str = "Cache-Control: public, max-age=31536000, immutable\r\
 /// A file's address, its kind, its own word on being kept, and its bytes.
 type Asset = (&'static str, &'static str, &'static str, &'static [u8]);
 /// Every file a page or the browser itself asks for, the same bytes for every reader.
-static ASSETS: LazyLock<[Asset; 23]> = LazyLock::new(|| [
+static ASSETS: LazyLock<[Asset; 28]> = LazyLock::new(|| [
     ("/console_nodes.css", CSS, "", NODES_STYLE.as_bytes()),
     ("/console_homegrid.css", CSS, "", HOMEGRID_CSS),
     ("/console_voice.css", CSS, "", VOICE_CSS),
@@ -84,17 +90,22 @@ static ASSETS: LazyLock<[Asset; 23]> = LazyLock::new(|| [
     ("/console_seats.js", JS, "", SEATS_MODULE.as_bytes()),
     ("/console_shared.js", JS, "", include_bytes!("../../assets/console_shared.js")),
     ("/console_box.js", JS, "", include_bytes!("../../assets/console_box.js")),
+    ("/console_window.js", JS, "", include_bytes!("../../assets/console_window.js")),
+    ("/console_agent_page.js", JS, "", include_bytes!("../../assets/console_agent_page.js")),
+    ("/console_agent_page.css", CSS, "", include_bytes!("../../assets/console_agent_page.css")),
     ("/console_find.js", JS, "", include_bytes!("../../assets/console_find.js")),
     ("/console_press.js", JS, "", include_bytes!("../../assets/console_press.js")),
+    ("/console_words.js", JS, "", include_bytes!("../../assets/console_words.js")),
     ("/console_parts.js", JS, "", include_bytes!("../../assets/console_parts.js")),
     ("/console_places.js", JS, "", include_bytes!("../../assets/console_places.js")),
     ("/console_table.js", JS, "", include_bytes!("../../assets/console_table.js")),
-    ("/console_voice.js", JS, "", include_bytes!("../../assets/console_voice.js")),
+    ("/console_voice.js", JS, "", VOICE_JS.as_bytes()),
     ("/console_call.js", JS, "", include_bytes!("../../assets/console_call.js")),
     ("/console_voice_silero.js", JS, "", include_bytes!("../../assets/console_voice_silero.js")),
     // The speech net's weights: the page asks for them by their version (?v=), so a phone keeps them.
     ("/console_voice_silero.bin", "application/octet-stream", "Cache-Control: private, max-age=31536000, immutable\r\n", include_bytes!("../../assets/console_voice_silero.bin")),
     ("/console_push.js", JS, "", PUSH_SCRIPT.as_bytes()),
+    ("/console_hold.js", JS, "", HOLD_SCRIPT.as_bytes()),
     ("/sw.js", JS, "Cache-Control: no-cache\r\n", include_bytes!("../../assets/console_sw.js")),
     ("/manifest.webmanifest", "application/manifest+json", "", include_bytes!("../../assets/manifest.webmanifest")),
     ("/icon-192.png", "image/png", "", include_bytes!("../../assets/icon-192.png")),
@@ -139,6 +150,17 @@ static VILLAGE: LazyLock<[Asset; 30]> = LazyLock::new(|| [
 ]);
 /// Where the village's files are found, by their own bytes, the same way as [`ASSETS_AT`].
 pub(crate) static VILLAGE_AT: LazyLock<String> = LazyLock::new(|| assets_at(&*VILLAGE));
+
+pub(super) fn manifest(name: &str) -> Vec<u8> {
+    let shipped: &[u8] = include_bytes!("../../assets/manifest.webmanifest");
+    if name == crate::settings::DEFAULT_CONSOLE_NAME {
+        return shipped.to_vec();
+    }
+    let mut doc: serde_json::Value = serde_json::from_slice(shipped).unwrap_or_else(|_| serde_json::json!({}));
+    doc["name"] = serde_json::Value::String(name.to_owned());
+    doc["short_name"] = serde_json::Value::String(name.to_owned());
+    serde_json::to_vec(&doc).unwrap_or_else(|_| shipped.to_vec())
+}
 
 fn assets_at(files: &[Asset]) -> String {
     let bytes: Vec<&[u8]> = files.iter().flat_map(|(path, .., bytes)| [path.as_bytes(), bytes]).collect();

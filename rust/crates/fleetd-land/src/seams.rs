@@ -546,6 +546,8 @@ pub struct Listed {
     pub reads: Option<Digest>,
     /// It names a danger it guards.
     pub danger: bool,
+    /// The door's type check on this tree stands for it: behind main it is asked again only on a tree the door has not passed.
+    pub door: bool,
 }
 
 /// A red test and the changes that can be behind it: everything that landed after its last green, up to its first red.

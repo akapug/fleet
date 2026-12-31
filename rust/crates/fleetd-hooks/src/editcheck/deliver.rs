@@ -117,6 +117,7 @@ struct Found {
     line: u64,
     msg: String,
     row: Value,
+    after_since: Option<PathBuf>,
 }
 
 /// The file a finding's line stands in: the checker names it absolutely (maybe under the checkout of the node that
@@ -191,7 +192,13 @@ fn git_asked(dir: &Path, args: &[&str]) -> Option<String> {
 /// line; None when the file is not in HEAD (new in the lane: every problem is the edit's own) or git
 /// cannot say. Asked once per file per delivery through `cache`.
 fn head_changes<'a>(file: &Path, cache: &'a mut HashMap<PathBuf, Option<HeadLines>>) -> Option<&'a HeadLines> {
-    if cache.len() >= HEAD_ASK_MAX && !cache.contains_key(file) {
+    // A file the cache has already answered stays answered even past the cap: the cap bounds what
+    // is asked, never what was answered.
+    if cache.contains_key(file) {
+        // The get borrows `cache` only inside this block; the borrow ends with the return value.
+        return cache.get(file)?.as_ref();
+    }
+    if cache.len() >= HEAD_ASK_MAX {
         return None;
     }
     cache
@@ -262,18 +269,24 @@ fn has_sc_code(msg: &str) -> bool {
     })
 }
 
+enum Stood {
+    /// Not old: told as this edit's problem, as today.
+    No,
+    /// Old, told once per file after the real findings, as today.
+    Old,
+    /// Old of a file the lane did not change: told nowhere, spent.
+    Silent,
+}
+
 /// Whether this finding stood before the edit: a style fault on a line the file's uncommitted diff against HEAD did not touch, in a file HEAD holds, that an earlier answer already carried — a check of the standing content reported the same file, line and words.
 fn stood_before(
     f: &Found,
     editing: Option<&Path>,
     seen: &HashSet<(String, u64, String)>,
     cache: &mut HashMap<PathBuf, Option<HeadLines>>,
-) -> bool {
+) -> Stood {
     if !(has_sc_code(&f.msg) || is_parse_fault(&f.msg)) {
-        return false;
-    }
-    if !seen.contains(&(f.file.clone(), f.line, f.msg.clone())) {
-        return false;
+        return Stood::No;
     }
     let anchor = f
         .row
@@ -282,9 +295,33 @@ fn stood_before(
         .map(Path::new)
         .or(editing)
         .unwrap_or_else(|| Path::new(f.file.as_str()));
-    let Some(named) = named_file(&f.file, anchor) else { return false };
-    let Some(head) = head_changes(&named, cache) else { return false };
-    !head.changed.contains(&f.line) && style_fault(&f.msg, f.line, head.first)
+    let Some(named) = named_file(&f.file, anchor) else { return Stood::No };
+    if has_sc_code(&f.msg) && head_changes(&named, cache).is_some_and(|head| head.changed.is_empty() && same_as_main(&named)) {
+        return Stood::Silent;
+    }
+    if !seen.contains(&(f.file.clone(), f.line, f.msg.clone())) {
+        return Stood::No;
+    }
+    let Some(head) = head_changes(&named, cache) else { return Stood::No };
+    if !head.changed.contains(&f.line) && style_fault(&f.msg, f.line, head.first) {
+        Stood::Old
+    } else {
+        Stood::No
+    }
+}
+
+fn same_as_main(file: &Path) -> bool {
+    let Some(dir) = file.parent() else { return false };
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+    for reference in ["origin/main", "origin/HEAD"] {
+        let Some(out) = git_asked(dir, &["merge-base", "HEAD", reference]) else { continue };
+        let base = out.trim();
+        if base.is_empty() {
+            continue;
+        }
+        return git_asked(dir, &["diff", "-U0", base, "--", name.as_str()]).is_some_and(|diff| diff.trim().is_empty());
+    }
+    false
 }
 
 /// The parse-error half of [`style_fault`], split out so [`stood_before`] can skip the git ask for
@@ -449,8 +486,12 @@ pub(super) fn deliver_findings(
         let checkout = (!Path::new(file).is_absolute())
             .then(|| Path::new(edited).ancestors().skip(1).find(|dir| dir.join(".git").exists()).map(Path::to_path_buf))
             .flatten();
+        let after_since = v
+            .get("since")
+            .and_then(Value::as_f64)
+            .and_then(|since| checkout.as_deref().and_then(|root| edited_after_since(sd, since, root, Path::new(edited))));
         if said.insert((checkout.clone(), file.to_string(), line_no, msg.to_string())) {
-            found.push(Found { checkout, file: file.to_string(), line: line_no, msg: msg.to_string(), row: v });
+            found.push(Found { checkout, file: file.to_string(), line: line_no, msg: msg.to_string(), row: v, after_since });
         }
     }
     if helper.is_some() {
@@ -458,20 +499,25 @@ pub(super) fn deliver_findings(
     }
     let mut old: BTreeMap<String, OldFault> = BTreeMap::new();
     let mut real: Vec<Found> = Vec::with_capacity(found.len());
+    let mut silent_files: BTreeSet<String> = BTreeSet::new();
     let mut head_cache: HashMap<PathBuf, Option<HeadLines>> = HashMap::new();
     for f in found {
-        if stood_before(&f, editing, &seen, &mut head_cache) {
-            let g = old.entry(f.file.clone()).or_insert_with(|| OldFault {
-                file: f.file.clone(),
-                first: u64::MAX,
-                count: 0,
-                rows: Vec::new(),
-            });
-            g.count += 1;
-            g.first = g.first.min(f.line);
-            g.rows.push(f.row);
-        } else {
-            real.push(f);
+        match stood_before(&f, editing, &seen, &mut head_cache) {
+            Stood::Silent => {
+                silent_files.insert(f.file.clone());
+            }
+            Stood::Old => {
+                let g = old.entry(f.file.clone()).or_insert_with(|| OldFault {
+                    file: f.file.clone(),
+                    first: u64::MAX,
+                    count: 0,
+                    rows: Vec::new(),
+                });
+                g.count += 1;
+                g.first = g.first.min(f.line);
+                g.rows.push(f.row);
+            }
+            Stood::No => real.push(f),
         }
     }
     let found = real;
@@ -479,7 +525,7 @@ pub(super) fn deliver_findings(
     // unless a row of it is held for the file being edited, whose error is still owed.
     let real_files: BTreeSet<&str> = found.iter().map(|f| f.file.as_str()).collect();
     let old_files: BTreeSet<&str> = old.keys().map(String::as_str).collect();
-    error_files.retain(|ef| real_files.contains(ef.as_str()) || !old_files.contains(ef.as_str()) || held_files.contains(ef));
+    error_files.retain(|ef| real_files.contains(ef.as_str()) || !(old_files.contains(ef.as_str()) || silent_files.contains(ef.as_str())) || held_files.contains(ef));
     let lines: Vec<&[Found]> = found
         .chunk_by(|a, b| (&a.checkout, &a.file) == (&b.checkout, &b.file))
         .flat_map(|rows| rows.chunks(if helper.is_some() && rows.len() > HELPER_FILE_ROWS { rows.len() } else { 1 }))
@@ -506,17 +552,39 @@ pub(super) fn deliver_findings(
         let whose = helper.map(|id| format!(" from a helper that ended ({id})")).unwrap_or_default();
         let mut note = format!("[fleet edit-check] automatic check found {} problem(s){whose}:", told.iter().map(|rows| rows.len()).sum::<usize>());
         let mut said: Option<&Path> = None;
+        let mut clause_file: Option<&Path> = None;
         for rows in told {
             // Of many, an error before what else a check says.
             let first = rows.iter().find(|r| r.msg.starts_with("error")).unwrap_or(&rows[0]);
             if let Some(checkout) = first.checkout.as_deref().filter(|here| said != Some(*here)) {
+                // Emit the clause for the previous checkout before starting this one.
+                if let Some(cf) = clause_file {
+                    note.push_str(&format!(
+                        "\n(checked before your last edit of {}; the check of that edit follows)",
+                        cf.display()
+                    ));
+                }
                 note.push_str(&format!("\nin {}:", checkout.display()));
                 said = Some(checkout);
+                clause_file = None;
             }
             note.push_str(&format!("\n{}:{}: {}", first.file, first.line, first.msg));
             if rows.len() > 1 {
                 note.push_str(&format!(" (and {} more in this file)", rows.len() - 1));
             }
+            // Record the first after-since file seen for this checkout (at most two files named).
+            if clause_file.is_none() {
+                if let Some(ref af) = first.after_since {
+                    clause_file = Some(af.as_path());
+                }
+            }
+        }
+        // Emit the clause for the last checkout.
+        if let Some(cf) = clause_file {
+            note.push_str(&format!(
+                "\n(checked before your last edit of {}; the check of that edit follows)",
+                cf.display()
+            ));
         }
         for g in &old_told {
             note.push_str(&format!("\n{}: {OLD_WORDS}: {}, first at {}", g.file, g.count, g.first));

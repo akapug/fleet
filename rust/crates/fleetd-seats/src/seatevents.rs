@@ -63,6 +63,9 @@ pub trait Seams {
     /// down. The row then says "restart asked at ..., not back" instead of the plain CRASHED row. `None` when no restart
     /// was asked for, or when its promise still stands (then [`restart_asked`] answers it).
     fn restart_not_back(&self, seat: &str) -> Option<String>;
+    fn helper_titles(&self, _seat: &str) -> Option<Vec<String>> {
+        None
+    }
     fn free(&self, _seat: &str) -> Result<bool, String> {
         Err("no pane host is bound on this front".into())
     }
@@ -89,6 +92,7 @@ pub struct Found {
     pub kind: String,
     pub reason: String,
     pub helpers: Option<usize>,
+    pub helper_titles: Vec<String>,
     /// The ask behind a Crashed seat, in the queue's own words: who asked for its restart and when (and what it waits
     /// on). `None` when no restart was asked for, so the seat went down on its own and the row says CRASHED.
     pub asked: Option<String>,
@@ -177,7 +181,19 @@ pub fn row_text(f: &Found, lead: &str) -> String {
     if let Some(not_back) = &f.not_back {
         return format!("@{lead} SEAT RESTART NOT BACK: {seat} is down on a restart asked for that never came back ({not_back}). Relaunch: {}", f.relaunch);
     }
-    format!("@{lead} SEAT CRASHED: {seat} is {} since {} (its program is gone while it was expected to be awake). Relaunch: {}", f.state, when(&f.since), f.relaunch)
+    let helpers = if f.helper_titles.is_empty() {
+        String::new()
+    } else {
+        let n = f.helper_titles.len();
+        let mut titles = String::new();
+        for (i, title) in f.helper_titles.iter().take(3).enumerate() {
+            if i > 0 { titles.push_str(", "); }
+            titles.push_str(title);
+        }
+        if n > 3 { titles.push_str(", ..."); }
+        format!(" {n} helper(s) of it stand still: {titles}")
+    };
+    format!("[ACT] @{lead} SEAT CRASHED: {seat} is {} since {} (its program is gone while it was expected to be awake).{helpers} Relaunch: {}", f.state, when(&f.since), f.relaunch)
 }
 
 pub fn load(path: &Path) -> Map<String, Value> {
@@ -278,7 +294,8 @@ impl<S: Seams> Owner<S> {
             // A restart that was asked for ends a seat on purpose: only a Crashed seat can be told that, never a stall.
             let asked = (kind == crate::state::CRASHED).then(|| self.seams.restart_asked(&seat)).flatten();
             let not_back = asked.is_none().then(|| self.seams.restart_not_back(&seat)).flatten();
-            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers, asked, not_back }, record));
+            let helper_titles = (kind == crate::state::CRASHED).then(|| self.seams.helper_titles(&seat)).flatten().unwrap_or_default();
+            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers, asked, not_back, helper_titles }, record));
         }
         watching.retain(|seat, _| deaf_now.contains(seat));
         down.retain(|episode, _| down_now.contains(episode));
@@ -403,6 +420,7 @@ mod tests {
         asked: BTreeMap<String, String>,
         /// The restarts that never came back, seat -> the queue's words for the ask.
         not_back: BTreeMap<String, String>,
+        titles: BTreeMap<String, Vec<String>>,
         freed: RefCell<Vec<String>>,
         /// The word the free answers; Err when no pane host is bound (the trait's own default).
         free: Result<bool, String>,
@@ -412,7 +430,7 @@ mod tests {
     }
 
     impl Default for Fake {
-        fn default() -> Self { Self { seats: BTreeMap::new(), lead: None, order: RefCell::new(None), posts: RefCell::new(Vec::new()), pushes: RefCell::new(Vec::new()), asked: BTreeMap::new(), not_back: BTreeMap::new(), freed: RefCell::new(Vec::new()), free: Ok(true), go_on: RefCell::new(Vec::new()), told: Ok(true) } }
+        fn default() -> Self { Self { seats: BTreeMap::new(), lead: None, order: RefCell::new(None), posts: RefCell::new(Vec::new()), pushes: RefCell::new(Vec::new()), asked: BTreeMap::new(), not_back: BTreeMap::new(), titles: BTreeMap::new(), freed: RefCell::new(Vec::new()), free: Ok(true), go_on: RefCell::new(Vec::new()), told: Ok(true) } }
     }
 
     impl Seams for &Fake {
@@ -426,6 +444,7 @@ mod tests {
         fn push(&self, body: &str, _title: &str, _r: &str) -> Option<Result<bool, String>> { self.pushes.borrow_mut().push(body.into()); Some(Ok(true)) }
         fn restart_asked(&self, seat: &str) -> Option<String> { self.asked.get(seat).cloned() }
         fn restart_not_back(&self, seat: &str) -> Option<String> { self.not_back.get(seat).cloned() }
+        fn helper_titles(&self, seat: &str) -> Option<Vec<String>> { Some(self.titles.get(seat).cloned().unwrap_or_default()) }
         fn free(&self, seat: &str) -> Result<bool, String> { self.freed.borrow_mut().push(seat.into()); self.free.clone() }
         fn tell_go_on(&self, seat: &str) -> Result<bool, String> { self.go_on.borrow_mut().push(seat.into()); self.told.clone() }
     }
@@ -452,7 +471,7 @@ mod tests {
         assert_eq!(r.posted, vec!["s1@1970-01-01T00:16:40Z"]);
         let posts = fake.posts.borrow().clone();
         assert_eq!(posts[0].0, "seats");
-        assert_eq!(posts[0].1, "@boss SEAT CRASHED: s1 is Crashed since 1970-01-01T00:16:40Z (its program is gone while it was expected to be awake). Relaunch: fleet seat resume s1");
+        assert_eq!(posts[0].1, "[ACT] @boss SEAT CRASHED: s1 is Crashed since 1970-01-01T00:16:40Z (its program is gone while it was expected to be awake). Relaunch: fleet seat resume s1");
         let r = Owner::new(&g, &fake).pass_once(1002.0, &cfg).unwrap();
         assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
         let off = Config { teammates: None, ..cfg };
@@ -501,6 +520,38 @@ mod tests {
         assert!(!row.contains("SEAT CRASHED") && !row.contains("its program is gone"), "{row}");
         let r = Owner::new(&g, &fake).pass_once(1001.0, &cfg).unwrap();
         assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_crash_row_opens_with_act_and_names_the_helpers_and_a_restart_in_progress_says_nothing() {
+        let read = SeatRead { state: "Crashed".into(), helpers: Some(2), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec.clone()));
+        fake.titles.insert("s1".into(), vec!["helper task/27815".into(), "helper task/24346".into()]);
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
+        let g = dir();
+        Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].1.starts_with("[ACT] @boss SEAT CRASHED: s1"), "{:?}", posts[0]);
+        assert!(posts[0].1.contains("2 helper(s) of it stand still: helper task/27815, helper task/24346"), "{:?}", posts[0]);
+        // The same episode on a second look within a minute: one row, once.
+        let r = Owner::new(&g, &fake).pass_once(1030.0, &cfg).unwrap();
+        assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
+        assert_eq!(fake.posts.borrow().len(), 1, "the second look posts nothing");
+        let _ = std::fs::remove_dir_all(&g);
+        // A restart in progress is never told as a crash: the row is the ask, and names no helpers.
+        let mut fake = Fake { lead: Some("boss".into()), ..Fake::default() };
+        fake.seats.insert("s1".into(), (SeatRead { state: "Crashed".into(), helpers: Some(2), ..SeatRead::default() }, rec.clone()));
+        fake.titles.insert("s1".into(), vec!["helper task/27815".into()]);
+        fake.asked.insert("s1".into(), "queued at 2026-12-30T14:00:00Z by the operator".into());
+        let g = dir();
+        Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        let row = fake.posts.borrow()[0].1.clone();
+        assert!(!row.contains("SEAT CRASHED") && !row.contains("stand still") && !row.contains("[ACT]"), "{row}");
+        assert!(row.starts_with("@boss SEAT RESTART ASKED FOR: s1"), "{row}");
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -556,7 +607,7 @@ mod tests {
         let g = dir();
         let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
         assert_eq!(r.posted.len(), 2, "{r:?}");
-        assert!(fake.posts.borrow().iter().all(|p| p.1.starts_with("@integrator SEAT CRASHED: ")), "{:?}", fake.posts.borrow());
+        assert!(fake.posts.borrow().iter().all(|p| p.1.starts_with("[ACT] @integrator SEAT CRASHED: ")), "{:?}", fake.posts.borrow());
         let _ = std::fs::remove_dir_all(&g);
         let g = dir();
         fake.seats.insert("lead1".into(), (SeatRead { state: "Listening".into(), ..SeatRead::default() }, Map::new()));
@@ -643,7 +694,7 @@ mod tests {
     #[test]
     fn no_row_advises_a_restart_while_helpers_of_the_seat_run() {
         for kind in [crate::state::STUCK, DEAF] {
-            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2), asked: None, not_back: None };
+            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2), asked: None, not_back: None, helper_titles: Vec::new() };
             let row = row_text(&f, "L");
             assert!(!row.contains("relaunch") && row.contains("2 helper(s) of it run") && row.contains("fleet seat where w"), "{row}");
             let unknown = Found { helpers: None, ..f };
@@ -654,7 +705,7 @@ mod tests {
 
     #[test]
     fn an_arrested_turn_names_the_one_thing_holding_it() {
-        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0), asked: None, not_back: None };
+        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0), asked: None, not_back: None, helper_titles: Vec::new() };
         assert_eq!(row_text(&f, "L"), "@L SEAT ARRESTED: d has had one open tool call: shell");
         assert_eq!(incident_key("d", &json!(5.0), "Stuck"), "d@5.0#Stuck");
     }

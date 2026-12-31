@@ -12,6 +12,7 @@ use super::agy::{
 use super::rule::{self, Reading};
 use super::{real, HostAccount, Pass, RETIRING};
 use crate::agymeter::{identity_from_reading, same_login};
+use fleetd_infra::assistant::is_executable_file;
 use crate::modes::MainPace;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -126,24 +127,6 @@ pub(crate) fn record_rehearsal(p: &mut Pass, switch: &str, lines: &[String]) {
     let mut doc = p.get(REHEARSAL_KEY).as_object().cloned().unwrap_or_default();
     doc.insert(switch.to_owned(), json!({"at": p.now, "lines": lines}));
     p.set(REHEARSAL_KEY, Value::Object(doc));
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Verify that `binary` resolves to an existing executable file (direct path or via `PATH`).

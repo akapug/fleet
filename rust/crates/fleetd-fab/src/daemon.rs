@@ -791,6 +791,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 crate::engine::parse_overflow_keeps(v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            crate::hot_quota::MODES_SETTING => {
+                crate::hot_quota::parse_modes(v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            crate::hot_quota::HEADROOM_GB_SETTING => {
+                v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB"))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "placement.disk_overflow" | "disk_overflow" => {
                 // The node's overflow work volume (its rendered disk policy's work role) may take a job the hot tier
                 // refuses, its room made there; off (engine DEFAULT_DISK_OVERFLOW), admission judges the hot tier alone.
@@ -826,6 +834,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::unplaceable_cores reads them live (snap.settings, else cfg.extra).
             crate::engine::LOCAL_MAX_CORES => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number (0: no bound)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::this_computer::SETTING => { crate::this_computer::parse(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::incremental::SETTING => { crate::incremental::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::fabtest_trial::SETTING => { crate::fabtest_trial::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
@@ -868,7 +877,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     .ok_or_else(|| format!("policy.{k} must be a plain path (A-Z a-z 0-9 . _ / + : @ -, no '..')"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::node_gc::GC_OUT_FETCHED_H => {
+            crate::node_gc::GC_OUT_FETCHED_H
+            | crate::node_gc::GC_JOB_ROOM_NO_EXIT_H
+            | crate::node_gc::GC_JOB_ROOM_GREEN_H
+            | crate::node_gc::GC_JOB_ROOM_RED_H => {
                 v.as_u64().filter(|n| *n <= crate::node_gc::GC_OUT_MAX)
                     .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::node_gc::GC_OUT_MAX))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -1039,6 +1051,9 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.learned_scratch" => json!(d.disk_policy.learned_scratch), "placement.disk_claims" => json!(d.disk_policy.disk_claims),
         "placement.disk_claims_written" => json!(d.disk_policy.disk_claims_written),
         nr::CACHE_CREDIT_PRESSURE => json!(nr::DEFAULT_CACHE_CREDIT_PRESSURE_MAX_PCT), crate::node_gc::GC_CACHE_HOLD => json!([]),
+        crate::node_gc::GC_JOB_ROOM_NO_EXIT_H => json!(crate::node_gc::DEFAULT_GC_JOB_ROOM_NO_EXIT_H),
+        crate::node_gc::GC_JOB_ROOM_GREEN_H => json!(crate::node_gc::DEFAULT_GC_JOB_ROOM_GREEN_H),
+        crate::node_gc::GC_JOB_ROOM_RED_H => json!(crate::node_gc::DEFAULT_GC_JOB_ROOM_RED_H),
         "node.pin_patience_s" => json!(d.pin_patience_ms() / 1000),
         "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), nr::TASKS_MAX => json!(nr::DEFAULT_TASKS_MAX), "job.disk_full_requeue" => json!(d.disk_full_requeue),
         crate::CLIENT_KEEP_KINDS => json!(d.client_keep_kinds),

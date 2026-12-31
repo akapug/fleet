@@ -40,6 +40,7 @@ pub struct SettingsDuty {
     fold: Fold,
     seat_said: std::sync::OnceLock<SeatSaid>,
     area_keeper: std::sync::OnceLock<scoped::AreaKeeper>,
+    room_talk: std::sync::OnceLock<RoomTalk>,
     keyless: std::sync::OnceLock<bool>,
 }
 
@@ -106,6 +107,7 @@ impl SettingsDuty {
             },
             seat_said: std::sync::OnceLock::new(),
             area_keeper: std::sync::OnceLock::new(),
+            room_talk: std::sync::OnceLock::new(),
             keyless: std::sync::OnceLock::new(),
         }
     }
@@ -117,6 +119,10 @@ impl SettingsDuty {
 
     pub fn bind_area_keeper(&self, keeper: scoped::AreaKeeper) {
         let _ = self.area_keeper.set(keeper);
+    }
+
+    pub fn bind_room_talk(&self, talk: RoomTalk) {
+        let _ = self.room_talk.set(talk);
     }
 
     pub fn admit_keyless_reads(&self) {
@@ -190,6 +196,7 @@ struct CallerGate<'a> {
     seat_id: Option<String>,
     fold: &'a Fold,
     area_keeper: Option<&'a scoped::AreaKeeper>,
+    room_talk: Option<&'a RoomTalk>,
 }
 
 impl<'a> CallerGate<'a> {
@@ -221,6 +228,7 @@ impl<'a> CallerGate<'a> {
             seat_id,
             fold,
             area_keeper: None,
+            room_talk: None,
         }
     }
 
@@ -331,8 +339,26 @@ impl WriteGate for CallerGate<'_> {
                 ));
             }
         }
+        if product.name == "fleet" && canon == "chat.shared_rooms" {
+            if let Some(room) = self.room_talk.and_then(|talk| newly_shared(old, new).find(|room| talk(room))) {
+                return Err(format!("{room} has messages, and a room that is shared shows none of them: share it under a new name"));
+            }
+        }
         Ok(())
     }
+}
+
+/// Whether this Fleet's own file of the room of that name holds messages.
+pub type RoomTalk = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The rooms of the new `ROOM=PROJECT` words that no old word names.
+fn newly_shared(old: &Value, new: &Value) -> impl Iterator<Item = String> {
+    let rooms = |v: &Value| -> Vec<String> {
+        let words = val::as_list(v).unwrap_or_default();
+        words.iter().filter_map(|w| w.as_str()?.split_once('=')).map(|(room, _)| room.trim().to_owned()).collect()
+    };
+    let (old, new) = (rooms(old), rooms(new));
+    new.into_iter().filter(move |room| !old.contains(room))
 }
 
 const PROJECT_LEAD_FAB_KEYS: &[&str] = &["land.gate_cmd", "land.quick_cmd", "land.request_askers", "land.teams"];
@@ -362,7 +388,7 @@ impl Duty for SettingsDuty {
     fn call(&self, call: &Call<'_>) -> Result<SerdeValue, Refusal> {
         let keyless = self.keyless(call);
         let gate = match call.caller {
-            Some(caller) => CallerGate::from_caller(caller, &self.fold).with_area_keeper(self.area_keeper.get()),
+            Some(caller) => CallerGate { room_talk: self.room_talk.get(), ..CallerGate::from_caller(caller, &self.fold).with_area_keeper(self.area_keeper.get()) },
             None if keyless => CallerGate::from_caller(&SerdeValue::Null, &self.fold),
             None => return Err(Refusal::with("authentication_required", "settings needs a key for this verb")),
         };

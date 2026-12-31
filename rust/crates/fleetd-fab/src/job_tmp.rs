@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// job.tmp_ram_max_gb: the most RAM one job's tmp may take. 0 puts every job's tmp on disk.
+/// job.tmp_ram_max_gb: the most RAM one job's tmp may take. 0 puts every job's tmp on disk. A job that asks for more scratch than this
+/// may take up to an eighth of the node's RAM (`Rules::most_mb`), where so much is free.
 pub const MAX_GB: &str = "job.tmp_ram_max_gb";
 pub const DEFAULT_MAX_GB: u64 = 16;
 /// job.tmp_ram_node_pct: the share of a node's RAM that may be left to the RAM tmps of all its live jobs together (`JobTmp::hold_mb`). 0 puts every tmp on disk.
@@ -35,6 +36,8 @@ pub const DEFAULT_FULL_HOLD_S: u64 = 7 * 24 * 3600;
 pub const SHOWN_S: u64 = 180;
 /// What such a job counts, in percent of the most it was read to hold: one in ten later held 1.9 times that.
 pub const SHOWN_PCT: u64 = 200;
+/// What a younger job counts, in percent of the most the finished runs of its kind held, once MEASURED_RUNS were measured.
+pub const KIND_PCT: u64 = 125;
 
 const STAMP: &str = "job_tmp";
 const FILLED: &str = "job_tmp_full";
@@ -62,12 +65,20 @@ impl Rules {
     }
 }
 
+impl Rules {
+    /// The most for a job that asks over `max_mb`.
+    pub fn most_mb(&self, ram_bytes: u64) -> u64 { if self.max_mb == 0 { 0 } else { self.max_mb.max(ram_bytes / MIB / 8) } }
+}
+
 /// The jobs of a node that ran long enough to show what memory they take (`SHOWN_S`), each with its kind's measured
 /// peak (0: none): one counts `pct` of the most it was read to hold, no less than that peak and no more than its
 /// claim. File cache is in neither. Of 113 jobs read past 3 minutes one in ten later held over 1.9 times what it
 /// had.
+///
+/// `kinds`: each younger job of a measured kind with what that kind's runs held and KIND_PCT, and no more than its
+/// claim.
 #[derive(Debug, Clone, Default)]
-pub struct Shown { pub pct: u64, pub peaks: BTreeMap<String, u64> }
+pub struct Shown { pub pct: u64, pub peaks: BTreeMap<String, u64>, pub kinds: BTreeMap<String, u64> }
 
 /// What a kind's finished runs say of its tmp (`ScratchBook::tmp_learned`): the most its RAM tmps held, the size of one
 /// it filled within the hold, and `measured_bytes`, the most MEASURED_RUNS or more were read to need, on disk or in RAM.
@@ -162,6 +173,7 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     // An ask no RAM tmp holds gives way to what finished runs of the kind were measured to need, where that fits.
     let fits = if ask.run_s > LONG_WALL_S { most / 2 } else { most };
     let measured = ask.learned.measured_bytes.filter(|_| ask.stated_bytes.div_ceil(MIB) > most).map(raised).filter(|n| n.div_ceil(MIB) <= fits);
+    let (most, most_words) = if room.declared_mb.is_none() && measured.is_none() && ask.stated_bytes.div_ceil(MIB) > most { (rules.most_mb(room.ram_bytes), "an eighth of the node's, or more by job.tmp_ram_max_gb") } else { (most, most_words) };
     let stated = if measured.is_some() { 0 } else { ask.stated_bytes };
     let seen = measured.or_else(|| ask.learned.peak_bytes.map(raised));
     let learned = seen.unwrap_or(0);

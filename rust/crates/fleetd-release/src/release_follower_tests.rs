@@ -2500,3 +2500,46 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn multi_tick_dearer_kinds_on_one_release_page_under_distinct_keys() {
+        use crate::release_follow_watch::{CostBars, CostByKind, Sample, WatchSettings};
+        struct IdemPager { fail: bool, seen: BTreeMap<String, String>, delivered: Vec<String> }
+        impl Host for IdemPager {
+            front_process!(none);
+            fn sleep(&mut self, _: u64) {}
+            fn run(&mut self, _: &[String], _: &Path) -> (i32, String) { (0, String::new()) }
+            fn page_lag(&mut self, _: &str, text: &str, key: &str) -> Result<(), String> {
+                if self.fail { return Err("down".into()); }
+                if let Some(prev) = self.seen.get(key) { return (prev == text).then_some(()).ok_or_else(|| format!("key reused: {key}")); }
+                self.seen.insert(key.to_owned(), text.to_owned());
+                self.delivered.push(key.to_owned());
+                Ok(())
+            }
+        }
+        let ws = WatchSettings { sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 20, min_cores: 0.05 }, ..WatchSettings::off() };
+        let at = |up: u64, pairs: &[(&str, u64, u64)]| Sample { pid: 7, up_s: Some(up), kinds: pairs.iter().map(|(k, n, us)| ((*k).to_owned(), [*n, n * us])).collect(), ..Sample::default() };
+        let root = test_dir();
+        let mut s = make_settings(&root, LIVE);
+        s.page_seat = "lead".into();
+        let mut c = CostByKind::default();
+        assert_eq!((c.read(LIVE, &at(430, &[("chat.wait", 0, 100_000), ("task.list", 0, 100_000)]), &ws), c.read(LIVE, &at(730, &[("chat.wait", 30, 100_000), ("task.list", 30, 100_000)]), &ws)), (None, None));
+        assert_eq!(c.read(TIP, &at(430, &[("chat.wait", 0, 2_000_000), ("task.list", 0, 2_000_000)]), &ws), None);
+        let d1 = c.read(TIP, &at(730, &[("chat.wait", 25, 2_000_000), ("task.list", 10, 2_000_000)]), &ws).expect("tick 1 names chat.wait");
+        let d2 = c.read(TIP, &at(760, &[("chat.wait", 26, 2_000_000), ("task.list", 25, 2_000_000)]), &ws).expect("tick 2 names task.list");
+        // Delivered separately: distinct keys, no idempotency collision or stuck owed_pages.
+        let (mut state, mut host) = (FollowState::default(), IdemPager { fail: false, seen: BTreeMap::new(), delivered: Vec::new() });
+        for (d, now) in [(&d1, 1_000), (&d2, 1_030)] { let _ = name_dearer(&s, &mut host, &mut state, d, now); let _ = deliver_owed(&s, &mut host, &mut state); assert!(state.owed_pages.is_empty(), "{:?}", state.owed_pages); }
+        let prefix = format!("release-dearer/{}/", short(TIP));
+        assert!(host.delivered.len() == 2 && host.delivered[0] != host.delivered[1] && host.delivered.iter().all(|k| k.starts_with(&prefix)), "{:?}", host.delivered);
+        // Queued while delivery is down: owe_page must keep both, then deliver both on recovery.
+        let (mut state2, mut host2) = (FollowState::default(), IdemPager { fail: true, seen: BTreeMap::new(), delivered: Vec::new() });
+        let _ = name_dearer(&s, &mut host2, &mut state2, &d1, 2_000);
+        let _ = deliver_owed(&s, &mut host2, &mut state2);
+        let _ = name_dearer(&s, &mut host2, &mut state2, &d2, 2_030);
+        assert_eq!(state2.owed_pages.len(), 2, "{:?}", state2.owed_pages);
+        host2.fail = false;
+        let _ = deliver_owed(&s, &mut host2, &mut state2);
+        assert!(state2.owed_pages.is_empty() && host2.delivered.len() == 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }

@@ -30,6 +30,7 @@ pub mod fence;
 pub mod finished;
 pub mod verdict_due;
 mod fromoutside;
+pub use fromoutside::{asked_line, hand_to, handed_of};
 pub mod git;
 pub mod gitfiles;
 pub mod gitread;
@@ -121,6 +122,7 @@ pub const SERVED_OPS: &[&str] = &[
     "work.claim",
     "work.list",
     "work.peek",
+    "work.repair-remote",
     "work.release",
     "work.stash",
     "work.gc",
@@ -1741,16 +1743,20 @@ impl Duty for Tasks {
         VERBS
     }
 
-    /// `cli.run` writes by its words (`words_write`); every other op's writes are the route table's `mutating`, none
-    /// being marked `writes_by_request`.
+    /// `cli.run` writes by its words (`words_write`), `owner.run` by its verb and first word ([`owner::writes`]); every other
+    /// op's writes are the route table's `mutating`.
     fn writes(&self, op: &str) -> Option<Writes> {
-        (op == WORDS_OP).then_some(words_write as Writes)
+        match op {
+            WORDS_OP => Some(words_write as Writes),
+            "owner.run" => Some(owner::writes as Writes),
+            _ => None,
+        }
     }
 
     fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
         match request.get("op").and_then(Value::as_str) {
             Some("work.peek") => &[fleetd_seats::host::METAHARNESS_ENV],
-            Some("task.add" | "task.comment" | "task.list") => &[fleetd_chat::delivery::HELPER_AGENT_ENV],
+            Some("task.add" | "task.comment" | "task.update" | "task.list") => &[fleetd_chat::delivery::HELPER_AGENT_ENV],
             _ => &[],
         }
     }
@@ -1859,7 +1865,7 @@ impl Duty for Tasks {
                 .map_err(|why| unavailable_refusal(&why));
         }
         // A comment keeps its helper's mark; a helper's `list --moved` moves no last look of its parent's.
-        let helper = matches!(verb, "add" | "comment" | "list")
+        let helper = matches!(verb, "add" | "comment" | "update" | "list")
             .then(|| {
                 fields
                     .get("env")

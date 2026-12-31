@@ -69,6 +69,12 @@ struct Climb {
     who: Option<String>, source: Option<String>, curve: Vec<(At, f64)>, #[serde(default)] planned: bool,
 }
 
+impl Climb {
+    fn curve_key(&self) -> &str {
+        self.id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&self.name)
+    }
+}
+
 /// Three figures, or whole with its thousands marked, as the program that writes the file says a number.
 fn num(v: f64) -> String {
     if v.abs() >= 999.5 {
@@ -127,7 +133,9 @@ fn curve(c: &Climb, id: &str, more: &str, now: f64, zone: &Zone) -> String {
 fn drawable(c: &Climb) -> bool { c.curve.last().is_some_and(|&(to, _)| c.curve.first().is_some_and(|&(from, _)| to.0 > from.0)) }
 
 /// The holder's own id, which the part answers under (`assets/console_parts.js` replaces the holder with what it is given).
-pub(crate) fn part_id(id: &str) -> String { format!("part-{CURVE}-{id}") }
+/// Percent-encoded so free-form climb names stay valid HTML5 ids (no whitespace, quotes, or tags) while plain ASCII ids
+/// like `c0` stay unchanged (`part-curve-c0`).
+pub(crate) fn part_id(id: &str) -> String { format!("part-{CURVE}-{}", crate::pages_b2::qenc(id)) }
 
 /// The climb's curve as its own part, or nothing where the climb has no curve to draw: the section the holder is replaced
 /// by, and no `data-part` of its own, because this part is asked for when its fold is opened, not as the page loads.
@@ -145,11 +153,17 @@ fn curve_part(c: &Climb, id: &str, now: f64, zone: &Zone) -> String {
 /// One climb's curve, drawn from the record alone (`?part=curve&id=NAME`): the section under the id the page left its
 /// holder with, and nothing where that climb is not in the record, is unread, or has no curve to draw.
 pub(crate) fn curve_for(data: &PageData, id: &str, budgets: &PageBudgets, settings: &ConsoleSettings) -> String {
+    if id.is_empty() { return String::new(); }
     let zone = owner_zone(settings);
     let now = fleetd_infra::time::now_epoch();
     let held = data.facts.get("document").and_then(Value::as_array);
-    let found = held.into_iter().flatten().filter_map(Value::as_object).find(|entry| entry.get("id").and_then(Value::as_str) == Some(id));
-    let drawn = found.and_then(|entry| Climb::deserialize(entry).ok()).map_or_else(String::new, |c| curve_part(&c, id, now, &zone));
+    let found = held
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter_map(|entry| Climb::deserialize(entry).ok())
+        .find(|c| c.curve_key() == id);
+    let drawn = found.map_or_else(String::new, |c| curve_part(&c, id, now, &zone));
     let bar = PageBudgets::budget_usize(&budgets.bytes, "climbs").unwrap_or(usize::MAX);
     if !drawn.is_empty() && page_weight(&drawn).bytes > bar {
         return format!(r#"<section id="{}"><p class="notice warn">This climb's curve is too long to draw here.</p></section>"#, part_id(id));
@@ -180,7 +194,7 @@ fn block(c: &Climb, signed_in: bool, now: f64, zone: &Zone) -> String {
     // A goal its writer captions "limit" is a bar that was held, not a wish: past it the card warns like a stale one.
     let over = c.state == State::Climbing && c.goals.first().is_some_and(|g| g.caption.as_deref() == Some("limit"));
     let big = c.now.as_ref().map_or_else(|| "<b>no number</b>".to_owned(), |n| format!(r#"<span class="big">{}</span> <small>{}</small><br><small>{}</small>"#, num(n.value), esc(&c.label), esc(&when(n.at, now, zone))));
-    let id = c.id.as_deref().map_or_else(String::new, |id| format!(r#" id="climb-{}""#, esc(id)));
+    let id = c.id.as_deref().filter(|s| !s.trim().is_empty()).map_or_else(String::new, |id| format!(r#" id="climb-{}""#, esc(id)));
     let mut out = format!(r#"<article{id} class="tile{}"><div class="top"><b>{}</b><span>{big}</span></div>"#, if old.is_some() || over { " warn" } else { "" }, esc(&c.name));
     let one = c.now.is_some() && c.curve.len() < 2;
     let mut beside: Vec<String> = c.start.iter().filter(|_| !one).map(|p| format!("from {}", num(p.value))).collect();
@@ -222,10 +236,10 @@ fn block(c: &Climb, signed_in: bool, now: f64, zone: &Zone) -> String {
     out.push_str(&lines(first));
     // The curve is the one thing a climb carries that no card needs at first sight, and it is what grows with the climb and
     // its tries: the fold stands closed here and its part is asked for when he opens it (crate::CURVE).
-    let holder = match c.id.as_deref() {
-        Some(id) if drawable(c) => format!(
+    let holder = match drawable(c).then(|| c.curve_key()) {
+        Some(key) if !key.is_empty() => format!(
             r#"<details><summary aria-label="open the curve">{}</summary><div id="{}" data-opens><p data-part-wait><a href="/climbs?part={}&amp;id={}">Show it</a></p></div></details>"#,
-            esc(&c.label), part_id(id), CURVE, esc(id)),
+            esc(&c.label), part_id(key), CURVE, crate::pages_b2::qenc(key)),
         _ => String::new(),
     };
     out.push_str(&holder);
@@ -321,6 +335,43 @@ fn a_climbs_page_stays_under_its_bar_and_a_climb_opens_its_own_curve() {
         let asked = page(&format!("/climbs?part=curve&id=c{i}"));
         assert!(asked.contains(&format!("id=\"{}\"", part_id(&format!("c{i}")))), "no curve for c{i}: {asked}");
         assert!(asked.contains("second goal") && asked.contains("goal 2 or less") && asked.contains("first "), "the curve lost its words: {asked}");
+    }
+    let extract_href = |html: &str, needle: &str| -> String {
+        let card = html.split("<article").find(|b| b.contains(needle)).unwrap_or_else(|| panic!("no card for {needle}: {html}"));
+        let href = card.split("href=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or_else(|| panic!("no curve href for {needle}: {card}"));
+        href.replace("&amp;", "&")
+    };
+    let cases = [
+        ("No id climb", json!({"name": "No id climb", "unit": "of 100", "better": "less",
+            "goals": [{"value": 5}], "state": "climbing",
+            "now": {"value": 9.0, "at": at(-60)}, "stale_after": at(3600),
+            "curve": [json!([at(-7200), 40.0]), json!([at(-60), 42.0])]})),
+        ("Empty id climb", json!({"id": "", "name": "Empty id climb", "unit": "of 100", "better": "less",
+            "goals": [{"value": 5}], "state": "climbing",
+            "now": {"value": 9.0, "at": at(-60)}, "stale_after": at(3600),
+            "curve": [json!([at(-7200), 40.0]), json!([at(-60), 42.0])]})),
+        ("Speed \"p95\" <x onmouseover=\"y\">", json!({"name": "Speed \"p95\" <x onmouseover=\"y\">", "unit": "ms", "better": "less",
+            "goals": [{"value": 50}], "state": "climbing",
+            "now": {"value": 90.0, "at": at(-60)}, "stale_after": at(3600),
+            "curve": [json!([at(-7200), 100.0]), json!([at(-60), 90.0])]})),
+        ("CPU & RAM +10% #1", json!({"name": "CPU & RAM +10% #1", "unit": "%", "better": "less",
+            "goals": [{"value": 50}], "state": "climbing",
+            "now": {"value": 70.0, "at": at(-60)}, "stale_after": at(3600),
+            "curve": [json!([at(-7200), 80.0]), json!([at(-60), 70.0])]})),
+    ];
+    let payload: Vec<Value> = cases.iter().map(|(_, v)| v.clone()).collect();
+    write(&payload);
+    let html = page("/climbs");
+    assert!(!html.contains("id=\"climb-\""), "empty id emitted bare climb- id: {html}");
+    assert!(!html.contains("<x ") && !html.contains("onmouseover=\""), "unescaped attribute breakout in /climbs: {html}");
+    for (name, _) in &cases {
+        let want_id = part_id(name);
+        assert!(!want_id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '&')), "unsafe DOM id for {name:?}: {want_id}");
+        assert!(html.contains(&format!("id=\"{want_id}\"")), "missing holder id for {name:?} ({want_id}): {html}");
+        let href = extract_href(&html, &esc(name));
+        let asked = page(&href);
+        assert!(!asked.contains("<x ") && !asked.contains("onmouseover=\""), "unescaped attribute breakout in curve part for {name:?}: {asked}");
+        assert!(asked.contains(&format!("<section id=\"{want_id}\">")), "curve part did not match holder id for {name:?} via {href}: {asked}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

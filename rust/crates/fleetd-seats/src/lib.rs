@@ -10,9 +10,11 @@ pub mod atrest;
 pub mod autocompact;
 pub mod backlog;
 pub mod best;
+pub mod agentbrowser;
 pub mod agentmint;
 pub mod bodies;
 pub mod bootproof;
+pub mod boxnet;
 pub mod carry;
 pub mod carryoptin;
 pub mod now;
@@ -147,6 +149,7 @@ use std::fmt;
 pub const DUTY: &str = "seats, identity, sessions/fold";
 
 pub use duty::{agent_programs, right_in_plain_words, start_writes, CapacityFoldFn, DefaultGrantsFn, SeatsDuty, TRUST_STOP};
+pub use duty::{pressed_line, Press, PressDone, PressRefused};
 
 /// A crate error that keeps three answers apart, because they are never the same answer.
 ///

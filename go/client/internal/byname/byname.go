@@ -4,6 +4,7 @@ package byname
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path"
@@ -16,6 +17,61 @@ import (
 
 // programs are first words that mean a command whose `--` was forgotten: unknownTestArgs answers those.
 var programs = []string{"bash", "cargo", "cd", "env", "go", "just", "make", "node", "npm", "npx", "pnpm", "pytest", "python", "python3", "python3.14", "sh", "timeout", "uv", "yarn"}
+
+func (t *testTree) vitestRun(file, filter string) (testRun, bool) {
+	dir, ok := t.above(file, "package.json")
+	if !ok || !t.namesVitest(dir) {
+		return testRun{}, false
+	}
+	target := strings.TrimPrefix(file, dir+"/")
+	if dir == "." {
+		target = file
+	}
+	argv := []string{"npx", "vitest", "run", target}
+	if filter != "" {
+		argv = append(argv, "-t", filter)
+	}
+	return testRun{count: "js", dir: dir, argv: argv}, true
+}
+
+var rubySpec = regexp.MustCompile(`_(?:spec|test)\.rb$`)
+
+// rubyRun is the rspec start for one spec file: `bundle exec rspec` in the folder that holds its Gemfile, the file
+// given as it stands in that folder. The gems are the project's own — fab installs none (the row's keep). The judge
+// counts no ruby run, as it counts no shell one: the run's own exit status is the verdict.
+func (t *testTree) rubyRun(file string) (testRun, bool) {
+	dir, ok := t.above(file, "Gemfile")
+	if !ok {
+		return testRun{}, false
+	}
+	target := strings.TrimPrefix(file, dir+"/")
+	if dir == "." {
+		target = file
+	}
+	return testRun{count: "ruby", dir: dir, argv: []string{"bundle", "exec", "rspec", target}}, true
+}
+
+// namesVitest reports whether dir's package.json, or the root's, names vitest in its dependencies.
+func (t *testTree) namesVitest(dir string) bool {
+	return t.hasVitest(dir) || t.hasVitest(".")
+}
+
+// hasVitest reads dir/package.json for vitest among its dependencies or devDependencies.
+func (t *testTree) hasVitest(dir string) bool {
+	body := t.show(path.Join(dir, "package.json"))
+	var deps map[string]any
+	if err := json.Unmarshal([]byte(body), &deps); err != nil {
+		return false
+	}
+	for _, key := range []string{"dependencies", "devDependencies"} {
+		if section, ok := deps[key].(map[string]any); ok {
+			if _, has := section["vitest"]; has {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // CommitAsProgram is the one reading of "HEAD -- COMMAND" for both fab clients: when the first word is a git commit
 // name and the second is `--`, the caller meant the commit, not a program, and the job must not go. It returns the
@@ -52,15 +108,16 @@ func Word(word string) bool {
 	return word != "own-kernel" && Asked([]string{word}, nil, "TEST")
 }
 
-// testRun is one runner start: what counts its tests, the folder, and the command.
 type testRun struct {
 	label, count, dir, file string
+	more                    []string
 	argv                    []string
 }
 
 type testTree struct {
 	repo, tip string
 	files     []string
+	searched  []string // t.files without the vendored folders: what every search reads
 	has       map[string]bool
 	crates    map[string]*crateTargets
 	unmounted []string // why a .rs file under tests/ has no target
@@ -88,6 +145,24 @@ func (t *testTree) git(args ...string) []string {
 	return strings.Split(strings.TrimRight(string(out), "\n"), "\n")
 }
 
+var vendored = []string{":(exclude,glob)**/vendor/**", ":(exclude,glob)**/node_modules/**"}
+
+// vendoredFile reports whether a file's path stands under a folder named vendor or node_modules.
+func vendoredFile(f string) bool {
+	parts := strings.Split(f, "/")
+	for _, part := range parts[:len(parts)-1] {
+		if part == "vendor" || part == "node_modules" {
+			return true
+		}
+	}
+	return false
+}
+
+// grep is git grep of the tree with the vendored folders left out.
+func (t *testTree) grep(args ...string) []string {
+	return t.git(append(append([]string{}, args...), vendored...)...)
+}
+
 func (t *testTree) show(file string) string {
 	body, ok := t.bodies[file]
 	if !ok {
@@ -110,6 +185,8 @@ func (t *testTree) above(file, marker string) (string, bool) {
 
 var shellTest = regexp.MustCompile(`(^test[-_].*\.sh$)|([-_.]test(\.sh)?$)`)
 var pyTest = regexp.MustCompile(`(^test_.*|_test)\.py$`)
+
+var jsTest = regexp.MustCompile(`\.(test|spec)\.(ts|tsx|js|mjs)$`)
 
 // rustRun is the cargo start for one .rs file; filter "" means the whole file.
 func (t *testTree) rustRun(file, filter string) (testRun, bool) {
@@ -346,6 +423,10 @@ func (t *testTree) fileRun(file, filter string) (testRun, bool) {
 		return t.goRun(file, funcs)
 	case strings.HasSuffix(base, ".py"):
 		return t.pyRun(file, "", ""), true
+	case jsTest.MatchString(base):
+		return t.vitestRun(file, filter)
+	case rubySpec.MatchString(base):
+		return t.rubyRun(file)
 	case shellTest.MatchString(base) || strings.HasSuffix(base, ".sh"):
 		argv := []string{"./" + file}
 		if !strings.HasPrefix(t.git("ls-tree", t.tip, "--", file)[0], "100755") {
@@ -375,7 +456,7 @@ func (t *testTree) moduleFiles(whole string) []string {
 		}
 	}
 	var cands []string
-	for _, f := range t.files {
+	for _, f := range t.searched {
 		if !strings.HasSuffix(f, ".rs") {
 			continue
 		}
@@ -434,7 +515,7 @@ func (t *testTree) named(word, prefix string) []string {
 		}
 	}
 	var out []string
-	for _, f := range t.files {
+	for _, f := range t.searched {
 		base := path.Base(f)
 		ext := path.Ext(base)
 		stem := strings.TrimSuffix(base, ext)
@@ -455,7 +536,7 @@ func (t *testTree) named(word, prefix string) []string {
 func (t *testTree) rustBlocks() map[string][]string {
 	if t.blocks == nil {
 		t.blocks = map[string][]string{}
-		for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{`, t.tip, "--", "*.rs") {
+		for _, line := range t.grep("grep", "-n", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{`, t.tip, "--", "*.rs") {
 			file, sep, text := t.grepLine(line)
 			if m := modBlock.FindStringSubmatch(text); m != nil && sep == ':' {
 				t.blocks[m[1]] = append(t.blocks[m[1]], file)
@@ -471,7 +552,7 @@ func (t *testTree) rustBlocks() map[string][]string {
 func (t *testTree) rustTested() map[string]bool {
 	if t.tested == nil {
 		t.tested = map[string]bool{}
-		for _, line := range t.git("grep", "-n", `#\[[A-Za-z_:]*test`, t.tip, "--", "*.rs") {
+		for _, line := range t.grep("grep", "-n", `#\[[A-Za-z_:]*test`, t.tip, "--", "*.rs") {
 			file, sep, text := t.grepLine(line)
 			if sep == ':' && testAttr.MatchString(text) {
 				t.tested[file] = true
@@ -530,7 +611,7 @@ func (t *testTree) search() *hits {
 	t.found = &hits{rust: map[string][]hit{}, golang: map[string][]hit{}, python: map[string][]hit{}}
 	one := "(" + strings.Join(t.names, "|") + ")"
 	attr := false
-	for _, line := range t.git("grep", "-n", "-B6", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?(async )?fn `+one+`[[:space:]]*[(<]`, t.tip, "--", "*.rs") {
+	for _, line := range t.grep("grep", "-n", "-B6", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?(async )?fn `+one+`[[:space:]]*[(<]`, t.tip, "--", "*.rs") {
 		file, sep, text := t.grepLine(line)
 		switch {
 		case line == "--":
@@ -547,14 +628,14 @@ func (t *testTree) search() *hits {
 		}
 	}
 	if slices.ContainsFunc(t.names, func(n string) bool { return strings.HasPrefix(n, "Test") }) {
-		for _, line := range t.git("grep", "-n", "-E", "^func "+one+`\(`, t.tip, "--", "*_test.go") {
+		for _, line := range t.grep("grep", "-n", "-E", "^func "+one+`\(`, t.tip, "--", "*_test.go") {
 			file, sep, text := t.grepLine(line)
 			if m := goTestFn.FindStringSubmatch(text); m != nil && sep == ':' {
 				t.found.golang[m[1]] = append(t.found.golang[m[1]], hit{file, text})
 			}
 		}
 	}
-	for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*((async )?def `+one+`\(|class `+one+`\b)`, t.tip, "--", "*.py") {
+	for _, line := range t.grep("grep", "-n", "-E", `^[[:space:]]*((async )?def `+one+`\(|class `+one+`\b)`, t.tip, "--", "*.py") {
 		file, sep, text := t.grepLine(line)
 		if m := pyDef.FindStringSubmatch(text); m != nil && sep == ':' && pyTest.MatchString(path.Base(file)) {
 			name := cmp.Or(m[1], m[2])
@@ -694,7 +775,7 @@ func (t *testTree) index() map[string][]string {
 	all := map[string][]string{}
 	t.all = all
 	test := false
-	for _, line := range t.git("grep", "-n", "-A3", "-E", `#\[([A-Za-z_]+::)*test[](]`, t.tip, "--", "*.rs") {
+	for _, line := range t.grep("grep", "-n", "-A3", "-E", `#\[([A-Za-z_]+::)*test[](]`, t.tip, "--", "*.rs") {
 		file, _, text := t.grepLine(line)
 		if strings.Contains(text, "#[") && strings.Contains(text, "test") {
 			test = true
@@ -703,7 +784,7 @@ func (t *testTree) index() map[string][]string {
 			all[m[1]], test = append(all[m[1]], file), false
 		}
 	}
-	for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*(async )?def test|^func Test`, t.tip, "--", "*.py", "*_test.go") {
+	for _, line := range t.grep("grep", "-n", "-E", `^[[:space:]]*(async )?def test|^func Test`, t.tip, "--", "*.py", "*_test.go") {
 		file, _, text := t.grepLine(line)
 		if m := definition.FindStringSubmatch(text); m != nil {
 			all[m[1]] = append(all[m[1]], file)
@@ -761,7 +842,7 @@ func (t *testTree) nearest(word string) []string {
 	seen := map[string]bool{}
 	for _, f := range t.files {
 		base := path.Base(f)
-		if (path.Ext(base) == ".rs" && path.Base(path.Dir(f)) == "tests") || pyTest.MatchString(base) || strings.HasSuffix(base, "_test.go") || shellTest.MatchString(base) {
+		if (path.Ext(base) == ".rs" && path.Base(path.Dir(f)) == "tests") || pyTest.MatchString(base) || strings.HasSuffix(base, "_test.go") || shellTest.MatchString(base) || jsTest.MatchString(base) {
 			seen[strings.TrimSuffix(base, path.Ext(base))] = true
 		}
 	}
@@ -811,6 +892,31 @@ func editDistance(a, b string) int {
 
 const manyPlaces = 8
 
+func (t *testTree) treeFileNote(word, prefix string) string {
+	var file string
+	for _, p := range []string{path.Join(prefix, word), path.Clean(word)} {
+		if t.has[p] {
+			file = p
+			break
+		}
+	}
+	if file == "" {
+		return ""
+	}
+	// The kinds whose runner fab test does know, and the one thing that keeps it from running here.
+	if jsTest.MatchString(path.Base(file)) {
+		if dir, _ := t.above(file, "package.json"); dir != "" && !t.namesVitest(dir) {
+			return fmt.Sprintf("%s: this file is there; fab test runs it only with vitest, none is named in ITS package.json. To run a command: fab test -- COMMAND", word)
+		}
+	}
+	if rubySpec.MatchString(path.Base(file)) {
+		if _, ok := t.above(file, "Gemfile"); !ok {
+			return fmt.Sprintf("%s: this file is there; fab test runs a _spec.rb or _test.rb only in the folder that holds a Gemfile, and none stands above it. To run a command: fab test -- COMMAND", word)
+		}
+	}
+	return fmt.Sprintf("%s: this file is there; fab test knows no program for it. To run a command: fab test -- COMMAND", word)
+}
+
 // Command is the job's command for the words and the lines it will run, or why there is none (no job is sent then).
 // tip is the commit that will run, so a test that comes with --patch or --ref is found.
 func Command(repo, tip, prefix string, words []string) ([]string, []string, error) {
@@ -826,43 +932,97 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 	for _, f := range t.files {
 		t.has[f] = true
 	}
+	t.searched = slices.DeleteFunc(slices.Clone(t.files), vendoredFile)
 	var runs []testRun
-	var said []string
+	var notes []string
 	for _, word := range words {
 		t.unmounted = nil
 		found, note := t.places(t.resolve(word, prefix), word)
-		var lines []string
-		for i := range found {
-			found[i].label = word
-			line := strings.Join(found[i].argv, " ")
-			if found[i].dir != "." {
-				line = "cd " + found[i].dir + " && " + line
-			}
-			if !slices.Contains(lines, line) {
-				lines = append(lines, line)
-				runs = append(runs, found[i])
+		var places []testRun
+		seen := map[string]bool{}
+		for _, run := range found {
+			run.label = word
+			line := runLine(run)
+			if !seen[line] {
+				seen[line] = true
+				places = append(places, run)
 			}
 		}
 		switch {
-		case len(lines) == 0 && len(t.unmounted) > 0:
+		case len(places) == 0 && len(t.unmounted) > 0:
 			slices.Sort(t.unmounted)
 			return nil, nil, fmt.Errorf("fab test: %s: no job was sent.\n  %s", word, strings.Join(slices.Compact(t.unmounted), "\n  "))
-		case len(lines) == 0:
+		case len(places) == 0:
+			if note := t.treeFileNote(word, prefix); note != "" {
+				return nil, nil, fmt.Errorf("fab test: %s", note)
+			}
 			near := t.nearest(word)
 			msg := fmt.Sprintf("fab test: no test or test file is called %s in the tree this job ships (%s), and it is no program here; no job was sent.", word, tip[:min(10, len(tip))])
 			if len(near) > 0 {
 				msg += " Nearest names: " + strings.Join(near, ", ")
 			}
 			return nil, nil, fmt.Errorf("%s\nTo run a command instead: fab test -- COMMAND", msg)
-		case len(lines) > manyPlaces:
+		case len(places) > manyPlaces:
+			var lines []string
+			for _, run := range places {
+				lines = append(lines, runLine(run))
+			}
 			return nil, nil, fmt.Errorf("fab test: %s is in %d places; name the file too (FILE::%s):\n  %s", word, len(lines), word, strings.Join(lines, "\n  "))
 		}
-		said = append(said, lines...)
+		runs = append(runs, places...)
 		if note != "" {
-			said = append(said, note)
+			notes = append(notes, note)
 		}
 	}
-	return []string{"bash", "-c", jobScript(runs)}, said, nil
+	runs = mergeVitestRuns(runs)
+	// The said lines are every start's argv, joined unquoted, as before: the script quotes each word on its own.
+	var lines []string
+	for _, run := range runs {
+		line := strings.Join(run.argv, " ")
+		if run.dir != "." {
+			line = "cd " + run.dir + " && " + line
+		}
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	install := t.has["pnpm-lock.yaml"] && slices.ContainsFunc(runs, func(r testRun) bool { return r.count == "js" })
+	return []string{"bash", "-c", jobScript(runs, install)}, append(lines, notes...), nil
+}
+
+// runLine is the line jobScript writes for one run: cd to its folder, then its argv, every word quoted.
+func runLine(run testRun) string {
+	var b strings.Builder
+	if run.dir != "." {
+		b.WriteString("cd " + Quote(run.dir) + " && ")
+	}
+	for j, a := range run.argv {
+		if j > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(Quote(a))
+	}
+	return strings.TrimSuffix(b.String(), " ")
+}
+
+// mergeVitestRuns folds the vitest starts of one folder into a single run: vitest takes every file at once, and the
+// row asks for one run per folder. The first start keeps its folder; the others give their files and their words'
+// labels to it.
+func mergeVitestRuns(runs []testRun) []testRun {
+	out := []testRun{}
+	at := map[string]int{}
+	for _, run := range runs {
+		if run.count == "js" {
+			if i, ok := at[run.dir]; ok {
+				out[i].argv = append(out[i].argv, run.argv[3:]...)
+				out[i].more = append(out[i].more, run.label)
+				continue
+			}
+			at[run.dir] = len(out)
+		}
+		out = append(out, run)
+	}
+	return out
 }
 
 var plain = regexp.MustCompile(`^[\w./=:-]+$`)
@@ -875,12 +1035,12 @@ func Quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// jobScript runs every start and fails the job on a red one, or on a word whose places together ran no test (a shell
-// test prints no count). The starts come first, as written: fabd sizes a job by its script's first program
-// (kind_identity::family_of).
-func jobScript(runs []testRun) string {
+func jobScript(runs []testRun, install bool) string {
 	var starts, judged strings.Builder
 	starts.WriteString("set -o pipefail\nroot=$PWD o=/tmp/fab-test.$$\n")
+	if install {
+		starts.WriteString("cd \"$root\" && pnpm install --frozen-lockfile --prefer-offline || exit $?\ncd \"$root\"\n")
+	}
 	groups := map[string][]int{}
 	var labels []string
 	for i, run := range runs {
@@ -897,10 +1057,12 @@ func jobScript(runs []testRun) string {
 			place = run.label
 		}
 		fmt.Fprintf(&judged, "judge %s %d $s%d %s\n", run.count, i, i, Quote(place))
-		if _, ok := groups[run.label]; !ok {
-			labels = append(labels, run.label)
+		for _, label := range append([]string{run.label}, run.more...) {
+			if _, ok := groups[label]; !ok {
+				labels = append(labels, label)
+			}
+			groups[label] = append(groups[label], i)
 		}
-		groups[run.label] = append(groups[run.label], i)
 	}
 	for _, label := range labels {
 		indexes := groups[label]
@@ -921,6 +1083,7 @@ judge() {
     rust) n=$(awk '/^test result: /{n+=$4+$6} END{print n+0}' $f) ;;
     python) n=$(awk '/^Ran [0-9]+ tests? in /{n+=$2} /(^| )[0-9]+ (passed|failed)/{n+=1} END{print n+0}' $f) ;;
     go) n=$(grep -c '^=== RUN' $f) ;;
+    js) n=$(sed 's/\x1b\[[0-9;]*m//g' $f | grep -E 'Tests[[:space:]]+[0-9]+ passed' | awk '{n+=$2} END{print n+0}') ;;
     *) n=1 ;;
   esac
   rm -f $f

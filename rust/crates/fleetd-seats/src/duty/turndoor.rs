@@ -133,6 +133,34 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_turn_that_ends_at_once_leaves_the_session_the_next_message_goes_on_in() {
+        let mut e = Estate::new("claude");
+        e.duty.timings.start_confirm_s = Some(0.0);
+        let home = e.root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        put(&e.duty, &json!({"seat": "bare", "harness": crate::recipe::CLAUDE_NATIVE, "claude_exe": e.root.join("claude"), "pane_host": "headless",
+            "config_home": home, "worktree": e.root.join("wt"), "minted_home": {"config_home": home, "cwd": e.root.join("wt")}}));
+        // The turn is over before anybody looks, as a short one is on a slow computer.
+        e.duty = std::mem::replace(&mut e.duty, SeatsDuty::new(&e.root, &e.root, None)).with_runtime(PathBuf::from("/proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(Vec::new())));
+        let words = ["seat", "spawn", "bare", "--first-turn", "first message"].map(str::to_owned);
+        let said = as_kernel("tester", |call| start::seat_start_verb(&e.duty, call, &words, &words[2..], StartMode::Spawn));
+        assert_eq!(said["rc"], json!(0), "{said}");
+        crate::testwait::until("the first turn", || Some(e.starts()).filter(|s| !s.is_empty()));
+        let session = e.duty.register().get_map("bare").unwrap().unwrap()["session"].as_str().map(str::to_owned).expect("the record names the session of the first turn");
+        assert!(e.starts()[0].contains(&format!("--session-id|{session}|")), "{:?}", e.starts());
+        assert_eq!(e.turn("second message"), TypeAs::Sent("started the next turn of bare".into()));
+        let starts = crate::testwait::until("the second turn", || Some(e.starts()).filter(|s| s.len() == 2));
+        assert!(starts[1].contains(&format!("--resume|{session}|")) && starts[1].contains("second message") && !starts[1].contains("--session-id"), "{starts:?}");
+
+        // A fresh relaunch begins a conversation: the id named for it makes it no restart of one, so it says what its plan says.
+        let record = e.duty.register().get_map("bare").unwrap().unwrap();
+        let turn = |dry| relaunch::build_relaunch_start(&e.duty, "bare", &record, &e.root.join("wt"), None, None, &BTreeMap::new(), dry, true).unwrap();
+        let (plan, real) = (turn(true), turn(false));
+        assert!(plan.session.is_none() && real.session.as_ref().is_some_and(|id| *id != session), "{:?}", real.session);
+        assert_eq!(real.first_turn, plan.first_turn);
+    }
+
+    #[test]
     fn opencode_goes_on_in_its_session_by_its_run_word_and_a_start_that_cannot_be_is_refused_in_words() {
         let e = Estate::new("opencode");
         assert_eq!(e.turn("a message"), TypeAs::Sent("started the next turn of bare".into()));
