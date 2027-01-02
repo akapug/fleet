@@ -60,12 +60,15 @@ struct Service { url: String, voice: Option<String> }
 
 impl Op {
     fn service(self, settings: &Settings) -> Option<Service> {
-        let (mode, engine, route, key) = match self {
+        let (mode, _engine, route, key) = match self {
             Self::Hear => ("console.voice_stt", "parakeet", "/api/owner/voice/stt", "console.voice_stt_first_url"),
             Self::Speak => ("console.voice_tts", "kokoro", "/api/owner/voice/tts", "console.voice_kokoro_url"),
         };
-        // As for the console, an explicit browser/none or a removed write route wins over a URL.
-        if settings.foreign(mode).is_some_and(|v| v != engine) { return None; }
+        // As for the console, an explicit word of another engine (auto, browser_speech, none) or a removed
+        // write route wins over a URL. A stored word of no kind the catalog knows — the "browser" of the
+        // older day among them — reads as auto, and the named server answers it.
+        let word_of = |k: &str| settings.foreign(k).and_then(|v| v.as_str().map(str::to_owned));
+        if matches!(word_of(mode).as_deref(), Some("none" | "browser_speech")) { return None; }
         if let Some(routes) = settings.foreign("console.write_routes") {
             let allowed = settings_keyed::resolve_delta(&[route.into()], &routes)
                 .map_or_else(|| routes.as_array().is_some_and(|a| a.iter().any(|v| v == route)), |a| a.iter().any(|v| v == route));

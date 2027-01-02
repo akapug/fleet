@@ -726,7 +726,6 @@ mod panic_audit_tests {
         assert_eq!(short("aaaaaaaaaaaé"), "aaaaaaaaaaaé");
     }
 
-    /// danger: stuck: live fleetd-front spawns 28-55 git/min in fleetd-gates/src/land/git.rs:152; read-only
     /// rev-parse, symbolic-ref, remote, check-ref-format, config, and repeat merge-base must not spawn git.
     #[test]
     fn land_git_run_answers_metadata_and_repeat_ancestry_without_spawning_git() {

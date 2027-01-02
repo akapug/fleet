@@ -1,0 +1,24 @@
+#!/bin/bash
+# the agent program Devin, from its maker's own site. It wants a sign-in of its own: a person gives that inside the
+# box, this script never does. What the image holds is the version its maker's manifest names now.
+set -euo pipefail
+check() { devin --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+case $(uname -m) in
+  x86_64) plat=x86_64-unknown-linux ;;
+  *) echo "devin: this script has the x86_64 build only, this machine is $(uname -m)." >&2; exit 2 ;;
+esac
+m=$(mktemp /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL https://static.devin.ai/cli/current/manifest.json -o "$m"
+read -r url sum <<<"$(node -p 'const p = JSON.parse(require("fs").readFileSync(process.argv[1])).platforms[process.argv[2]]; [p.url, p.sha256].join(" ")' "$m" "$plat")"
+curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$m.gz"
+printf '%s  %s\n' "$sum" "$m.gz" | sha256sum -c --status
+mkdir -p /opt/devin && tar xzf "$m.gz" -C /opt/devin
+ln -sf /opt/devin/bin/devin /usr/local/bin/devin
+# The image decides the version: its own updater stays off. Its one setting lives in the config of the home that
+# runs it, which in the box is /state (the Dockerfile's HOME); an older config there is left as it is.
+# /state is the agent's: in a running box root writes there as that user, else .config would be root's and a link there
+# would aim root's write elsewhere. In the image's build the user does not exist yet (its chown comes after).
+as=; ! id -u agent >/dev/null 2>&1 || as='setpriv --reuid=agent --regid=agent --clear-groups'
+$as sh -c 'mkdir -p /state/.config/devin && { [ -e /state/.config/devin/config.json ] || printf "%s\n" "{\"auto_update\": false}" >/state/.config/devin/config.json; }'
+check

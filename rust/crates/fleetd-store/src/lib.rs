@@ -56,6 +56,10 @@ pub use map_duty::MapDuty;
 pub use settings::SettingsDuty;
 pub use store_cmd_write::{dry_check, owner_settle_pending_revision};
 pub use store_command::{caller_is_owner, ResolveDuty};
+pub use store_verbs::{
+    extract_about_paths, is_owner_sourced_entry, proof_rules_by_ids, restore_command_for,
+    retire_failed_proof, rules_for_touched_paths, TouchedPathRule,
+};
 pub use store_scope::scope_table;
 pub use store_settings::warrant_names_owner;
 pub mod time;

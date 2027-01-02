@@ -845,7 +845,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// danger: stuck: front.caller.proc_environ hit 99.8% of its 16 MiB byte cap at 621/1024 entries on live hub, thrashing /proc/<pid>/environ re-reads
     #[cfg(target_os = "linux")]
     #[test]
     fn proc_environ_cache_holds_700_active_callers_without_byte_cap_thrashing() {
@@ -910,7 +909,7 @@ mod tests {
         pdir.to_string_lossy().into_owned()
     }
 
-    // danger: stuck: dead ephemeral hook PIDs fill front.caller.proc_environ to 32 MiB/32 MiB and evict active long-lived callers
+    // danger: reached-people: dead ephemeral hook PIDs fill front.caller.proc_environ to 32 MiB/32 MiB and evict active long-lived callers
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_proc_entries_are_reaped_before_evicting_live_callers() {
@@ -950,7 +949,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // danger: stuck: keyless settings.cli_read previously read the full ~10 KiB /proc/<pid>/environ and polluted PROC_ENVIRON_CACHE just to prove same-uid
     #[cfg(target_os = "linux")]
     #[test]
     fn same_uid_alive_proves_peer_with_one_environ_byte_and_zero_cache_pollution() {

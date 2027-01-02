@@ -600,3 +600,93 @@ use super::*;
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn shell_search_max_prunes_newer_transcripts_and_reports_cap_cut() {
+        use std::time::Duration;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-shell-cap-15865-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sess = dir.join("sess-cap15865");
+        let subs = sess.join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let fmt_ts = |ep: f64| fleetd_infra::time::epoch_ts(ep as i64);
+
+        // Starter transcript ran 2 hours ago and started `b_old_shell`; backdated so newer subagents sort ahead of it.
+        let starter = subs.join("agent-starter.jsonl");
+        fs::write(
+            &starter,
+            format!(
+                "{}\n{}\n",
+                json!({"type": "user", "timestamp": fmt_ts(now - 7200.0), "message": {"content": "start"}}),
+                json!({
+                    "type": "user",
+                    "timestamp": fmt_ts(now - 7100.0),
+                    "toolUseResult": {"backgroundTaskId": "b_old_shell"},
+                    "message": {"content": [{"type": "tool_result"}]}
+                })
+            ),
+        )
+        .unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(7000);
+        fs::OpenOptions::new().write(true).open(&starter).unwrap().set_modified(old_mtime).unwrap();
+
+        // Six newer subagents born strictly after `started + OWNER_SLACK_S` exceed `shell_search_max = 4`.
+        for i in 0..6 {
+            let p = subs.join(format!("agent-newer{i}.jsonl"));
+            fs::write(
+                &p,
+                format!("{}\n", json!({"type": "assistant", "timestamp": fmt_ts(now - 30.0), "message": {"stop_reason": "end_turn", "content": []}})),
+            )
+            .unwrap();
+        }
+
+        let mut k = Knobs::of(&Settings::empty());
+        k.shell_search_max = 4;
+        let mut census = Census::default();
+        let live_old = BTreeMap::from([(
+            "b_old_shell".to_owned(),
+            Shell { pids: vec![21], started: Some(now - 7100.0), ..Shell::default() },
+        )]);
+        let (owners, unproven) = census
+            .shell_owners(&sess, &live_old, now, None, &k)
+            .unwrap_or_else(|Unread(w)| panic!("old shell unread: {w}"));
+        assert!(unproven.is_empty(), "newer transcripts must not burn shell_search_max: {unproven:?}");
+        assert_eq!(owners["b_old_shell"], Some(starter.clone()), "starter past newer subagents must be found");
+
+        // Five overlapping transcripts exceed `shell_search_max = 4`: `holders()` fails closed and names `shell_search_max=4`.
+        for i in 0..5 {
+            let p = subs.join(format!("agent-overlap{i}.jsonl"));
+            fs::write(
+                &p,
+                format!("{}\n", json!({"type": "assistant", "timestamp": fmt_ts(now - 7300.0), "message": {"stop_reason": "end_turn", "content": []}})),
+            )
+            .unwrap();
+            let ov_mtime = SystemTime::now() - Duration::from_secs(7050);
+            fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(ov_mtime).unwrap();
+        }
+        let mut census_cap = Census {
+            procs: Some((
+                Instant::now(),
+                Arc::new(BTreeMap::from([(
+                    "sess-cap15865".to_owned(),
+                    BTreeMap::from([(
+                        "b_overcap".to_owned(),
+                        Shell { pids: vec![22], started: Some(now - 7100.0), ..Shell::default() },
+                    )]),
+                )])),
+            )),
+            ..Census::default()
+        };
+        let mut why = Map::new();
+        let held = census_cap
+            .holders(&sess, now, &BTreeSet::new(), None, &k, &mut why)
+            .unwrap_or_else(|Unread(w)| panic!("overcap holders unread: {w}"));
+        assert!(held.is_none(), "overlapping transcripts exceeding shell_search_max must fail closed");
+        assert_eq!(why.get("reader").and_then(Value::as_str), Some("shell-owners"), "{why:?}");
+        let how = why.get("how").and_then(Value::as_str).unwrap_or("");
+        assert!(how.contains("shell_search_max=4"), "shell-owners why must name shell_search_max=4, got: {how:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }

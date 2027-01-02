@@ -16,7 +16,7 @@ import (
 )
 
 // ownerBodyVerbs always read stdin for their body.
-var ownerBodyVerbs = map[string]bool{"fleet decide file": true, "fleet decide revise": true, "fleet asks add": true}
+var ownerBodyVerbs = map[string]bool{"fleet decide file": true, "fleet decide revise": true, "fleet asks add": true, "fleet asks try": true}
 
 // Dispatch asks prefer inline words; criteria goals carry a body, timed goals do not.
 func ownerReadsBody(verb string, args []string) bool {

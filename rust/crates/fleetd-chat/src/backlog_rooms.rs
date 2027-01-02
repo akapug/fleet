@@ -125,7 +125,7 @@ impl Rooms for ChatRooms {
         // Only real index candidates must survive wake's filter. The additional pins (especially a seat's
         // never-created DM lane) are optional, and two spellings of a slug are one room.
         let mut required = found.named;
-        required.extend(crate::boundary::standing_rooms(&found.plain, &names));
+        required.extend(crate::boundary::standing_rooms(&self.store, &found.plain, &names, seat));
         let mut hint = vec![lane.clone(), primary.clone(), "main".to_owned()];
         hint.extend(required.iter().cloned());
         let rooms = scan(Some(&hint));

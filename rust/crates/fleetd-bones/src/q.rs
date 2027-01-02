@@ -192,7 +192,7 @@ fn heal_section(
     let now = SystemTime::now();
     let obligations = hold(&kernel.held)
         .iter()
-        .filter(|(id, h)| (id.starts_with(heal::PREFIX) || id.starts_with(heal::BAR)) && h.state == State::Open)
+        .filter(|(id, h)| id.starts_with(heal::PREFIX) && h.state == State::Open)
         .map(|(id, h)| obligation_line(id, h, now))
         .collect();
     let record = Some(loops.global().join(".state").join(heal::UNMEASURED_FILE));
@@ -812,7 +812,7 @@ fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
         "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", true)),
         "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", true)),
         "kernel:tick:sensors" | "kernel:sub:sensor-disagree" => Some(("sensors.enabled", true)),
-        "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", true)),
+        "kernel:sub:unearned" => Some(("heal.enabled", true)),
         "kernel:tick:desktop-wake" => Some(("bones.desktop_wake.enabled", true)),
         "kernel:sub:keeper-lag" => Some(("bones.keeper_lag.enabled", true)),
         "kernel:tick:pressure-memory" => Some(("bones.pressure.enabled", true)),
@@ -1062,17 +1062,18 @@ fn resolve_unit_timer_schedule(facts: Option<&TimerFacts>, fallback_sched: Strin
     (sched, period)
 }
 
-/// Each loaded timer unit's last trigger timestamp and repeating period, from one memoized
-/// `systemctl --user show` call (`goal/12`): `Id,LastTriggerUSec,TimersMonotonic,TimersCalendar`
-/// blocks memoized per unit set per window; `Id=`/`Names=` aliases share one block.
+/// Each loaded timer unit's last run and repeating period, from one memoized `systemctl --user show` call
+/// (`goal/12`), memoized per unit set per window; `Id=`/`Names=` aliases share one block. The last run is the later
+/// of the timer's trigger and its service's own start: what another timer or a hand starts is a run too, and it
+/// puts the timer off.
 fn loaded_timer_facts(units: &[String], timeout: Duration) -> Result<BTreeMap<String, TimerFacts>, String> {
     if units.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let timers: Vec<String> = units.iter().map(|u| format!("{u}.timer")).collect();
+    let both: Vec<String> = units.iter().flat_map(|u| [format!("{u}.timer"), format!("{u}.service")]).collect();
     let blocks = fleetd_infra::unit_census::user_unit_show_named(
-        &timers,
-        "Id,LastTriggerUSec,TimersMonotonic,TimersCalendar",
+        &both,
+        "Id,LastTriggerUSec,TimersMonotonic,TimersCalendar,ExecMainStartTimestamp",
         timeout,
     )
     .map_err(|e| format!("{e}: timer last runs are UNKNOWN"))?;
@@ -1083,6 +1084,12 @@ fn loaded_timer_facts(units: &[String], timeout: Duration) -> Result<BTreeMap<St
                 facts_by_unit.insert(alias.to_owned(), facts.clone());
             }
             facts_by_unit.insert(unit, facts);
+        }
+    }
+    for (unit, facts) in &mut facts_by_unit {
+        let started = blocks.get(&format!("{unit}.service")).and_then(|b| b.lines().find_map(|l| l.strip_prefix("ExecMainStartTimestamp=@")?.trim().parse::<f64>().ok()));
+        if let Some(at) = started.filter(|at| *at > 0.0) {
+            facts.last_run_s = Some(facts.last_run_s.map_or(at, |last| last.max(at)));
         }
     }
     Ok(facts_by_unit)

@@ -880,6 +880,7 @@
             },
             "env.grep": {
               "opaque": false,
+              "multiline": false,
               "names": [
                 "PREFIX_MODE"
               ]

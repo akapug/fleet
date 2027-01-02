@@ -3,12 +3,12 @@
 //! parsed again only when its file identity moved, and the union is rebuilt only when a member or the index changed.
 //! A read with nothing moved costs one stat per file and returns the published union itself.
 
-use crate::ledger::{Bounds, Fault, Ledger, Row, Stand, Whole};
+use crate::ledger::{Bounds, Fault, Ledger, Row, Stand};
 use crate::legacy;
 use crate::record::{s, Record};
 use crate::settings::Settings;
 use fleetd_infra::checkpoint::{self, Cursor};
-use fleetd_infra::crypto::Sha256Running;
+use fleetd_infra::folds::{self, fault, Proof, OTHER_FOLD};
 use fleetd_infra::fs::LockGuard;
 use fleetd_infra::json::truthy;
 use serde_json::Value;
@@ -56,16 +56,14 @@ pub fn checkpoint_path(root: &Path, paths: &Paths) -> PathBuf {
     // One file for each program that folds otherwise, as the record's (`crate::record::checkpoint_path`).
     static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         fleetd_infra::crypto::digest_of_each([
-            member_code(), include_str!("../../fleetd-infra/src/ledger.rs"),
-            include_str!("../../fleetd-infra/src/fs/chain.rs"), include_str!("../../fleetd-infra/src/crypto.rs"),
+            member_code(), folds::code(),
         ])
     });
-    root.join(".state/folds").join(format!("{}-{}.ckpt", checkpoint_stem(paths), &CODE[..12]))
+    folds::path(root, &checkpoint_stem(paths), &CODE)
 }
 
 fn checkpoint_stem(paths: &Paths) -> String {
-    let digest = fleetd_infra::crypto::sha256_hex(paths.ledger.to_string_lossy().as_bytes());
-    format!("task-union-{}", &digest[..12])
+    folds::stem("task-union", &paths.ledger)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -378,49 +376,6 @@ struct MemberEntry {
     generation: Generation,
 }
 
-/// One ledger to read and fold whole again beside its reader: where it is, and how far and over which bytes that reader stood.
-/// The fold is what finds one another program made: no list of the texts a fold rests on is ever whole.
-pub(crate) struct Proof {
-    pub path: PathBuf,
-    pub offset: u64,
-    pub digest: String,
-    pub key: (u64, u64),
-}
-
-impl Proof {
-    pub(crate) fn of(ledger: &Ledger, limit: std::time::Duration) -> Option<Proof> {
-        let key = ledger.key().filter(|_| ledger.whole().is_some_and(|w| !w.within(limit)))?;
-        Some(Proof { path: ledger.path().to_path_buf(), offset: ledger.offset(), digest: ledger.digest_hex(), key })
-    }
-
-    /// Both reads, with no lock held: the ledger against its chain, then its rows into `take`. None: it is to be let go, and
-    /// why. `Err` is a file that moved meanwhile, for the next round to ask again.
-    pub(crate) fn again(&self, bounds: Bounds, take: impl FnMut(Option<Row>, u64, usize)) -> Result<Option<(Whole, Sha256Running)>, String> {
-        let Some(whole) = Ledger::prove_again(&self.path, bounds, self.offset, &self.digest, self.key).map_err(|f| fault(&self.path, f))? else {
-            self.say("does not prove the bytes that were read from it");
-            return Ok(None);
-        };
-        let mut run = Sha256Running::new();
-        Ledger::each_row(&self.path, 0, self.offset, &mut run, take).map_err(|f| fault(&self.path, f))?;
-        if run.hexdigest() != self.digest { return Err(format!("{} moved while it was folded", self.path.display())); }
-        Ok(Some((whole, run)))
-    }
-
-    /// Whether `ledger` still reads this file, with the rows it took since in `take` too: then the two folds must be one.
-    pub(crate) fn caught_up(&self, ledger: &Ledger, run: &mut Sha256Running, take: impl FnMut(Option<Row>, u64, usize)) -> bool {
-        ledger.key() == Some(self.key)
-            && Ledger::each_row(&self.path, self.offset, ledger.offset(), run, take).is_ok()
-            && run.hexdigest() == ledger.digest_hex()
-    }
-
-    pub(crate) fn say(&self, why: &str) {
-        eprintln!("fleetd: {} {why}; it is read whole again", self.path.display());
-    }
-}
-
-/// What the folds of a ledger that another program's kept fold differs from are told by.
-pub(crate) const OTHER_FOLD: &str = "folds to other rows than the fold that was kept of it";
-
 /// What [`Union::save_checkpoint`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveOutcome {
@@ -639,14 +594,6 @@ fn mark(path: &Path) -> Option<(u64, u64, u64)> {
 
 fn still_written(path: &Path, written: Option<(u64, u64, u64)>) -> bool { written.is_some_and(|w| mark(path) == Some(w)) }
 
-fn fault(path: &Path, f: Fault) -> String {
-    match f {
-        Fault::NotPrivate => format!("ledger is not an owned private regular file: {}", path.display()),
-        Fault::Read(why) => format!("ledger unreadable: {}: {why}", path.display()),
-        other => format!("ledger unreadable: {}: {other:?}", path.display()),
-    }
-}
-
 fn bound(home: &Path, path: &Path) -> Result<PathBuf, String> {
     let outside = || format!("canonical source is outside the explicit state root: {}", path.display());
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !path.starts_with(home) { return Err(outside()); }
@@ -849,9 +796,8 @@ pub struct Union {
     fleet: Option<Member>,
     projects: BTreeMap<String, Member>,
     published: Option<Arc<Rows>>,
-    /// The merged view, kept against the union it was laid over, the native record's generation, and whether
-    /// native-only rows were included.
-    merged: Option<(Arc<Rows>, u64, bool, Arc<View>)>,
+    /// The merged view, kept against the union it was laid over and the native record's generation.
+    merged: Option<(Arc<Rows>, u64, Arc<View>)>,
     native_rows: NativeRows,
     pending: Vec<PendingEntry>,
     checkpointed: Option<Checkpointed>,
@@ -1090,7 +1036,7 @@ impl Union {
         }
         let payload = serde_json::to_vec(&entries).map_err(|e| format!("the checkpoint payload does not encode: {e}"))?;
         // The cold reader already holds this turn. Independent saves must not replace a fold between
-        // a sweeper's last age check and unlink, or wait behind another writer (record::Keep::write).
+        // a sweeper's last age check and unlink, or wait behind another writer (folds::Keep::write).
         let _independent = if turn.is_none() {
             if let Some(dir) = checkpoint.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("checkpoint dir: {e}"))?;
@@ -1100,7 +1046,7 @@ impl Union {
             None
         };
         let written = checkpoint::save(checkpoint, "fleetd-tasks", &cursors, &payload)?;
-        crate::record::sweep_other_folds(checkpoint, &checkpoint_stem(paths));
+        folds::sweep_others(checkpoint, &checkpoint_stem(paths));
         self.checkpointed = Some((checkpoint.to_path_buf(), cursors, mark(checkpoint), proofs(&entries)));
         Ok(SaveOutcome::Written(written))
     }
@@ -1142,31 +1088,19 @@ impl Union {
         self.fleet.as_mut().filter(|m| m.path == ledger).or_else(|| self.projects.values_mut().find(|m| m.path == ledger))
     }
 
-    pub fn current(&mut self, rows: &Arc<Rows>, record: &Record) -> Arc<View> {
-        self.current_view(rows, record, false)
-    }
-
     /// The union with native overlays AND native-only records (`current_with_native`), kept until the union or the
     /// native record moves.
-    pub fn current_with_native(&mut self, rows: &Arc<Rows>, record: &Record) -> Arc<View> {
-        self.current_view(rows, record, true)
-    }
-
     /// native-only: the merged view
-    fn current_view(&mut self, rows: &Arc<Rows>, record: &Record, include_native: bool) -> Arc<View> {
-        if let Some((laid_on, generation, with_native, view)) = &self.merged {
-            if Arc::ptr_eq(laid_on, rows) && *generation == record.generation() && *with_native == include_native {
+    pub fn current_with_native(&mut self, rows: &Arc<Rows>, record: &Record) -> Arc<View> {
+        if let Some((laid_on, generation, view)) = &self.merged {
+            if Arc::ptr_eq(laid_on, rows) && *generation == record.generation() {
                 return Arc::clone(view);
             }
         }
         let native: HashMap<&str, &Row> = record.records().map(|r| (s(r, "id"), r)).collect();
-        let built = if include_native {
-            current_with_native(rows, &native, &mut self.native_rows)
-        } else {
-            current(rows, &native)
-        };
+        let built = current_with_native(rows, &native, &mut self.native_rows);
         let view = Arc::new(built);
-        self.merged = Some((Arc::clone(rows), record.generation(), include_native, Arc::clone(&view)));
+        self.merged = Some((Arc::clone(rows), record.generation(), Arc::clone(&view)));
         view
     }
 }

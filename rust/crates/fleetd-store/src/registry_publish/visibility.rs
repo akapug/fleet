@@ -1,7 +1,7 @@
 //! Scheduled registry pass: discover owned repositories, then check due cache entries the listing missed.
 //! Hooks share the file reader, expiry rule, and bounded exact-slug live check, never the owner-listing refresh.
 
-use crate::settings::{catalog::Catalog, products::Product, val};
+use crate::settings::{catalog::Catalog, products::Product};
 use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic_checked, LockGuard, ReplaceOptions};
 use fleetd_infra::json::decode_strict;
 use fleetd_infra::time::{Deadline, UtcTimestamp};
@@ -12,7 +12,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-const DAY: u64 = 86_400;
+/// Private-repository visibility cache TTL.
+pub const DAY: u64 = 86_400;
 const MAX_PAGES: usize = 100;
 /// Cadence (seconds) between visibility cache refreshes.
 const VISIBILITY_REFRESH_S: u64 = 43_200;
@@ -24,8 +25,8 @@ fn timestamp(value: &Value, now: f64) -> Option<f64> {
 }
 
 /// Only a successful check, never an attempt or a file timestamp, can extend private evidence.
-pub fn fresh_private(row: &Value, now: f64, ttl: Option<u64>) -> bool {
-    let lifetime = ttl.unwrap_or(DAY).min(DAY) as f64;
+pub fn fresh_private(row: &Value, now: f64) -> bool {
+    let lifetime = DAY as f64;
     row["visibility"] == "private" && timestamp(&row["checked_at"], now).is_some_and(|at| now - at < lifetime)
 }
 
@@ -47,11 +48,7 @@ pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
     if Path::new(name).file_name() != Some(name.as_ref()) {
         return Err("expected a visibility filename under the fab state directory".into());
     }
-    let seconds = |key| settings.lookup(key, None).and_then(|(v, _)| val::as_i64(&v))
-        .and_then(|n| u64::try_from(n).ok())
-        .unwrap_or_else(|| u64::try_from(fleetd_infra::settings_read::fleet_default_i64(key)).unwrap_or(DAY));
-    let ttl = seconds("judge.visibility_private_ttl_s").min(DAY);
-    let cadence = VISIBILITY_REFRESH_S.min(ttl / 2);
+    let cadence = VISIBILITY_REFRESH_S.min(DAY / 2);
     let deadline = Deadline::after(Duration::from_secs(VISIBILITY_DEADLINE_S)).ok_or("invalid deadline")?;
     let state = fab.join("_global/.state");
     create_private_dirs(&state).map_err(|_| "cannot create visibility state directory")?;
@@ -279,9 +276,9 @@ mod tests {
     fn visibility_attempts_are_bounded_and_do_not_extend_privacy() {
         let now = 100.0 * DAY as f64 + 0.25;
         let row = json!({"visibility":"private", "checked_at":now});
-        assert!(fresh_private(&row, now + 86_399.99, None));
-        assert!(!fresh_private(&row, now + 86_400.0, Some(2 * DAY)));
-        assert!(!fresh_private(&row, now + 3600.0, Some(3600)));
+        assert!(fresh_private(&row, now + 86_399.99));
+        assert!(!fresh_private(&row, now + 86_400.0));
+        assert!(fresh_private(&row, now + 3600.0));
         let dir = std::env::temp_dir().join(format!("visibility-budget-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("cache.json");
@@ -301,7 +298,7 @@ mod tests {
         }
         assert_eq!(seen.len(), 91);
         let (_, after) = read(&path).unwrap().unwrap();
-        assert!(after["repos"].as_object().unwrap().values().all(|r| !fresh_private(r, now + 86_400.0, None)));
+        assert!(after["repos"].as_object().unwrap().values().all(|r| !fresh_private(r, now + 86_400.0)));
         let expired = Deadline::after(Duration::ZERO).unwrap();
         assert!(refresh_at(&path, now + 86_400.0, 43_200.0, expired, |_, _| panic!("past deadline")).is_err());
         // A competing public observation must survive a late private result.

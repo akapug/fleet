@@ -197,10 +197,13 @@ fn grown(before: &[u64], after: &[u64]) -> Option<Vec<u64>> {
     after.iter().enumerate().map(|(i, n)| n.checked_sub(before.get(i).copied().unwrap_or(0))).collect()
 }
 
-/// The least the hooks' p95 can have been (ms): the lower edge of the bucket holding it. A bucket spans a factor of two,
-/// and a release is not reverted on the half of it that was never measured.
-fn p95_ms(wall: &[u64]) -> Option<f64> {
-    let rank = (wall.iter().sum::<u64>() as f64 * P95).ceil() as u64;
+/// The least the hooks' p95 can have been (ms, [`least_ms`]).
+fn p95_ms(wall: &[u64]) -> Option<f64> { least_ms(wall, P95) }
+
+/// The least that share of the answers can have reached (ms): the lower edge of the bucket holding it. A bucket spans a
+/// factor of two, and a release is not reverted on the half of it that was never measured.
+fn least_ms(wall: &[u64], share: f64) -> Option<f64> {
+    let rank = (wall.iter().sum::<u64>() as f64 * share).ceil() as u64;
     let mut seen = 0;
     wall.iter().position(|n| { seen += n; rank > 0 && seen >= rank })
         .map(|bits| if bits == 0 { 0.0 } else { 2f64.powi(bits as i32 - 1) / 1000.0 })
@@ -213,6 +216,9 @@ fn refused_share(calls: &[u64], least: u64) -> Option<f64> {
 }
 
 const P95: f64 = 0.95;
+const P99: f64 = 0.99;
+/// The p99 a sample may reach (ms), the hub board's own bar for it. The three versions after that one read 131 to 262.
+const P99_MS: f64 = 1000.0;
 
 /// The front's own answers since its start: hooks answered whole, handed to another front, and left unanswered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +243,9 @@ pub struct Baseline {
     /// The pre-flip front's hook p95 (ms, [`p95_ms`]), when both reads carried it.
     #[serde(default)]
     pub p95_ms: Option<f64>,
+    /// Its p99, as it is read.
+    #[serde(default)]
+    pub p99_ms: Option<f64>,
     /// The pre-flip front's calls by op ([`HealthCounts::ops`]) over the span, and over its whole life: an op too rare to
     /// have a share in the span has one there.
     #[serde(default)]
@@ -263,7 +272,8 @@ pub fn baseline(a: &Sample, b: &Sample) -> Option<Baseline> {
         let got = grown(x.ops.get(op).map_or(&[][..], |b| &b[..]), n)?;
         Some((op.clone(), [got[0], got[1]]))
     }).collect()).unwrap_or_default();
-    Some(Baseline { p95_ms: health.and_then(|(x, y)| p95_ms(&grown(&x.hook_wall, &y.hook_wall)?)),
+    let wall = health.and_then(|(x, y)| grown(&x.hook_wall, &y.hook_wall)).unwrap_or_default();
+    Some(Baseline { p95_ms: p95_ms(&wall), p99_ms: least_ms(&wall, P99),
         ops, ops_life: health.map(|(_, y)| y.ops.clone()).unwrap_or_default(),
         cores: per(a.cpu_ns, b.cpu_ns).map(|ns| ns / 1e9), calls_per_s: per(a.calls, b.calls), span_s: span,
         handback_share, unanswered_per_min })
@@ -492,6 +502,8 @@ pub struct HealthWatch {
     pub pid: u32,
     pub up_s: u64,
     pub latency: HealthTrack,
+    /// The p99 of the same samples.
+    pub slowest: HealthTrack,
     pub ops: BTreeMap<String, HealthTrack>,
     /// Whether any sample of this watch was judged, not held or left without a limit; the closing line says when none was.
     pub latency_judged: bool,
@@ -1131,11 +1143,17 @@ pub fn judge_health(w: &mut Watch, r: &Sample, load: Option<f64>, now: u64, s: &
     if bars.p95_ms > 0.0 && !counts.hook_wall.is_empty() {
         if let Some((got, since)) = h.latency.sample(&counts.hook_wall, now, s) {
             let (p95, most) = (p95_ms(&got).unwrap_or(0.0), limit(bars.p95_ms, base.p95_ms));
-            let said = format!("hook p95 at least {p95:.0} ms over {} hooks in {} s (pre-flip {}, limit {})", got.iter().sum::<u64>(), now - since,
+            let (p99, most99) = (least_ms(&got, P99).unwrap_or(0.0), limit(P99_MS, base.p99_ms));
+            let said = format!("hook p95 at least {p95:.0} ms, p99 {p99:.0} ms, over {} hooks in {} s (pre-flip {}, limit {})", got.iter().sum::<u64>(), now - since,
                 base.p95_ms.map_or("unread".to_owned(), |b| format!("{b:.0} ms")), most.map_or("none".to_owned(), |l| format!("{l:.0} ms")));
             if let Some(most) = most {
                 let cfg = CanarySettings { max_p95_latency_ms: most, max_error_rate: f64::INFINITY, ..CanarySettings::default() };
                 if let Some(over) = settle(judge(&mut h.latency, since, p95, 0.0, cfg), &said, None) { (h.latency_judged, h.latency.over) = (true, over); }
+            }
+            if let Some(most) = most99 {
+                let said = format!("the slowest hook in a hundred took at least {p99:.0} ms, limit {most:.0} ms");
+                let cfg = CanarySettings { max_p95_latency_ms: most, max_error_rate: f64::INFINITY, ..CanarySettings::default() };
+                if let Some(over) = settle(judge(&mut h.slowest, since, p99, 0.0, cfg), &said, None) { h.slowest.over = over; }
             }
             latency = Some(said);
         }
@@ -1195,9 +1213,14 @@ pub fn health_never_judged(w: &Watch, s: &WatchSettings) -> Option<String> {
 
 /// Why this watch runs whole before the next ordinary version: none did in the last `whole_every_s`. The export makes public
 /// only a release that served one whole window, and a main busy enough to replace each one early would leave it none.
+///
+/// The hold ends with the watch's own end, not with the clock: `judge` reads the clock once at the tick's start, a moment
+/// before `window_s` is over, so a watch that would pass this tick still stands `open` here. It keeps holding for one more
+/// tick ([`TICK_S`](crate::release_follower::TICK_S)) so the next tick records its `passed` and only then flips; a watch a
+/// `keep_open` stretches past the bound is never held for ever.
 pub fn whole_due(ends: &[WatchEnd], w: &Watch, s: &WatchSettings, now: u64) -> Option<String> {
     let recent = |e: &WatchEnd| e.outcome == WatchOutcome::Passed && now.saturating_sub(e.ended_at) < s.whole_every_s;
-    let open = now.saturating_sub(w.armed_at) < s.window_s;
+    let open = now.saturating_sub(w.armed_at) < s.window_s.saturating_add(crate::release_follower::TICK_S);
     (s.whole_every_s > 0 && open && !ends.iter().any(recent))
         .then(|| format!("it runs whole, none did in the last release.follow.watch_whole_every_s {}", s.whole_every_s))
 }
@@ -1220,7 +1243,7 @@ pub fn holds(w: &Watch, s: &WatchSettings, least_s: u64, now: u64) -> Option<Str
     if w.unanswered > 0 { return Some("its ops.stats is unanswered".to_owned()); }
     if w.board_since.is_some() { return Some("its look loop stood at the last reading".to_owned()); }
     if w.answer_streak > 0 { return Some("its last sample of hook answers broke the limit".to_owned()); }
-    if w.health.latency.over || w.health.ops.values().any(|t| t.over) { return Some("its last latency or error sample was over the limit".to_owned()); }
+    if w.health.latency.over || w.health.slowest.over || w.health.ops.values().any(|t| t.over) { return Some("its last latency or error sample was over the limit".to_owned()); }
     w.over.clone()
 }
 

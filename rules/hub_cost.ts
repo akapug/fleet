@@ -107,8 +107,6 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.heavy_cpu_s",
     "setting:hub_cost.scope",
     "setting:box_weight.tool_memory_high_mb",
-    "setting:box_weight.tool_io_weight",
-    "setting:slicelimits.oom_score_adj_tool",
     "friction.bypass_prefix",
   ],
   effects: ["hubcost_trap", "hubcost_pend", "hubcost_settle", "friction_record"],
@@ -177,6 +175,7 @@ function fabSend(shape: string): boolean {
 }
 const SCOPE_SLICES: string[] = ["agents-*"];
 const SCOPE_CPU_CORES = 4;
+const TOOL_IO_WEIGHT = 1;
 const SCOPE_CPU_PERIOD_MS = 10;
 const SCOPE_SEAT_SLICE = true;
 const HEAVY_SHARE = 0.5;
@@ -189,6 +188,10 @@ const RATE_CORES = 1;
 const MIN_RUNS = 1.5;
 const FAMILY_MIN_RUNS = 5;
 const SCAN_MAX_ENTRIES = 256;
+function globMaxEntries(setting: (key: string) => Json): number {
+  const n = Number(setting("hub_cost.glob_max_entries"));
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : 32768;
+}
 const SCOPE_ADOPT_WAIT_S = 0.5;
 
 // --- the shapes this rule reads back from a fact (the types live in host.d.ts beside the other host facts) ---
@@ -765,11 +768,11 @@ function ownShellAt(text: string, at: number): boolean {
 }
 
 /** `disclosure`: the line a reroute owes. A disclosure, never a refusal: the call still runs. */
-function disclosure(typed: readonly string[], spelled: string, note: string | null = null): string {
+function disclosure(typed: readonly string[], spelled: string, note: string | null = null, hasTsc: boolean = false): string {
   const first = typed[0];
   const rest = typed.length === 1 ? "" : " (and " + (typed.length - 1) + " more)";
   return ("[fleet] ran on a fab node (hub_cost.test_reroute); not a refusal."
-    + (typed.includes("tsc") ? " A node with no `tsc` on its PATH answers command not found, and nothing was checked." : " The command still runs.")
+    + (hasTsc ? " A node with no `tsc` on its PATH answers command not found, and nothing was checked." : " The command still runs.")
     + (note === null ? "" : " " + note));
 }
 
@@ -886,13 +889,109 @@ function reroute(
   const note = lost === null ? null
     : "The file `" + lost + "` stays on the node and is not brought back by this call:"
       + " rerun with the output under the checkout and `--artifact <that path>` so the job ships it back.";
-  return { command: head + out, moved, note: disclosure(typed.map((pair) => pair[1]), spelledPrefix, note), lost: lost ?? undefined };
+  const hasTsc = moved.some((entry) => {
+    const s = entry.shape?.[0] || "";
+    return s === "tsc" || s.startsWith("tsc ");
+  });
+  return { command: head + out, moved, note: disclosure(typed.map((pair) => pair[1]), spelledPrefix, note, hasTsc), lost: lost ?? undefined };
 }
 
 /** `head`, `wc` or `tail -n` with only flags and counts: it reads the pipe, names no file and follows nothing. */
 function readsOnlyItsPipe(m: KeyedCommand): boolean {
   if (m.program !== "head" && m.program !== "wc" && !(m.program === "tail" && m.words[1]?.text.startsWith("-n"))) return false;
   return m.words.slice(1).every((w) => !w.dynamic && /^(-[^fF]*|\+?[0-9]+)$/.test(w.text));
+}
+
+const SYSTEMCTL_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "-t", "--type", "--state", "-H", "--host", "-M", "--machine", "-p", "--property",
+  "-n", "--lines", "-o", "--output", "--root", "-s", "--signal", "--kill-whom", "--timestamp",
+]);
+
+const PIPE_TRUNC_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "-n", "-c", "--lines", "--bytes", "-s", "--sleep-interval", "--pid", "--max-unchanged-stats",
+]);
+
+/** `head` or `tail` reading its pipe (no file operand, not following `-f`/`-F`, not `--help`/`--version`). */
+function isPositionalPipeTruncator(c: ShellCommand): boolean {
+  if (c.program !== "head" && c.program !== "tail") return false;
+  if (wantsHelp(c.args)) return false;
+  let endOpts = false;
+  for (let i = 0; i < c.args.length; i += 1) {
+    const t = c.args[i].text;
+    if (!endOpts && t === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && t.startsWith("-") && t.length > 1) {
+      if (t === "--version" || t === "--follow" || t.startsWith("--follow=") || (!t.startsWith("--") && /^-[a-zA-Z]*[fF]/.test(t))) {
+        return false;
+      }
+      if (PIPE_TRUNC_VALUE_OPTS.has(t)) i += 1;
+      continue;
+    }
+    if (t !== "-") return false;
+  }
+  return true;
+}
+
+/** Diagnostic command whose positional truncation (`| head` / `| tail`) hides the real failure, or null. */
+function diagnosticPipeSource(c: ShellCommand): string | null {
+  if (c.origin === "remote" || wantsHelp(c.args)) return null;
+  if (c.program === "journalctl") {
+    const [opts] = journalOptions(c.args.map(scanWordOf));
+    if (opts.some(([name]) => JOURNAL_NOREAD.has(name))) return null;
+    return "journalctl";
+  }
+  if (c.program === "systemctl") {
+    for (let i = 0; i < c.args.length; i += 1) {
+      const w = c.args[i];
+      const t = w.text;
+      if (t === "--") break;
+      if (t.startsWith("-")) {
+        if (SYSTEMCTL_VALUE_OPTS.has(t)) i += 1;
+        continue;
+      }
+      return !w.dynamic && t === "list-units" ? "systemctl list-units" : null;
+    }
+    return null;
+  }
+  if (c.program === "fab") {
+    const pos: string[] = [];
+    for (const w of c.args) {
+      if (w.text === "--") break;
+      if (w.text.startsWith("-")) continue;
+      if (w.dynamic) break;
+      pos.push(w.text);
+      if (pos.length === 2) break;
+    }
+    if (pos[0] === "job" && pos[1] === "log") return "fab job log";
+    if (pos[0] === "gate") return "fab gate";
+  }
+  return null;
+}
+
+function diagPipeRefusal(commands: readonly ShellCommand[]): Verdict | null {
+  for (const c of commands) {
+    if (c.origin === "remote" || c.piped_from === null) continue;
+    if (!isPositionalPipeTruncator(c)) continue;
+    const up = commands[c.piped_from];
+    if (!up) continue;
+    const diag = diagnosticPipeSource(up);
+    if (diag === null) continue;
+    const way = diag === "fab job log"
+      ? "Save the full log (`fab job log JOB > FILE`) and read around the first failure, or filter with `grep`."
+      : diag === "journalctl"
+        ? "Use `journalctl -n N` (or `--since`), save to a file (`> FILE`), or filter with `grep`."
+        : diag === "systemctl list-units"
+          ? "Narrow with a pattern or flag (`systemctl list-units PATTERN`, `--state=failed`), save to a file (`> FILE`), or filter with `grep`."
+          : "Use `--limit`, save to a file (`> FILE`), or filter with `grep`.";
+    return {
+      kind: "refuse",
+      reason: "Refused before exec: `" + diag + " | " + c.program + "` cuts diagnostic output by position, which hides the first failure. " + way,
+      cell: "diag_pipe." + diag,
+    };
+  }
+  return null;
 }
 
 /* * `charged_keys`: one key per command, except that a pipeline's members are one key (shapes joined by PIPE, in order,
@@ -3463,7 +3562,7 @@ interface LoopReading {
   /** Every directory the loop may start in; empty when that cannot be said. */
   readonly cwds: readonly string[];
   readonly globstar: boolean;
-  /** hub_cost.glob_max_entries. */
+  /** The fixed glob entry bound (GLOB_MAX_ENTRIES). */
   readonly budget: number;
   /** Bounded loop cap (300). */
   readonly most: number;
@@ -3970,7 +4069,7 @@ function loopBurst(host: Host, parsed: ShellRead, command: string, setting: (key
     const first = commands[body.first];
     const at: LoopReading = {
       host, command, globstar: globstarNamed(commands), most: literalMax, silentMax, cwds: first ? first.cwds ?? [] : [],
-      budget: Math.trunc(Number(setting("hub_cost.glob_max_entries"))),
+      budget: globMaxEntries(setting),
     };
     if (body.kind === "for") {
       if (body.items === null) return "a `for` loop with no bounded literal list";
@@ -4514,15 +4613,7 @@ function pyFloatStr(value: number): string {
   return Number.isInteger(value) ? value.toFixed(1) : String(value);
 }
 
-/** Floor above Orca's inherited 200 and root protect-agent-oom.service's 0 for harnesses. */
-const OOM_HARNESS_FLOOR = 200;
-
-/** `slicelimits.oom_value("tool", settings.get)`: strictly above the harness ceiling, else 900. */
-function oomToolValue(setting: (key: string) => Json): number {
-  const raw = setting("slicelimits.oom_score_adj_tool");
-  const tool = typeof raw === "number" && Number.isInteger(raw) && raw >= -1000 && raw <= 1000 ? raw : 900;
-  return tool > OOM_HARNESS_FLOOR ? tool : 900;
-}
+const OOM_SCORE_ADJ_TOOL = 900;
 
 function trapOn(sig: string, body: string): string {
   return "trap " + shQuote(body) + " " + sig + "; ";
@@ -4577,7 +4668,7 @@ function nativeTrapPlan(
   if (!SAFE_PATH.test(path)) return null;
   const cg = SAFE_PATH.test(trapEnv.cgroup_root) ? trapEnv.cgroup_root : "/sys/fs/cgroup";
   const me = SAFE_PATH.test(trapEnv.self_cgroup) ? trapEnv.self_cgroup : "/proc/self/cgroup";
-  const oom = "echo " + oomToolValue(setting) + " >/proc/$$/oom_score_adj 2>/dev/null; ";
+  const oom = "echo " + OOM_SCORE_ADJ_TOOL + " >/proc/$$/oom_score_adj 2>/dev/null; ";
   const slices = SCOPE_SLICES.filter((s) => SLICE_WORD.test(s));
   const tickCand = folder + "/.tick";
   const tick = SAFE_PATH.test(tickCand) ? tickCand : null;
@@ -4619,7 +4710,7 @@ function nativeTrapPlan(
     if (highMb > 0) props.push("MemoryHigh t " + (highMb * 1048576));
     const tasksMax = scopeOnly ? 0 : SCOPE_TASKS_MAX;
     if (tasksMax > 0) props.push("TasksMax t " + tasksMax);
-    const ioWeight = scopeOnly ? 0 : Math.trunc(Number(setting("box_weight.tool_io_weight")));
+    const ioWeight = scopeOnly ? 0 : TOOL_IO_WEIGHT;
     if (ioWeight > 0) props.push("IOWeight t " + ioWeight);
     const propsStr = props.length + " " + props.join(" ");   // every word is [A-Za-z0-9_.:-] once expanded: no quoting
     const seat = SCOPE_SEAT_SLICE
@@ -5218,10 +5309,10 @@ function parseAlternateScan(args: readonly ScanWord[], program: string): readonl
 
 const SCAN_VALUES: { readonly [program: string]: ReadonlySet<string> } = {
   rg: new Set(["-e", "--regexp", "-f", "--file", "-g", "--glob", "--iglob", "-t", "--type",
-    "-T", "--type-not", "-m", "--max-count", "--max-depth", "--maxdepth",
-    "--max-filesize", "-j", "--threads", "-A", "-B", "-C", "--context", "--encoding",
+    "-T", "--type-not", "-m", "--max-count", "-d", "--max-depth", "--maxdepth",
+    "--max-filesize", "-j", "--threads", "-A", "-B", "-C", "--context", "-E", "--encoding",
     "--sort", "--sortr"]),
-  grep: new Set(["-d", "--directories", "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C",
+  grep: new Set(["-d", "--directories", "-D", "--devices", "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C",
     "--context", "--include", "--exclude", "--exclude-dir"]),
   du: new Set(["-d", "--max-depth", "-B", "--block-size", "--exclude", "-X", "--exclude-from"]),
 };
@@ -5636,7 +5727,7 @@ function grepFileGlobs(
       const [names, read] = globNames(host, w, cwd, cap - used - count, w.text.includes("[") && !guarded);
       count += read;
       if (names === null) {
-        return ["`grep` expands `" + w.text + "` past " + String(cap) + " directory entries (hub_cost.glob_max_entries). Name fewer files: " + explicit, used];
+        return ["`grep` expands `" + w.text + "` past " + String(cap) + " directory entries (the glob entry bound). Name fewer files: " + explicit, used];
       }
       for (const name of names) {
         if (!guarded && pyBasename(name).startsWith("-")) {
@@ -5741,7 +5832,7 @@ function expandScanGlobs(
         expanded: false,
         names: [],
         used: curUsed,
-        reason: "`" + program + "` expands `" + w.text + "` past " + String(cap) + " directory entries (hub_cost.glob_max_entries). Name the files or narrower roots",
+        reason: "`" + program + "` expands `" + w.text + "` past " + String(cap) + " directory entries (the glob entry bound). Name the files or narrower roots",
       };
     }
     // Past `--` a name that opens with a dash is a name (`grep -rn -- "$p" src --include=*.rs`).
@@ -6282,19 +6373,78 @@ function boundable(host: Host, program: string, checked: readonly (string | null
  *  say them. */
 function readyWalk(host: Host, program: string, args: readonly ScanWord[], why: string, roots: readonly string[],
   cwd: string | null): string {
-  if (program !== "grep" && program !== "rg") return "";
+  if ((program !== "grep" && program !== "rg") || roots.length === 0) return "";
+  const values = SCAN_VALUES[program];
+  const allowFlags = program === "grep" ? "ilwEFP" : "ilwFP";
   const flags: string[] = [];
-  let pattern: ScanWord | null = null;
-  for (let i = 0; i < args.length && pattern === null; i += 1) {
-    const text = args[i].text;
-    if (text === "-e" || text === "--regexp" || text === "--") pattern = args[i + 1] ?? null;
-    else if (/^-[ABCmdDfgtT]$/.test(text)) i += 1;
-    else if (!text.startsWith("-")) pattern = args[i];
-    else if (/^-[a-zA-Z]+$/.test(text)) flags.push(...[...text.slice(1)].filter((f) => "ilwEFP".includes(f)));
+  const patterns: string[] = [];
+  let explicitPattern = false;
+  let operands = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const w = args[i];
+    const text = w.text;
+    if (!operands && text === "--") {
+      operands = true;
+      continue;
+    }
+    if (!operands && text.startsWith("-") && text !== "-") {
+      if (program === "rg" && text === "--files") return "";
+      const [option, eq, attached] = partitionEq(text);
+      if (option === "-f" || option === "--file") return "";
+      if (option === "-e" || option === "--regexp") {
+        explicitPattern = true;
+        if (eq) {
+          if (w.dynamic) return "";
+          patterns.push(attached);
+        } else {
+          const next = args[++i];
+          if (!next || next.dynamic) return "";
+          patterns.push(next.text);
+        }
+        continue;
+      }
+      if (values.has(option)) {
+        if (!eq) i += 1;
+        continue;
+      }
+      if (!text.startsWith("--")) {
+        for (let pos = 1; pos < text.length; ) {
+          const cp = text.codePointAt(pos) as number;
+          const step = cp > 0xffff ? 2 : 1;
+          const letter = text.slice(pos, pos + step);
+          if (letter === "f") return "";
+          if (letter === "e") {
+            explicitPattern = true;
+            const rest = text.slice(pos + step);
+            if (rest) {
+              if (w.dynamic) return "";
+              patterns.push(rest);
+            } else {
+              const next = args[++i];
+              if (!next || next.dynamic) return "";
+              patterns.push(next.text);
+            }
+            break;
+          }
+          if (values.has("-" + letter)) {
+            if (pos + step === text.length) i += 1;
+            break;
+          }
+          if (allowFlags.includes(letter)) flags.push(letter);
+          pos += step;
+        }
+      }
+      continue;
+    }
+    if (!explicitPattern && patterns.length === 0) {
+      if (w.dynamic) return "";
+      patterns.push(text);
+    }
   }
-  if (pattern === null || pattern.dynamic || roots.length === 0) return "";
-  const said = (flags.length ? "-n" + [...new Set(flags)].join("") : "-n") + " -e " + shQuote(pattern.text);
-  if (why.includes(OUTSIDE_GIT + TRANSCRIPTS)) return "`cv search " + shQuote(pattern.text) + "` (transcripts have their own index)";
+  if (patterns.length === 0) return "";
+  const pattern = { text: patterns[0] };
+  const said = (flags.length ? "-n" + [...new Set(flags)].join("") : "-n") + patterns.map((p) => " -e " + shQuote(p)).join("");
+  if (why.includes(OUTSIDE_GIT + TRANSCRIPTS)) return patterns.length === 1 ? "`cv search " + shQuote(pattern.text) + "` (transcripts have their own index)" : "";
   if (why.includes(OUTSIDE_GIT + HIDDEN)) {
     return "`grep -d skip " + said + " " + roots.map((r) => shQuote(r) + "/*").join(" ") + "` (the files directly in "
       + (roots.length > 1 ? "them" : "it") + ")";
@@ -6791,7 +6941,7 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
     if (!SCAN_PROGRAMS.has(c.program)) continue;
     if (cap === null) {
       cap = SCAN_MAX_ENTRIES;
-      entriesCap = Math.trunc(Number(setting("hub_cost.glob_max_entries")));
+      entriesCap = globMaxEntries(setting);
     }
     // A literal brace list is the words bash makes of it, each judged as typed; its names count against the glob bound.
     const [typed, braced] = braceArgs(c.args.flatMap((w: ShellReadWord) => {
@@ -7058,10 +7208,10 @@ function scanRefusal(reason: string, scanMax: Json, globMax: Json, ready?: strin
         + (reason.startsWith("`du`") ? " To size a large folder, read what the disk watch already counted (`journalctl --user -u drive-map-check.service -n 40`)." : ""),
     };
   }
-  if (reason.includes("(hub_cost.glob_max_entries)")) {
+  if (reason.includes("(the glob entry bound)")) {
     return {
       kind: "refuse",
-      reason: "Refused before expansion: " + reason + "; hub_cost.glob_max_entries=" + pyStr(globMax)
+      reason: "Refused before expansion: " + reason + "; the glob entry bound=" + pyStr(globMax)
         + ". A glob is a file list, so naming the files or a narrower glob is the bound.",
     };
   }
@@ -8163,7 +8313,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
     soft: null,
     ready: new Map(),
   };
-  const walkRefused = (): Verdict => scanRefusal(bounded.why as string, SCAN_MAX_ENTRIES, setting("hub_cost.glob_max_entries"),
+  const walkRefused = (): Verdict => scanRefusal(bounded.why as string, SCAN_MAX_ENTRIES, globMaxEntries(setting),
     bounded.ready.get(bounded.why as string));
   const journalRewrites: Map<string, readonly string[]> = new Map();
   try {
@@ -8188,9 +8338,11 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   }
   // Only the existing CV observation arm continues to charging. Other positive checks still apply.
   if (scanWhy !== null && !(scanWhy.startsWith(CV_MARK) && setting("hub_cost.refuse") === "observe")) {
-    return scanRefusal(scanWhy, SCAN_MAX_ENTRIES, setting("hub_cost.glob_max_entries"), bounded.ready.get(scanWhy));
+    return scanRefusal(scanWhy, SCAN_MAX_ENTRIES, globMaxEntries(setting), bounded.ready.get(scanWhy));
   }
   const commands = parsed.commands;
+  const diagPipe = diagPipeRefusal(commands);
+  if (diagPipe !== null) return diagPipe;
 
   const launchers = new Set(LAUNCHERS);
   const want = SHAPE_WORDS;
@@ -8366,9 +8518,15 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         how = placeless.has(entry.id) ? "it may run in a git checkout: name its folder itself, in place of a variable, and chain the cd with `&&`" : "outside a git checkout there is nothing fab can ship directly; one test named with `-run`, of one package, runs here; for more, stage the folder on a node: " + STAGED;
       } else {
         const dir = entry.cwd || facts.cwd;
+        const stagedCmd = (raw: string, at: string): string => {
+          const leadingCd = /^[ \t]*cd(?:[ \t]+(?:-[LP@]+|--))*[ \t]+(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|'"\\])+[ \t]*(?:&&|;|\r?\n)\s*/;
+          let body = relative(raw, at);
+          while (leadingCd.test(body)) body = body.replace(leadingCd, "");
+          return body;
+        };
         how = "stage the input: " + (dir === null || scanBroad(dir, protectedRootsOf(host)) || host.fact("path.stat", { path: dir, follow: true }).kind !== "dir" ? STAGED
           : "`fab run --repo <checkout> --input " + shQuote(dir) + " -- sh -c "
-            + shQuote('d=$(mktemp -d) && cp -r "$FAB_INPUT_DIR/." "$d" && cd "$d" && ' + (facts.command ?? "").replace(/^\s*cd\s+\S+\s*(?:&&|;)\s*/, "")) + "` (any checkout will do)");
+            + shQuote('d=$(mktemp -d) && cp -r "$FAB_INPUT_DIR/." "$d" && cd "$d" && ' + stagedCmd(facts.command ?? "", dir)) + "` (any checkout will do)");
       }
       return {
         kind: "refuse",

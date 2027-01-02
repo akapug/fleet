@@ -33,7 +33,7 @@ const SMALL_META_CAP: u64 = 64 << 10;
 const FRESH_WINDOW_S: i64 = 2;
 const CONFIG_FAST_CAP: u64 = 1 << 20;
 const PACKED_REFS_FAST_CAP: u64 = 16 << 20;
-const CACHE_DISK_VERSION: u32 = 2;
+const CACHE_DISK_VERSION: u32 = 3;
 const CACHE_FILE_NAME: &str = "workgc-cache.json";
 const CACHE_DISK_READ_MAX: u64 = 16 << 20;
 const CONFIG_MEMO_MAX: usize = 512;
@@ -46,34 +46,9 @@ pub(super) const CLEAN_CACHE_TTL_S: i64 = 4_200;
 /// `WorkGcCache.approx_bytes` budget enforcement under `work.git_kept_bytes`.
 const CLEAN_ENTRY_BASE_BYTES: usize = 256;
 
-/// Left as its own shape on purpose: it derives `Serialize`/`Deserialize` and is persisted to disk,
-/// where the field names (`size`, not the canonical `len`) bind the on-disk format; the canonical
-/// `FileStamp` carries no serde derives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl FileStamp {
-/// own-stamp: fold: the workgc cache's stamp is the identity as its own struct
-    fn from_meta(md: &fs::Metadata) -> Self {
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            size: md.size(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
-    }
-}
+// The one stamp of `fleetd-infra` filecache.rs, persisted to `workgc-cache.json` through its serde
+// derives (an older cache file wrote the length as `size`, which `FileStamp` still reads).
+use fleetd_infra::filecache::FileStamp;
 
 fn file_stamp(path: &Path) -> Result<Option<FileStamp>, ()> {
     match fs::symlink_metadata(path) {
@@ -142,7 +117,7 @@ impl Hasher64 {
                 self.write(&[1]);
                 self.write_u64(st.dev);
                 self.write_u64(st.ino);
-                self.write_u64(st.size);
+                self.write_u64(st.len);
                 self.write_i64(st.mtime);
                 self.write_i64(st.mtime_nsec);
                 self.write_i64(st.ctime);
@@ -199,7 +174,7 @@ fn hash_refs_subtree(root: &Path, h: &mut Hasher64) -> Result<(), ()> {
                 rows.push((rel.clone(), 2, st, None));
                 stack.push((path, rel));
             } else if md.is_file() {
-                let body = if st.size <= LOOSE_REF_CONTENT_CAP {
+                let body = if st.len <= LOOSE_REF_CONTENT_CAP {
                     match read_no_follow(&path, LOOSE_REF_CONTENT_CAP, false) {
                         Ok((b, _)) => Some(b),
                         Err(_) => return Err(()),
@@ -286,7 +261,7 @@ pub(super) fn repo_fingerprint(
         h.write_stamp(packed);
         if let Some(st) = packed {
             let cap = (file_cap as u64).min(SMALL_META_CAP);
-            if st.size <= cap {
+            if st.len <= cap {
                 let (bytes, _) = read_no_follow(&common.join("packed-refs"), cap, false).map_err(|_| ())?;
                 h.write(&sha256(&[&bytes]));
             }
@@ -298,7 +273,7 @@ pub(super) fn repo_fingerprint(
             let tst = file_stamp(&tpath)?;
             h.write_stamp(tst);
             if let Some(st) = tst {
-                if st.size <= 256 {
+                if st.len <= 256 {
                     let (bytes, _) = read_no_follow(&tpath, 256, false).map_err(|_| ())?;
                     h.write(&bytes);
                 }
@@ -425,61 +400,40 @@ impl ConfigSummary {
     }
 }
 
-fn trailing_backslash_odd(line: &str) -> bool {
-    line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
-}
 
-/// Parse `<common>/config` by INI section headers so `[branch "..."]` tracking churn does not
-/// invalidate reachability/status caches or trigger false `"include"` matches on branch names.
-/// Fails closed (`unknown`) on `[include]` / `[includeIf]`, malformed section headers, symlinks,
-/// oversized files, or non-UTF-8 content.
 fn parse_config_summary(text: &str) -> ConfigSummary {
+    let Some(entries) = crate::gitread::parse_config(text) else {
+        return ConfigSummary::unknown();
+    };
     let mut h = Hasher64::new();
-    let mut in_branch = false;
-    let mut in_continuation = false;
     let mut has_refstorage = false;
     let mut has_partial = false;
-
-    for raw_line in text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed = line.trim();
-        if !in_continuation && trimmed.starts_with('[') {
-            if !trimmed.ends_with(']') {
-                return ConfigSummary::unknown();
-            }
-            let inner = &trimmed[1..trimmed.len() - 1];
-            if inner.contains(']') || inner.contains('[') {
-                return ConfigSummary::unknown();
-            }
-            let sec_end = inner
-                .find(|c: char| c.is_ascii_whitespace() || c == '"')
-                .unwrap_or(inner.len());
-            let section = inner[..sec_end].trim().to_ascii_lowercase();
-            if section.is_empty() || section == "include" || section == "includeif" {
-                return ConfigSummary::unknown();
-            }
-            in_branch = section == "branch";
-            if !in_branch {
-                h.write(line.as_bytes());
-                h.write(b"\n");
-            }
+    for (key, value) in &entries {
+        if key.starts_with("include.") || key.starts_with("includeif.") {
+            return ConfigSummary::unknown();
+        }
+        if key.starts_with("branch.") {
             continue;
         }
-        let continues = trailing_backslash_odd(line);
-        if !in_branch {
-            h.write(line.as_bytes());
-            h.write(b"\n");
-            if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
-                let lower = line.to_ascii_lowercase();
-                if lower.contains("refstorage") {
-                    has_refstorage = true;
-                }
-                if lower.contains("partialclone") || lower.contains("promisor") {
-                    has_partial = true;
-                }
+        h.write(key.as_bytes());
+        h.write(b"=");
+        match value {
+            Some(v) => {
+                h.write(&[1]);
+                h.write(v.as_bytes());
             }
+            None => h.write(&[0]),
         }
-        in_continuation = continues;
+        h.write(b"\n");
+        // The old scan read each whole line outside branch sections, so a key OR a value carrying the word counted:
+        // `extensions.partialClone = true` names the partial-clone setting by its KEY. Scan both.
+        let hit = |word: &str| key.to_ascii_lowercase().contains(word) || value.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(word));
+        if hit("refstorage") {
+            has_refstorage = true;
+        }
+        if hit("partialclone") || hit("promisor") {
+            has_partial = true;
+        }
     }
 
     ConfigSummary {
@@ -1491,7 +1445,7 @@ pub(super) fn record_dirty(
                 if (now_s.saturating_sub(st.mtime)).abs() <= FRESH_WINDOW_S
                     || (now_s.saturating_sub(st.ctime)).abs() <= FRESH_WINDOW_S =>
             {
-                if st.size > SMALL_META_CAP {
+                if st.len > SMALL_META_CAP {
                     return Err(());
                 }
                 let (bytes, _) = read_no_follow(&witness_path, SMALL_META_CAP, false).map_err(|_| ())?;

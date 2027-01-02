@@ -25,7 +25,7 @@ export const descriptor: RungDescriptor = {
     "payload:tool_input", "payload:cwd", "env:HOME",
     "setting:spawn.wip_mode", "setting:spawn.wip_seat_max", "setting:spawn.wip_project_max",
     "setting:spawn.wip_lane_age_h", "setting:spawn.wip_repos",
-    "setting:spawn.wip_cache_s", "setting:spawn.wip_verdicts_path",
+    "setting:spawn.wip_verdicts_path",
     "setting:spawn.new_work_needs_owner_clearance",
     "lanes.unlanded", "lanes.content_landed", "seat.of",
   ],
@@ -34,6 +34,7 @@ export const descriptor: RungDescriptor = {
 const TAG = "[fleet spawn-wip]";
 const AGENT_TYPES: readonly string[] = ["builder", "fixer"];
 const ABSTAIN: Verdict = { kind: "abstain" };
+const WIP_CACHE_S = 300;
 const OWNER_WORDS = "new work policy: new work requires 1) exhaustive search and evaluation of predecessor attempts, and 2) owner clearance";
 const RESCUE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?RESCUE`?[ \t]*:[ \t]*([^\n]*)/giu;
 const PRIOR_ART = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?PRIOR-ART`?[ \t]*:[ \t]*([^\n]*)/giu;
@@ -198,7 +199,7 @@ function wip(host: Host, brief: string, refuseMode: boolean): Wip {
   const base = "origin/main";
   const seconds = 3;
   const verdicts = verdictsPath(host);
-  const cacheS = refuseMode ? 0 : num(host, "spawn.wip_cache_s", 300);
+  const cacheS = refuseMode ? 0 : WIP_CACHE_S;
   const minAgeH = num(host, "spawn.wip_lane_age_h", 12);
   const nameMax = 3;
   const got = host.fact("lanes.unlanded", {

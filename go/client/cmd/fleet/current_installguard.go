@@ -148,12 +148,12 @@ func installGuard(argv []string, out, errw io.Writer) int {
 	if code != 0 {
 		fmt.Fprintf(errw, "fab work install-guard: the guard installer exited %d; each chain is read back below\n", code)
 	}
-	rc := 0
+	rc, armed := 0, "armed"
 	// A profile the caller named and fleetd refused is a failed call, whatever the chain reads back: a rail kept armed by
 	// its own guard after a refused --profile leak, or a rail conversion fleetd refused over a chain armed before it.
 	if apply && profile != "" && code != 0 {
 		fmt.Fprintf(errw, "fab work install-guard: the %s profile was REFUSED by the guard installer (exit %d); nothing it would have written is armed by this call\n", profile, code)
-		rc = 1
+		rc, armed = 1, "still armed as before this call"
 	}
 	for _, repo := range repos {
 		verdict := verifyGuardChain(repo)
@@ -166,7 +166,7 @@ func installGuard(argv []string, out, errw io.Writer) int {
 			if len(verdict.Hooks) > 0 {
 				fleetdOf = verdict.Hooks[0].Release
 			}
-			fmt.Fprintf(out, "fab work install-guard: %s: armed (%s, guard %s)\n", repo, strings.Join(doors, ", "), fleetdOf)
+			fmt.Fprintf(out, "fab work install-guard: %s: %s (%s, guard %s)\n", repo, armed, strings.Join(doors, ", "), fleetdOf)
 		case apply:
 			fmt.Fprintf(errw, "fab work install-guard: %s: %s after the install: %s\n", repo, strings.ToUpper(string(verdict.State)), verdict.Reason)
 			rc = 1

@@ -93,7 +93,7 @@ fn front_image(is_front: fn(&[String]) -> bool) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn same_image_digest(exe: &Path, parent: &Path, pipe: impl Read, is_front: fn(&[String]) -> bool) -> Option<String> {
-    use fleetd_infra::tail::stat_key;
+    use fleetd_infra::filecache::stat_key;
     // Both running processes pin this file against changes. A readable image is still required.
     // fail-open-allow: follow the kernel's /proc/self/exe link; an open error rejects reuse and forces local hashing.
     fs::File::open(exe).ok()?;

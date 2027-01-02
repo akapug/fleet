@@ -274,6 +274,31 @@ fn meant(name: &str, changes: impl Iterator<Item = Change>) -> Vec<Change> {
     if own.is_empty() { carried } else { own }
 }
 
+/// Something a reader found on main whose cure is not there yet.
+pub struct Found {
+    pub change: Change,
+    pub by: String,
+    pub why: String,
+    pub at_ms: u64,
+}
+
+/// The line of a commit's message that says it cures one of `ids`: a sentence that begins with cure, cures or fixes, or
+/// says "cure for", and names the change after it by 12 or more signs. A take-out's message speaks of what it took out.
+fn names_cure<'m>(message: &'m str, ids: &[&str]) -> Option<&'m str> {
+    if ["take out ", "take out:", "Revert "].iter().any(|out| message.trim_start().starts_with(out)) {
+        return None;
+    }
+    let after = |line: &str| {
+        let low = line.to_ascii_lowercase();
+        let begins = |at: usize| at == 0 || ["(", ". ", "; ", ": ", "- ", "child "].iter().any(|end| low[..at].ends_with(end));
+        let says = ["cure ", "cures ", "fixes "].iter().flat_map(|w| low.match_indices(w).filter(|(at, w)| begins(*at) || low[at + w.len()..].starts_with("for ")).map(|(at, _)| at)).min();
+        says.map(|at| low[at..].to_owned())
+    };
+    message.lines().map(str::trim).find(|line| after(line).is_some_and(|rest| {
+        rest.split(|c: char| !c.is_ascii_hexdigit()).any(|word| word.len() >= 12 && ids.iter().any(|id| id.starts_with(word)))
+    }))
+}
+
 impl<'a> Book<'a> {
     /// Reads the record and brings it up to main. `project` names the draw of the day's sample. Nothing is locked while
     /// the log, the record, git and the chat are read; the lock is taken only to keep what is new, and whoever holds it is
@@ -322,9 +347,9 @@ impl<'a> Book<'a> {
     /// Read with something found whose cure is not a commit yet, in log order: (the change as it was named, who read it,
     /// why). It is the `ReadAfter` rows that hold a why and no fix, which a later `fix CHANGE COMMIT WHY` on the same
     /// change ends. A clean read (no why and no fix, as a `clean` word writes) is not among them.
-    pub fn found(&self) -> Vec<(Change, String, String)> {
+    pub fn found(&self) -> Vec<Found> {
         let mut ended: HashSet<String> = HashSet::new();
-        let mut open: Vec<(Change, String, String)> = Vec::new();
+        let mut open: Vec<Found> = Vec::new();
         let one = |id: &Oid| self.count.unread.iter().find(|c| &c.id == id || c.commits.iter().any(|o| o == id)).cloned();
         let change_of = |id: &Oid, commits: &[Oid]| one(id).unwrap_or_else(|| Change {
             id: id.clone(),
@@ -339,28 +364,65 @@ impl<'a> Book<'a> {
             held: None,
         });
         for e in &self.log {
-            let Event::ReadAfter { change, commits, by, fix, why, .. } = &e.event else { continue };
-            let named: Vec<String> = std::iter::once(change).chain(commits).map(|o| o.as_str().to_owned()).collect();
-            let over = |open: &mut Vec<(Change, String, String)>| open.retain(|(c, _, _)| !named.iter().any(|o| o == c.id.as_str()));
-            if fix.is_some() {
-                ended.extend(named.iter().cloned());
-                over(&mut open);
-            } else if !why.trim().is_empty() {
-                if !named.iter().any(|o| ended.contains(o)) {
+            match &e.event {
+            Event::ReadAfter { change, commits, by, family: _, fix, why } => {
+                let named: Vec<String> = std::iter::once(change).chain(commits).map(|o| o.as_str().to_owned()).collect();
+                let over = |open: &mut Vec<Found>| open.retain(|f| !named.iter().any(|o| o == f.change.id.as_str()));
+                if fix.is_some() {
+                    ended.extend(named.iter().cloned());
                     over(&mut open);
-                    open.push((change_of(change, commits), by.clone(), why.clone()));
+                } else if !why.trim().is_empty() {
+                    if !named.iter().any(|o| ended.contains(o)) {
+                        over(&mut open);
+                        open.push(Found { change: change_of(change, commits), by: by.clone(), why: why.clone(), at_ms: e.at_ms });
+                    }
+                } else if let Some(at) = open.iter().position(|f| &f.by == by && named.iter().any(|o| o == f.change.id.as_str())) {
+                    open.remove(at);
                 }
-            } else if let Some(at) = open.iter().position(|(c, who, _)| who == by && named.iter().any(|o| o == c.id.as_str())) {
-                open.remove(at);
+            }
+            Event::Beat { did, .. } => {
+                if let Some(r) = crate::words::retract(did) {
+                    let named: Vec<&str> = std::iter::once(&r.tip).chain(&r.commits).map(Oid::as_str).collect();
+                    // All of them: one change can be open under its tip and under its commit on main.
+                    open.retain(|f| {
+                        !(crate::desk::seat_of(&f.by).eq_ignore_ascii_case(crate::desk::seat_of(&r.by))
+                            && (named.contains(&f.change.id.as_str()) || f.change.commits.iter().any(|c| named.contains(&c.as_str()))))
+                    });
+                }
+            }
+            _ => {}
             }
         }
         open
     }
 
+    pub fn cured(&self) -> Vec<(Found, Oid, String)> {
+        let mut cured = Vec::new();
+        for f in self.found() {
+            let ids: Vec<&str> = std::iter::once(&f.change.id).chain(&f.change.commits).map(Oid::as_str).collect();
+            let greps: Vec<String> = ids.iter().map(|id| format!("--grep={}", &id[..12])).collect();
+            let range = format!("{}..{}", ids[0], self.s.main);
+            let mut ask = vec!["log", "--topo-order", "--reverse", "--format=%H %ct%n%B%x00"];
+            ask.extend(greps.iter().map(String::as_str).chain([range.as_str(), "--"]));
+            // A finding on a commit git no longer has stays open, and holds up neither the others nor the count.
+            let Ok(said) = self.git(&ask, None) else { continue };
+            let cure = said.split('\0').find_map(|one| {
+                let (head, message) = one.trim_start().split_once('\n')?;
+                let (id, at) = head.split_once(' ')?;
+                let later = at.parse::<u64>().ok()?.saturating_mul(1000) > f.at_ms;
+                let line = names_cure(message, &ids).filter(|_| later)?;
+                let gone = self.landing_of(id).is_some_and(|(_, out)| out.is_some());
+                Some((Oid::try_from(id.to_owned()).ok().filter(|_| !gone)?, line.to_owned()))
+            });
+            cured.extend(cure.map(|(id, line)| (f, id, line)));
+        }
+        cured
+    }
+
     /// The change that `fix CHANGE COMMIT WHY` ends: the open found row the name means, which has left the unread
     /// already, else any change on main.
     pub fn found_named(&self, name: &str) -> Result<Change, Fault> {
-        let mut fits = meant(name, self.found().into_iter().map(|(c, ..)| c));
+        let mut fits = meant(name, self.found().into_iter().map(|f| f.change));
         match fits.len() {
             1 => Ok(fits.remove(0)),
             0 => self.named(name),
@@ -468,14 +530,20 @@ impl<'a> Book<'a> {
     /// What is said of a change that went out of main: no reading is owed of it any more, and by which commit it went.
     fn went_out(&self, name: &str) -> Option<String> {
         let full = self.commit(name).ok().filter(|_| name.len() >= 7)?;
-        let after = self.git(&["rev-list", "--topo-order", "--reverse", "--ancestry-path", &format!("{}..{}", full.as_str(), self.s.main)], None).ok()?;
-        let landings: Vec<_> = self.log.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).collect();
-        let (at, landed) = std::iter::once(full.as_str()).chain(after.lines()).find_map(|c| landings.iter().enumerate().find(|(_, l)| l.place.commit.as_str() == c))?;
-        let Some(out) = landings[at..].iter().find(|l| landed.undoes.is_none() && l.undoes.as_ref() == Some(&landed.change)) else {
+        let (landed, out) = self.landing_of(full.as_str())?;
+        let Some(out) = out else {
             return self.carried_by(name, full.as_str(), &landed.place);
         };
         Some(format!("{name} is not on main: {} was taken out by {}, so no reading of it is owed. Once it lands again it is read as that landing. Next: fleet land where {name}",
             landed.change.0, &out.place.commit.as_str()[..12]))
+    }
+
+    /// The landing that brought this commit to main, and the one that took it out again.
+    fn landing_of(&self, full: &str) -> Option<(&Landed, Option<&Landed>)> {
+        let after = self.git(&["rev-list", "--topo-order", "--reverse", "--ancestry-path", &format!("{full}..{}", self.s.main)], None).ok()?;
+        let landings: Vec<&Landed> = self.log.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).collect();
+        let (at, landed) = std::iter::once(full).chain(after.lines()).find_map(|c| landings.iter().enumerate().find(|(_, l)| l.place.commit.as_str() == c))?;
+        Some((landed, landings[at..].iter().find(|l| landed.undoes.is_none() && l.undoes.as_ref() == Some(&landed.change)).copied()))
     }
 
     /// A commit a landing brought in that is no change itself (a lane's merge of main): the changes that landing carried.
@@ -901,7 +969,6 @@ mod tests {
     use crate::kinds::{Answer, ChangeId, Check, Landed, Place, Proof, TestId, Touched};
     use crate::log::{Log, Rows};
 
-    // danger: false-green: a seat of the author's own family is given a squashed change to read, and its reading counts
     #[test]
     fn a_squash_landing_is_its_authors_by_the_log() {
         let id = "a".repeat(40);
@@ -1032,7 +1099,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // danger: false-green: unread_book fails to decode catalog-indexed Landed/Listed or PassedBatch rows in a mixed long+short log
     #[test]
     fn unread_log_entries_reads_mixed_long_and_short_rows() {
         let dir = std::env::temp_dir().join(format!("unread-book-mixed-{}", std::process::id()));
@@ -1090,6 +1156,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // bumping mtime/ctime on Linux and busting unread_rows_cache + last_counted_cache on every fleet land unread + heads pair.
     #[test]
     fn opened_clean_file_does_not_bust_unread_or_last_counted_caches_and_still_trims_torn_tail() {
         let dir = std::env::temp_dir().join(format!("unread-book-noop-trunc-{}", std::process::id()));

@@ -1,0 +1,120 @@
+#!/bin/bash
+# One command from nothing to a team at work: the image as setup.json says, and a box from it.
+#   contrib/box/up http://HOST:PORT/v1 [--name NAME] [--with "rust go"] [--release DIR] [--project NAME] [--repo DIR [--prepare CMD]]
+#                  [--closed [--room URL KEYFILE]] [WORDS FOR docker run ...]
+# The address is a model server's. It ends when the agents are ready; the box runs on, and its folder is the volume NAME.
+# --repo puts the last commit of DIR's main into the box's project; --prepare runs CMD in it, with the network. Both once, while
+# the volume is new: after that its files are the agents'.
+# --closed: the box reaches the model server (by its IP:PORT) and nothing else (box-fence --only), with no rights of its own. The room it
+# reaches through box-door-key, which keeps the key of KEYFILE outside the box. BOX_ROOM_CA: the certificate of a room's own authority.
+# Run the same line again to start it again (after a restart of the computer too): the volume stays.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# setup.json keeps each of these on a line of its own, since a computer with docker need not have a program that reads JSON.
+said() { sed -n 's/.*"'"$1"'": "\{0,1\}\([^",}]*\).*/\1/p' "$here/setup.json" | head -1; }
+version() { sed -n 's/^ *"'"$1"'": \({"version": \)\{0,1\}"\([^"]*\)".*/\2/p' "$here/setup.json" | head -1; }
+case ${1:-} in http://* | https://*) url=$1; shift ;; *) sed -n '2,4s/^# *//p' "$0"; exit 2 ;; esac
+name=box with='' release=() project=box repo='' prepare='' closed='' room='' key=''
+while :; do case ${1:-} in --name) name=$2; shift 2 ;; --with) with=$2; shift 2 ;; --release) release=(--build-context "release=$2"); shift 2 ;;
+  --project) project=$2; shift 2 ;; --repo) repo=$(cd "$2" && pwd); shift 2 ;; --prepare) prepare=$2; shift 2 ;;
+  --closed) closed=1; shift ;; --room) room=$2 key=$(realpath -e "$3"); shift 3 ;; *) break ;; esac; done
+doors=()
+if [ -n "$closed" ]; then
+  [[ $url =~ ^http://([0-9]{1,3}(\.[0-9]{1,3}){3}):([0-9]+)(/|$) ]] || { echo "--closed takes the model server as http://IP:PORT" >&2; exit 2; }
+  doors=("${BASH_REMATCH[1]}:${BASH_REMATCH[3]}")
+  [[ -z $room || $room =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] || { echo "--room takes https://NAME[:PORT]" >&2; exit 2; }
+fi
+log=$(mktemp)
+echo "Building the image, about 5 minutes the first time ($log) ..."
+# BOX_BUILD: words for docker build, such as --network host. BOX_IMAGE: the image's name (fleet-box).
+image=${BOX_IMAGE:-fleet-box}
+tools=
+for t in $(sed -n '/"tools": {/,/}/s/^ *"\([a-z]*\)": "[^"]*",*$/\1/p' "$here/setup.json") $with; do v=$(version "$t"); tools="$tools $t${v:+=$v}"; done
+docker build --progress=plain ${BOX_BUILD:-} ${release[@]+"${release[@]}"} --build-context "way=$here/../cultures/$(said way)" --build-arg SANDBOX_BASE="$(said base)" --build-arg GIT_DAY="$(said git_day)" --build-arg NODE_LINE="$(said node)" \
+  --build-arg FLEET_RELEASE="download/v$(said fleet)" --build-arg OPENCODE_VERSION="$(said opencode)" --build-arg TOOLS="$tools" -t "$image" "$here" 2>&1 |
+  tee "$log" | sed -un 's/^#[0-9]* \(\[[^]]*[0-9]\/[0-9]*\] [A-Z]* .\{0,90\}\).*/  \1/p' || { tail -30 "$log"; exit 1; }
+sed -n 's/.*\(box-setup: .*\)/\1/p' "$log" | tail -1 # says nothing when the image was there already
+# A network of its own: nobody else's container can reach what listens in this one. Words of your own (--network ...) go before it.
+net=()
+case " $* " in *" --net"*) ;; *) net=(--network "$name"); docker network inspect "$name" >/dev/null 2>&1 || docker network create "$name" >/dev/null ;; esac
+# A closed restart replaces its pair, not somebody else's container with a matching name.
+# Check both before touching either. Keep the IDs: names can change hands after this read.
+replace=()
+if [ -n "$closed" ]; then
+  boxes=$(docker container ls -a --no-trunc --format '{{.ID}} {{.Names}} {{.Label "box.closed"}}') ||
+    { echo 'Cannot continue: cannot check existing containers.' >&2; exit 1; }
+  while read -r id container owner; do
+    [[ $container == "$name" || $container == "$name-door" ]] || continue
+    if [ "$owner" != "$name" ]; then
+      echo "$container is not marked as part of this closed box. Choose another --name, or rename the old container first." >&2
+      exit 1
+    fi
+    replace+=("$id")
+  done <<<"$boxes"
+fi
+# Docker's create also succeeds for an existing volume, but leaves its labels alone.
+# Only this run's mark permits first-time setup (outside the wall) or rollback.
+volume_mark() {
+  docker volume inspect -f '{{if .Labels}}{{index .Labels "box.made"}}{{end}}' "$name" ||
+    { echo "Cannot continue: cannot check volume $name. Nothing removed." >&2; return 1; }
+}
+if [ -n "$repo$prepare" ]; then
+  made=${log##*/}-$RANDOM-$RANDOM
+  docker volume create --label "box.made=$made" "$name" >/dev/null
+  mark=$(volume_mark)
+  if [ "$mark" != "$made" ]; then repo='' prepare=''; fi
+fi
+setup_failed() {
+  echo "$1 failed." >&2
+  # The name might have changed hands while the setup container was running.
+  mark=$(volume_mark) || exit 1
+  if [ "$mark" = "$made" ]; then docker volume rm "$name" >/dev/null; fi
+  exit 1
+}
+more=()
+if [ "${#replace[@]}" -gt 0 ]; then docker rm -f "${replace[@]}" >/dev/null; fi
+[ -z "$repo" ] || docker run --rm --network none -v "$name:/state" -v "$repo:/repo:ro" -e P="$project" --entrypoint bash "$image" -ec '
+  [ -d "$HOME/$P/.git" ] || { git -c safe.directory=/repo clone -q --bare --depth 1 --single-branch --branch main file:///repo "$HOME/$P.git"
+    git -C "$HOME/$P.git" remote remove origin; git clone -q "$HOME/$P.git" "$HOME/$P"
+    git -C "$HOME/$P" config user.name box; git -C "$HOME/$P" config user.email box@example.invalid; }' ||
+  setup_failed --repo
+# Before the wall stands, with the network: what the project fetches for its tests. The box's volume alone, no key, no agent.
+[ -z "$prepare" ] || docker run --rm ${net[@]+"${net[@]}"} --cap-drop ALL --security-opt no-new-privileges -v "$name:/state" -w "/state/$project" --entrypoint bash "$image" -ec "$prepare" ||
+  setup_failed --prepare
+[ "$project" = box ] || more+=(-e "BOX_PROJECT=$project")
+if [ -n "$closed" ]; then
+  # On this computer, read by the box and written by nobody in it: the word of the wall, and a word in the place of the key.
+  words=${XDG_STATE_HOME:-$HOME/.local/state}/box/$name word=$words/fence door=''
+  mkdir -p "$words"; : >"$word"; chmod 644 "$word"
+  if [ -n "$room" ]; then
+    door_id=$(docker run -d --name "$name-door" --label "box.closed=$name" ${net[@]+"${net[@]}"} --restart unless-stopped --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --memory 128m --pids-limit 64 --log-opt max-size=1m -v "$key:/run/room.key:ro" ${BOX_ROOM_CA:+-v "$BOX_ROOM_CA:/run/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/run/ca.crt} \
+      --entrypoint box-door-key "$image" "$room" /run/room.key 8080)
+    docker exec "$door_id" test -r /run/room.key || { docker rm -f "$door_id" >/dev/null; echo "$key: user 1000 must be able to read it." >&2; exit 1; }
+    door=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$door_id"):8080
+    doors+=("$door")
+    echo "Authorization: Bearer nothing-$RANDOM$RANDOM$RANDOM" >"$words/room.key"; chmod 644 "$words/room.key"
+    # Fleet sends what it takes for a key over plain http to such an address alone; the wall turns it to the door.
+    more+=(-e BOX_ROOM_URL=http://100.64.0.0 -v "$words/room.key:/run/box/room.key:ro")
+  fi
+  more+=(--label "box.closed=$name" --restart no --cap-drop ALL --security-opt no-new-privileges --pids-limit 2000 --memory-swap "$(said memory_gb)g"
+    --log-opt max-size=10m --log-opt max-file=2 -v "$word:/run/box/fence:ro" -e BOX_FENCE=/run/box/fence)
+fi
+run_t=$SECONDS
+box_id=$(docker run -d --name "$name" ${net[@]+"${net[@]}"} --memory "$(said memory_gb)g" --cpus "$(said cpus)" -v "$name:/state" -v "$here/$(said team):/team.json:ro" -e BOX_MODEL_URL="$url" ${more[@]+"${more[@]}"} "$@" "$image")
+if [ -n "$closed" ]; then
+  docker run --rm --network "container:$box_id" -u 0 --cap-drop ALL --cap-add NET_ADMIN --entrypoint sh "$image" -c '{ [ -z "$0" ] || iptables -t nat -A OUTPUT -d 100.64.0.0 -p tcp --dport 80 -j DNAT --to-destination "$0"; } && exec box-fence --only "$@"' "$door" "${doors[@]}" >"$word.built" &&
+    tail -n 1 "$word.built" >"$word" || { docker rm -f "$box_id" >/dev/null; echo "The wall was not built; no agent started." >&2; exit 1; }
+fi
+# Drain logs in both checks: grep -q can give docker SIGPIPE after a match, failing the pipeline.
+for _ in $(seq 300); do
+  docker logs "$name" 2>&1 | grep '^Ready:' >/dev/null && break
+  [ -n "$(docker ps -q -f "name=^$name$")" ] || { docker logs "$name" 2>&1; exit 1; }
+  sleep 1
+done
+ready_s=$((SECONDS - run_t))
+# Now it comes back by itself after a restart of the computer or a crash of docker, and a person's "docker stop" stays a stop. Not from
+# its first moment: a box with a wrong address ends and says why, and would be started again and again.
+case "$closed $* " in 1* | *" --restart"* | *" --rm "*) ;; *) docker update --restart unless-stopped "$name" >/dev/null ;; esac
+docker logs "$name" 2>&1
+docker logs "$name" 2>&1 | grep '^Ready:' >/dev/null && echo "== ready in ${ready_s} s" || echo "== not ready after ${ready_s} s; it goes on: docker logs -f $name"

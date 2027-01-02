@@ -339,12 +339,10 @@ impl Clocks {
             self.red_tests.remove(test);
         }
 
+        let changed = reads.iter().map(|(test, _)| test).chain(gone);
         let Some(head) = head_opt else {
-            for (test, _) in reads {
-                self.refresh_tracking(test, true);
-            }
-            for test in gone {
-                self.refresh_tracking(test, true);
+            for test in changed {
+                self.refresh_tracking(test, None);
             }
             return;
         };
@@ -384,32 +382,19 @@ impl Clocks {
 
         // Only delta tests (`reads`, `gone`) and currently-red tests need explicit `stands()` checks;
         // all unchanged standing tests advance lazily via `(listed_epoch, last_listed)`.
-        let mut check_red: Vec<TestId> = self.red_tests.iter().cloned().collect();
-        for (test, _) in reads {
-            self.stand_and_refresh(test, head, &commit);
-        }
-        for test in gone {
-            self.stand_and_refresh(test, head, &commit);
-        }
-        for test in check_red.drain(..) {
-            self.stand_and_refresh(&test, head, &commit);
+        let check_red: Vec<_> = self.red_tests.iter().cloned().collect();
+        for test in changed.chain(&check_red) {
+            self.refresh_tracking(test, Some((head, &commit)));
         }
     }
 
-    fn stand_and_refresh(&mut self, test: &TestId, head: u64, commit: &Oid) {
-        let current = self.reads.get(test).and_then(Option::as_ref);
+    fn refresh_tracking(&mut self, test: &TestId, listed: Option<(u64, &Oid)>) {
         let Some(clock) = self.tests.get_mut(test) else { return };
-        clock.stands(head, commit, current);
-        if clock.reds.is_empty() {
-            self.red_tests.remove(test);
-        } else {
-            self.red_tests.insert(test.clone());
+        let current = self.reads.get(test).and_then(Option::as_ref);
+        if let Some((head, commit)) = listed {
+            clock.stands(head, commit, current);
         }
-        clock.standing_since = if clock.is_standing(current) {
-            StandingSince(self.listed_epoch + 1)
-        } else {
-            StandingSince(u64::MAX)
-        };
+        clock.track(test, &mut self.red_tests, current, self.listed_epoch);
     }
 
     fn apply_passed(&mut self, test: &TestId, commit: &Oid, ended_ms: u64, inputs: &Option<Digest>, head: u64) {
@@ -423,17 +408,7 @@ impl Clocks {
         let clock = self.tests.entry(test.clone()).or_default();
         clock.note_word(head);
         clock.green(mark, inputs.clone());
-        let current = self.reads.get(test).and_then(Option::as_ref);
-        if clock.reds.is_empty() {
-            self.red_tests.remove(test);
-        } else {
-            self.red_tests.insert(test.clone());
-        }
-        clock.standing_since = if clock.is_standing(current) {
-            StandingSince(self.listed_epoch + 1)
-        } else {
-            StandingSince(u64::MAX)
-        };
+        clock.track(test, &mut self.red_tests, self.reads.get(test).and_then(Option::as_ref), self.listed_epoch);
     }
 
     fn apply_answer(&mut self, p: &Proof, head: u64, seq: u64) {
@@ -481,31 +456,13 @@ impl Clocks {
                 clock.green(mark, p.inputs.clone());
             }
         }
-        let current = self.reads.get(test).and_then(Option::as_ref);
-        if clock.reds.is_empty() {
-            self.red_tests.remove(test);
-        } else {
-            self.red_tests.insert(test.clone());
-        }
-        // Only eligible to absorb listings that arrive AFTER this answer.
-        clock.standing_since = if clock.is_standing(current) {
-            StandingSince(self.listed_epoch + 1)
-        } else {
-            StandingSince(u64::MAX)
-        };
+        clock.track(test, &mut self.red_tests, self.reads.get(test).and_then(Option::as_ref), self.listed_epoch);
     }
 
     fn flush_one(&mut self, test: &TestId) {
         let Some((head, commit)) = &self.last_listed else { return };
-        let epoch = self.listed_epoch;
         if let Some(clock) = self.tests.get_mut(test) {
-            if clock.standing_since.0 <= epoch {
-                if let Some(g) = clock.last_green.as_mut().filter(|g| g.head < *head) {
-                    g.head = *head;
-                    g.commit = commit.clone();
-                }
-                clock.standing_since = StandingSince(epoch + 1);
-            }
+            clock.advance(*head, commit, self.listed_epoch);
         }
     }
 
@@ -514,37 +471,35 @@ impl Clocks {
             return;
         }
         if let Some((head, commit)) = &self.last_listed {
-            let epoch = self.listed_epoch;
             for clock in self.tests.values_mut() {
-                if clock.standing_since.0 <= epoch {
-                    if let Some(g) = clock.last_green.as_mut().filter(|g| g.head < *head) {
-                        g.head = *head;
-                        g.commit = commit.clone();
-                    }
-                    clock.standing_since = StandingSince(epoch + 1);
-                }
+                clock.advance(*head, commit, self.listed_epoch);
             }
         }
         self.standing_dirty = false;
     }
-
-    fn refresh_tracking(&mut self, test: &TestId, next_epoch_only: bool) {
-        let current = self.reads.get(test).and_then(Option::as_ref);
-        let Some(clock) = self.tests.get_mut(test) else { return };
-        if clock.reds.is_empty() {
-            self.red_tests.remove(test);
-        } else {
-            self.red_tests.insert(test.clone());
-        }
-        clock.standing_since = if clock.is_standing(current) {
-            StandingSince(if next_epoch_only { self.listed_epoch + 1 } else { self.listed_epoch })
-        } else {
-            StandingSince(u64::MAX)
-        };
-    }
 }
 
 impl Clock {
+    /// A listing or an answer changes the red index now, but can absorb only later listings.
+    fn track(&mut self, test: &TestId, red_tests: &mut HashSet<TestId>, reads: Option<&Digest>, epoch: u64) {
+        if self.reds.is_empty() {
+            red_tests.remove(test);
+        } else {
+            red_tests.insert(test.clone());
+        }
+        self.standing_since = if self.is_standing(reads) { StandingSince(epoch + 1) } else { StandingSince::default() };
+    }
+
+    fn advance(&mut self, head: u64, commit: &Oid, epoch: u64) {
+        if self.standing_since.0 <= epoch {
+            if let Some(g) = self.last_green.as_mut().filter(|g| g.head < head) {
+                g.head = head;
+                g.commit = commit.clone();
+            }
+            self.standing_since = StandingSince(epoch + 1);
+        }
+    }
+
     fn is_standing(&self, reads: Option<&Digest>) -> bool {
         self.last_green.is_some() && self.reds.is_empty() && reads.is_some() && self.read.as_ref() == reads
     }

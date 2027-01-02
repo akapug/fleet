@@ -177,7 +177,7 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
             // The walk was vetoed, refused, or had nothing past its cursor: keep the checkpoint as it was.
             continue;
         }
-        match fleetd_infra::ownerwords::append_rows(&record, &fresh).inspect(|_| fresh.iter().filter_map(Value::as_object).for_each(|row| crate::settle::ownerwords::tell_lead(&global, row))) {
+        match fleetd_infra::ownerwords::append_rows(&record, &fresh).inspect(|_| fresh.iter().filter_map(Value::as_object).for_each(|row| crate::settle::ownerwords::he_wrote(&global, row))) {
             Ok(n) => added += n,
             Err(e) => {
                 notes.push_str(&format!("ownerwords backfill: {e}\n"));

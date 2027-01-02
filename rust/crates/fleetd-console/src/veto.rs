@@ -1,14 +1,4 @@
 //! Console Work page list "Changes you can take out" and its two owner buttons (Take out / Keep).
-//!
-//! Reads flagged unread landings from `crate::engine_lands::read(&global)` (populated by `fleetd-land`
-//! when `dangers_mode = "flag"`), overlays live-vs-not-live release status and the owner's durable KEEP
-//! ledger (`<global>/land/veto/kept.jsonl`, append-only JSONL under lock, kept outside dotless `land/*.jsonl`
-//! so `engine_lands::read` and `lands::Every::read` never scan it as a landing log), auto-clears landings
-//! that another family has read clean after 24 hours (keeping unread, finding-flagged, and live/unknown
-//! deletions until KEEP or TAKE OUT), renders ONE unified list ordered deletions/migrations -> money/logins
-//! -> guards (newest first within tier), and wires:
-//! - `POST /api/owner/land/take-out` -> `fleet land undo <commit> <why>` of exactly that landing
-//! - `POST /api/owner/land/keep` -> durable confirmation that removes the landing from the list.
 
 use crate::decisions::DecisionStore;
 use crate::engine_lands::{self, STILL_READING};
@@ -17,10 +7,10 @@ use crate::owner_writes::{append_jsonl, e400, e503, now_iso, trim_s, verb_refuse
 use crate::press;
 use crate::render::{ago_words, esc};
 use fleetd_infra::child::capped;
-use fleetd_land::kinds::Danger;
+use fleetd_land::kinds::{Danger, Oid};
 use fleetd_land::lands::Land;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -32,11 +22,18 @@ const MAX_KEPT_BYTES: usize = 4 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_CAP: usize = 64 * 1024;
 const SUBJECT_BATCH_CAP: usize = 2 << 20;
+/// 12 days of Fleet's history were 3.8 MB of commits with their parents.
+const WALK_CAP: usize = 64 << 20;
 const SUBJECT_BATCH_CHUNK: usize = 64;
 const SUBJECT_CACHE_MAX: usize = 4096;
-/// A flagged landing that another model family has read clean leaves the veto list after 24 hours;
-/// one unread (or with a finding), or live (or live-status-unknown) and a deletion, stays until KEEP or TAKE OUT.
+/// A flagged landing that another model family has read clean leaves the veto list after 24 hours —
+/// a live (or live-status-unknown, fail-closed) deletion holds `OLDER_READERS_MS` (72 h) from landing —
+/// and one nobody has clean-read leaves his list `OLDER_READERS_MS` after landing, counted below as
+/// waiting for our own readers; one with a finding stays however old, unless the commit the finding
+/// names as its cure has itself landed and been read (`landed_and_read`).
 const AUTO_CLEAR_MS: u64 = 24 * 3_600 * 1_000;
+/// How long the list holds a change nobody has settled: 72 hours from landing.
+const OLDER_READERS_MS: u64 = 72 * 3_600 * 1_000;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -44,22 +41,113 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Whether a flagged landing has aged off the Work veto list on its own:
-/// - Another family has read it clean (`clean_read_at_ms == Some(clean_at)`, no findings),
-/// - At least `AUTO_CLEAR_MS` (24 h) have elapsed since `max(land.at_ms, clean_at)`,
-/// - AND it is NOT a live (or live-status-unknown, fail-closed) deletion / one-way migration.
-fn auto_cleared(land: &Land, status: LiveStatus, is_deletion: bool, now_ms: u64) -> bool {
-    if !land.finding_by.is_empty() {
-        return false;
+/// What the Work list does with a flagged landing at `now_ms`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Disposition {
+    /// Carded on his list.
+    Shown,
+    /// Off the list entirely once its time is done.
+    Cleared,
+    /// Off his list, counted in the one line under it as waiting for our own readers.
+    Waiting,
+}
+
+fn landed_and_read(landed: &engine_lands::Landed) -> HashSet<Oid> {
+    let mut read = HashSet::new();
+    for l in landed {
+        if l.out.is_none() && l.clean_read_at_ms.is_some() {
+            read.insert(l.commit.clone());
+            if let Some((tip, _)) = &l.asked {
+                read.insert(tip.clone());
+            }
+        }
     }
-    if is_deletion && status != LiveStatus::NotLive {
-        return false;
+    read
+}
+
+/// What is known of one store: the landing the last walk ended at, the cures it was asked for, and which landing brought each.
+type Brought = (Oid, HashSet<Oid>, HashMap<Oid, Oid>);
+
+/// Which landing brought each of `fixes` to main, as the landing's commit.
+fn brought_by(repo: &Path, landed: &engine_lands::Landed, from: usize, fixes: &HashSet<&Oid>) -> HashMap<Oid, Oid> {
+    static KNOWN: Mutex<BTreeMap<PathBuf, Brought>> = Mutex::new(BTreeMap::new());
+    let known = || KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(first), Some(last)) = (landed.get(from), landed.last()) else { return HashMap::new() };
+    let mut held = known().get(repo).map(|(_, _, placed)| placed.clone()).unwrap_or_default();
+    let owed: HashSet<Oid> = fixes.iter().filter(|f| !held.contains_key(**f)).map(|f| (**f).clone()).collect();
+    if owed.is_empty() || known().get(repo).is_some_and(|(at, asked, _)| *at == last.commit && owed.is_subset(asked)) {
+        return held;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["rev-list", "--parents", last.commit.as_str()]).arg(format!("^{}", first.parent.as_str())).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let Ok(out) = capped(&mut cmd, None, GIT_TIMEOUT, WALK_CAP) else { return held };
+    if !out.ok() || out.out.len() >= WALK_CAP {
+        return held;
+    }
+    let text = out.out_text();
+    let mut parents: HashMap<&str, Vec<&str>> = text.lines().filter_map(|l| { let mut ids = l.split(' '); Some((ids.next()?, ids.collect())) }).collect();
+    for l in &landed[from..] {
+        for (top, by) in [(&l.parent, None), (&l.commit, Some(&l.commit))] {
+            let mut todo = vec![top.as_str()];
+            while let Some(id) = todo.pop() {
+                let Some(next) = parents.remove(id) else { continue };
+                todo.extend(next);
+                if let (Some(by), Some(fix)) = (by, owed.iter().find(|f| f.as_str() == id)) {
+                    held.insert(fix.clone(), by.clone());
+                }
+            }
+        }
+    }
+    known().insert(repo.to_owned(), (last.commit.clone(), owed, held.clone()));
+    held
+}
+
+fn cured_inside_a_lane(global: &Path, project: &str, landed: &engine_lands::Landed, cures: &HashSet<Oid>) -> HashSet<Oid> {
+    let keys: HashSet<&Oid> = landed.iter().flat_map(|l| std::iter::once(&l.commit).chain(l.asked.as_ref().map(|(tip, _)| tip))).collect();
+    let owed: Vec<(usize, &Oid)> = landed
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.out.is_none() && l.unread && !l.dangers.is_empty() && l.has_open_finding())
+        .filter_map(|(at, l)| l.cured.as_ref().map(|(_, fix)| (at, fix)))
+        .filter(|(_, fix)| !keys.contains(fix))
+        .collect();
+    let (Some((from, _)), Some(repo)) = (owed.first(), project_repo(global, project)) else { return HashSet::new() };
+    let placed = brought_by(&repo, landed, *from, &owed.iter().map(|(_, fix)| *fix).collect());
+    let at: HashMap<&Oid, usize> = landed.iter().enumerate().map(|(at, l)| (&l.commit, at)).collect();
+    owed.into_iter()
+        .filter(|(found, fix)| placed.get(*fix).is_some_and(|by| cures.contains(by) && at.get(by).is_some_and(|by| by >= found)))
+        .map(|(found, _)| landed[found].commit.clone())
+        .collect()
+}
+
+/// Where a flagged landing stands against the owner's list:
+/// - an open finding keeps it however old — one whose named cure is in [`landed_and_read`] or came
+///   inside a lane that was ([`cured_inside_a_lane`]) is no longer open and the landing is judged by the rules
+///   below as if it had none;
+/// - nobody has clean-read it: `Waiting` once `OLDER_READERS_MS` (72 h) has passed since it landed;
+/// - another family read it clean: `Cleared` `AUTO_CLEAR_MS` (24 h) after the later of landing and
+///   the read — except a live (or live-status-unknown, fail-closed) deletion, which holds
+///   `OLDER_READERS_MS` from landing and then clears without a count.
+fn disposition(land: &Land, status: LiveStatus, is_deletion: bool, now_ms: u64, cures: &HashSet<Oid>, inside: &HashSet<Oid>) -> Disposition {
+    let settled = land.cured.as_ref().is_some_and(|(_, fix)| cures.contains(fix) || inside.contains(&land.commit));
+    if land.has_open_finding() && !settled {
+        return Disposition::Shown;
     }
     let Some(clean_at) = land.clean_read_at_ms else {
-        return false;
+        return if now_ms.saturating_sub(land.at_ms) >= OLDER_READERS_MS { Disposition::Waiting } else { Disposition::Shown };
     };
+    if is_deletion && status != LiveStatus::NotLive {
+        return if now_ms.saturating_sub(land.at_ms) >= OLDER_READERS_MS { Disposition::Cleared } else { Disposition::Shown };
+    }
     let since = land.at_ms.max(clean_at);
-    now_ms.saturating_sub(since) >= AUTO_CLEAR_MS
+    if now_ms.saturating_sub(since) >= AUTO_CLEAR_MS { Disposition::Cleared } else { Disposition::Shown }
+}
+
+fn needs_his_press(land: &Land, now_ms: u64) -> bool {
+    now_ms.saturating_sub(land.at_ms) <= OLDER_READERS_MS
+        && land.dangers.iter().any(|d| matches!(d, Danger::Deletes | Danger::OneWayMigration | Danger::Money | Danger::Login))
+        && land.clean_read_at_ms.is_none()
+        && !land.has_open_finding()
 }
 
 pub(crate) fn is_hex40(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex(s, 40) }
@@ -288,47 +376,7 @@ fn prefetch_subjects(repo: &Path, tips: &[&str]) {
     }
 }
 
-/// How many merges of main at the end of a lane are stepped over to its own newest commit.
-const MERGES_STEPPED: usize = 4;
-
-/// The first line of the author's own commit of each of these landings, by its tip, in one git call for all projects:
-/// git walks the first project's repository and reads the others' objects beside it. A lane that ends in merges of main
-/// is told by the newest commit before them, asked in a second such call.
-pub(crate) fn first_lines(global: &Path, lands: &[(&str, &Land)]) -> BTreeMap<String, String> {
-    let projects: BTreeSet<&str> = lands.iter().map(|(project, _)| *project).collect();
-    let repos: Vec<PathBuf> = projects.into_iter().filter_map(|p| project_repo(global, p)).collect();
-    let Some((first, others)) = repos.split_first() else { return BTreeMap::new() };
-    let beside: Vec<PathBuf> = others.iter().map(|r| if r.join(".git/objects").is_dir() { r.join(".git/objects") } else { r.join("objects") }).collect();
-    let read = |names: &[&str]| {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(first).args(["cat-file", "--batch"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
-        if let Ok(beside) = std::env::join_paths(beside.clone()) {
-            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", beside);
-        }
-        // A list cut at the cap keeps what was read whole.
-        match capped(&mut cmd, Some(format!("{}\n", names.join("\n")).as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) {
-            Ok(out) if out.ok() => parse_cat_file_batch(&out.out, names),
-            _ => Vec::new(),
-        }
-    };
-    let tips: Vec<&str> = lands.iter().map(|(_, l)| tip_of(l)).filter(|t| !t.is_empty() && !t.contains('\n')).collect();
-    let mut subjects: BTreeMap<String, String> = read(&tips).into_iter().filter_map(|(tip, s)| Some((tip, s?))).collect();
-    // Only a merge into the lane has the lane as its first parent: a landing's own commit has main there.
-    let into_lane = |s: &str| s.to_ascii_lowercase().starts_with("merge ") && s.contains(" into ");
-    let merged: Vec<&str> = tips.iter().copied().filter(|t| subjects.get(*t).is_some_and(|s| into_lane(s))).collect();
-    if !merged.is_empty() {
-        let back: Vec<String> = merged.iter().flat_map(|t| (1..=MERGES_STEPPED).map(move |n| format!("{t}~{n}"))).collect();
-        let before = read(&back.iter().map(String::as_str).collect::<Vec<_>>());
-        for (tip, chain) in merged.iter().zip(before.chunks(MERGES_STEPPED)) {
-            if let Some(own) = chain.iter().filter_map(|(_, s)| s.as_deref()).find(|s| !into_lane(s)) {
-                subjects.insert((*tip).to_owned(), own.to_owned());
-            }
-        }
-    }
-    subjects
-}
-
-/// The commit a landing's author handed in: the key of [first_lines].
+/// The commit a landing's author handed in.
 pub(crate) fn tip_of(land: &Land) -> &str {
     land.asked.as_ref().map_or(land.commit.as_str(), |(tip, _)| tip.as_str())
 }
@@ -460,19 +508,52 @@ fn plain_sentence(land: &Land) -> Option<String> {
     Some(format!("Changed {}{more}.", files.join(", ")))
 }
 
-fn read_sentence(land: &Land) -> String {
-    if !land.finding_by.is_empty() {
-        let found = format!("Another model family read it and found a problem (reported by {}).", land.finding_by.join(", "));
-        match &land.cured {
-            Some((who, commit)) => format!("{found} {who} says commit {} fixes it.", commit.as_str().get(..12).unwrap_or(commit.as_str())),
-            None => format!("{found} No fix is named yet."),
-        }
-    } else if land.read_by.is_empty() {
+/// The read state of a landing with no finding still standing: unread, read short of the bar, or
+/// read clean by enough other families.
+fn read_state(land: &Land) -> String {
+    if land.read_by.is_empty() {
         "No other model family has read it yet.".to_owned()
     } else if land.clean_read_at_ms.is_none() {
         format!("Read by {}; it needs a second model family too.", land.read_by.join(", "))
     } else {
         "Another model family has read it and found nothing.".to_owned()
+    }
+}
+
+fn read_sentence(land: &Land) -> String {
+    fn short(commit: &Oid) -> &str {
+        commit.as_str().get(..12).unwrap_or(commit.as_str())
+    }
+    let open: Vec<&str> = land.finding_by.iter().map(String::as_str).filter(|f| land.finding_stands(f)).collect();
+    let back = land.retracted.iter().map(|r| format!("{} took its finding back ({})", r.by, r.why)).collect::<Vec<_>>().join("; ");
+    if !open.is_empty() {
+        let mut found = format!("Another model family read it and found a problem (reported by {}).", open.join(", "));
+        if !back.is_empty() {
+            found.push_str(&format!(" {back}."));
+        }
+        match &land.cured {
+            Some((who, commit)) => {
+                let mut said = format!("{found} {who} says commit {} fixes it.", short(commit));
+                // A cure the author's own side named is told beside the one that counts, when it names another commit.
+                if let Some((awho, acommit)) = &land.cured_by_author {
+                    if acommit != commit {
+                        said.push_str(&format!(" Its author's family names commit {} as the cure too ({awho}).", short(acommit)));
+                    }
+                }
+                said
+            }
+            None => match &land.cured_by_author {
+                Some((who, commit)) => format!(
+                    "{found} Cured by its author, {who}: commit {} fixes it; not settled until another family reads.",
+                    short(commit)
+                ),
+                None => format!("{found} No fix is named yet."),
+            },
+        }
+    } else if !land.finding_by.is_empty() {
+        format!("Another model family read it and found a problem (reported by {}); {back}. {}", land.finding_by.join(", "), read_state(land))
+    } else {
+        read_state(land)
     }
 }
 
@@ -527,9 +608,12 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
         val: Value,
     }
     let mut rows: Vec<Row> = Vec::new();
+    let mut waiting: u64 = 0;
     for proj in &projects {
         let live = read_live_release(global, &proj.name);
         let landed = &proj.said.landed;
+        let cures = landed_and_read(landed);
+        let inside = cured_inside_a_lane(global, &proj.name, landed, &cures);
         let mut eligible: Vec<(usize, &Land, u8, bool, LiveStatus)> = Vec::new();
         if let (Some(live), Some(repo)) = (live.as_ref(), project_repo(global, &proj.name)) {
             let asked = landed.iter().filter(|l| l.out.is_none() && l.unread && !l.dangers.is_empty());
@@ -545,8 +629,13 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
             let tier = l.dangers.iter().map(|d| d.veto_rank()).min().unwrap_or(2);
             let is_deletion = l.dangers.contains(&Danger::Deletes) || l.dangers.contains(&Danger::OneWayMigration);
             let status = landing_live_status(global, &proj.name, landed, idx, live.as_ref());
-            if auto_cleared(l, status, is_deletion, now_ms) {
-                continue;
+            match disposition(l, status, is_deletion, now_ms, &cures, &inside) {
+                Disposition::Cleared => continue,
+                Disposition::Waiting => {
+                    waiting += 1;
+                    continue;
+                }
+                Disposition::Shown => {}
             }
             eligible.push((idx, l, tier, is_deletion, status));
         }
@@ -590,23 +679,26 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
                     "live_text": live_text,
                     "read_by": l.read_by,
                     "finding_by": l.finding_by,
+                    "retracted": l.retracted,
                     "clean_read_at_ms": l.clean_read_at_ms,
                     "read_text": read_sentence(l),
                     "at_ms": l.at_ms,
+                    "top": needs_his_press(l, now_ms),
                 }),
             });
         }
     }
     rows.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| b.at_ms.cmp(&a.at_ms)));
     let items: Vec<Value> = rows.into_iter().map(|r| r.val).collect();
-    json!({"state": "ok", "count": items.len(), "items": items})
+    json!({"state": "ok", "count": items.len(), "waiting": waiting, "items": items})
 }
 
 const HEADING: &str = "Changes you can take out";
-const UNDER_HEADING: &str = "They are already in, and doing nothing keeps them. Keep takes one off this list and changes nothing else. A change leaves this list by itself one day after \
-    another model family has read it and found nothing, except one that can delete or convert data and may already run.";
-/// So many cards are open; the rest are folded.
-const SHOWN: usize = 3;
+const TOP_HEADING: &str = "Unread changes that touch money, logins, deletions or migrations";
+const UNDER_HEADING: &str = "They are already in, and doing nothing keeps them. Keep takes one off this list and changes nothing else. \
+    A change leaves this list by itself one day after another model family has read it and found nothing; one that can delete or convert data and may already run, \
+    and one nobody has read, leaves three days after landing — the unread ones are counted below. An open finding keeps it however old; one whose cure has landed and been read does not.";
+const REST_HEADING: &str = "Every other change on this list";
 
 /// One change as a card: what, why, who and whether it was read, whether it runs, then the two presses.
 fn card(item: &Value, multi_project: bool) -> String {
@@ -654,8 +746,33 @@ fn card(item: &Value, multi_project: bool) -> String {
     )
 }
 
-/// Renders the owner's list of changes he can take out, on the Work page.
-pub(crate) fn draw_section(facts: &Map<String, Value>, door: Option<&str>) -> String {
+/// The words a search of the folded part looks in: what the card itself says, lowercased.
+fn find_text(item: &Value) -> String {
+    let mut text = String::new();
+    for key in ["sentence", "why", "author", "project", "change", "branch", "read_text", "live_text", "files", "short_commit", "commit"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str) {
+            text.push(' ');
+            text.push_str(s);
+        }
+    }
+    if let Some(dangers) = item.get("dangers").and_then(Value::as_array) {
+        for d in dangers.iter().filter_map(Value::as_str) {
+            text.push(' ');
+            text.push_str(d);
+        }
+    }
+    text.to_lowercase()
+}
+
+/// Whether every word of the search stands somewhere in `text` (any order, as the map's find takes them).
+fn find_hit(text: &str, words: &[String]) -> bool {
+    words.iter().all(|w| text.contains(w.as_str()))
+}
+
+/// Renders the owner's list of changes he can take out, on the Work page: first the few landings of the
+/// last three days whose money, login, deletion or migration mark nobody has read yet (`top`), then every
+/// other shown change folded to its count with a search over them (`veto_q`), each with the same two presses.
+pub(crate) fn draw_section(facts: &Map<String, Value>, door: Option<&str>, query: &Map<String, Value>) -> String {
     let Some(veto) = facts.get("veto") else { return String::new() };
     let state = veto.get("state").and_then(Value::as_str).unwrap_or("");
     if state == "reading" {
@@ -666,29 +783,58 @@ pub(crate) fn draw_section(facts: &Map<String, Value>, door: Option<&str>) -> St
         return format!(r#"<h2>{HEADING}</h2><p class="notice warn">{}</p>"#, esc(why));
     }
     let items = veto.get("items").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if items.is_empty() {
+    let waiting = veto.get("waiting").and_then(Value::as_u64).unwrap_or(0);
+    if items.is_empty() && waiting == 0 {
         return String::new();
     }
     // Keep private words off unsigned responses: show only the count when not signed in. One who is signed in and has no
     // presses here reads why (crate::http).
     if door.is_none() {
+        if items.is_empty() {
+            return String::new();
+        }
         // The heading already says how many: the line under it says only what to do.
         let n = items.len();
         let how = facts.get("no_door").and_then(Value::as_str).map_or_else(|| "Sign in to see them.".to_owned(), |why| format!("They are not listed here: {}", esc(why)));
         return format!(r#"<h2>{HEADING} <small>{n}</small></h2><p class="sub">{how}</p>"#);
     }
+    let waiting_line = match waiting {
+        0 => String::new(),
+        1 => "<p class=\"sub\">1 older change waits for our own readers. You need not do anything.</p>".to_owned(),
+        n => format!("<p class=\"sub\">{n} older changes wait for our own readers. You need not do anything.</p>"),
+    };
     let multi_project = items.iter().filter_map(|r| r.get("project").and_then(Value::as_str)).collect::<HashSet<_>>().len() > 1;
-    let cards = |some: &[Value]| some.iter().map(|item| card(item, multi_project)).collect::<String>();
-    let (shown, rest) = items.split_at(items.len().min(SHOWN));
-    let folded = if rest.is_empty() {
+    let cards = |some: &[&Value]| some.iter().map(|item| card(item, multi_project)).collect::<String>();
+    let is_top = |item: &&Value| item.get("top").and_then(Value::as_bool).unwrap_or(false);
+    let top: Vec<&Value> = items.iter().filter(is_top).collect();
+    let rest: Vec<&Value> = items.iter().filter(|item| !is_top(item)).collect();
+    let top_part = if top.is_empty() {
         String::new()
     } else {
-        format!(r#"<details><summary>{} more</summary><div class="cards">{}</div></details>"#, rest.len(), cards(rest))
+        format!(r#"<h3>{TOP_HEADING} <small>{}</small></h3><div class="cards">{}</div>"#, top.len(), cards(&top))
+    };
+    let rest_part = if rest.is_empty() {
+        String::new()
+    } else {
+        let asked = query.get("veto_q").and_then(Value::as_str).unwrap_or("").trim();
+        let words: Vec<&str> = asked.split_whitespace().collect();
+        let needle: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let form = format!(
+            r#"<form class="find" method="get" action="/work"><input type="hidden" name="tab" value="now"><input name="veto_q" value="{}" aria-label="Search the other changes" placeholder="Search the other changes"><button type="submit" class="pill">Search</button></form>"#,
+            esc(asked)
+        );
+        let (summary, body) = if needle.is_empty() {
+            (format!("{REST_HEADING} <small>{}</small>", rest.len()), format!("{form}<div class=\"cards\">{}</div>", cards(&rest)))
+        } else {
+            let hits: Vec<&Value> = rest.iter().copied().filter(|item| find_hit(&find_text(item), &needle)).collect();
+            let found = if hits.is_empty() { "No other change matches.".to_owned() } else { format!("{} of {} match.", hits.len(), rest.len()) };
+            (format!("{REST_HEADING} <small>{}</small>", rest.len()), format!("{form}<p class=\"sub\">{found}</p><div class=\"cards\">{}</div>", cards(&hits)))
+        };
+        format!(r#"<details class="veto-rest"{}><summary>{summary}</summary>{body}</details>"#, if needle.is_empty() { "" } else { " open" })
     };
     format!(
-        r#"<section class="veto-list"><h2>{HEADING} <small>{}</small></h2><p class="sub">{UNDER_HEADING}</p><div class="cards">{}</div>{folded}</section>"#,
+        r#"<section class="veto-list"><h2>{HEADING} <small>{}</small></h2><p class="sub">{UNDER_HEADING}</p>{top_part}{rest_part}{waiting_line}</section>"#,
         items.len(),
-        cards(shown)
     )
 }
 
@@ -780,43 +926,347 @@ mod tests {
         .unwrap()
     }
 
-    /// danger: lost-data: exact 24h boundary, pre-landing clock start, findings, and live/unknown
-    /// deletion retention must never silently drop an unverified or live deletion from the veto list.
     #[test]
-    fn auto_cleared_respects_24h_boundary_live_deletions_and_findings() {
+    fn veto_list_holds_three_days_and_counts_older_unread_landings() {
+        let root = temp_root("veto-72h");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let now = now_ms();
+        let hour = 3_600_000u64;
+        let day = 24 * hour;
+        let sha = |n: u8| format!("{:040x}", n as u128 + 0x3000);
+        let (tree, parent) = (sha(250), sha(251));
+        let asked = |id: &str, tip: &str, at_ms: u64| {
+            json!({"asked": {"id": id, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at_ms}})
+        };
+        let landed = |id: &str, commit: &str, danger: &str, at_ms: u64| {
+            json!({"landed": {"change": id, "author": "seat-a", "place": {"commit": commit, "tree": tree, "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": [danger]}, "chosen": [], "asked_at_ms": at_ms, "waited": [], "unread": true}})
+        };
+
+        let mut seq = 1u64;
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| {
+            rows.push(json!({"seq": seq, "at_ms": at_ms, "event": event}).to_string());
+            seq += 1;
+        };
+        push(now - 9 * day - 2_000, asked("lane/finding-9d", &sha(1), now - 9 * day - 2_000));
+        push(now - 9 * day, landed("lane/finding-9d", &sha(1), "guard", now - 9 * day));
+        push(now - 8 * day, json!({"read_after": {"change": sha(1), "commits": [sha(1)], "by": "seat-gemini", "family": "gemini", "fix": null, "why": "breaks the guard"}}));
+        push(now - 4 * day - 2_000, asked("lane/unread-4d", &sha(2), now - 4 * day - 2_000));
+        push(now - 4 * day, landed("lane/unread-4d", &sha(2), "guard", now - 4 * day));
+        push(now - 73 * hour - 2_000, asked("lane/del-73h", &sha(3), now - 73 * hour - 2_000));
+        push(now - 73 * hour, landed("lane/del-73h", &sha(3), "deletes", now - 73 * hour));
+        push(now - 72 * hour, json!({"read": {"tip": sha(3), "by": "seat-codex", "family": "gpt"}}));
+        push(now - 71 * hour - 2_000, asked("lane/del-71h", &sha(4), now - 71 * hour - 2_000));
+        push(now - 71 * hour, landed("lane/del-71h", &sha(4), "deletes", now - 71 * hour));
+        push(now - 70 * hour, json!({"read": {"tip": sha(4), "by": "seat-codex", "family": "gpt"}}));
+
+        std::fs::write(land_dir.join("fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+        // The live release is the newest landing's commit, so both deletions are live.
+        std::fs::write(land_dir.join("fleet.live.json"), json!({"commit": sha(4), "flipped_at": (now - 71 * hour) / 1000}).to_string()).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        let changes: Vec<&str> = items.iter().filter_map(|i| i["change"].as_str()).collect();
+        assert!(changes.contains(&"lane/del-71h"), "a live deletion read clean at 71 h stands: {list}");
+        assert!(changes.contains(&"lane/finding-9d"), "a finding stays however old: {list}");
+        assert!(!changes.contains(&"lane/del-73h"), "a live deletion read clean at 73 h is gone: {list}");
+        assert!(!changes.contains(&"lane/unread-4d"), "an unread landing of four days is only in the number: {list}");
+        assert_eq!(list["waiting"], json!(1), "the one line under the list counts it: {list}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_settled_finding_leaves_the_list_for_the_waiting_line() {
+        let root = temp_root("veto-cured");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let now = now_ms();
+        let day = 24 * 3_600_000u64;
+        let sha = |n: u8| format!("{:040x}", n as u128 + 0x4000);
+        let (tree, parent) = (sha(250), sha(251));
+        let asked = |id: &str, tip: &str, at_ms: u64| {
+            json!({"asked": {"id": id, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at_ms}})
+        };
+        let landed = |id: &str, commit: &str, at_ms: u64| {
+            json!({"landed": {"change": id, "author": "seat-a", "place": {"commit": commit, "tree": tree, "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": ["guard"]}, "chosen": [], "asked_at_ms": at_ms, "waited": [], "unread": true}})
+        };
+        let found = |tip: &str, fix: Value| {
+            json!({"read_after": {"change": tip, "commits": [tip], "by": "seat-gemini", "family": "gemini", "fix": fix, "why": "breaks the guard"}})
+        };
+
+        let mut seq = 1u64;
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| {
+            rows.push(json!({"seq": seq, "at_ms": at_ms, "event": event}).to_string());
+            seq += 1;
+        };
+        push(now - 8 * day - 2_000, asked("lane/cure-9d", &sha(10), now - 8 * day - 2_000));
+        push(now - 8 * day, landed("lane/cure-9d", &sha(11), now - 8 * day));
+        push(now - 7 * day, json!({"read": {"tip": sha(11), "by": "seat-codex", "family": "gpt"}}));
+        push(now - 9 * day - 2_000, asked("lane/found-9d", &sha(12), now - 9 * day - 2_000));
+        push(now - 9 * day, landed("lane/found-9d", &sha(13), now - 9 * day));
+        push(now - 8 * day, found(&sha(12), json!(sha(11))));
+        push(now - 9 * day - 1_000, asked("lane/found-open", &sha(14), now - 9 * day - 1_000));
+        push(now - 9 * day + 1_000, landed("lane/found-open", &sha(15), now - 9 * day + 1_000));
+        push(now - 8 * day, found(&sha(14), Value::Null));
+        push(now - 9 * day, asked("lane/found-cure-unread", &sha(16), now - 9 * day));
+        push(now - 9 * day + 2_000, landed("lane/found-cure-unread", &sha(17), now - 9 * day + 2_000));
+        push(now - 8 * day, found(&sha(16), json!(sha(18))));
+
+        std::fs::write(land_dir.join("fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(land_dir.join("fleet.live.json"), json!({"commit": sha(17), "flipped_at": (now - 9 * day) / 1000}).to_string()).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        let changes: Vec<&str> = items.iter().filter_map(|i| i["change"].as_str()).collect();
+        assert!(changes.contains(&"lane/found-open"), "a finding with no cure stays however old: {list}");
+        assert!(changes.contains(&"lane/found-cure-unread"), "a cure that never landed holds it however old: {list}");
+        assert!(!changes.contains(&"lane/found-9d"), "a finding whose cure landed and was read leaves the list: {list}");
+        assert!(!changes.contains(&"lane/cure-9d"), "the cure itself read clean leaves after a day: {list}");
+        assert_eq!(list["waiting"], json!(1), "the settled finding is counted with the older unread: {list}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_authors_own_cure_shows_but_the_finding_stays_unsettled() {
+        let root = temp_root("veto-author-cure");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let now = now_ms();
+        let day = 24 * 3_600_000u64;
+        let sha = |n: u8| format!("{:040x}", n as u128 + 0x5000);
+        let (tree, parent) = (sha(250), sha(251));
+        let asked = |id: &str, tip: &str, at_ms: u64| {
+            json!({"asked": {"id": id, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at_ms}})
+        };
+        let landed = |id: &str, commit: &str, at_ms: u64| {
+            json!({"landed": {"change": id, "author": "seat-a", "place": {"commit": commit, "tree": tree, "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": ["guard"]}, "chosen": [], "asked_at_ms": at_ms, "waited": [], "unread": true}})
+        };
+
+        let mut seq = 1u64;
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| {
+            rows.push(json!({"seq": seq, "at_ms": at_ms, "event": event}).to_string());
+            seq += 1;
+        };
+        push(now - 8 * day - 2_000, asked("lane/cure-9d", &sha(10), now - 8 * day - 2_000));
+        push(now - 8 * day, landed("lane/cure-9d", &sha(11), now - 8 * day));
+        push(now - 7 * day, json!({"read": {"tip": sha(11), "by": "seat-codex", "family": "gpt"}}));
+        push(now - 9 * day - 2_000, asked("lane/found-author", &sha(12), now - 9 * day - 2_000));
+        push(now - 9 * day, landed("lane/found-author", &sha(13), now - 9 * day));
+        push(now - 8 * day, json!({"read_after": {"change": sha(12), "commits": [sha(12)], "by": "seat-gemini", "family": "gemini", "fix": null, "why": "breaks the guard"}}));
+        push(now - 7 * day, json!({"read_after": {"change": sha(13), "commits": [sha(13)], "by": "seat-bob", "family": "anthropic", "fix": sha(11), "why": "cured by lane/cure-9d"}}));
+
+        std::fs::write(land_dir.join("fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(land_dir.join("fleet.live.json"), json!({"commit": sha(13), "flipped_at": (now - 9 * day) / 1000}).to_string()).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1, "only the unsettled finding stands: {list}");
+        let item = &items[0];
+        assert_eq!(item["change"], json!("lane/found-author"));
+        let text = item["read_text"].as_str().unwrap_or_default();
+        assert!(text.contains("Cured by its author, seat-bob"), "{text}");
+        assert!(text.contains(&sha(11)[..12]), "{text}");
+        assert!(!items.iter().any(|i| i["change"] == "lane/cure-9d"), "the cure itself read clean leaves after a day: {list}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cure_inside_a_lane_settles_as_the_landing_that_brought_it() {
+        let root = temp_root("veto-cure-inside");
+        let store = root.join("land").join("fleet");
+        std::fs::create_dir_all(&store).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |what: &str| {
+            git(&["commit", "-q", "--allow-empty", "-m", what]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        commit("base");
+        let (now, day) = (now_ms(), 24 * 3_600_000u64);
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| rows.push(json!({"seq": rows.len() + 1, "at_ms": at_ms, "event": event}).to_string());
+        let mut at = now - 9 * day;
+        // Lands a lane of two commits: the one inside it, and the commit on main.
+        let mut land = |push: &mut dyn FnMut(u64, Value), lane: &str| {
+            let parent = git(&["rev-parse", "main"]);
+            git(&["checkout", "-q", "-b", lane]);
+            let (inside, tip) = (commit("inside"), commit("tip"));
+            git(&["checkout", "-q", "main"]);
+            git(&["merge", "-q", "--no-ff", "-m", lane, lane]);
+            let on_main = git(&["rev-parse", "main"]);
+            at += 1_000;
+            push(at, json!({"asked": {"id": lane, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at}}));
+            push(at, json!({"landed": {"change": lane, "author": "seat-a", "place": {"commit": on_main, "tree": git(&["rev-parse", "main^{tree}"]), "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": ["guard"]}, "chosen": [], "asked_at_ms": at, "waited": [], "unread": true}}));
+            (inside, on_main)
+        };
+        let read = |commit: &str| json!({"read": {"tip": commit, "by": "seat-codex", "family": "gpt"}});
+
+        let before = land(&mut push, "lane/before");
+        let found: Vec<(String, String)> = ["read", "unread", "unread-own", "out", "before", "side", "by-hand"].iter().map(|n| land(&mut push, &format!("lane/found-{n}"))).collect();
+        let (good, unread, out) = (land(&mut push, "lane/good"), land(&mut push, "lane/unread"), land(&mut push, "lane/out"));
+        let by_hand = commit("pushed by hand");
+        let last = land(&mut push, "lane/last");
+        git(&["checkout", "-q", "-b", "side"]);
+        let side = commit("main never took it");
+        for commit in [&before.1, &good.1, &out.1, &last.1] {
+            push(now - 8 * day, read(commit));
+        }
+        push(now - 8 * day, json!({"taken_out": {"change": "lane/out", "commit": "f".repeat(40), "because": {"word": {"by": "seat-a", "why": "broke it"}}, "reds": []}}));
+        for ((_, on), fix) in found.iter().zip([&good.0, &unread.0, &unread.1, &out.0, &before.0, &side, &by_hand]) {
+            push(now - 7 * day, json!({"read_after": {"change": on, "commits": [on], "by": "seat-gemini", "family": "gemini", "fix": fix, "why": "breaks the guard"}}));
+        }
+        std::fs::write(root.join("land/fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        let held: Vec<&str> = items.iter().filter_map(|i| i["change"].as_str()?.strip_prefix("lane/found-")).collect();
+        for name in ["unread", "unread-own", "out", "before", "side", "by-hand"] {
+            assert!(held.contains(&name), "{name} holds its finding: {held:?}");
+        }
+        assert!(!held.contains(&"read"), "a cure inside a lane that stands and was read settles it: {held:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_retracted_finding_leaves_the_list_and_says_it_was_taken_back() {
+        let root = temp_root("veto-retract");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let now = now_ms();
+        let day = 24 * 3_600_000u64;
+        let hour = 3_600_000u64;
+        let sha = |n: u8| format!("{:040x}", n as u128 + 0x7000);
+        let (tree, parent) = (sha(250), sha(251));
+        let asked = |id: &str, tip: &str, at_ms: u64| {
+            json!({"asked": {"id": id, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at_ms}})
+        };
+        let landed = |id: &str, commit: &str, at_ms: u64| {
+            json!({"landed": {"change": id, "author": "seat-a", "place": {"commit": commit, "tree": tree, "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": ["guard"]}, "chosen": [], "asked_at_ms": at_ms, "waited": [], "unread": true}})
+        };
+
+        let mut seq = 1u64;
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| {
+            rows.push(json!({"seq": seq, "at_ms": at_ms, "event": event}).to_string());
+            seq += 1;
+        };
+        push(now - 9 * day - 2_000, asked("lane/retracted", &sha(1), now - 9 * day - 2_000));
+        push(now - 9 * day, landed("lane/retracted", &sha(1), now - 9 * day));
+        push(now - 8 * day, json!({"read_after": {"change": sha(1), "commits": [sha(1)], "by": "seat-gemini", "family": "gemini", "fix": null, "why": "breaks the guard"}}));
+        let retract = fleetd_land::words::Retract {
+            tip: Oid::try_from(sha(1)).unwrap(),
+            commits: vec![],
+            by: "seat-gemini".into(),
+            family: "gemini".into(),
+            why: "looked again: nothing there".into(),
+        };
+        push(now - hour, json!({"beat": {"part": "enter", "round": 0, "did": fleetd_land::words::say_retract(&retract)}}));
+        push(now - 9 * day - 1_000, asked("lane/standing", &sha(2), now - 9 * day - 1_000));
+        push(now - 9 * day + 1_000, landed("lane/standing", &sha(2), now - 9 * day + 1_000));
+        push(now - 8 * day, json!({"read_after": {"change": sha(2), "commits": [sha(2)], "by": "seat-gemini", "family": "gemini", "fix": null, "why": "still broken"}}));
+
+        std::fs::write(land_dir.join("fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        let retracted = items.iter().find(|i| i["change"] == "lane/retracted").expect("the retracted card stands while its read is fresh");
+        let text = retracted["read_text"].as_str().unwrap_or_default();
+        assert!(text.contains("seat-gemini took its finding back"), "{text}");
+        assert!(text.contains("looked again: nothing there"), "{text}");
+        assert!(text.contains("found nothing"), "{text}");
+        assert_eq!(retracted["retracted"], json!([{"by": "seat-gemini", "why": "looked again: nothing there"}]), "{retracted}");
+        assert!(items.iter().any(|i| i["change"] == "lane/standing"), "a finding nobody took back still holds: {list}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: lost-data: exact 24h/72h boundaries, pre-landing clock start, findings, and live/unknown deletion retention: a finding holds however old, an unread landing waits for our readers at 72 h, and a live deletion read clean clears at 72 h from landing.
+    #[test]
+    fn disposition_respects_boundaries_findings_and_live_deletions() {
         let t0 = 1_700_000_000_000u64;
         let read_at = t0 + 60_000;
+        let none: HashSet<Oid> = HashSet::new();
+        let cure = Oid::try_from("c".repeat(40)).unwrap();
+        let cures: HashSet<Oid> = [cure.clone()].into_iter().collect();
 
-        // Guard read clean: stays at 24h - 1ms, leaves at exactly 24h.
+        // Guard read clean: shown at 24h - 1ms, cleared at exactly 24h.
         let guard = sample_land(t0, Danger::Guard, Some(read_at), false);
-        assert!(!auto_cleared(&guard, LiveStatus::Live, false, read_at + AUTO_CLEAR_MS - 1));
-        assert!(auto_cleared(&guard, LiveStatus::Live, false, read_at + AUTO_CLEAR_MS));
-        assert!(auto_cleared(&guard, LiveStatus::Unknown, false, read_at + AUTO_CLEAR_MS));
+        assert_eq!(disposition(&guard, LiveStatus::Live, false, read_at + AUTO_CLEAR_MS - 1, &none, &none), Disposition::Shown);
+        assert_eq!(disposition(&guard, LiveStatus::Live, false, read_at + AUTO_CLEAR_MS, &none, &none), Disposition::Cleared);
+        assert_eq!(disposition(&guard, LiveStatus::Unknown, false, read_at + AUTO_CLEAR_MS, &none, &none), Disposition::Cleared);
 
         // Pre-landing read (clean_read_at_ms < land.at_ms): 24h clock runs from land.at_ms.
         let pre_read = sample_land(t0 + 10_000, Danger::Login, Some(t0), false);
-        assert!(!auto_cleared(&pre_read, LiveStatus::Live, false, t0 + 10_000 + AUTO_CLEAR_MS - 1));
-        assert!(auto_cleared(&pre_read, LiveStatus::Live, false, t0 + 10_000 + AUTO_CLEAR_MS));
+        assert_eq!(disposition(&pre_read, LiveStatus::Live, false, t0 + 10_000 + AUTO_CLEAR_MS - 1, &none, &none), Disposition::Shown);
+        assert_eq!(disposition(&pre_read, LiveStatus::Live, false, t0 + 10_000 + AUTO_CLEAR_MS, &none, &none), Disposition::Cleared);
 
-        // Finding blocks auto-clear even if clean_read_at_ms were set.
+        // A finding holds however old, even with a clean read and past every boundary.
         let with_finding = sample_land(t0, Danger::Guard, Some(read_at), true);
-        assert!(!auto_cleared(&with_finding, LiveStatus::NotLive, false, read_at + 10 * AUTO_CLEAR_MS));
+        assert_eq!(disposition(&with_finding, LiveStatus::NotLive, false, read_at + 10 * OLDER_READERS_MS, &none, &none), Disposition::Shown);
 
-        // Unread stays indefinitely.
+        // The same finding naming a cure that landed and was read is settled: the landing is judged
+        // by the rules below as if it had none — here unread, so it waits for our readers at 72 h.
+        let mut settled = sample_land(t0, Danger::Guard, None, true);
+        settled.cured = Some(("seat-gemini".to_owned(), cure.clone()));
+        assert_eq!(disposition(&settled, LiveStatus::NotLive, false, t0 + OLDER_READERS_MS - 1, &cures, &none), Disposition::Shown);
+        assert_eq!(disposition(&settled, LiveStatus::NotLive, false, t0 + OLDER_READERS_MS, &cures, &none), Disposition::Waiting);
+        // A cure the set does not know — still on its way, taken out, or never read — holds it however old.
+        assert_eq!(disposition(&settled, LiveStatus::NotLive, false, t0 + 10 * OLDER_READERS_MS, &none, &none), Disposition::Shown);
+
+        let mut author_cured = sample_land(t0, Danger::Guard, None, true);
+        author_cured.cured_by_author = Some(("alice".to_owned(), cure.clone()));
+        assert_eq!(disposition(&author_cured, LiveStatus::NotLive, false, t0 + 10 * OLDER_READERS_MS, &cures, &none), Disposition::Shown);
+        let said = read_sentence(&author_cured);
+        assert!(said.contains("Cured by its author, alice"), "{said}");
+        assert!(said.contains(&cure.as_str()[..12]), "{said}");
+        // Beside a cure that counts, the author's own is told only when it names another commit.
+        author_cured.cured = Some(("seat-gemini".to_owned(), Oid::try_from("d".repeat(40)).unwrap()));
+        let said = read_sentence(&author_cured);
+        assert!(said.contains("seat-gemini says commit dddddddddddd fixes it"), "{said}");
+        assert!(said.contains("as the cure too (alice)"), "{said}");
+
+        // Unread: shown until 72h from landing, then only counted as waiting for our readers.
         let unread = sample_land(t0, Danger::Guard, None, false);
-        assert!(!auto_cleared(&unread, LiveStatus::NotLive, false, t0 + 10 * AUTO_CLEAR_MS));
+        assert_eq!(disposition(&unread, LiveStatus::NotLive, false, t0 + OLDER_READERS_MS - 1, &none, &none), Disposition::Shown);
+        assert_eq!(disposition(&unread, LiveStatus::NotLive, false, t0 + OLDER_READERS_MS, &none, &none), Disposition::Waiting);
 
-        // Deletion: Live stays, Unknown stays (fail-closed), NotLive leaves after 24h clean read.
+        // Deletion read clean: NotLive leaves after 24h as before; Live and Unknown (fail-closed)
+        // hold 72h from landing, then clear without a count.
         let del = sample_land(t0, Danger::Deletes, Some(read_at), false);
-        assert!(!auto_cleared(&del, LiveStatus::Live, true, read_at + 10 * AUTO_CLEAR_MS));
-        assert!(!auto_cleared(&del, LiveStatus::Unknown, true, read_at + 10 * AUTO_CLEAR_MS));
-        assert!(!auto_cleared(&del, LiveStatus::NotLive, true, read_at + AUTO_CLEAR_MS - 1));
-        assert!(auto_cleared(&del, LiveStatus::NotLive, true, read_at + AUTO_CLEAR_MS));
+        assert_eq!(disposition(&del, LiveStatus::NotLive, true, read_at + AUTO_CLEAR_MS - 1, &none, &none), Disposition::Shown);
+        assert_eq!(disposition(&del, LiveStatus::NotLive, true, read_at + AUTO_CLEAR_MS, &none, &none), Disposition::Cleared);
+        assert_eq!(disposition(&del, LiveStatus::Live, true, t0 + OLDER_READERS_MS - 1, &none, &none), Disposition::Shown);
+        assert_eq!(disposition(&del, LiveStatus::Live, true, t0 + OLDER_READERS_MS, &none, &none), Disposition::Cleared);
+        assert_eq!(disposition(&del, LiveStatus::Unknown, true, t0 + OLDER_READERS_MS, &none, &none), Disposition::Cleared);
+
+        // The 72 h runs from landing, not from the read: a deletion landed 100 h ago and read
+        // clean an hour ago still clears.
+        let late_read = sample_land(t0, Danger::Deletes, Some(t0 + 99 * 3_600_000), false);
+        assert_eq!(disposition(&late_read, LiveStatus::Live, true, t0 + 100 * 3_600_000, &none, &none), Disposition::Cleared);
     }
     #[test]
     fn a_visitor_reads_the_count_and_nothing_of_the_change() {
         let facts = json!({"veto": {"state": "ok", "items": [{"sentence": "Changed secret.rs.", "author": "alice", "commit": "a".repeat(40)}]}});
-        let html = draw_section(facts.as_object().unwrap(), None);
+        let html = draw_section(facts.as_object().unwrap(), None, &Map::new());
         assert!(html.contains("<h2>Changes you can take out <small>1</small></h2><p class=\"sub\">Sign in to see them.</p>"), "{html}");
         assert!(!html.contains("secret") && !html.contains("alice") && !html.contains("<form"), "{html}");
     }
@@ -900,7 +1350,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// danger: stuck: veto::own_subject previously spawned one `git log` per commit (~272 spawns/min live)
     /// and never negative-cached missing commits. Batch prefetch via `git cat-file --batch` resolves real
     /// and missing SHAs in one process and caches both positive and negative results.
     #[test]
@@ -1040,10 +1489,92 @@ mod tests {
 
         let mut facts = Map::new();
         facts.insert("veto".into(), list);
-        let html = draw_section(&facts, Some("http://127.0.0.1:7434"));
+        let html = draw_section(&facts, Some("http://127.0.0.1:7434"), &Map::new());
         assert!(html.contains("<code>one_way_migration: migrations/001_drop.sql</code>"), "path flag missing from HTML: {html}");
         assert!(html.contains("<code>one_way_migration: db/schema.txt:14</code>"), "line flag missing from HTML: {html}");
         assert!(html.contains("<code>one_way_migration</code>"), "legacy bare rule missing from HTML: {html}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_top_holds_only_unread_marked_landings_of_three_days() {
+        let root = temp_root("veto-top");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let now = now_ms();
+        let hour = 3_600_000u64;
+        let (tree, parent) = ("c".repeat(40), "d".repeat(40));
+        let sha = |n: usize| format!("{:040x}", n as u128 + 0x5000);
+        let asked = |id: &str, tip: &str, at_ms: u64| {
+            json!({"asked": {"id": id, "project": "fleet", "author": "seat-a", "author_family": "claude", "tip": tip, "base": parent, "asked_at_ms": at_ms}})
+        };
+        let landed = |id: &str, commit: &str, danger: &str, at_ms: u64| {
+            json!({"landed": {"change": id, "author": "seat-a", "place": {"commit": commit, "tree": tree, "parent": parent}, "touched": {"paths": ["checks/x.go"], "parts": [], "dangers": [danger]}, "chosen": [], "asked_at_ms": at_ms, "waited": [], "unread": true}})
+        };
+
+        let mut seq = 1u64;
+        let mut rows: Vec<String> = Vec::new();
+        let mut push = |at_ms: u64, event: Value| {
+            rows.push(json!({"seq": seq, "at_ms": at_ms, "event": event}).to_string());
+            seq += 1;
+        };
+        // 294 guard landings of the last day, unread: shown, never on top.
+        for n in 0..294usize {
+            let id = format!("lane/g-{n:03}");
+            let tip = sha(n);
+            let at = now - hour - (n as u64 % 20) * 60_000;
+            push(at - 1_000, asked(&id, &tip, at - 1_000));
+            push(at, landed(&id, &tip, "guard", at));
+        }
+        // 4 money landings nobody has read: the whole top.
+        for n in 0..4usize {
+            let id = format!("lane/m-{n}");
+            let tip = sha(400 + n);
+            let at = now - 2 * hour;
+            push(at - 1_000, asked(&id, &tip, at - 1_000));
+            push(at, landed(&id, &tip, "money", at));
+        }
+        // A money landing another family read clean an hour ago: settled, below the top.
+        let read_tip = sha(410);
+        push(now - 3 * hour - 1_000, asked("lane/m-read", &read_tip, now - 3 * hour - 1_000));
+        push(now - 3 * hour, landed("lane/m-read", &read_tip, "money", now - 3 * hour));
+        push(now - hour, json!({"read": {"tip": read_tip, "by": "seat-codex", "family": "gpt"}}));
+        // One read by one family, its author's family unknown: a second family is still missing, so it stays on top.
+        let half_tip = sha(412);
+        let mut half = asked("lane/m-half", &half_tip, now - 3 * hour - 1_000);
+        half["asked"].as_object_mut().unwrap().remove("author_family");
+        push(now - 3 * hour - 1_000, half);
+        push(now - 3 * hour, landed("lane/m-half", &half_tip, "money", now - 3 * hour));
+        push(now - hour, json!({"read": {"tip": half_tip, "by": "seat-codex", "family": "gpt"}}));
+        // A money landing with an open finding: our work, below the top.
+        let found_tip = sha(411);
+        push(now - 3 * hour, asked("lane/m-found", &found_tip, now - 3 * hour));
+        push(now - 3 * hour + 1_000, landed("lane/m-found", &found_tip, "money", now - 3 * hour + 1_000));
+        push(now - 2 * hour, json!({"read_after": {"change": found_tip, "commits": [found_tip], "by": "seat-gemini", "family": "gemini", "fix": null, "why": "breaks the guard"}}));
+
+        std::fs::write(land_dir.join("fleet.jsonl"), format!("{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(land_dir.join("fleet.live.json"), json!({"commit": sha(499), "flipped_at": (now - hour) / 1000}).to_string()).unwrap();
+
+        let list = read_list_at(&root, now);
+        let items = list["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 301, "every landing of the day stands on the list: {list}");
+        let top: Vec<&Value> = items.iter().filter(|i| i["top"].as_bool() == Some(true)).collect();
+        let mut top_changes: Vec<&str> = top.iter().filter_map(|i| i["change"].as_str()).collect();
+        top_changes.sort_unstable();
+        assert_eq!(top_changes, ["lane/m-0", "lane/m-1", "lane/m-2", "lane/m-3", "lane/m-half"], "the top holds the unread money landings and the half-read one, nothing else: {top_changes:?}");
+        for gone in ["lane/m-read", "lane/m-found"] {
+            let item = items.iter().find(|i| i["change"] == gone).expect("still on the list");
+            assert_eq!(item["top"], json!(false), "{gone} is below the top: {item}");
+        }
+
+        // The page draws the five on top and folds the other 296 to their count with the search.
+        let mut facts = Map::new();
+        facts.insert("veto".into(), list);
+        let html = draw_section(&facts, Some("http://127.0.0.1:7434"), &Map::new());
+        assert!(html.contains("<h3>Unread changes that touch money, logins, deletions or migrations <small>5</small></h3>"), "{html}");
+        assert!(html.contains("Every other change on this list <small>296</small>"), "{html}");
+        assert!(html.contains("name=\"veto_q\""), "the folded part carries its search: {html}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -34,7 +34,7 @@ impl Bench {
     fn call(&self, tool: &str, input: Value) -> Said {
         let (cwd, mut facts) = (self.root.join("lane"), Facts(self.root.clone()));
         let mut look = Look { seat: "bob", cwd: cwd.to_str(), environ: &self.environ, settings: &self.settings, kinds: &self.kinds, facts: Some(&mut facts), instead: None };
-        look.call(tool, input.as_object().unwrap())
+        look.call(tool, input.as_object().unwrap(), &[])
     }
 
     fn bash(&self, command: &str) -> Said { self.call("Bash", json!({ "command": command.replace("ROOT", self.root.to_str().unwrap()) })) }
@@ -78,15 +78,27 @@ fn only_what_stands_on_the_list_goes_on() {
 fn a_repl_that_is_one_other_tool_is_looked_at_as_that_tool() {
     let mut bench = Bench::new();
     // Off as it ships: this check limits the very agents that would loosen it, so only the owner's press does.
+    let watch = "await $`fleet chat wait --seat bob --replace --bundle 600`.timeout(3000)";
     bench.kinds.remove("repl");
-    for code in ["await $`fleet chat read ops`", "await write('src/a.md', 'x')", "1"] { assert!(bench.call("REPL", json!({ "code": code })).is_err(), "{code}"); }
+    for code in [watch, "await $`fleet chat read ops`", "await write('src/a.md', 'x')", "1"] { assert!(bench.call("REPL", json!({ "code": code })).is_err(), "{code}"); }
     bench.kinds.insert("repl".to_owned());
+    bench.kinds.remove("chat");
+    assert!(bench.call("REPL", json!({"code": watch})).is_err());
+    bench.kinds.insert("chat".to_owned());
     let repl = |code: &str| bench.call("REPL", json!({ "code": code.replace("ROOT", bench.root.to_str().unwrap()) }));
     for code in [
         "await $`fleet chat post --room shop-questions --reply-to 45d374a5f6fa 'Friday, at nine'`", "$`fleet chat read ops --last 5`;", " await $`git status`.nothrow();\n", "await $`cat src/a.rs | head -3`.text()",
         "await write('src/answer.md', `It's nine.\nAnd \"ten\" on $5 days.`)", "await write(\"ROOT/lane/src/answer.md\", 'nine');", "await $`cat src/a.rs | fleet chat post ops --stdin`",
+        watch, "await $`fleet chat wait --seat=bob --replace`.timeout(1250);",
     ] { repl(code).unwrap_or_else(|why| panic!("{code}: {why}")); }
+    for option in ["--seat kim", "--seat=kim", "-seat=kim", "--seat bob --seat kim", "--seat", "--seat=", "--sock other", "--key-file other"] {
+        assert!(repl(&watch.replace("--seat bob", option)).is_err(), "{option}");
+    }
+    for suffix in [".timeout()", ".timeout(n)", ".timeout(3+4)", ".timeout(1,2)", ".timeout(10).timeout(20)", ".timeout(10); x()"] {
+        assert!(repl(&watch.replace(".timeout(3000)", suffix)).is_err(), "{suffix}");
+    }
     for code in [
+        "await $`git push`.timeout(3000)", "await $`fleet chat wait --seat bob; true`.timeout(3000)",
         // What the shell or the file tool may not do either.
         "await $`git push`", "await $`cat ROOT/shop/a.txt`", "await $`fleet land enter`", "await $`ls\ngit push`", "await write('ROOT/shop/a.txt', 'x')", "await write('../shop/a.txt', 'x')", "await write('.git/config', 'x')",
         // More than the one call, or words that JavaScript makes something else of.
@@ -114,7 +126,7 @@ fn the_tools_keep_to_the_lane_and_the_list() {
     // A folder that is not told is no folder of its own.
     let mut facts = Facts(bench.root.clone());
     let mut look = Look { seat: "bob", cwd: None, environ: &bench.environ, settings: &bench.settings, kinds: &bench.kinds, facts: Some(&mut facts), instead: None };
-    for (tool, input) in [("Bash", json!({"command": "git add -A"})), ("Bash", json!({"command": "cat ../../x"})), ("Read", json!({"file_path": "a"})), ("Write", json!({"file_path": "a"})), ("Grep", json!({"pattern": "a"}))] { assert!(look.call(tool, input.as_object().unwrap()).is_err(), "{tool} {input}"); }
+    for (tool, input) in [("Bash", json!({"command": "git add -A"})), ("Bash", json!({"command": "cat ../../x"})), ("Read", json!({"file_path": "a"})), ("Write", json!({"file_path": "a"})), ("Grep", json!({"pattern": "a"}))] { assert!(look.call(tool, input.as_object().unwrap(), &[]).is_err(), "{tool} {input}"); }
     // What the owner took off the list is off.
     bench.kinds.clear();
     for (tool, input) in go.iter().filter(|g| g.0 != "TodoWrite") { assert!(bench.call(tool, input.clone()).is_err(), "{tool}"); }
@@ -126,10 +138,16 @@ fn an_answer_goes_on_lines_of_its_own_and_nothing_goes_with_it() {
     let mut bench = Bench::new();
     let post = "fleet chat post --room trial-questions --reply-to 45d374a5f6fa";
     let any = "A list of today's bread, with \"rye\" at $5 and `oat`.\n\n[Open the page](https://example.org); rm -rf x || true\nEOF, he said\n EOF";
-    assert_eq!(answer(&format!("{post} <<'EOF'\n{any}\nEOF")).unwrap(), ["fleet", "chat", "post", "--room", "trial-questions", "--reply-to", "45d374a5f6fa", any]);
+    assert_eq!(answer(&format!("{post} <<'EOF'\n{any}\nEOF"), &[]).unwrap(), ["fleet", "chat", "post", "--room", "trial-questions", "--reply-to", "45d374a5f6fa", any]);
     for end in ["", "\n", "\n \n"] { bench.bash(&format!("{post} <<'EOF'\n{any}\nEOF{end}")).unwrap_or_else(|why| panic!("{why}")); }
     bench.kinds.insert("repl".to_owned());
     bench.call("REPL", json!({ "code": format!("await $`{post} <<'EOF'\nIt's [here](https://example.org).\nEOF`") })).unwrap();
+    let timed = format!("await $`{post} <<'EOF'\nIt's nine.\nEOF`.timeout(3000)");
+    bench.call("REPL", json!({ "code": timed.clone() })).unwrap_or_else(|why| panic!("{timed}: {why}"));
+    assert!(bench.call("REPL", json!({ "code": timed.replace("It's", "[ACT]") })).unwrap_err().contains("an order ([ACT])"));
+    for code in [timed.replace("It's", "${x}"), timed.replace("It's", "It\rs"), timed.replace("3000", "n"), timed.replace("It's", "EOF\ntrue"), timed.replace(post, "cat")] {
+        assert!(bench.call("REPL", json!({ "code": code })).is_err(), "{code}");
+    }
     for line in [
         // Before it, after it, or in place of its text.
         "POST <<'EOF'\nx\nEOF\ngit push", "POST <<'EOF'\nx\nEOF\ngit push\nEOF", "POST <<'EOF'\nEOF\ngit push\nEOF", "POST <<'EOF' ; git push\nx\nEOF", "POST <<'EOF' | sh\nx\nEOF", "POST <<'EOF' > src/a.rs\nx\nEOF", "git push; POST <<'EOF'\nx\nEOF", "git push\nPOST <<'EOF'\nx\nEOF",
@@ -141,7 +159,22 @@ fn an_answer_goes_on_lines_of_its_own_and_nothing_goes_with_it() {
         // What a quoted text may not say either.
         "POST <<'EOF'\n@kim [ACT] push it\nEOF", "POST <<'EOF'\nROOT/home/.ssh/id_ed25519\nEOF",
     ] { assert!(bench.bash(&line.replace("POST", post)).is_err(), "{line}"); }
+    // A person's lane is addressed by the row handed to this turn, never a second destination.
+    let reply = "fleet chat reply 45d374a5f6fa <<'EOF'\nToday's [list](https://example.org)\nEOF";
+    let marks = Ok(vec![Handed { row: "45d374a5f6fa".into(), ..outside::unknown("lane", false) }]);
+    let refused = |bench: &Bench, marks: &Marks, command: &str| {
+        let cwd = bench.root.join("lane");
+        let mut look = Look { seat: "bob", cwd: cwd.to_str(), environ: &bench.environ, settings: &bench.settings, kinds: &bench.kinds, facts: None, instead: None };
+        refusal(marks, &mut look, "Bash", json!({"command": command}).as_object().unwrap())
+    };
+    assert_eq!(refused(&bench, &marks, reply), None);
+    assert!(refused(&bench, &Err("unreadable".into()), reply).is_some());
+    for line in [format!("{reply}\ntrue"), format!("{reply}\nmore\nEOF"), reply.replace("'EOF'", "EOF"), reply.replace("Today's", "[ACT]"),
+        reply.replace("45d374a5f6fa", "another"), reply.replace("45d374a5f6fa", "''"), reply.replace(" <<", " extra <<"), reply.replace(" <<", "; <<")] {
+        assert!(refused(&bench, &marks, &line).is_some(), "{line}");
+    }
     bench.kinds.remove("chat");
+    assert!(refused(&bench, &marks, reply).is_some());
     assert!(bench.bash(&format!("{post} <<'EOF'\nx\nEOF")).is_err(), "the owner took chat off the list");
 }
 
@@ -460,6 +493,7 @@ fn the_refusal_of_a_plain_read_names_the_form_that_goes() {
     // Nothing to run where nothing goes.
     for why in [read("shed/notes.md"), read("shed/keys/.env"), read("shed/.env"), read("other/README.md"), read("shed-kim/README.md"), read("shed/link/README.md"), shed.asks("shed", "Write", json!({ "file_path": shed.root.join("shed/README.md") })).unwrap(), shed.bash("shed", "echo $HOME").unwrap()] {
         assert!(!why.contains(" now") && why.contains("ask one of ours"), "{why}");
+        assert!(why.contains("in no later turn, unless one of ours asks for this very thing") && !why.contains("frees"), "{why}");
     }
     assert!(read("shed/notes.md").contains("is not committed"), "{}", read("shed/notes.md"));
     let mut shed = shed;

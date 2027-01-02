@@ -29,7 +29,7 @@ const VALUE_FLAGS: readonly string[] = [
   "--room", "-r", "--sock", "--as", "--seat", "--to", "--reply-to", "--kind", "--thread",
   "--from", "--limit", "--after", "--id", "--format", "--file", "-f",
   "--dm", "--idempotency-key", "--hold-why", "--body-file",
-  "--foreign-service", "--foreign-channel", "--foreign-author", "--foreign-id",
+  "--foreign-service", "--foreign-channel", "--foreign-author", "--foreign-id", "--foreign-owner",
   "--marker", "--class", "--hold-class", "--project", "--fabd-repo", "--hold",
 ];
 

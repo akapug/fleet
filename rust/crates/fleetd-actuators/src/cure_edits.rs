@@ -141,22 +141,10 @@ pub(crate) struct Hunk<'a> {
 
 /// The hunks of a diff that has git's own first line before each file (fire_cure::with_heads).
 pub(crate) fn hunks(patch: &str) -> Vec<Hunk<'_>> {
-    let mut out: Vec<Hunk<'_>> = Vec::new();
-    let (mut path, mut inside) = ("", false);
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") {
-            (path, inside) = ("", false);
-        } else if let Some(head) = line.strip_prefix("@@ ") {
-            inside = true;
-            let at = head.trim_start_matches('-').split([',', ' ']).next().and_then(|n| n.parse().ok()).unwrap_or(1);
-            out.push(Hunk { path, at, lines: Vec::new() });
-        } else if let Some(hunk) = out.last_mut().filter(|_| inside) {
-            hunk.lines.push(line);
-        } else if let Some(to) = line.strip_prefix("+++ b/") {
-            path = to.trim_end();
-        }
-    }
-    out
+    crate::cure_diff::parse_hunks(patch)
+        .into_iter()
+        .map(|h| Hunk { path: h.path, at: h.old_from, lines: h.lines })
+        .collect()
 }
 
 /// The file's own lines where each hunk of a refused diff seems to mean, numbered: where most of its old lines stand close together,

@@ -4,7 +4,7 @@
 //! A caller may die at any moment: its change is copied into the project's store and written to the log as asked before
 //! anything else happens, and what became of it stands in the log. Asked again with the same tip, it gets that same answer.
 
-use crate::kinds::{Because, Change, ChangeId, Entered, Fault, Landed, Oid, Proof, Project, ReadFirst, Refusal, Request, Through};
+use crate::kinds::{held, Because, Change, ChangeId, Entered, Fault, Landed, Oid, Proof, Project, ReadFirst, Refusal, Request, Through};
 use crate::log::{Entry, Event, Log, Rows};
 use crate::readers::{self, is_unknown, ReadSince, Reader};
 use crate::right;
@@ -16,7 +16,7 @@ use fleetd_infra::fabhome;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Under the fleet home: NAME.jsonl is the log of project NAME, NAME/ its object store.
@@ -141,6 +141,8 @@ struct Book {
     could_not_tell: BTreeMap<Oid, String>,
     /// By commit: the files it puts back to an older main.
     put_back: BTreeMap<Oid, String>,
+    /// By commit: what a merge of the lane set back on its way in.
+    drops: BTreeMap<Oid, String>,
     inside: BTreeSet<String>,
     /// By change: when it was refused, while no ask by hand has been given that refusal. Kept in memory only.
     unheard: BTreeMap<ChangeId, u64>,
@@ -172,10 +174,6 @@ enum State {
     Landed(Box<Landed>),
     Refused(Refusal),
     Out(Because),
-}
-
-fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Stands behind the name, or the reason, that an order by hand brings into the log.
@@ -324,6 +322,7 @@ impl Desk {
         let read_as = book.read_as.get(&change.tip).filter(|_| landed).cloned();
         let could_not_tell = book.could_not_tell.get(&change.tip).filter(|_| landed).cloned();
         let put_back = book.put_back.get(&change.tip).cloned();
+        let drops = book.drops.get(&change.tip).filter(|_| landed).cloned();
         let past = book.past.get(&change.tip).into_iter().flatten().cloned();
         let no_hand = if !landed {
             book.last.get(branch_of(&change.id)).and_then(|(c, st)| match st {
@@ -341,7 +340,7 @@ impl Desk {
         } else {
             None
         };
-        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(put_back).chain(past).chain(no_hand).collect())
+        Ok(book.back.get(&change.tip).cloned().into_iter().chain(drops).chain(judged).chain(read_as).chain(could_not_tell).chain(put_back).chain(past).chain(no_hand).collect())
     }
 
     /// The other reds of the batch that answered this change, which the part that entered it carries out of the pass that
@@ -627,6 +626,9 @@ impl Desk {
     }
 
     fn reads(room: &Room, project: &Project, tip: &str, by: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time, (said, why): (Option<Said>, Option<String>)) -> Result<(Oid, String), Fault> {
+        if let Some(fault) = one_argument(tip, "fleet land read SHA WORDS") {
+            return Err(fault);
+        }
         let mut book = held(&room.book);
         book.read(&room.log)?;
         let sha = is_sha(tip);
@@ -685,7 +687,7 @@ impl Desk {
                                         return Err(Fault(format!("cannot verify a cross-family read of {} without {author}'s family. Next: fleet seat set {author} --family NAME", change.0)));
                                     }
                                     if !readers::counts(by, &own, &author, &theirs) {
-                                        return Err(Fault(format!("{} is {author}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.0)));
+                                        return Err(Fault(format!("{} is {author}'s ({theirs}) and {by} is {own}. Next: {}", change.0, who_reads(&cross_family_readers(&room.dir, project, &author, &theirs)))));
                                     }
                                     let line = format!("{by} ({own}) has read {tip}, the squash merge commit that landed {}: recorded", change.0);
                                     room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own.clone(), said: said.clone(), why: why.clone() })?;
@@ -709,12 +711,17 @@ impl Desk {
         book.not_given_up(&change.tip)?;
         let (theirs, own) = (family_of_author(project, &change, family_of), family(by)?);
         if !readers::counts(by, &own, &change.author, &theirs) {
-            return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.id.0, change.author)));
+            return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}. Next: {}", change.id.0, change.author, who_reads(&cross_family_readers(&room.dir, project, &change.author, &theirs)))));
         }
         let mut line = format!("{by} has read {} ({}) of {}", change.id.0, change.tip, change.author);
         let all = [book.reads.of(&change.tip), &[(by.to_owned(), own.clone())]].concat();
         if !readers::enough(&change.author, &theirs, &all) {
             line += &format!(". No record names the model family of {}, so one more seat, of another family than {own}, reads it too", change.author);
+        }
+        if why.as_deref().is_some_and(|w| !w.starts_with(words::NO_IS_WRONG)) {
+            if let Some(no) = book.reads.no_of_another(&change, by) {
+                return Err(Fault(words::say_yes_over_no(no)));
+            }
         }
         room.log.append(time.now_ms(), Event::Read { tip: change.tip.clone(), by: by.to_owned(), family: own, said, why})?;
         Ok((change.tip.clone(), line))
@@ -739,7 +746,7 @@ impl Desk {
     ) -> Result<(Vec<String>, bool), Fault> {
         let room = self.room(&project.name)?;
         let rows = room.log.after(0, usize::MAX)?;
-        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip)?;
+        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip, "fleet land unread found SHA WHY")?;
         let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
         let on_main = || -> Result<Option<Landed>, Fault> {
             // fail-open-allow: a commit that is not here yet is on no main
@@ -855,13 +862,11 @@ impl Desk {
         let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
         let _guard = held(&room.book);
         let rows = room.log.after(0, usize::MAX)?;
-        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip)?;
+        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip, "fleet land read SHA --hand")?;
         let brought = part.as_ref().and_then(|p| p.brought(&tip).ok().flatten());
         let landed = brought.or_else(|| landed_by_commit.cloned()).or_else(|| answered_at(&rows, &tip)).or_else(|| landed_at(&rows, &tip));
         let oids = change_oids(&rows, &tip, asked, landed.as_ref());
-        let short = &tip.as_str()[..12];
-        let change_name = asked.map(|c| c.id.0.as_str()).or_else(|| landed.as_ref().map(|l| l.change.0.as_str()));
-        let label = change_name.map_or_else(|| short.to_owned(), |name| format!("{short} ({name})"));
+        let label = change_name_of(asked, landed.as_ref(), &tip);
         let caller = seat_of(by);
         if let Some(holder) = hand_of_change(&rows, &oids, &self.dir) {
             if !same_seat(Some(&self.dir), &holder, caller) {
@@ -877,7 +882,7 @@ impl Desk {
     pub fn not_mine(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
         let room = self.room(&project.name)?;
         let rows = room.log.after(0, usize::MAX)?;
-        let (tip, asked, _) = resolve_commit(&rows, project, tip)?;
+        let (tip, asked, _) = resolve_commit(&rows, project, tip, "fleet land read SHA --not-mine WHY")?;
         let Some(c) = asked else {
             return Err(Fault(format!("{tip} is no change handed in that a reader is asked of. Next: name the commit of a change that was asked")));
         };
@@ -895,6 +900,50 @@ impl Desk {
         room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_not_mine(&nm), ended: None })?;
         let hold = if project.reader_ms(&c.author).is_some() { ", and the wait for its reader ends" } else { "" };
         Ok((vec![format!("{by} ({own}) gives no word on {} ({}): it is no read{hold}", &c.tip.as_str()[..12], c.id.0)], true))
+    }
+
+    pub fn retract(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+        let room = self.room(&project.name)?;
+        let rows = room.log.after(0, usize::MAX)?;
+        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip, "fleet land read SHA --retract WHY")?;
+        let landed = landed_by_commit.cloned().or_else(|| answered_at(&rows, &tip)).or_else(|| landed_at(&rows, &tip));
+        let oids = change_oids(&rows, &tip, asked, landed.as_ref());
+        let names = |o: &Oid| oids.contains(o);
+        let seat = seat_of(by);
+        // The newest first: a finding posted after the mark stands again and can be taken back again.
+        let posted = rows.iter().rposition(|e| match &e.event {
+            Event::Beat { did, .. } => words::no(did).is_some_and(|n| seat_of(&n.by).eq_ignore_ascii_case(seat) && names(&n.tip)),
+            Event::ReadAfter { change, commits, by: finder, fix, why, .. } => {
+                (fix.is_some() || !why.trim().is_empty())
+                    && seat_of(finder).eq_ignore_ascii_case(seat)
+                    && (names(change) || commits.iter().any(|c| names(c)))
+            }
+            _ => false,
+        });
+        let Some(posted) = posted else {
+            return Err(Fault(format!("{seat} posted no finding on {}. Next: fleet land read SHA --retract WHY is for the seat that posted one; a finding of another seat is theirs to take back", &tip.as_str()[..12])));
+        };
+        let short = &tip.as_str()[..12];
+        if landed.is_none() {
+            return Err(Fault(format!("{short} is not on main, and the door holds it until you say yes. Next: fleet land read {short} WHY")));
+        }
+        let marked = rows[posted..].iter().any(|e| match &e.event {
+            Event::Beat { did, .. } => words::retract(did).is_some_and(|r| {
+                seat_of(&r.by).eq_ignore_ascii_case(seat) && (names(&r.tip) || r.commits.iter().any(|c| names(c)))
+            }),
+            _ => false,
+        });
+        if marked {
+            let label = change_name_of(asked, landed.as_ref(), &tip);
+            return Ok((vec![format!("{seat} already took its finding on {label} back")], true));
+        }
+        let family = family_of(by)
+            .filter(|f| !is_unknown(f) && f != readers::PERSON)
+            .ok_or_else(|| Fault(format!("no record names the model family of {seat}, so this retract does not count. Next: fleet seat set {seat} --family NAME")))?;
+        let retract = words::Retract { tip: tip.clone(), commits: oids.iter().filter(|o| **o != tip).cloned().collect(), by: by.to_owned(), family, why: why.to_owned() };
+        room.log.append(time.now_ms(), Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_retract(&retract), ended: None })?;
+        let label = change_name_of(asked, landed.as_ref(), &tip);
+        Ok((vec![format!("{seat} took its finding on {label} back: {why}")], true))
     }
 
     /// [withdraw], where no process stands for this project.
@@ -926,12 +975,8 @@ impl Desk {
     }
 
     /// Takes one landed change out of main on a word. `name` is its id, or the start of its commit on main. The last of the
-    /// answer are the changes that went with it.
-    pub fn undo(&self, project: &Project, name: &str, because: &Because, parts: &Parts, time: &dyn Time) -> Result<(ChangeId, Entered, Vec<ChangeId>), Fault> {
-        self.undo_read_first(project, name, because, false, parts, time)
-    }
-
-    /// As [Self::undo], and when `read_first` is true holds the lane read-first until another family reads its next tip.
+    /// answer are the changes that went with it. When `read_first` is true holds the lane read-first until another family
+    /// reads its next tip.
     pub fn undo_read_first(&self, project: &Project, name: &str, because: &Because, read_first: bool, parts: &Parts, time: &dyn Time) -> Result<(ChangeId, Entered, Vec<ChangeId>), Fault> {
         let room = self.room(&project.name)?;
         let rows = room.log.after(0, usize::MAX)?;
@@ -972,7 +1017,10 @@ fn family_of_author(project: &Project, change: &Change, family_of: &dyn Fn(&str)
 }
 
 /// Resolves a commit SHA or prefix against asked tips, landed commits, and finding/hand beats in `rows`.
-fn resolve_commit<'a>(rows: &'a [Entry], project: &Project, tip: &str) -> Result<(Oid, Option<&'a Change>, Option<&'a Landed>), Fault> {
+fn resolve_commit<'a>(rows: &'a [Entry], project: &Project, tip: &str, cmd: &str) -> Result<(Oid, Option<&'a Change>, Option<&'a Landed>), Fault> {
+    if let Some(fault) = one_argument(tip, cmd) {
+        return Err(fault);
+    }
     let sha = is_sha(tip);
     let mut known: Vec<Oid> = Vec::new();
     for e in rows {
@@ -984,6 +1032,8 @@ fn resolve_commit<'a>(rows: &'a [Entry], project: &Project, tip: &str) -> Result
                     known.push(h.tip);
                 } else if let Some(n) = words::no(did) {
                     known.push(n.tip);
+                } else if let Some(r) = words::retract(did) {
+                    known.push(r.tip);
                 }
             }
             _ => {}
@@ -1015,6 +1065,15 @@ fn resolve_commit<'a>(rows: &'a [Entry], project: &Project, tip: &str) -> Result
         return Err(Fault(format!("{tip} is no commit handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
     };
     Ok((resolved, asked, landed_by_commit))
+}
+
+/// `SHA (change-id)` of a resolved commit, or the bare `SHA` when no change names it.
+fn change_name_of(asked: Option<&Change>, landed: Option<&Landed>, tip: &Oid) -> String {
+    let short = &tip.as_str()[..12];
+    asked
+        .map(|c| c.id.0.as_str())
+        .or_else(|| landed.map(|l| l.change.0.as_str()))
+        .map_or_else(|| short.to_owned(), |name| format!("{short} ({name})"))
 }
 
 /// Every commit OID belonging to the same change/landing as `tip` (both lane tip and landed merge commit).
@@ -1064,6 +1123,9 @@ fn hand_of_change(rows: &[Entry], oids: &HashSet<Oid>, fleet_home: &Path) -> Opt
         match &e.event {
             Event::Landed(l) if l.undoes.is_none() && oids.contains(&l.place.commit) => {
                 landed_seen = true;
+            }
+            Event::Beat { did, .. } if words::retract(did).is_some_and(|r| (oids.contains(&r.tip) || r.commits.iter().any(|c| oids.contains(c))) && holder.as_ref().is_some_and(|h| same_seat_in(seats.as_ref(), h, seat_of(&r.by)))) => {
+                holder = None;
             }
             Event::Beat { did, .. } => {
                 if let Some(h) = words::hand(did) {
@@ -1439,6 +1501,9 @@ impl Book {
                     if let Some((tip, words)) = words::put_back(did) {
                         self.put_back.insert(tip, words);
                     }
+                    if let Some((tip, words)) = words::drops(did) {
+                        self.drops.insert(tip, words.to_owned());
+                    }
                     if let Some((tip, words)) = words::could_not_tell(did) {
                         self.could_not_tell.insert(tip, words.to_owned());
                     }
@@ -1609,6 +1674,51 @@ fn fits<'a>(name: &str, tips: impl Iterator<Item = &'a Oid>) -> BTreeSet<Oid> {
 pub(crate) fn two_fit(name: &str, tips: &BTreeSet<Oid>) -> Fault {
     let all: Vec<&str> = tips.iter().map(Oid::as_str).collect();
     Fault(format!("{name} fits {} commits that were handed in: {}. Next: name the one that is meant", all.len(), all.join(", ")))
+}
+
+fn one_argument(tip: &str, cmd: &str) -> Option<Fault> {
+    tip.trim().chars().any(char::is_whitespace).then(|| Fault(format!("the commit and the words came as one argument: {cmd}")))
+}
+
+/// Whether `seat` has a standing (non-ended) record in `<global>/.state/seat-archive/<seat>.json`.
+pub fn is_archived(global: &Path, seat: &str) -> bool {
+    let path = global.join(".state/seat-archive").join(format!("{}.json", seat.to_lowercase()));
+    // fail-open-allow: a missing or unreadable archive file is not a standing archive
+    let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else { return false };
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_slice(&raw) else { return false };
+    matches!(doc.get("ended"), None | Some(serde_json::Value::Null))
+}
+
+fn cross_family_readers(dir: &Path, project: &Project, author: &str, theirs: &str) -> Vec<String> {
+    let Some((global, _)) = seat_dirs(Some(dir)) else { return Vec::new() };
+    let seats_dir = global.join("fleetd-front/seats");
+    let Ok(names) = fleetd_seats::record::read_dir_names(&seats_dir) else { return Vec::new() };
+    names.into_iter().filter(|seat| !is_archived(&global, seat)).filter_map(|seat| {
+        let Ok(Some(record)) = fleetd_seats::record::record_read_in_dir(&seats_dir, &seat) else { return None };
+        let inactive = |k: &str| match record.get(k) {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        };
+        if inactive("retired") || inactive("archived") { return None; }
+        let belongs = record.get("project").and_then(serde_json::Value::as_str).is_some_and(|p| p.trim().eq_ignore_ascii_case(project.name.trim()));
+        belongs.then(|| seat).and_then(|seat| {
+            let family = fleetd_infra::seatfamily::reading_family(&seat, &record)?;
+            (!is_unknown(family) && readers::counts(&seat, family, author, theirs)).then_some(seat)
+        })
+    }).collect()
+}
+
+/// The named seats that may read, or that there is none. The base phrase stays so the refusal keeps its object and stays
+/// one line; the named seats follow when there are any.
+fn who_reads(readers: &[String]) -> String {
+    if readers.is_empty() {
+        "a seat of another family reads it, but none in this project: fleet dm the project's lead".to_owned()
+    } else {
+        format!("a seat of another family reads it: {}", readers.join(", "))
+    }
 }
 
 /// Whether another commit of this branch was asked for after this one was last.
@@ -2064,6 +2174,14 @@ mod tests {
         let row = room.log.after(0, usize::MAX).unwrap().iter().rev()
             .find_map(|e| match &e.event { Event::Read { by, why: Some(w), .. } if by.starts_with("carl") => Some(w.clone()), _ => None });
         assert_eq!(row.as_deref(), Some("the row is proved"), "the words of the reading stand beside its row");
+        // danger: refusal: a yes written before another reader's no takes that no back unseen, and the fault goes in
+        let no = words::No { tip: oid('a'), by: "eve".into(), family: "blue".into(), why: "it loses a row".into(), hand: None };
+        let at = room.log.append(190_000, Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_no(&no), ended: None }).unwrap();
+        let carl = |why: &str| desk.read(&project, oid('a').as_str(), "carl", &family, &FixedTime(371_000), (None, Some(why.into())));
+        let said = carl("both older faults are cured").unwrap_err().0;
+        assert!(said.starts_with("not booked: eve said no") && said.contains("it loses a row") && room.log.after(at, 9).unwrap().is_empty(), "{said}");
+        carl("the no is wrong: the row is proved").unwrap();
+        carl("and once more").unwrap();
         room.log.append(200_000, Event::Landed(sample_landed("lane/a", '3', 1_000, None))).unwrap();
         // The name handed in again with another commit, after it landed: the answer still names the one that landed.
         room.log.append(210_000, Event::Asked(sample_change("lane/a", 'c', 205_000, None))).unwrap();
@@ -2172,6 +2290,50 @@ mod tests {
         assert!(why.contains("this is the merge") && why.contains(&format!("lane tip is {}", second_parent.as_str())), "{why}");
         assert!(why.contains(&format!("fleet land read {} WORDS", second_parent.as_str())), "{why}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_whose_commit_argument_holds_a_blank_is_refused_with_one_line_that_names_the_call() {
+        let dir = temp_home("blank-commit");
+        let desk = Desk::new(&dir);
+        let project = sample_project();
+        let room = desk.room("p").unwrap();
+        let c1 = sample_change("lane/a", 'a', 1_000, None);
+        room.log.append(1_000, Event::Asked(c1)).unwrap();
+        let family = |_seat: &str| Some("claude".to_owned());
+        // The commit and the words came as one argument: the sha is whole, but the blank makes it one argument.
+        let why = desk.read(&project, "abc1234 the row is proved", "bob", &family, &FixedTime(2_000), (None, None)).unwrap_err().0;
+        assert!(why.contains("the commit and the words came as one argument"), "{why}");
+        assert!(why.contains("fleet land read SHA WORDS"), "{why}");
+        // One line, and it names the call: the usage block is not printed under it.
+        assert!(!why.contains("usage"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_same_family_read_names_the_agents_of_another_family_that_can_read() {
+        let dir = temp_home("cross-family-names");
+        let desk = Desk::new(&dir);
+        let project = sample_project();
+        let room = desk.room("p").unwrap();
+        let seats = dir.join("_global/fleetd-front/seats");
+        std::fs::create_dir_all(&seats).unwrap();
+        // zed reads with gemini, a family of another family than ann's claude, and belongs to project p.
+        std::fs::write(seats.join("zed.json"), r#"{"seat":"zed","project":"p","family":"gemini"}"#).unwrap();
+        let c1 = sample_change("lane/a", 'a', 1_000, None);
+        room.log.append(1_000, Event::Asked(c1.clone())).unwrap();
+        let family = |_seat: &str| Some("claude".to_owned());
+        // cat (claude) reads ann's claude change: same family, refused, and now the line names zed.
+        let why = desk.read(&project, c1.tip.as_str(), "cat", &family, &FixedTime(2_000), (None, None)).unwrap_err().0;
+        assert!(why.contains("a seat of another family reads it"), "{why}");
+        assert!(why.contains("zed"), "names the agent of another family that can read: {why}");
+        // An archived seat reads nothing: the line says there is none and points to the lead.
+        std::fs::create_dir_all(dir.join("_global/.state/seat-archive")).unwrap();
+        std::fs::write(dir.join("_global/.state/seat-archive/zed.json"), "{}").unwrap();
+        let why = desk.read(&project, c1.tip.as_str(), "cat", &family, &FixedTime(3_000), (None, None)).unwrap_err().0;
+        assert!(why.contains("none in this project"), "says there is none: {why}");
+        assert!(why.contains("fleet dm the project's lead"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2383,6 +2545,74 @@ mod tests {
             assert!(joined.contains("a finding about it goes as a child commit"), "{joined}");
             assert!(joined.contains("fleet land unread fix"), "must also name unread fix: {joined}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desk_retract_marks_only_the_finders_own_finding() {
+        let dir = temp_home("retract");
+        let desk = Desk::new(&dir);
+        let project = sample_project();
+        let room = desk.room("p").unwrap();
+        let family = |seat: &str| match seat {
+            "ann" => Some("claude".into()),
+            "bob" => Some("gemini".into()),
+            "gem" => Some("gemini".into()),
+            "carl" => Some("gpt".into()),
+            _ => None,
+        };
+
+        // A flagged unread landing on main: tip 'a', merge commit '2'; bob posted a --no on the tip.
+        let c1 = sample_change("lane/flagged", 'a', 1_000, None);
+        let mut l1 = sample_landed("lane/flagged", '2', 1_000, None);
+        l1.unread = true;
+        l1.touched.dangers.insert(Danger::Guard);
+        room.log.append(1_000, Event::Asked(c1)).unwrap();
+        room.log.append(2_000, Event::Landed(l1)).unwrap();
+        desk.no(&project, oid('a').as_str(), "bob", "breaks guard", None, &family, &FixedTime(3_000)).unwrap();
+
+        // carl posted nothing: its retract is refused and writes nothing.
+        let err = desk.retract(&project, oid('2').as_str(), "carl", "not mine", &family, &FixedTime(4_000)).unwrap_err();
+        assert!(err.0.contains("posted no finding"), "{err:?}");
+
+        // bob takes its finding back through the merge commit's prefix: one words::Retract names the
+        // change's commits, and a second ask is told it already stands taken back.
+        let (lines, done) = desk.retract(&project, &oid('2').as_str()[..12], "bob", "looked again: nothing there", &family, &FixedTime(5_000)).unwrap();
+        assert!(done && lines.iter().any(|l| l.contains("took its finding")), "{lines:?}");
+        let retracts: Vec<words::Retract> = room.log.after(0, usize::MAX).unwrap().into_iter().filter_map(|e| match &e.event {
+            Event::Beat { did, .. } => words::retract(did),
+            _ => None,
+        }).collect();
+        assert_eq!(retracts.len(), 1);
+        assert_eq!(retracts[0].by, "bob");
+        assert_eq!(retracts[0].tip, oid('2'));
+        assert!(retracts[0].commits.contains(&oid('a')), "the change's other commits are named too: {:?}", retracts[0].commits);
+        let (lines, done) = desk.retract(&project, oid('a').as_str(), "bob", "again", &family, &FixedTime(6_000)).unwrap();
+        assert!(done && lines.iter().any(|l| l.contains("already took")), "{lines:?}");
+        // A finding it posts after that stands again, and it can take that one back too.
+        desk.no(&project, oid('a').as_str(), "bob", "it does break", None, &family, &FixedTime(6_100)).unwrap();
+        let (lines, done) = desk.retract(&project, oid('a').as_str(), "bob", "wrong twice", &family, &FixedTime(6_200)).unwrap();
+        assert!(done && lines.iter().any(|l| l.contains("took its finding on")), "{lines:?}");
+        assert_eq!(desk.hand(&project, oid('a').as_str(), "carl", &FixedTime(6_300)).unwrap().1, true, "who took it back holds its cure no more");
+
+        // A ReadAfter finding is the same: gem's finding on a second landing is gem's alone to take back.
+        let c2 = sample_change("lane/readafter", 'b', 7_000, None);
+        let l2 = sample_landed("lane/readafter", '3', 7_000, None);
+        room.log.append(7_000, Event::Asked(c2)).unwrap();
+        room.log.append(8_000, Event::Landed(l2)).unwrap();
+        room.log.append(9_000, Event::ReadAfter { change: oid('3'), commits: vec![oid('b')], by: "gem".into(), family: "gemini".into(), fix: None, why: "suspect".into() }).unwrap();
+        let err = desk.retract(&project, oid('b').as_str(), "carl", "not the finder", &family, &FixedTime(10_000)).unwrap_err();
+        assert!(err.0.contains("posted no finding"), "{err:?}");
+        let (lines, done) = desk.retract(&project, oid('b').as_str(), "gem", "false alarm", &family, &FixedTime(11_000)).unwrap();
+        assert!(done, "{lines:?}");
+        let retracts: Vec<words::Retract> = room.log.after(0, usize::MAX).unwrap().into_iter().filter_map(|e| match &e.event {
+            Event::Beat { did, .. } => words::retract(did),
+            _ => None,
+        }).collect();
+        assert_eq!(retracts.len(), 3);
+        assert_eq!(retracts[2].tip, oid('b'));
+        assert!(retracts[2].commits.contains(&oid('3')), "the landed commit is named too: {:?}", retracts[2].commits);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -79,12 +79,41 @@ pub fn split_declarer(line: Option<&str>) -> (Option<String>, Option<String>) {
     ((!line.is_empty()).then(|| line.to_owned()), None)
 }
 
-pub fn verb_of(text: &str, verbs: &[String]) -> Option<String> {
-    const PUNCT: &str = ".,;:!?()[]{}<>\"'`*~";
-    verbs.iter().find(|verb| {
-        text.split_whitespace()
-            .any(|word| word.trim_matches(|c: char| PUNCT.contains(c) || c.is_whitespace()) == verb.as_str())
-    }).cloned()
+/// How many words from either end of what he wrote a word of [`PROMPT_VERBS`] says where he is.
+const SAID_WITHIN: usize = 3;
+
+/// The word of [`PROMPT_VERBS`] by which `text` says where he is, and the words he wrote after it; None for a text that says
+/// nothing of it. A word in a code span or in pasted text is not his saying so.
+pub fn said(text: &str) -> Option<(&'static str, String)> {
+    let own = crate::address::strip_code_spans(&fleetd_infra::ownerwords::strip_pasted(text));
+    let words: Vec<&str> = own.split_whitespace().collect();
+    words.iter().enumerate().find_map(|(at, word)| {
+        let verb = verb_of(word)?;
+        (at < SAID_WITHIN || words.len() - at <= SAID_WITHIN).then(|| (verb, words[at + 1..].join(" ")))
+    })
+}
+
+fn verb_of(word: &str) -> Option<&'static str> {
+    PROMPT_VERBS.into_iter().find(|verb| word.trim_matches(|c: char| ".,;:!?()[]{}<>\"'`*~".contains(c)) == *verb)
+}
+
+pub fn goodbye(text: &str) -> bool {
+    let own = crate::address::strip_code_spans(&fleetd_infra::ownerwords::strip_pasted(text));
+    own.split_whitespace().filter_map(verb_of).any(|verb| verb != LIFT_VERB)
+}
+
+/// He wrote `text` at second `at`, at `door`: his word that he goes sets the flag, and any other word of his ends it, for he
+/// is there. A flag set after he wrote stands. -> why it could not be moved.
+pub fn he_wrote(chat_dir: &Path, who: &str, door: &str, text: &str, at: f64) -> Result<(), String> {
+    match said(text) {
+        Some((verb, _)) if verb != LIFT_VERB => declare(chat_dir, who, door).map(|_| ()),
+        // The record keeps whole seconds of a console message, the flag its fractions.
+        _ => match read(chat_dir) {
+            Flag::Away { since: Some(since), .. } if since >= at + 1.0 => Ok(()),
+            Flag::Present => Ok(()),
+            _ => lift(chat_dir).map(|_| ()),
+        },
+    }
 }
 
 pub fn is_owner_rail(door: &str, prompt_prefix: &str) -> bool {

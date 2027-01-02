@@ -16,7 +16,6 @@ fn the_cap_snapshot_lists_the_live_register_and_no_frozen_record() {
     let _ = std::fs::remove_dir_all(&global);
 }
 
-// danger: stuck: without it pa_dir_census crosses remote FUSE mounts and stalls PreToolUse hooks for tens of seconds
 #[test]
 fn pa_dir_census_respects_mount_boundaries_and_wall_budget() {
     let base = std::env::temp_dir().join(format!("pa-census-bound-{}", std::process::id()));

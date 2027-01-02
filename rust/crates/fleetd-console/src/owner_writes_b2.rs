@@ -4,15 +4,14 @@
 //! fail-closed), every rewrite uses `fleetd_infra::fs::replace_atomic` under `LockGuard`, and
 //! unknown fields in rewritten records round-trip untouched.
 
-use crate::registry::post;
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
     fleet_home_root, load_pieces_off, load_pieces_table, now_epoch, read_json_opt, read_regular, read_settings_map,
     read_skill, read_toggle, reboot_agents, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
     UNREAD_SWITCHES, UNREAD_SWITCH_SAYS,
 };
-use crate::owner_writes::{
-    append_jsonl, e400, e409, e503, lock_path_raw as lock_path, now_iso as now_ts, owner_admit, owner_task_verb, task_or_refusal,
+use crate::owner_writes_shared::{
+    append_jsonl, ask_seat_verb, e400, e409, e503, lock_path_raw as lock_path, now_iso as now_ts, owner_admit, owner_task_verb, said_refused, task_or_refusal,
     plain_text as prose_arg, set_setting, settings_product, trim_s as trim_str, verb_refused,
     write_atomic_bytes, write_json_atomic, WriteRes,
 };
@@ -31,38 +30,6 @@ use std::path::{Path, PathBuf};
 pub(crate) const DEFAULT_ALLOW_KEYS: &[&str] = &["models.rank_gap"];
 const OWNER_REST_LABEL: &str = "the owner door's rest";
 
-pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
-    let res = match path {
-        post::GUARD => crate::guards_page::post(store, payload),
-        post::OUTWARD => crate::outward::post(store, payload),
-        post::BREAK_GLASS => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
-        post::LAND_KEEP => crate::veto::post_keep(store, payload),
-        post::LAND_TAKE_OUT => crate::veto::post_take_out(store, payload),
-        post::MODULES_LOO => post_modules_loo(store, payload),
-        post::MODULES_PRESET => post_modules_preset(store, payload),
-        post::MODULES_SWITCH => post_modules_switch(store, payload),
-        post::PIECE => post_piece(store, payload),
-        post::PROJECTS_STATE => post_projects_state(store, payload),
-        post::PROJECTS_TEAM => post_projects_team(store, payload),
-        post::PROJECTS_ADD => post_projects_add(store, payload),
-        post::PROJECTS_LEAD => post_projects_lead(store, payload),
-        post::PROJECTS_ACCOUNT => post_projects_account(store, payload),
-        post::REBOOT_PLAN => post_reboot_plan(store, payload),
-        post::SEAT => post_seat(store, payload),
-        post::AGENTS => crate::stop_press::post(store, payload),
-        post::SEAT_RENAME => post_seat_rename(store, payload),
-        post::SETTINGS => post_settings(store, payload),
-        post::NODE => post_node(store, payload),
-        post::SHIP_MODE => post_ship_mode(store, payload),
-        post::SKILL => post_skill(store, payload),
-        post::STORE_CONFIRM => post_store_review(store, payload, true),
-        post::STORE_REJECT => post_store_review(store, payload, false),
-        post::TASK_COMMENT => post_task_comment(store, payload),
-        post::TOGGLE => post_toggle(store, payload),
-        _ => return None,
-    };
-    Some(match res { Ok(v) => (200, v), Err(e) => e })
-}
 
 pub(crate) fn valid_name_word(s: &str) -> bool {
     let b = s.as_bytes();
@@ -134,7 +101,7 @@ fn apply_off_targets(store: &DecisionStore, targets: &BTreeMap<String, &str>, be
     Ok(changed)
 }
 
-fn post_modules_switch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_modules_switch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (piece, state, expected) = (trim_str(payload.get("piece")), trim_str(payload.get("state")), trim_str(payload.get("expected")));
     if !matches!(state, "on" | "off" | "default") { return Err(e400("state must be one of on/off/default")); }
     if !matches!(expected, "on" | "off") { return Err(e400("expected must be on or off")); }
@@ -152,7 +119,7 @@ fn post_modules_switch(store: &DecisionStore, payload: &Map<String, Value>) -> W
     Ok(json!({"ok": true, "said": format!("Switched {piece} to {new_state}."), "piece": {"id": piece, "state": new_state}}))
 }
 
-fn post_modules_preset(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_modules_preset(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let name = trim_str(payload.get("name"));
     let _guard = lock_rel(store, "pieces/off.json.lock")?;
     check_no_active_loo(store)?;
@@ -200,7 +167,7 @@ fn finish_loo_run(store: &DecisionStore, doc: &mut Value, seq: &[String], baseli
     save_loo(store, doc, ledger_row)
 }
 
-fn post_modules_loo(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_modules_loo(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_str(payload.get("action"));
     if !matches!(action, "start" | "next" | "record" | "stop") { return Err(e400("action must be start, next, record or stop")); }
     let _guard = lock_rel(store, ".state/modules-loo.json.lock")?;
@@ -287,7 +254,7 @@ fn post_modules_loo(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
     }
 }
 
-fn post_piece(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_piece(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "uninstall" | "restore") { return Err(e400("action is uninstall or restore")); }
     let because = prose_arg(payload.get("because"), 2000).ok_or_else(|| e400("say why: a switch without a reason is unreadable by the next person"))?;
@@ -329,21 +296,38 @@ fn light_was(store: &DecisionStore, was: Option<&fleetd_infra::pyjson::PyJson>) 
 }
 
 /// The Projects page's form: the folder he typed goes to `fleet projects add`'s own code, which answers in its own words.
-fn post_projects_add(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_projects_add(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let Some(add) = store.project_add() else { return Err(verb_refused("Not done: no project can be added at this door".into())) };
     let added = add("add", payload.clone()).map_err(verb_refused)?;
     let name = str_f(&added, "name").unwrap_or_default();
     Ok(json!({"ok": true, "said": format!("{name} is added."), "at": format!("/projects?project={}", crate::pages_b2::qenc(name))}))
 }
 
-fn post_projects_lead(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_projects_lead(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let name = trim_str(payload.get("name"));
     if !valid_name_word(name) { return Err(e400("name is a project's name")); }
     let said = crate::project_lead::post(store, name, trim_str(payload.get("program"))).map_err(verb_refused)?;
     Ok(json!({"ok": true, "said": said, "at": format!("/projects?project={}", crate::pages_b2::qenc(name))}))
 }
 
-fn post_projects_account(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_room_move(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or_default();
+    if action == "configure" {
+        let route = payload.get("route").and_then(Value::as_str).filter(|_| payload.len() == 2)
+            .ok_or_else(|| e400("name one route or an explicit empty string to clear it"))?;
+        crate::owner_writes_shared::configure_room_move(store, route)?;
+        let said = if route.is_empty() { "Room move route cleared." } else { "Room move route saved. No move was started." };
+        return Ok(json!({"ok":true, "said":said}));
+    }
+    if payload.len() != 3 || !matches!(action, "look" | "apply" | "give-up" | "back")
+        || !["project", "to"].iter().all(|key| payload.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty())) {
+        return Err(e400("name project, to and action (look, apply, give-up or back)"));
+    }
+    let run = store.room_move().ok_or_else(|| e400("this door has no room mover bound"))?;
+    run(action, payload.clone()).map_err(verb_refused)
+}
+
+pub(crate) fn post_projects_account(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let name = trim_str(payload.get("name"));
     if !valid_name_word(name) { return Err(e400("name is a project's name")); }
     let said = crate::project_lead::post_account(store, name, trim_str(payload.get("ask"))).map_err(verb_refused)?;
@@ -362,7 +346,7 @@ pub(crate) fn make_lead(store: &DecisionStore, project: &str, seat: &str, family
     post_projects_team(store, &press).map(|_| ()).map_err(|(_, why)| why["error"].as_str().unwrap_or("the team was not written").to_owned())
 }
 
-fn post_projects_state(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_projects_state(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     use fleetd_store::registry_write::{set_state, Refusal, StateRequest};
     let (name, colour) = (trim_str(payload.get("name")), trim_str(payload.get("colour")));
     if !valid_name_word(name) || !matches!(colour, "green" | "yellow" | "orange" | "red" | "clear") {
@@ -404,7 +388,7 @@ fn parse_seat_role_pairs(items: &[String], field: &str) -> Result<Vec<(String, S
         .map(|(s, r)| (s.to_owned(), r.to_owned())).ok_or_else(|| e400(format!("{field} entry {item:?} must be SEAT:ROLE")))).collect()
 }
 
-fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     use fleetd_seats::team::{self, TeamWrite, WriteRefusal};
     let (name, reason, expect) = (trim_str(payload.get("name")), prose_arg(payload.get("reason"), 2000), payload.get("expect").filter(|v| !v.is_boolean()).and_then(Value::as_u64));
     let (Some(reason), Some(expect)) = (reason, expect) else {
@@ -469,7 +453,7 @@ fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> Wr
     }
 }
 
-fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_str(payload.get("action"));
     let _guard = lock_rel(store, ".state/reboot-plan.lock")?;
     let path = store.global_dir().join("reboot-plan.json");
@@ -521,13 +505,6 @@ pub(crate) fn set_aside_word(global: &Path, state_root: &Path, seat: &str) -> Op
     if matches!(fleetd_seats::record::archive_live(global, seat), Ok((Some(_), _))) { return Some("archived"); }
     let record = read_json_opt(&fleetd_seats::record::record_path(state_root, &seat.to_lowercase()), 1 << 20).ok().flatten()?;
     (record.0.get("retired") == Some(&Value::Bool(true))).then_some("retired")
-}
-
-pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(), (u16, Value)> {
-    match ask_seat_verb(store, words, not_done)? {
-        (0, _) => Ok(()),
-        (_, said) => Err(said_refused(store, words, (not_done, false), &said)),
-    }
 }
 
 /// The owner's Resume or Relaunch press. The verb refuses a resting seat until `fleet seat rest SEAT --end`, which
@@ -628,29 +605,7 @@ fn rested(seat: &str, at: &Value) -> (String, Option<String>) {
     (format!("{seat} is at rest: messages of agents do not wake it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
 }
 
-/// A verb's refusal for the page. One it does not know is kept whole in [`crate::seat_refusal::KEPT_IN`], and the page's keeper is told.
-pub(crate) fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, bool), said: &str) -> (u16, Value) {
-    let (why, keep) = crate::seat_refusal::plain(said, own);
-    let kept = if keep {
-        let row = json!({"ts": now_ts(), "verb": words, "said": said});
-        let filed = append_jsonl(&store.state_root().join(crate::seat_refusal::KEPT_IN), &row).is_ok();
-        let whole = if filed { format!("its whole words are among the last lines of {} in the front's state folder", crate::seat_refusal::KEPT_IN) } else { "its whole words could not be kept".to_owned() };
-        match store.tell_keeper(&format!("the owner pressed `{}` on the console and was refused: {why}. {whole}. Cure what stopped him, and give this refusal its sentence in seat_refusal.rs.", words.join(" "))) {
-            Some(keeper) => format!(". {keeper}, who keeps this page, has been told"),
-            None if filed => ". The whole answer is kept on the computer fleet runs on".to_owned(),
-            None => ". The whole answer could not be kept".to_owned(),
-        }
-    } else { String::new() };
-    verb_refused(format!("{not_done}: {why}{kept}."))
-}
-
-/// The owner's seat verb's exit code and words, or why there are none: a door with no verb ran nothing.
-pub(crate) fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(i64, String), (u16, Value)> {
-    let verb = store.seat_verb().ok_or_else(|| verb_refused(format!("{not_done}: this door has no seat verb bound")))?;
-    verb(words).ok_or_else(|| (503, json!({"error": "Outcome UNKNOWN: the command did not answer in time. Look at Seats before pressing again.", "code": "unknown"})))
-}
-
-fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (seat, action) = (trim_str(payload.get("seat")), trim_str(payload.get("action")));
     if !valid_word_token(seat) { return Err(e400("seat is not a valid seat name")); }
     if !matches!(action, "rest" | "end-rest" | "hold" | "unhold" | "resume" | "relaunch" | "model" | "archive" | "unarchive") {
@@ -774,7 +729,7 @@ fn rename_said(seat: &str, new: &str, apply: bool, words: &str) -> String {
     said
 }
 
-fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (seat, new) = (trim_str(payload.get("seat")), trim_str(payload.get("new")));
     if !valid_word_token(seat) || !valid_word_token(new) {
         return Err(e400("Each name must start with an English letter or digit. Use 1 to 64 letters, digits, dots, underscores or hyphens, with no two dots together."));
@@ -809,7 +764,7 @@ pub(crate) fn broken_list(raw: &str) -> bool {
         && !serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_array())
 }
 
-fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     if payload.contains_key("member") { return crate::spend::press(store, payload); }
     // A press of the Choices page names the version he saw.
     if payload.contains_key("expected") { return crate::choices_page::press(store, &settings_product(store)?, payload); }
@@ -881,7 +836,7 @@ fn left_the_list(had: &Value, has: &Value) -> String {
     if left.is_empty() { String::new() } else { format!(" Taken out: {}.", left.join(", ")) }
 }
 
-fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (project, mode) = (trim_str(payload.get("project")), trim_str(payload.get("mode")));
     let because = prose_arg(payload.get("because"), 2000).ok_or_else(|| e400("project, mode (fast or gated) and because are required"))?;
     if !valid_word_token(project) || !matches!(mode, "fast" | "gated") {
@@ -906,7 +861,7 @@ fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteR
     Ok(json!({"ok": true, "project": project, "mode": mode, "said": format!("Ship mode for {project} set to {mode}{until}.")}))
 }
 
-fn post_skill(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_skill(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (action, path) = (trim_str(payload.get("action")), trim_str(payload.get("path")));
     if !matches!(action, "toggle" | "take-out") { return Err(e400("action is toggle or take-out")); }
     let row = read_skill(store, path).map_err(|(st, why)| (if st == 404 { 400 } else { st }, json!({"error": why})))?;
@@ -956,7 +911,7 @@ fn rewrite_frontmatter(text: &str, updates: &[(&str, String)]) -> Option<String>
     Some(format!("---\n{}---\n{}", fm_lines.iter().map(|l| format!("{l}\n")).collect::<String>(), &text[rest_offset..]))
 }
 
-fn post_store_review(store: &DecisionStore, payload: &Map<String, Value>, approve: bool) -> WriteRes {
+pub(crate) fn post_store_review(store: &DecisionStore, payload: &Map<String, Value>, approve: bool) -> WriteRes {
     let (eid, filter_type) = (trim_str(payload.get("id")), opt_trim(payload, "type"));
     let _guard = lock_rel(store, "store/.store.lock")?;
     let store_dir = store.global_dir().join("store");
@@ -999,7 +954,7 @@ fn post_store_review(store: &DecisionStore, payload: &Map<String, Value>, approv
     else { Ok(json!({"ok": true, "id": eid, "type": etype, "status": "retired", "retired_why": retired_why, "said": format!("Rejected {eid}: it is retired now.")})) }
 }
 
-fn post_task_comment(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_task_comment(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (rid, text) = (trim_str(payload.get("id")), trim_str(payload.get("text")));
     let task = task_or_refusal(store, rid)?;
     let tid = task.get("id").and_then(Value::as_str).unwrap_or(rid);
@@ -1009,7 +964,7 @@ fn post_task_comment(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
     Ok(json!({"ok": true, "id": tid, "comments": count, "said": format!("Commented on {tid}.")}))
 }
 
-fn post_node(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_node(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (node, action) = (trim_str(payload.get("node")), trim_str(payload.get("action")));
     if !valid_word_token(node) {
         return Err(e400("node is a box's name"));
@@ -1120,7 +1075,7 @@ fn node_free(verb: &crate::live::OwnerVerb, node: &str, reason: &str) -> WriteRe
     Err(verb_refused_detail(format!("Not done: {node} is not free yet."), verbs_detail(&doors)))
 }
 
-fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+pub(crate) fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "on" | "off") { return Err(e400("name (an optional control) and action on|off are required")); }
     if UNREAD_SWITCHES.contains(&name) { return Err(e400(UNREAD_SWITCH_SAYS.to_owned())); }
@@ -1136,7 +1091,7 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
         return Err(e409(format!("{name} changed since the page read it; nothing was set"), "stale"));
     }
     let on = action == "on";
-    let value = spec.on_str.map_or(json!(on), |word| json!(if on { word } else { "off" }));
+    let value = json!(on);
     let because = prose_arg(payload.get("because"), 2000).unwrap_or_else(|| "owner switch at his door".into());
     set_setting(store, &product, spec.key, &value, &SetOpts { because: &because, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() })?;
     let after = read_toggle(store, name).map_err(|(_, why)| e503(why))?;

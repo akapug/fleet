@@ -14,6 +14,7 @@
 //! `/proc/<pid>/fd` while denying `stat`/`readlink` on individual fds. Git never drops dumpability,
 //! never holds elevated capabilities, and opens its lock `O_CLOEXEC`, so those cannot hold a git `index.lock`.
 
+use fleetd_bones::clock::Spent;
 use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::peer::effective_uid;
 use fleetd_infra::time::UtcTimestamp;
@@ -92,16 +93,9 @@ fn checkout_root_for_gitdir(gitdir: &Path) -> Option<PathBuf> {
 }
 
 /// Check whether directory `link_path` (e.g. `/proc/<pid>/cwd`, resolving to `link_target`) lies inside
-/// `root` or `gitdir` by path prefix or by walking ancestor `(dev, ino)` across bind mounts.
-fn dir_inside_targets(
-    link_path: &Path,
-    link_target: &Path,
-    root: &Path,
-    root_id: (u64, u64),
-    gitdir: &Path,
-    gitdir_id: (u64, u64),
-) -> io::Result<bool> {
-    if link_target.starts_with(root) || link_target.starts_with(gitdir) {
+/// one of `tops` by path prefix or by walking ancestor `(dev, ino)` across bind mounts.
+fn dir_inside_targets(link_path: &Path, link_target: &Path, tops: &[(PathBuf, (u64, u64))]) -> io::Result<bool> {
+    if tops.iter().any(|(top, _)| link_target.starts_with(top)) {
         return Ok(true);
     }
     let mut probe = link_path.to_path_buf();
@@ -109,7 +103,7 @@ fn dir_inside_targets(
     for _ in 0..MAX_DIR_DEPTH {
         // A folder removed under its process still answers here, and so does what was above it.
         let cur = file_id(&fs::metadata(&probe)?);
-        if cur == root_id || cur == gitdir_id {
+        if tops.iter().any(|(_, id)| cur == *id) {
             return Ok(true);
         }
         if prev == Some(cur) {
@@ -127,12 +121,31 @@ fn same_folder(held: &Path, named: &Path) -> io::Result<bool> {
     Ok(fs::metadata(named).is_ok_and(|md| file_id(&md) == held))
 }
 
-/// Whether the git process under `dir` (its `/proc/<pid>`) works on the git folder `gitdir` from wherever it stands: the one
+/// What a git's own words say: `.0` it names its git folder before its command, so where it stands says nothing of whose
+/// refs and index it writes; `.1` its command only reads objects. fleetd stands in the Fleet checkout and keeps such gits
+/// for hours. Words that do not read say neither.
+fn git_words(dir: &Path) -> (bool, bool) {
+    let Ok((raw, _)) = read_no_follow(&dir.join("cmdline"), PROC_READ_MAX_BYTES, false) else { return (false, false) };
+    let mut words = raw.split(|b| *b == 0).skip(1);
+    let mut names = false;
+    while let Some(word) = words.next() {
+        names |= word == b"--git-dir" || word.starts_with(b"--git-dir=");
+        match word {
+            b"-c" | b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--attr-source" | b"--config-env" => {
+                words.next();
+            }
+            _ if word.starts_with(b"-") => {}
+            command => return (names, command == b"cat-file"),
+        }
+    }
+    (names, false)
+}
+
+/// Whether the git process under `dir` (its `/proc/<pid>`) works on one of the git folders `tops` from wherever it stands: the one
 /// its environment or its words name, else the one git would find from its folder. By inode, through the process's own root,
 /// since a sandbox may mount the checkout under another path. Err: a name that does not resolve, so nothing is ruled out.
-fn works_on<'a>(dir: &Path, environ: &'a [u8], cmdline: &'a [u8], gitdir: &Path) -> io::Result<bool> {
-    let top = fs::metadata(gitdir)?;
-    let same = |path: &Path| fs::metadata(path).map(|at| file_id(&at) == file_id(&top));
+fn works_on<'a>(dir: &Path, environ: &'a [u8], cmdline: &'a [u8], tops: &[(u64, u64)]) -> io::Result<bool> {
+    let same = |path: &Path| fs::metadata(path).map(|at| tops.contains(&file_id(&at)));
     let at = |name: &Path| match name.strip_prefix("/") {
         Ok(absolute) => dir.join("root").join(absolute),
         Err(_) => dir.join("cwd").join(name),
@@ -178,7 +191,7 @@ fn works_on<'a>(dir: &Path, environ: &'a [u8], cmdline: &'a [u8], gitdir: &Path)
             return Ok(true);
         }
         let id = file_id(&fs::metadata(at(tree))?);
-        if dir_inside_targets(&cwd, &stands, tree, id, tree, id)? {
+        if dir_inside_targets(&cwd, &stands, &[(tree.to_path_buf(), id)])? {
             return Ok(true);
         }
     }
@@ -219,7 +232,7 @@ fn has_elevated_caps(pid_dir: &Path) -> io::Result<bool> {
 
 /// What `pid`'s own `/proc` says of the holder test: whether it is a git of the lock's owner, its words, and the tick it
 /// started at (`/proc/<pid>/stat` field 22), which tells one life of a pid from the next that took its number.
-/// `Ok(None)`: not a git of this owner, or gone. `Err(why)`: what does not read, so nothing is ruled out.
+/// `Ok(None)`: not a git of this owner, one that only reads ([`git_words`]), or gone. `Err(why)`: what does not read, so nothing is ruled out.
 fn git_worker(dir: &Path, owner_uid: u32, pid: &str) -> Result<Option<(String, u64)>, String> {
     let unread = |what: &str, e: &dyn std::fmt::Display| format!("pid {pid} runs as the lock's owner and its {what} does not read: {e}");
     match fs::metadata(dir) {
@@ -237,7 +250,7 @@ fn git_worker(dir: &Path, owner_uid: u32, pid: &str) -> Result<Option<(String, u
         Err(e) if is_pid_gone(&e) => return Ok(None),
         Err(e) => return Err(unread("stat", &e)),
     };
-    if !stat.comm.starts_with("git") {
+    if !stat.comm.starts_with("git") || git_words(dir).1 {
         return Ok(None);
     }
     Ok(Some((stat.comm, stat.starttime)))
@@ -278,16 +291,10 @@ fn git_at_work(lock: &Path, lock_md: &fs::Metadata, proc: &Path, pid: &str) -> O
         Err(e) if is_pid_gone(&e) => return None,
         Err(e) => return unread("working folder", &e),
     };
-    match dir_inside_targets(
-        &cwd,
-        &cwd_target,
-        &root,
-        file_id(&top_md),
-        gitdir,
-        file_id(&gitdir_md),
-    ) {
-        Ok(true) => return at_work(),
-        Ok(false) => {}
+    let tops = [(root, file_id(&top_md)), (gitdir.to_path_buf(), file_id(&gitdir_md))];
+    match dir_inside_targets(&cwd, &cwd_target, &tops) {
+        Ok(true) if !git_words(&dir).0 => return at_work(),
+        Ok(_) => {}
         Err(e) if is_pid_gone(&e) => return None,
         Err(e) => return unread("working folder", &e),
     }
@@ -324,7 +331,7 @@ fn git_at_work(lock: &Path, lock_md: &fs::Metadata, proc: &Path, pid: &str) -> O
         Ok(both) => both,
         Err(why) => return why,
     };
-    match works_on(&dir, &environ, &cmdline, gitdir) {
+    match works_on(&dir, &environ, &cmdline, &[file_id(&gitdir_md)]) {
         Ok(true) => at_work(),
         Ok(false) => None,
         Err(e) => unread("git folder", &e),
@@ -814,7 +821,19 @@ fn worktree_gitdirs(common: &Path) -> Vec<PathBuf> {
 /// read, so nothing can be ruled out and every remembered git stays alive.
 fn gits_at_work(common: &Path, proc: &Path) -> Result<Vec<Remembered>, String> {
     let owner = fs::metadata(common).map_err(|e| format!("the git folder does not read, so nothing rules a git out: {e}"))?;
-    let gitdirs = worktree_gitdirs(common);
+    let mut folders = Vec::new();
+    let mut tops = Vec::new();
+    for gitdir in worktree_gitdirs(common) {
+        let Ok(md) = fs::metadata(&gitdir) else { continue };
+        folders.push(file_id(&md));
+        // The checkout may be gone while its administrative directory still serves GIT_DIR.
+        if let Some(root) = checkout_root_for_gitdir(&gitdir) {
+            if let Ok(md) = fs::metadata(&root) {
+                tops.push((root, file_id(&md)));
+            }
+        }
+        tops.push((gitdir, file_id(&md)));
+    }
     let mut out = Vec::new();
     for pid in pid_names(proc)? {
         let dir = proc.join(&pid);
@@ -853,45 +872,21 @@ fn gits_at_work(common: &Path, proc: &Path) -> Result<Vec<Remembered>, String> {
                 continue;
             }
         };
-        let mut unread = None;
-        let mut holder = false;
-        for gitdir in &gitdirs {
-            let Ok(gitdir_md) = fs::metadata(gitdir) else { continue };
-            // The checkout may be gone while its administrative directory still serves GIT_DIR.
-            // Keep checking that directory and explicit names even without a checkout inode.
-            let (root, top_id) = checkout_root_for_gitdir(gitdir)
-                .and_then(|root| fs::metadata(&root).ok().map(|md| (root, file_id(&md))))
-                .unwrap_or_else(|| (gitdir.clone(), file_id(&gitdir_md)));
-            match dir_inside_targets(&dir.join("cwd"), &cwd, &root, top_id, gitdir, file_id(&gitdir_md)) {
-                Ok(true) => {
-                    holder = true;
-                    break;
-                }
-                Ok(false) => match works_on(&dir, &environ, &cmdline, gitdir) {
-                    Ok(true) => {
-                        holder = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
-                    Err(e) => {
-                        unread = Some(format!("pid {pid} ({comm}) runs as the owner and its git folder cannot be read: {e}"));
-                        break;
-                    }
-                },
-                Err(e) if is_pid_gone(&e) => break,
-                // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
-                Err(e) => {
-                    unread = Some(format!("pid {pid} ({comm}) runs as the owner and its working folder cannot be read: {e}"));
-                    break;
-                }
-            }
-        }
         // As [`git_at_work`]: a git that is at work holds, and one whose folder does not read holds too.
-        if holder {
-            out.push(Remembered::Git { pid, start });
-        } else if let Some(why) = unread {
-            out.push(Remembered::Unread(why));
+        let inside = !git_words(&dir).0 && match dir_inside_targets(&dir.join("cwd"), &cwd, &tops) {
+            Ok(inside) => inside,
+            Err(e) if is_pid_gone(&e) => continue,
+            // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
+            Err(e) => {
+                out.push(Remembered::Unread(format!("pid {pid} ({comm}) runs as the owner and its working folder cannot be read: {e}")));
+                continue;
+            }
+        };
+        match if inside { Ok(true) } else { works_on(&dir, &environ, &cmdline, &folders) } {
+            Ok(true) => out.push(Remembered::Git { pid, start }),
+            Ok(false) => {}
+            // fail-open-allow: what does not read may be the git that is writing here, so it is carried out
+            Err(e) => out.push(Remembered::Unread(format!("pid {pid} ({comm}) runs as the owner and its git folder cannot be read: {e}"))),
         }
     }
     Ok(out)
@@ -901,6 +896,23 @@ fn gits_at_work(common: &Path, proc: &Path) -> Result<Vec<Remembered>, String> {
 #[derive(Default)]
 pub struct RefLockWatch {
     seen: BTreeMap<PathBuf, (RefLockKey, f64, Vec<Remembered>)>,
+    spent: BTreeMap<&'static str, Spent>,
+}
+
+impl RefLockWatch {
+    fn note(&mut self, part: &'static str, spent: Spent) {
+        self.spent.entry(part).and_modify(|got| {
+            got.cpu += spent.cpu;
+            got.wall += spent.wall;
+            got.read = got.read.map(|a| a + spent.read.unwrap_or(0)).or(spent.read);
+        }).or_insert(spent);
+    }
+
+    /// What the looks booked since the last call, one `Spent` per part, added up. The beat hands these to the clock
+    /// (`Ctx::note_part`), so `fleet q clock --passes` and `fleet q stack` name what a beat of many checkouts spent.
+    pub fn take_spent(&mut self) -> Vec<(&'static str, Spent)> {
+        std::mem::take(&mut self.spent).into_iter().collect()
+    }
 }
 
 impl RefLockWatch {
@@ -923,7 +935,9 @@ impl RefLockWatch {
         if fs::canonicalize(&gitdir).ok().as_deref() != Some(gitdir.as_path()) {
             return Vec::new();
         }
-        let locks = ref_locks(&gitdir);
+        let locks = Spent::of(|| ref_locks(&gitdir));
+        self.note("refs_walk", locks.1);
+        let locks = locks.0;
         // What stands in THIS repository now: the memory keeps only these of its, so a lock that is gone is forgotten.
         // One watch serves every checkout of the registry, so the locks of the others stay: a look over one forgets none.
         let standing: Vec<PathBuf> = locks.iter().map(|(path, _)| path.clone()).collect();
@@ -932,7 +946,9 @@ impl RefLockWatch {
             return Vec::new();
         }
         let my_uid = effective_uid();
-        let workers = match gits_at_work(&gitdir, proc) {
+        let workers = Spent::of(|| gits_at_work(&gitdir, proc));
+        self.note("proc_walk", workers.1);
+        let workers = match workers.0 {
             Ok(gits) if !gits.iter().any(|git| matches!(git, Remembered::Unread(_))) => gits,
             // An incomplete look neither authorizes a move nor pins the lock forever.
             // Only this repository loses its observations; the next clean look is first.
@@ -941,15 +957,24 @@ impl RefLockWatch {
                 return Vec::new();
             }
         };
+        let judged = Spent::start();
+        let out = self.judge(root, &gitdir, &locks, &workers, my_uid, now_s, proc);
+        self.note("judge", Spent::finish(judged));
+        out
+    }
+
+    /// One look's second half: every lock that has stood since its first look, whose remembered gits have all ended, and
+    /// that no open descriptor vetoes, is moved into `.git/fleet-stale-locks/`.
+    fn judge(&mut self, root: &Path, gitdir: &Path, locks: &[(PathBuf, fs::Metadata)], workers: &[Remembered], my_uid: u32, now_s: f64, proc: &Path) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        for (path, md) in &locks {
+        for (path, md) in locks.iter() {
             let key = RefLockKey::of(path, md);
             let stood = match self.seen.get(path) {
                 Some((seen, first_s, gits)) if seen.same_file(md) => (now_s - first_s, gits.clone()),
                 _ => {
                     // The first look: remember the gits at work on this repository then. A git that starts later cannot
                     // be its holder, so this is the only look that can say who holds it.
-                    self.seen.insert(path.clone(), (key.clone(), now_s, workers.clone()));
+                    self.seen.insert(path.clone(), (key.clone(), now_s, workers.to_vec()));
                     continue;
                 }
             };

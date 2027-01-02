@@ -41,6 +41,25 @@ pub fn record_job_use(svc: &FabService, used: Value) -> Result<(), FabError> {
     svc.engine().report_job_resources(used["job_id"].as_str().expect("job_id"), used["memory_bytes"].as_u64(), used["scratch_bytes"].as_u64(), target)
 }
 
+/// One scheduler pass: the elastic grant-release round, then the queued dispatch — the two calls production already
+/// makes, in the order the tick made them. A failed grant round stops before the dispatch, as the tick did.
+pub fn tick(svc: &FabService) -> Result<(), FabError> {
+    let now_s = fleetd_fab::now_ms() as f64 / 1000.0;
+    svc.engine().run_grant_release_round(now_s, now_s)?;
+    svc.engine().dispatch_queued().map(|_| ())
+}
+
+/// The commit and timestamp a `restart-complete` row confirms, `(None, None)` when no production row confirmed:
+/// `confirmed_journal` reduced to its row, the reading the console follow tests take.
+pub fn confirmed_at(estate: &Path) -> (Option<String>, Option<f64>) {
+    use fleetd_fab::console_follow::{JournalConfirm, RestartTs};
+    match fleetd_fab::console_follow::confirmed_journal(estate) {
+        JournalConfirm::Row { commit, ts: RestartTs::At(t) } => (commit, Some(t)),
+        JournalConfirm::Row { commit, .. } => (commit, None),
+        JournalConfirm::None | JournalConfirm::Corrupt(_) => (None, None),
+    }
+}
+
 /// Every kind counts a start the node's reading saw as ramped (`ramp_s` 0).
 pub fn no_ramp() -> Value { every_kind(json!({ "ramp_s": 0 })) }
 

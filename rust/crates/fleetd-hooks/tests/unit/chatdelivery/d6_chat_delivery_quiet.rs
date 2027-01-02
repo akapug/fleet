@@ -74,7 +74,7 @@ impl ChatBoundary for CountingChatSeam {
                 primary: &primary,
                 sidechain: ask.sidechain,
                 helper_to: ask.helper_to,
-            },
+             owner_opened: false},
             ask.resting,
             ask.stamps,
         );
@@ -312,26 +312,28 @@ fn an_agy_subagents_later_call_leaves_the_seats_rows_for_the_seat() {
     let (duty, _) = open_duty(&e);
     let env = json!({"HOME": e.root.to_string_lossy(), "FLEET_CHAT_NAME": SEAT, "FLEET_CHAT_SESSION": SESSION,
                      "FLEET_CHAT_DIR": e.store.chat_dir.to_string_lossy()});
-    // agy takes no context at PostToolUse: what a call says is held for that conversation's next model call.
-    let call = |conversation: &str| {
-        let tool = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}});
-        [("agy:PostToolUse", tool), ("agy:PreInvocation", json!({"invocationNum": 1}))]
-            .map(|(event, mut payload)| {
-                payload["conversationId"] = json!(conversation);
-                payload["workspacePaths"] = json!([e.root.to_string_lossy()]);
-                let req = json!({"event": event, "payload": payload, "env": env});
-                let call = DutyCall { op: "hook.policy", request: req.as_object().unwrap(), caller: None,
-                                      roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(10) };
-                let answer = duty.call(&call).unwrap();
-                settle(&duty, &answer);
-                answer["action"].to_string()
-            })
-            .concat()
+    let call = |conversation: &str, event: &str, mut payload: Value| {
+        payload["conversationId"] = json!(conversation);
+        payload["workspacePaths"] = json!([e.root.to_string_lossy()]);
+        let req = json!({"event": event, "payload": payload, "env": env});
+        let call = DutyCall { op: "hook.policy", request: req.as_object().unwrap(), caller: None,
+                              roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(10) };
+        let answer = duty.call(&call).unwrap();
+        settle(&duty, &answer);
+        answer["action"].to_string()
     };
-    let said = call("helper");
-    assert!(!said.contains("are you there"), "the subagent is told none of the seat's rows: {said}");
-    let said = call(SESSION);
-    assert!(said.contains("are you there"), "the seat's own next call says the row: {said}");
+    let tool = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "true", "WaitMsBeforeAsync": 500}}});
+    let invoke = |conversation: &str, n: u32| call(conversation, "agy:PreInvocation", json!({"invocationNum": n}));
+    call("helper", "agy:PreToolUse", tool.clone());
+    assert!(!invoke("helper", 1).contains("are you there"));
+    call(SESSION, "agy:PreToolUse", tool.clone());
+    assert!(invoke(SESSION, 1).contains("are you there"), "missing before command completion");
+    append_row(&e.store, &dm_room(SEAT), "bob", "during async", "aaaabbbbcccd", Some(SEAT));
+    call("helper", "agy:PostToolUse", tool.clone());
+    assert!(!invoke("helper", 2).contains("during async"));
+    call(SESSION, "agy:PostToolUse", tool);
+    let said = invoke(SESSION, 2);
+    assert!(said.contains("during async") && !said.contains("are you there"), "{said}");
 }
 
 /// Were every call of a Devin seat unplaced (its store or its ids changed shape), its main agent would never be told a

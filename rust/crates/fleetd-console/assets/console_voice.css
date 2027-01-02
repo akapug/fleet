@@ -5,10 +5,10 @@
 .vmic svg{width:1.15rem;height:1.15rem}
 /* .vcalls before each: the chat page styles every button in a room. */
 .vcalls .vnow{display:block;width:100%;box-sizing:border-box;margin:10px 0 0;padding:18px;text-align:center;font-family:inherit;font-size:var(--t-lg);font-weight:700;border:1px solid var(--accent);border-radius:9px;cursor:pointer}.vcalls .vnow:not(.vend){background:var(--accent);color:var(--bg)}.vcalls .vend{background:none;color:var(--bad);border-color:var(--bad);font-variant-numeric:tabular-nums}
-form:has(+#calls) .vmic{display:none}
+form:has(+.vcalls) .vmic{display:none}
 /* As high as the button and its small line, before the server has answered: nothing moves when it does. */
 .vcalls{min-height:8.25rem;padding:0 14px}
-.vcalls .vway{display:block;width:100%;padding:0;text-align:center;font:inherit;font-size:var(--t-sm);line-height:44px;color:var(--accent);background:none;border:0;text-decoration:underline;cursor:pointer}
+.vcalls .vway,.vto .vway{display:block;width:100%;padding:0;text-align:center;font:inherit;font-size:var(--t-sm);line-height:44px;color:var(--accent);background:none;border:0;text-decoration:underline;cursor:pointer}
 .voverlay{position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;padding:max(20px,env(safe-area-inset-top)) 20px max(40px,env(safe-area-inset-bottom));background:linear-gradient(180deg,#1a1a2e 0%,#16213e 100%);color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 .vclose{position:absolute;top:max(20px,env(safe-area-inset-top));right:20px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer}
 .vclose svg{width:24px;height:24px}
@@ -45,9 +45,6 @@ form:has(+#calls) .vmic{display:none}
 .vpocket[hidden],.vpocketb[hidden]{display:none}
 .vhint{white-space:pre-line;max-width:80vw;color:#9a9a9a;font-size:18px;line-height:1.5;text-align:center;pointer-events:none}
 .vdemo{display:flex;flex-direction:column;gap:10px;align-items:center;max-width:92vw;margin-top:8px}
-.vchips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
-.vchip{padding:8px 14px;border-radius:99px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;font-size:14px;cursor:pointer}
-.vchip:active{background:rgba(255,255,255,.25)}
 .vdemoin{display:flex;gap:8px;width:min(30rem,92vw)}
 .vdemoin input{flex:1;min-width:0;padding:10px 14px;font:inherit;font-size:16px;color:#fff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.25);border-radius:10px}
 .vdemoin input::placeholder{color:rgba(255,255,255,.4)}

@@ -800,13 +800,32 @@ fn matched_handback(low: &str, owners: &[String]) -> Option<(&'static str, Strin
     None
 }
 
+/// The words that make a hand-back a login-gated claim: an act said to need the owner's login, his own hands, or to be impossible for an agent.
+const LOGIN_WORDS: &[&str] = &["login", "log in", "log-in", "logged in", "logging in", "signed in", "sign in", "signing in", "signin", "sign-in", "credential", "password", "passkey", "session"];
+/// The press the hand-back is about, as it stands in a row with its inflections. A row that speaks of a press, of the
+/// owner's login, or that no agent can do it, carries the pointer (the owner's word: "a press or of his login").
+const PRESS_WORDS: &[&str] = &["press", "presses", "pressing", "pressed", "click", "clicks", "clicking", "clicked", "tap", "taps", "tapping", "button", "buttons"];
+const AGENT_ONLY_WORDS: &[&str] = &["no agent", "not an agent", "agents cannot", "agents can't", "agent cannot", "agent can't"];
+
+pub fn login_gated_claim(text: &str) -> bool {
+    let low = text.to_lowercase();
+    PRESS_WORDS.iter().any(|w| says_whole(&low, w))
+        || LOGIN_WORDS.iter().any(|w| says_whole(&low, w))
+        || AGENT_ONLY_WORDS.iter().any(|w| says_whole(&low, w))
+}
+
 /// Refusal wording when `hands_back_to_owner` triggers on a chat row or task comment without `ASKED:`.
 pub fn handback_refusal(door: &str, hit: &HandBack) -> String {
     let HandBack { words, sentence, .. } = hit;
+    let pointer = if login_gated_claim(&format!("{words} {sentence}")) {
+        " If the act only looks gated on the owner's login: an agent tests it by starting a toy fleet and being its owner there, and presses the buttons itself (docs/two-agents.md#press-the-buttons-as-a-toys-owner).\n  "
+    } else {
+        ""
+    };
     format!(
         "{door}: REFUSED — this hands a question back to the owner: \"{words}\" in \"{sentence}\". Nothing was sent.\n  \
          Check owner-words / standing rules first (YOYE: yes once, yes everywhere — premise:never-manufacture-an-owner-gate-for-your-own-job); \
-         if it is already covered, decide and act without handing it back.\n  \
+         if it is already covered, decide and act without handing it back.{pointer}\n  \
          Rewrite and resend: still unresolved or owner-only (money, logins, public release, irreversible delete; not the next release, \
          nor restarting what is already signed in), add `ASKED: <where you looked>`; nothing asked, put \"{words}\" in double quotes (quoted words are not read)."
     )
@@ -1146,6 +1165,48 @@ mod tests {
             "No longer pending owner decision",
         ] {
             assert_eq!(hands_back_to_owner(pass, &owners), None, "expected pass: {pass:?}");
+        }
+    }
+
+    // The refusal of a login-gated claim must name it.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_gated_claim_refusal_points_to_the_toy_fleet_way() {
+        let owners = vec!["Robin".to_string()];
+        let dir = std::env::temp_dir().join(format!("handback-login-{}", std::process::id()));
+        // A sentence that was refused BEFORE the claim needles were added, and that speaks of a press: it still is,
+        // and the refusal names the way.
+        let text = "This needs his yes before I press the button.";
+        let refusal = hand_back_at(text, &owners, "door", GuardModes::default, &dir, "seat", false).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refusal.contains("docs/two-agents.md#press-the-buttons-as-a-toys-owner"), "{refusal}");
+        assert!(refusal.contains("toy fleet"), "{refusal}");
+        // The last line still carries both rewrites, as before.
+        let last = refusal.lines().last().unwrap();
+        assert!(last.contains("`ASKED: <where you looked>`"), "{last}");
+        // A hand-back that claims no login gate carries no pointer: the refusal stays as it was.
+        let plain = hand_back_at("This needs his yes before I go on.", &owners, "door", GuardModes::default, &dir, "seat", false).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!plain.contains("toy fleet"), "{plain}");
+        // The claim itself is a hand-back: the guard meets it without ASKED:.
+        assert!(hands_back_to_owner(text, &owners).is_some(), "{text:?}");
+        // True reports that say nothing about a login still post: the claim needles fire only beside a login word.
+        for report in [
+            "no agent can delete another agent's worktree",
+            "only the owner can write that setting, so I left it as shipped",
+            "no agent may push to main by hand",
+            "no agent can read the key, which is what we want",
+            "no agent can read another agent's session log",
+        ] {
+            assert_eq!(hands_back_to_owner(report, &owners), None, "true report refused: {report:?}");
+        }
+        for everyday in [
+            "We need to read the session logs.",
+            "The test needs a session on the box, so I run it there.",
+            "Alice cannot check the dashboard without her login.",
+            "I need to open the login page in another tab.",
+        ] {
+            assert_eq!(hands_back_to_owner(everyday, &owners), None, "everyday row refused: {everyday:?}");
         }
     }
 }

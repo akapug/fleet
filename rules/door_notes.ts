@@ -35,8 +35,9 @@ export const descriptor: RungDescriptor = {
     "payload:session_id",
     "payload:agent_id",
     "setting:doors.brief_kinds",
-    "setting:door.line_bytes",
     "setting:judge.rungs",
+    "setting:seathooks.agent_bridge",
+    "env:FLEET_AGENT_HARNESS",
     "pane.tables",
     "door.store_routes",
     "door.store_entries",
@@ -49,6 +50,8 @@ export const descriptor: RungDescriptor = {
 };
 
 const PREFIX = "[fleet door] ";
+const LINE_BYTES = 250;
+
 const SENSOR_PREFIX = "[fleet sensor] ";
 const AGENT_NOTE = " is an agent, not a helper of yours: fleet dm ";
 const WRITES: readonly string[] = ["Write", "Edit", "NotebookEdit", "MultiEdit"];
@@ -751,7 +754,7 @@ export function judge(facts: Facts, host: Host): Verdict {
     }
   }
 
-  const cap = pyInt(host.fact("setting", "door.line_bytes"), "door.line_bytes");
+  const cap = LINE_BYTES;
   const most = 2;
   const rawSid = host.fact("payload", "session_id");
   const sid = typeof rawSid === "string" ? rawSid.trim() : "";
@@ -815,8 +818,16 @@ function agentNoteOf(tool: string, inputsOf: () => { readonly [key: string]: Jso
   if (!Array.isArray(names)) return null;
   for (const name of names) {
     if (typeof name === "string" && name !== "" && name.toLowerCase() === to.toLowerCase()) {
-      return PREFIX + to + AGENT_NOTE + to + " -- TEXT";
+      return bridged(name, inputsOf(), host) ? null : PREFIX + to + AGENT_NOTE + to + " -- TEXT";
     }
   }
   return null;
+}
+
+function bridged(name: string, input: { readonly [key: string]: Json }, host: Host): boolean {
+  const helper = host.fact("payload", "agent_id");
+  return input.to === name && typeof input.message === "string" && input.message !== ""
+    && !(typeof helper === "string" && helper !== "")
+    && host.fact("env", "FLEET_AGENT_HARNESS") === "claude"
+    && host.fact("setting", "seathooks.agent_bridge") !== false;
 }

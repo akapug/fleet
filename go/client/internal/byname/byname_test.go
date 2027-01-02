@@ -36,9 +36,12 @@ func byNameRepo(t *testing.T) string {
 		"rust/crates/a/src/duty/rest_end_tests.rs": "#[test]\nfn rest_end_reads_the_pane() {}\n#[test]\nfn rest_end_types_the_wake() {}\n",
 		"rust/crates/a/src/modes.rs": "pub fn modes() {}\n#[cfg(test)]\nmod refill_tests {\n    #[test]\n    fn refill_replays_the_burn() {}\n}\n",
 		"ledger/test_ledger.py":      "import unittest\n\nclass TestRows(unittest.TestCase):\n    def test_a_row_holds(self):\n        pass\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
-		"checks/go.mod":              "module checks\n\ngo 1.22\n",
-		"checks/rows_test.go":        "package checks\n\nimport \"testing\"\n\nfunc TestLedgerRows(t *testing.T) {}\n",
-		"scripts/land-door-test":     "#!/bin/sh\necho ok\n",
+		"deploy/test-net-probe.py": "import unittest\n\nclass Heat(unittest.TestCase):\n    def test_a_wrong_clock(self):\n        pass\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+		"ledger/test-x-y.py":       "import unittest\n\nclass Cold(unittest.TestCase):\n    def test_a_bare_one(self):\n        pass\n",
+		"ledger/keep_out.py":       "import unittest\n\nclass Kept(unittest.TestCase):\n    def test_a_plain_one(self):\n        pass\n",
+		"checks/go.mod":            "module checks\n\ngo 1.22\n",
+		"checks/rows_test.go":      "package checks\n\nimport \"testing\"\n\nfunc TestLedgerRows(t *testing.T) {}\n",
+		"scripts/land-door-test":   "#!/bin/sh\necho ok\n",
 	})
 }
 
@@ -90,6 +93,9 @@ func TestByNameBuildsTheRunnersCommand(t *testing.T) {
 		{"ledger.test_ledger.TestRows.test_a_row_holds", "", "cd ledger && python3 -B test_ledger.py TestRows.test_a_row_holds"},
 		{"TestRows", "", "cd ledger && python3 -B test_ledger.py TestRows"},
 		{"test_ledger.py", "ledger/", "cd ledger && python3 -B test_ledger.py"},
+		{"Heat.test_a_wrong_clock", "", "cd deploy && python3 -B test-net-probe.py Heat.test_a_wrong_clock"},
+		{"Cold.test_a_bare_one", "", "cd ledger && python3 -B -m unittest test-x-y.Cold.test_a_bare_one"},
+		{"test-net-probe.py", "deploy/", "cd deploy && python3 -B test-net-probe.py"},
 		{"TestLedgerRows", "", "cd checks && go test -count=1 -v -run ^(TestLedgerRows)$ ./"},
 		{"land-door-test", "rust/", "./scripts/land-door-test"},
 		{"a_row", "", a + "--test suite -- a_row"},
@@ -374,6 +380,126 @@ func TestByNameFileNotThereKeepsOldWords(t *testing.T) {
 	}
 }
 
+func TestByNameProjectSettingRunsItsOwnFile(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"Gemfile":                 "source 'https://rubygems.org'\n",
+		"spec/requests/a_spec.rb": "RSpec.describe do\nend\n",
+		"spec/requests/b_spec.rb": "RSpec.describe do\nend\n",
+		"spec/requests/c_spec.rb": "RSpec.describe do\nend\n",
+	})
+	// The setting names how ONE spec file of this project is run: `sh -c` with {files} the asked files, {sha} the commit.
+	words := []string{"_spec.rb=sh -c 'echo gate {files} at {sha}'"}
+	command, lines, err := CommandBy(repo, "HEAD", "", []string{"spec/requests/a_spec.rb", "spec/requests/b_spec.rb"}, words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One start, run by the project's own command: both files stand in it, {files} and {sha} filled.
+	if len(lines) != 1 || !strings.Contains(lines[0], "spec/requests/a_spec.rb") || !strings.Contains(lines[0], "spec/requests/b_spec.rb") {
+		t.Errorf("said %q, want one line naming both files", lines)
+	}
+	if len(command) != 3 || command[0] != "bash" || command[1] != "-c" {
+		t.Fatalf("command %q, want bash -c SCRIPT", command)
+	}
+	script := command[2]
+	for _, want := range []string{"echo gate", "spec/requests/a_spec.rb", "spec/requests/b_spec.rb"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script %q has no %q", script, want)
+		}
+	}
+	// {sha} stands for the commit this job ships, quoted.
+	if !strings.Contains(script, Quote("HEAD")) {
+		t.Errorf("script %q has no {sha} (%s)", script, Quote("HEAD"))
+	}
+	// The said line is what runs: every word quoted as runLine quotes it, so copying the line runs the script.
+	inner := "sh -c 'echo gate " + Quote("spec/requests/a_spec.rb") + " " + Quote("spec/requests/b_spec.rb") + " at " + Quote("HEAD") + "'"
+	if want := runLine(testRun{dir: ".", argv: []string{"sh", "-c", inner}}); lines[0] != want {
+		t.Errorf("said %q, want %q", lines[0], want)
+	}
+}
+
+func TestByNameVitestWordInstallsAndCountsItsRun(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"package.json":   `{"name":"root","devDependencies":{"vitest":"3"}}`,
+		"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+		"src/b.test.ts":  "import { test } from 'vitest'\n",
+	})
+	command, _, err := CommandBy(repo, "HEAD", "", []string{"src/b.test.ts"}, []string{".test.ts=vitest run {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(command[2], "pnpm install --frozen-lockfile") {
+		t.Errorf("the job installs nothing: %q", command[2])
+	}
+	// The neighbour that was right before: a word of another kind keeps the shell run, judged by its own exit status.
+	other := committedRepo(t, map[string]string{
+		"Gemfile":        "source 'https://rubygems.org'\n",
+		"spec/a_spec.rb": "RSpec.describe do\nend\n",
+	})
+	command, _, err = CommandBy(other, "HEAD", "", []string{"spec/a_spec.rb"}, []string{"_spec.rb=bash scripts/gate.sh {sha} {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(command[2], "scripts/gate.sh") || strings.Contains(command[2], "pnpm install") {
+		t.Errorf("the other kind's start changed: %q", command[2])
+	}
+}
+
+func TestByNameWordCoversEveryAskedWord(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"Gemfile":          "source 'https://rubygems.org'\n",
+		"spec/a_spec.rb":   "RSpec.describe do\nend\n",
+		"spec/b_spec.rb":   "RSpec.describe do\nend\n",
+		"src/b.test.ts":    "import { test } from 'vitest'\n",
+		"package.json":     `{"name":"root"}`,
+		"src/package.json": `{"name":"src","devDependencies":{"vitest":"3"}}`,
+	})
+	// Two words: one start per kind, each with its own files only.
+	command, lines, err := CommandBy(repo, "HEAD", "", []string{"spec/a_spec.rb", "src/b.test.ts"},
+		[]string{"_spec.rb=bundle exec rspec {files}", ".test.ts=vitest run {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("said %q, want one line per kind", lines)
+	}
+	if !strings.Contains(lines[0], "spec/a_spec.rb") || strings.Contains(lines[0], "b.test.ts") {
+		t.Errorf("the ruby start %q names its own file only", lines[0])
+	}
+	if !strings.Contains(lines[1], "b.test.ts") || strings.Contains(lines[1], "a_spec.rb") {
+		t.Errorf("the ts start %q names its own file only", lines[1])
+	}
+	// One word: the file of no ending is answered by the built-in guess beside the project's own start.
+	_, lines, err = CommandBy(repo, "HEAD", "", []string{"spec/a_spec.rb", "src/b.test.ts"},
+		[]string{"_spec.rb=bundle exec rspec {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 || !strings.Contains(lines[0], "spec/a_spec.rb") || !strings.Contains(lines[1], "b.test.ts") {
+		t.Fatalf("said %q, want the project's start and the built-in guess's beside it", lines)
+	}
+	// A base name from the repo root stands for that tree file (named() reads one), so the setting stands before rubyRun.
+	_, lines, err = CommandBy(repo, "HEAD", "", []string{"a_spec.rb", "b_spec.rb"},
+		[]string{"_spec.rb=bash scripts/gate.sh {sha} {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "scripts/gate.sh") || !strings.Contains(lines[0], "spec/b_spec.rb") {
+		t.Fatalf("said %q, want the project's one start naming both base names", lines)
+	}
+	// Two words of ONE ending answer once: the file stands under the first, not under both.
+	command, _, err = CommandBy(repo, "HEAD", "", []string{"spec/a_spec.rb"},
+		[]string{"_spec.rb=bash scripts/gate.sh {files}", "_spec.rb=bash scripts/other.sh {files}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(command[2], "scripts/gate.sh"); n != 1 {
+		t.Fatalf("the file ran under %d commands, want 1: %q", n, command[2])
+	}
+	if strings.Contains(command[2], "scripts/other.sh") {
+		t.Errorf("the second word of the same ending ran too: %q", command[2])
+	}
+}
+
 // danger: refusal: `fab test spec/requests/new_member_spec.rb` said a file the tree HELD was not in it (job
 // job_b4d3efacc667c1acb8e68859), so the job was never sent and the caller had no way on.
 func TestByNameRubySpecRunsItsGemfileFolder(t *testing.T) {
@@ -535,6 +661,70 @@ func TestByNameLeavesOutOfAVendoredFolder(t *testing.T) {
 		_, lines, err := Command(repo, "HEAD", tc.prefix, []string{tc.word})
 		if err != nil || strings.Join(lines, "; ") != tc.want {
 			t.Errorf("%s: got %q %v, want %q", tc.word, lines, err, tc.want)
+		}
+	}
+}
+
+func TestByNameRunsATestBehindACargoFeatureWithItsFeatures(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"rust/crates/g/Cargo.toml":           "[package]\nname = \"g\"\n\n[features]\nsimplex = []\nplain = []\n",
+		"rust/crates/g/src/lib.rs":           "#[cfg(feature = \"simplex\")]\nmod gated;\npub mod plain_ungated;\n#[cfg(any(feature = \"either\", feature = \"other\"))]\nmod any_of;\n#[cfg(all(feature = \"either\", test))]\nmod inline;\n// the simplex gate over a commented mod\n#[cfg(feature = \"simplex\")] // the simplex gate\nmod commented;\n#[cfg(all(not(feature = \"plain\"), target_feature = \"sse2\"))]\nmod without; // not feature = \"gone\"\n",
+		"rust/crates/g/src/without.rs":       "#[test]\nfn a_without_one() {}\n",
+		"rust/crates/g/src/gated.rs":         "#[test]\nfn a_gated_one() {}\n",
+		"rust/crates/g/src/plain_ungated.rs": "#[test]\nfn an_ungated_one() {}\n",
+		// A file two levels down, whose own gate stands under an attribute of its own line.
+		"rust/crates/g/src/deep/mod.rs":    "#[cfg(test)]\n#[cfg(feature = \"plain\")]\nmod inside;\n",
+		"rust/crates/g/src/deep/inside.rs": "#[test]\nfn deep_one() {}\n",
+		// A gate of two features, and a gated mod whose neighbour's attribute stands on the line above it.
+		"rust/crates/g/src/any_of.rs": "#[test]\nfn any_one() {}\n#[test]\nfn all_one() {}\n",
+		"rust/crates/g/src/inline.rs": "#[cfg(feature = \"samel\")]\nmod samel;\n#[cfg(feature = \"tight\")]\nmod tight;\n\n#[cfg(test)]\nmod tight_tests {\n    #[test]\n    fn tight_one() {}\n}\n",
+		"rust/crates/g/src/samel.rs":  "// a module of its own\n",
+		// A gate with a comment after it, over a comment line.
+		"rust/crates/g/src/commented.rs": "#[test]\nfn a_commented_one() {}\n",
+	})
+	const want = "cargo test --manifest-path rust/crates/g/Cargo.toml --features simplex --lib -- "
+	for _, tc := range []struct{ word, want string }{
+		{"a_gated_one", want + "a_gated_one"},
+		{"rust/crates/g/src/gated.rs", want + "gated::"},
+		{"an_ungated_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --lib -- an_ungated_one"},
+		{"a_without_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --lib -- a_without_one"},
+		{"deep_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --features plain --lib -- deep_one"},
+		{"any_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --features either,other --lib -- any_one"},
+		{"all_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --features either,other --lib -- all_one"},
+		// tight_one stands in inline.rs, whose own gate is cfg(all(feature = "either", test)): it takes that
+		// feature and not the samel of the mod written above it.
+		{"tight_one", "cargo test --manifest-path rust/crates/g/Cargo.toml --features either --lib -- tight_one"},
+		{"a_commented_one", want + "a_commented_one"},
+	} {
+		_, lines, err := Command(repo, "HEAD", "", []string{tc.word})
+		if err != nil || strings.Join(lines, "; ") != tc.want {
+			t.Errorf("%s: got %q %v, want %q", tc.word, lines, err, tc.want)
+		}
+	}
+}
+
+// The feature a gate wants off, or that only a comment or a cfg_attr names, is not switched on: the test would leave the build.
+func TestByNameLeavesAFeatureOffThatNoGateAsksFor(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"rust/crates/g/Cargo.toml":   "[package]\nname = \"g\"\n\n[features]\nfast = []\n",
+		"rust/crates/g/src/lib.rs":   "#[cfg(not(feature = \"fast\"))]\nmod slow;\n\n// feature = \"fast\" has its own\nmod noted;\n\n#[cfg_attr(feature = \"fast\", allow(dead_code))]\nmod eased;\n",
+		"rust/crates/g/src/slow.rs":  "#[test]\nfn a_slow_one() {}\n",
+		"rust/crates/g/src/noted.rs": "#[test]\nfn a_noted_one() {}\n",
+		"rust/crates/g/src/eased.rs": "#[test]\nfn an_eased_one() {}\n",
+	})
+	for _, name := range []string{"a_slow_one", "a_noted_one", "an_eased_one"} {
+		_, lines, err := Command(repo, "HEAD", "", []string{name})
+		if want := "cargo test --manifest-path rust/crates/g/Cargo.toml --lib -- " + name; err != nil || strings.Join(lines, "; ") != want {
+			t.Errorf("%s: got %q %v, want %q", name, lines, err, want)
+		}
+	}
+}
+
+func TestByNameLeavesOutAFileWithNoTestInItsName(t *testing.T) {
+	repo := byNameRepo(t)
+	for _, word := range []string{"test_a_plain_one", "Kept"} {
+		if command, _, err := Command(repo, "HEAD", "", []string{word}); err == nil {
+			t.Errorf("%s: sent %q, want a refusal: the file's name holds no test", word, command)
 		}
 	}
 }

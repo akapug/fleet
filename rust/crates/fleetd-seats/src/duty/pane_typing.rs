@@ -80,7 +80,8 @@ impl SeatsDuty {
         if attended(&mut sample, settle_s, &mut sleep).is_some() || !clear || held() || !empty(&read()) {
             return Ok(false);
         }
-        host.send(handle, crate::foldresume::CONTINUE_LINE, true).map(|_| true)
+        let line = crate::foldresume::continue_line(&self.global_dir, Some(&record), seat);
+        host.send(handle, &line, true).map(|_| true)
             .map_err(|e| format!("the pane host refused the continue line ({e})"))
     }
 }
@@ -325,9 +326,7 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     let gated = seat_gate(&hs, host, &holds, &record).automatic(automatic).lifting(left_words(duty, &hs, seat, &record));
     match send(&gated, handle) {
         crate::host::Typed::Sent => {
-            if record.get(super::seatset::MOVED_AT).is_some_and(|m| m.get("typed_at").is_none()) {
-                super::seatset::note_move_typed(duty, seat, record::now_epoch());
-            }
+            went_in(duty, seat, &record);
             TypeAs::Sent(handle.to_owned())
         }
         crate::host::Typed::Held { why, .. } => TypeAs::Held(why),
@@ -336,6 +335,34 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
             let extra = if err.contains(HOLDS_TEXT) { holds_text_fallback(host, handle) } else { String::new() };
             TypeAs::Refused(format!("nothing was sent to {seat}: {err}{extra}"))
         }
+    }
+}
+
+/// A line is in: a seat just moved has heard from us.
+fn went_in(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) {
+    if record.get(super::seatset::MOVED_AT).is_some_and(|m| m.get("typed_at").is_none()) {
+        super::seatset::note_move_typed(duty, seat, record::now_epoch());
+    }
+}
+
+/// The marked line of `sender`, brought by the wait Fleet's own hook holds for `seat` ([`WaitDoor`]): nothing is typed, so no
+/// person's words stand in its way. None, and the line is typed: there is no such wait or it did not show the line, or a hold
+/// stands, which the typed road says in its own words.
+fn by_inbox(duty: &SeatsDuty, seat: &str, sender: &str, text: &str, asking: Option<f64>) -> Option<TypeAs> {
+    let (door, line) = (duty.wait_door.get()?, type_line_for(sender, text).ok()??);
+    let register = duty.register();
+    let record = register.get_map(seat).ok()??;
+    let holds = DutyHolds { duty, register: &register, now: None, asking };
+    if crate::host::hold_gate(Some(&holds), seat) != crate::host::Hold::Clear { return None; }
+    match door(seat, &line) {
+        Handed::Shown => {
+            went_in(duty, seat, &record);
+            let sent = TypeAs::Sent(format!("handed one line to {seat}'s inbox wait as [from {sender}]"));
+            note_page(duty, seat, &sent, record::now_epoch());
+            Some(sent)
+        }
+        Handed::Behind(why) => Some(TypeAs::Held(why)),
+        Handed::NoWait => None,
     }
 }
 
@@ -364,14 +391,15 @@ const LEFT_WORDS: &str = "left-words";
 /// How long fleet's own lines wait for an agent's first turn to go in before them.
 const FIRST_TURN_BEFORE_WAKES_S: u64 = 300;
 
-/// `type_as` on the seat's own pane host and the wall clock, with the door's own budget: the call a resident pass
-/// makes. THE FIRST TURN GOES BEFORE EVERY WAKE: it says who the agent is and how it answers. An agent woken before
-/// it put its question to a window nobody watches and stood there.
+/// THE ONE DOOR OF FLEET'S OWN LINES, the call a resident pass makes. An agent with an inbox gets the line through
+/// it ([`by_inbox`]); into the window of any other it is typed, as `type_as` on the seat's own pane host and the
+/// wall clock, with the door's own budget. THE FIRST TURN GOES BEFORE EVERY WAKE: it says who the agent is and how
+/// it answers. An agent woken before it put its question to a window nobody watches and stood there.
 pub fn seat_type_as(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
     if duty.watches().first_turn_owed(seat, std::time::Duration::from_secs(FIRST_TURN_BEFORE_WAKES_S)) {
         return TypeAs::Held(format!("{seat}'s first turn is not typed yet, and it goes first"));
     }
-    seat_type_first(duty, seat, sender, text)
+    by_inbox(duty, seat, sender, text, None).unwrap_or_else(|| seat_type_first(duty, seat, sender, text))
 }
 
 /// Whether a line with anybody's words in it reaches the agent of `seat` as a message whatever stands in it
@@ -382,7 +410,7 @@ pub fn seat_pastes(duty: &SeatsDuty, seat: &str) -> bool {
     resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "type").is_ok_and(|host| host.pastes(handle).unwrap_or(false))
 }
 
-/// [`seat_type_as`] for the boot watch, whose line is that first turn.
+/// The typed road of [`seat_type_as`], and the boot watch's own: its line is that first turn.
 pub fn seat_type_first(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
     seat_type_by(duty, seat, sender, text, &type_automatic)
 }
@@ -392,7 +420,7 @@ pub fn seat_type_first(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -
 pub fn seat_type_past_rest(duty: &SeatsDuty, seat: &str, sender: &str, text: &str, rest_at: f64) -> TypeAs {
     let own = matches!(crate::wake::read::rest_record(&duty.global_dir, seat), crate::wake::Reader::Read(r) if r.at == rest_at && r.by == sender);
     let asking = own.then_some(rest_at);
-    seat_type_by(duty, seat, sender, text, &|duty, host, seat, sender, text, budget_s, clock| type_marked(duty, host, seat, sender, text, true, asking, budget_s, clock))
+    by_inbox(duty, seat, sender, text, asking).unwrap_or_else(|| seat_type_by(duty, seat, sender, text, &|duty, host, seat, sender, text, budget_s, clock| type_marked(duty, host, seat, sender, text, true, asking, budget_s, clock)))
 }
 
 /// A page fleet does not know that keeps fleet's own lines waiting in one seat's pane.

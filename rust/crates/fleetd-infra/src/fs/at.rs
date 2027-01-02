@@ -580,10 +580,6 @@ impl HeldFileType {
         self.0 == libc::DT_DIR
     }
 
-    pub fn is_file(&self) -> bool {
-        self.0 == libc::DT_REG
-    }
-
     pub fn is_symlink(&self) -> bool {
         self.0 == libc::DT_LNK
     }

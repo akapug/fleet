@@ -113,7 +113,6 @@ impl Rig {
     }
 }
 
-// danger: stuck: cores and memory are held by a job that does not exist, until a restart.
 #[test]
 fn a_submit_the_store_refused_leaves_no_claim() {
     let r = rig("submit-refused", Vec::new());
@@ -123,7 +122,6 @@ fn a_submit_the_store_refused_leaves_no_claim() {
     assert_eq!(r.claimants(), BTreeSet::new(), "a job that was never admitted holds memory and cores until a restart");
 }
 
-// danger: stuck: cores and memory of a superseded job are held until a restart.
 #[test]
 fn a_job_superseded_before_its_launch_gives_its_claim_back() {
     let r = rig("superseded", Vec::new());
@@ -185,7 +183,6 @@ fn maintenance_never_runs_a_job_its_owner_cancelled() {
     assert_eq!(r.job("stopping").unwrap().state, JobState::CancelRequested, "a cancelled job went back to the queue");
 }
 
-// danger: stuck: a job waits in the queue for ever, never placed again.
 #[test]
 fn maintenance_charges_its_stop_to_none_of_the_tries() {
     let mut last = make_job("last-try", "p", "alice", JobState::Running, Some("n"), 2);
@@ -274,7 +271,6 @@ fn an_end_the_store_refused_once_is_written_again() {
     assert_eq!(r.claimants(), BTreeSet::new());
 }
 
-// danger: stuck: a job that never launched reads as dispatched for ever and holds its cores.
 #[test]
 fn a_refusal_the_store_refused_once_is_written_again() {
     let mut job = make_job("refused", "p", "alice", JobState::Dispatched, Some("n"), 2);
@@ -291,7 +287,6 @@ fn a_refusal_the_store_refused_once_is_written_again() {
     assert_eq!(r.claimants(), BTreeSet::new());
 }
 
-// danger: stuck: a command runs that no cancel can stop.
 #[test]
 fn a_launch_the_store_refused_once_is_written_again() {
     let r = rig("launch-refused", Vec::new());
@@ -314,7 +309,6 @@ fn a_launch_the_store_refused_once_is_written_again() {
     assert_eq!(stopped.len(), 1, "a cancel stops the command that runs");
 }
 
-// danger: stuck: cores and memory of jobs back in the queue are held until a restart.
 #[test]
 fn a_pass_the_store_refused_between_two_jobs_leaves_no_claim() {
     let waiting = ["first", "second"].map(|id| {

@@ -1,5 +1,6 @@
-//! One client for a CLIProxyAPI proxy's management routes (`/v0/management/*`), keyed by the proxy's own `mgmt.token`.
+//! One client for a CLIProxyAPI proxy's management routes (`/v8/management/*`), keyed by the proxy's own `mgmt.token`.
 
+use fleetd_infra::fs::plain_file_name as valid_secret_filename;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -20,11 +21,6 @@ pub fn parse_top_scalar(text: &str, key: &str) -> Result<String, String> {
     }
     let val = raw.split(" #").next().unwrap_or(raw).trim();
     if val.is_empty() { Err(format!("config {key}: empty value")) } else { Ok(val.to_owned()) }
-}
-
-/// A secret file name that stays inside the proxy's own folder.
-pub fn valid_secret_filename(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 /// The proxy folder's management secret (`secret_file`, trimmed), read without following a link. The error names the

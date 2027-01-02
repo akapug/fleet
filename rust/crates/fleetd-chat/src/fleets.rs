@@ -51,7 +51,7 @@ pub trait SharedHome: Send + Sync {
         }
         Ok(())
     }
-    /// The signed address for an admitted follower. Called by Shared::move_word after admission is rechecked.
+    /// The signed address for an admitted follower. Called by Shared::move_poll after admission is rechecked.
     fn move_word(&self, _fleet: AdmittedFollower<'_>) -> Result<Option<serde_json::Value>, String> { Ok(None) }
     /// The sentence of a project that a newer Fleet keeps, of which nothing is written here.
     fn shut(&self, _project: &str) -> Option<String> { None }
@@ -81,6 +81,9 @@ pub trait ReadHome: Send + Sync {
     fn memory(&self, _project: &str, _until: Instant) -> Option<Memory> { None }
     /// As [`SharedHome::shut`].
     fn shut(&self, _project: &str) -> Option<String> { None }
+    /// A local room's confirmed SELF successor: line prefix and translated id. This only
+    /// selects a target; `lent` still decides whether this turn may read it.
+    fn successor(&self, _store: &crate::store::ChatStore, _seat: &str, _room: &str) -> Option<(String, String)> { None }
     /// What an agent of ours may read of a home far away, which is less than the line's key reads: the rooms that all of
     /// its project read and those whose own list holds it, as the home says now, and with `room` (its id or name there) the
     /// rows of that one. With `asked_by`, by what a member came in, only the rooms all of the project reads, and only of
@@ -89,6 +92,24 @@ pub trait ReadHome: Send + Sync {
     /// own Fleet and none of these.
     /// No seat: the owner himself at his terminal, who reads what his own page shows: every room the line's key is shown.
     fn lent(&self, _project: &str, _seat: Option<&str>, _room: Option<&str>, _asked_by: Option<&fleetd_infra::outside::LetInBy>, _until: Instant) -> Result<Option<Lent>, String> { Ok(None) }
+    /// One explicitly named joined room only. No fallback to searching under a different identity.
+    fn search_room(&self, _query: RoomSearch<'_>) -> Result<Option<Lent>, String> { Err("joined search is unsupported".into()) }
+}
+
+/// One budget for the initial room list, all search pages and their permission rechecks.
+/// The page and CLI share it; an earlier caller deadline still wins.
+pub const JOINED_SEARCH_LIMIT: Duration = Duration::from_secs(15);
+
+/// The caller of an ordinary joined read. Only the owner's page and terminal have no seat.
+pub struct RoomSearch<'a> {
+    pub meaning: bool,
+    pub project: &'a str,
+    pub room: &'a str,
+    pub words: &'a str,
+    pub seat: Option<&'a str>,
+    pub asked_by: Option<&'a fleetd_infra::outside::LetInBy>,
+    pub current: &'a dyn Fn() -> bool,
+    pub until: Instant,
 }
 
 /// [`ReadHome::lent`]: the rooms by the name a read takes (`PROJECT:ID`) and their name there, and the rows asked for.
@@ -128,11 +149,18 @@ impl ReadHome for Shared {
     fn change(&self) -> u64 { self.home.change() }
     fn ask(&self, project: &str, me: &Caller, op: Op) -> Result<Reply, String> { self.ask(project, me, op) }
     fn memory(&self, project: &str, _: Instant) -> Option<Memory> {
-        let me = owner(OWNER.into());
-        let Ok(Reply::Said(Answer::Home(home))) = self.ask(project, &me, Op::Home) else { return Some(Memory { home: None, rows: Vec::new(), behind: true, truncated: false }) };
+        self.memory_for(project, &owner(OWNER.into()), |_| true)
+    }
+}
+
+impl Shared {
+    /// Read the home and its pages as the same person, narrowing to their open rooms before asking for any rows.
+    pub fn memory_for(&self, project: &str, me: &Caller, sees: impl Fn(&str) -> bool) -> Option<Memory> {
+        let Ok(Reply::Said(Answer::Home(mut home))) = self.ask(project, me, Op::Home) else { return Some(Memory { home: None, rows: Vec::new(), behind: true, truncated: false }) };
+        home.rooms.retain(|room| sees(&room.id));
         let (mut rows, mut behind, mut truncated) = (Vec::new(), false, false);
         for room in &home.rooms {
-            match self.ask(project, &me, Op::Page { room: Some(room.id.clone()), feed: false, page: Page { limit: Some(MEMORY_PAGE), from: None } }) {
+            match self.ask(project, me, Op::Page { room: Some(room.id.clone()), feed: false, page: Page { limit: Some(MEMORY_PAGE), from: None } }) {
                 Ok(Reply::Said(Answer::Page(got))) => {
                     truncated |= got.more;
                     rows.extend(got.rows.into_iter().map(|e| { let look = got.looks.get(&e.n).cloned(); (e, look) }));
@@ -210,11 +238,17 @@ struct OldFleet {
 }
 type OldBook = BTreeMap<String, OldFleet>;
 
-/// The book lock is held while the keeper signs. Only Shared::move_word can attest admission.
-pub struct AdmittedFollower<'a>(&'a Fleet);
+/// The book lock is held while the keeper signs. Only Shared::move_poll can attest admission.
+pub struct AdmittedFollower<'a> {
+    peer: &'a Fleet,
+    pub(crate) machine: Option<String>,
+    pub(crate) can_return: bool,
+    pub(crate) returning: Option<String>,
+    pub(crate) book: &'a Path,
+}
 
 impl AdmittedFollower<'_> {
-    pub(crate) fn fleet(&self) -> &Fleet { self.0 }
+    pub(crate) fn fleet(&self) -> &Fleet { self.peer }
 }
 
 /// A Fleet as one token lets it in.
@@ -230,6 +264,11 @@ pub struct Fleet {
 }
 
 impl Fleet {
+    /// A receipt belongs to this admission, not a later invitation with the same name and computer.
+    pub(crate) fn move_mark(&self) -> String {
+        sha256_hex(format!("room-return/1\0{}\0{}\0{}\0{}", self.project, self.id, self.own_agents, self.hash).as_bytes())
+    }
+
     /// Whether it was here for a time, and that is over now.
     pub fn over(&self) -> bool { self.visit.as_ref().is_some_and(|visit| visit.until <= now_ms()) }
 }
@@ -276,7 +315,7 @@ pub fn offered(state_root: &Path, project: &str) -> Result<Vec<MachineView>, Str
         let its = keys.into_iter().find(|(theirs, _)| theirs.eq_ignore_ascii_case(project))?.1;
         // One whose visit is over has no computer here.
         let key = its.opens(now_ms()).and(its.machine)?;
-        Some(MachineView { name: fleet.clone(), fleet, key })
+        Some(MachineView { old_fleet: None, name: fleet.clone(), fleet, key })
     }).collect())
 }
 
@@ -287,6 +326,11 @@ pub fn fleets_book_path(state_root: &Path) -> PathBuf { state_root.join(BOOK) }
 
 /// Take-in can preserve permanent full-history readers; visits and incomplete entries are not such grants.
 pub(crate) fn move_admissions(state_root: &Path, project: &str) -> Result<Vec<(String, Option<String>, bool)>, String> {
+    Ok(move_peers(state_root, project)?.into_iter().map(|(peer, machine, full)| (peer.id, machine, full)).collect())
+}
+
+/// Include the exact admission for comparison with the poll, not just the public roster.
+pub(crate) fn move_peers(state_root: &Path, project: &str) -> Result<Vec<(Fleet, Option<String>, bool)>, String> {
     Ok(read_book(&fleets_book_path(state_root))?.into_iter().filter_map(|(fleet, projects)| {
         let key = projects.get(project)?;
         let full_history = key.stay.is_none() && !key.hash.is_empty();
@@ -294,7 +338,8 @@ pub(crate) fn move_admissions(state_root: &Path, project: &str) -> Result<Vec<(S
             fleetd_infra::crypto::hex_decode_lower(hex).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                 .is_some_and(|public| fleetd_infra::crypto::valid_public_key(&public))
         });
-        Some((fleet, machine, full_history))
+        let peer = Fleet { id: fleet, project: project.to_owned(), hash: key.hash.clone(), own_agents: key.own_agents, visit: None };
+        Some((peer, machine, full_history))
     }).collect())
 }
 
@@ -396,10 +441,19 @@ impl Shared {
     }
 
     /// Never sign for a name from the body, a dismissed Fleet, or an expired visit.
-    pub fn move_word(&self, fleet: &Fleet) -> Result<Option<serde_json::Value>, String> {
+    pub fn move_poll(&self, fleet: &Fleet, follow: Option<&str>) -> Result<Option<serde_json::Value>, String> {
         let _held = self.lock()?;
         if self.entry(fleet)?.as_ref() != Some(fleet) { return Err("no longer admitted".into()); }
-        self.home.move_word(AdmittedFollower(fleet))
+        // v2 keeps the old join until it can check a return signed by this keeper.
+        let (version, rest) = follow.and_then(|s| s.split_once(' ')).unwrap_or_default();
+        let (key, returning) = match (version, rest.split_once(' ')) {
+            ("1" | "2", None) => (rest, None),
+            ("2", Some((key, id))) if fleetd_infra::crypto::is_lower_hex(id, 32) => (key, Some(id.to_owned())),
+            _ => ("", None),
+        };
+        let machine = machine_key(key);
+        let can_return = version == "2" && machine.is_some();
+        self.home.move_word(AdmittedFollower { peer: fleet, machine, can_return, returning, book: &self.book })
     }
 
     fn read(&self) -> Result<Book, String> { read_book(&self.book) }
@@ -458,7 +512,7 @@ impl Shared {
         // Read alone: whoever asks what stands here makes no key.
         let seed = crate::machinekey::seed(root).map_err(|e| format!("the machine key does not read: {e}"))?;
         let mut all = offered(root, &fleet.project)?;
-        all.extend(seed.map(|seed| MachineView { fleet: LOCAL_FLEET_ID.into(), name: fleet.project.clone(), key: hex_encode(&ed25519_public_key(&seed)) }));
+        all.extend(seed.map(|seed| MachineView { old_fleet: None, fleet: LOCAL_FLEET_ID.into(), name: fleet.project.clone(), key: hex_encode(&ed25519_public_key(&seed)) }));
         all.retain(|machine| machine.fleet != fleet.id);
         Ok(all)
     }
@@ -708,7 +762,7 @@ fn refusal_text(why: Refusal) -> String {
 /// Whether an agent can stand under this: an id that can be called, a name that is one plain line.
 fn sound(agent: &AgentName) -> bool {
     let name = agent.name.as_str();
-    is_seat_token(&agent.id) && !name.trim().is_empty() && name.chars().count() <= 80 && !name.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    is_seat_token(&agent.id) && !name.trim().is_empty() && name.chars().count() <= 80 && !name.chars().any(fleetd_room::breaks_a_line)
 }
 
 fn half(fleet: &str, why: &str) -> String {
@@ -966,11 +1020,11 @@ mod tests {
                         let project = fleetd_room::Project {
                             setup, rev: 1, core: fleetd_room::CORE,
                             rules: fleetd_room::RuleSet { revision: 1, values: Default::default() },
-                            work: Default::default(), cards: Default::default(), votes: Default::default(),
+                            work: Default::default(), waiting: Default::default(), cards: Default::default(), votes: Default::default(),
                             talked: false, moving: None, given_up: Default::default(), calls: Default::default(), quiet: Default::default(),
                         };
                         let snap = fleetd_room::Snapshot { project: Some(project), head: 2, ..Default::default() };
-                        match fleetd_room::decide(&snap, req) {
+                        match fleetd_room::CallContext::default().decide(&snap, req) {
                             fleetd_room::Decision::Write(c) => {
                                 if let Some(p) = &c.project { *self.committed.lock().unwrap() = p.setup.agents.list.clone(); }
                                 Ok(Reply::New(Box::new(c.entry)))
@@ -1063,18 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn visit_duration_is_capped_at_thirty_days() {
-        let settings = Settings::new(std::path::Path::new("."));
-        let home = Home { id: "x".into(), team_id: "x".into(), name: "x".into(),
-            rooms: vec![fleetd_room::Room { id: "r1".into(), name: "r1".into(), only: None, meld: None }],
-            agents: vec![], calls: Default::default(), cards: vec![], votes: vec![],
-            call_ends_after_hours: None, quiet: Default::default(), head: 12, start: 1 };
-        let visit = |until| Asked { until, rooms: vec![], may_call: false }.of(&home, None, &settings);
-        assert_eq!(visit("30d").unwrap().after, 12);
-        assert!(visit("45d").is_err_and(|e| e.contains("at most 30 days")));
-    }
-
-    #[test]
     fn a_refused_long_renewal_writes_no_token_and_leaves_the_book() {
         struct Counting {
             agents_calls: std::sync::atomic::AtomicUsize,
@@ -1107,6 +1149,12 @@ mod tests {
             visit: Some(Asked { until: "45d", rooms: vec![], may_call: false }),
         }, &Settings::new(&root));
         assert!(res.as_ref().is_err_and(|why| why.contains("at most 30 days")), "the renewal must refuse, got {res:?}");
+        let settings = Settings::new(std::path::Path::new("."));
+        let home_for_edge = Home { id: "x".into(), team_id: "x".into(), name: "x".into(),
+            rooms: vec![fleetd_room::Room { id: "r1".into(), name: "r1".into(), only: None, meld: None }],
+            agents: vec![], calls: Default::default(), cards: vec![], votes: vec![],
+            call_ends_after_hours: None, quiet: Default::default(), head: 12, start: 1 };
+        assert_eq!(Asked { until: "30d".into(), rooms: vec![], may_call: false }.of(&home_for_edge, None, &settings).unwrap().after, 12);
         assert_eq!(home.agents_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused renewal calls no Op::Agents");
         assert_eq!(shared.read().unwrap()["G"]["x"].hash, hash, "the previous book stands");
         assert!(shared.fleet("kim-tok").unwrap().is_some(), "the previous token still opens its project");
@@ -1151,5 +1199,16 @@ mod tests {
         }
         assert!(shared.read().unwrap().is_empty(), "the expired visit leaves the book");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// danger: login: a name that hides where a line ends — a control sign, a line separator, or a bidi override —
+    /// would be printed beside every message and in every row another Fleet gets. Such a name is never let in.
+    #[test]
+    fn a_name_that_hides_where_a_line_ends_is_not_admitted() {
+        for bad in ['\n', '\r', '\u{7f}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}'] {
+            let name = format!("scou{bad}t");
+            assert!(!sound(&AgentName { id: "scout".into(), name }), "{bad:?} in a name was let stand");
+        }
+        assert!(sound(&AgentName { id: "scout".into(), name: "scout".into() }), "a plain name stands");
     }
 }

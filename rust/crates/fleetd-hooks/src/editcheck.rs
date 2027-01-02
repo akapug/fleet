@@ -84,7 +84,7 @@ const DEFAULT_FINAL_GAPS: &[&str] = &[
     "check-file-changed",
 ];
 /// The session scratch root's own last component: the directory an agent CLI lays its per-session throwaway tree out inside `$TMPDIR` (`<TMPDIR>/claude-<uid>/<cwd slug>/<session>/scratchpad/…`).
-const DEFAULT_SKIP_ROOTS: &[&str] = &["scratchpad"];
+const DEFAULT_SKIP_ROOTS: &[&str] = &["scratchpad", ".git"];
 /// Checker `gap:` names worth asking at most once more (ask 0 and ask 1) before stopping.
 const DEFAULT_ONCE_MORE_GAPS: &[&str] = &[
     "check-root-unavailable",
@@ -404,12 +404,10 @@ fn knobs(settings: &BTreeMap<String, Value>, overrides: EditCheckOverrides) -> O
 /// root). Matched on the REAL path — symlinks resolved — so a scratch file reached through a link into the scratch
 /// root is skipped too, and a real file whose link happens to point away from one is not.
 fn under_skip_roots(path: &str, roots: &[String]) -> bool {
-    if roots.is_empty() {
-        return false;
-    }
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let comps: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     roots.iter().any(|r| comps.iter().any(|c| c == r) || real.starts_with(r))
+        || real.ancestors().skip(1).any(|dir| dir.join(".cargo-checksum.json").is_file())
 }
 
 /// What a check thread needs, captured when the edit was seen (the caller's environment included — the check
@@ -888,7 +886,7 @@ use sweep::*;
 pub use deliver::{deliver, settle_stop, spend, spend_hint};
 pub use hints::{case_window, mount_beat, BeatPass, BEAT_EVERY_S, BEAT_JOB, BEAT_MIN_RUNS, BEAT_WINDOW_S};
 pub use owed::hand_on;
-pub use sweep::{flush, note_tool_failure, note_tool_start, observe, sweep};
+pub use sweep::{flush, note_tool_failure, note_tool_start, sweep};
 pub(crate) use sweep::{observe_with, sweep_with};
 
 #[cfg(test)]

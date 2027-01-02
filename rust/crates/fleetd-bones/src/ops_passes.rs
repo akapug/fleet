@@ -2,160 +2,10 @@
 #![forbid(unsafe_code)]
 
 use crate::health_passes::clock_day_hm;
-use fleetd_infra::json::encode_compact_sorted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-pub fn canonical_json(v: &Value) -> Result<String, String> {
-    encode_compact_sorted(v).map_err(|e| e.to_string())
-}
-
-// ============================================================================
-// 1. ROLLOUT (`rollout.rs`)
-// ============================================================================
-
-pub mod rollout {
-    use super::*;
-    pub const KEPT: usize = 500;
-
-    #[derive(Clone, Debug)]
-    pub struct RolloutConfig { pub freshness_s: f64, pub min_observations: usize, pub stuck_s: f64 }
-    impl Default for RolloutConfig {
-        fn default() -> Self { Self { freshness_s: 300.0, min_observations: 3, stuck_s: 172_800.0 } }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum RolloutTri { Ok, Unknown }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub enum RolloutStatus {
-        Ok { count: usize, revisions: usize, sha: String, measured: f64 },
-        Stale { count: usize, revisions: usize, sha: String, measured: f64, age: f64 },
-        Suspect { count: usize, revisions: usize, same: usize, why: String },
-        Unknown { why: String },
-    }
-    impl RolloutStatus {
-        pub fn tri(&self) -> RolloutTri {
-            match self { Self::Ok { .. } => RolloutTri::Ok, _ => RolloutTri::Unknown }
-        }
-
-        /// Rendered status line (the words `fleet q rollout` prints after `old-generation routes: `).
-        pub fn render(&self) -> String {
-            match self {
-                Self::Ok { count, .. } => count.to_string(),
-                Self::Stale { sha, .. } => format!("stale, judging {sha}"),
-                Self::Suspect { why, same, .. } => format!("UNKNOWN (suspect: {why}; unchanged for {same} windows)"),
-                Self::Unknown { why } => format!("UNKNOWN ({})", if why.is_empty() { "reason unavailable" } else { why.as_str() }),
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, Default)]
-    pub struct RolloutState { pub counts: Vec<(f64, String, usize)>, pub checked_at: Option<f64>, pub why: Option<String> }
-
-    pub fn count(text: &str, values: &BTreeSet<String>) -> Result<usize, String> {
-        let doc: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let routes = doc.get("routes").and_then(Value::as_object).ok_or("routes mapping unavailable")?;
-        let mut total = 0;
-        for v in routes.values() {
-            let s = v.as_str().ok_or("routes mapping unavailable")?;
-            if values.contains(s) { total += 1; }
-        }
-        Ok(total)
-    }
-
-    impl RolloutState {
-        pub fn apply(&mut self, at: f64, sha: Option<&str>, old: Option<usize>, checked_at: Option<f64>, why: Option<String>) {
-            self.checked_at = Some(checked_at.unwrap_or(at));
-            self.why = why;
-            if self.why.is_some() { return; }
-            let (Some(sha), Some(old)) = (sha, old) else { return; };
-            if self.counts.iter().any(|r| r.1 == sha) { return; }
-            self.counts.push((at, sha.to_string(), old));
-            self.counts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            if self.counts.len() > KEPT { self.counts.drain(0..(self.counts.len() - KEPT)); }
-        }
-
-        pub fn reading(&self, now: f64, window_s: f64) -> Option<(usize, Option<i64>)> {
-            let tip = self.counts.last()?;
-            let base = self.counts.iter().rev().find(|r| r.0 <= now - window_s);
-            Some((tip.2, base.map(|b| tip.2 as i64 - b.2 as i64)))
-        }
-
-        pub fn status(&self, now: f64, cfg: &RolloutConfig) -> RolloutStatus {
-            if let Some(why) = &self.why { return RolloutStatus::Unknown { why: why.clone() }; }
-            let Some((at, sha, count)) = self.counts.last() else {
-                return RolloutStatus::Unknown { why: "routes.json has no measured count".into() };
-            };
-            let measured = self.checked_at.unwrap_or(*at);
-            let age = now - measured;
-            if age < 0.0 || age > cfg.freshness_s {
-                return RolloutStatus::Stale { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured, age };
-            }
-            let same: Vec<_> = self.counts.iter().rev().take_while(|r| r.2 == *count).collect();
-            if *count > 0 && same.len() >= cfg.min_observations && (*at - same.last().map_or(*at, |r| r.0)) >= cfg.stuck_s {
-                return RolloutStatus::Suspect {
-                    count: *count, revisions: self.counts.len(), same: same.len(),
-                    why: format!("old-route count {count} unchanged across {} distinct main revisions; review progress and counter coverage", same.len()),
-                };
-            }
-            RolloutStatus::Ok { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured }
-        }
-
-        pub fn query(&self, now: f64, window_s: f64, cfg: &RolloutConfig) -> Vec<String> {
-            let st = self.status(now, cfg);
-            if st.tri() == RolloutTri::Unknown { return vec![format!("old-generation routes: {}", st.render())]; }
-            let Some((cur, delta)) = self.reading(now, window_s) else {
-                return vec![format!("old-generation routes: {}", RolloutStatus::Unknown { why: "routes.json has no measured count".into() }.render())];
-            };
-            let delta_str = delta.map_or_else(String::new, |d| format!(", {d:+} in {}m", (window_s as i64) / 60));
-            let mut out = vec![format!("old-generation routes on main: {cur}{delta_str}")];
-            for (at, sha, n) in &self.counts[self.counts.len().saturating_sub(20)..] {
-                out.push(format!("  {} {} {n}", clock_day_hm(*at), &sha[..sha.floor_char_boundary(10)]));
-            }
-            out
-        }
-
-        pub fn query_json(&self, now: f64, window_s: f64, cfg: &RolloutConfig) -> Value {
-            let st = self.status(now, cfg);
-            let (status, kind, why, age_s, same) = match &st {
-                RolloutStatus::Ok { .. } => ("ok", "Ok", None, None, None),
-                RolloutStatus::Stale { age, .. } => ("unknown", "Stale", Some(st.render()), Some(*age), None),
-                RolloutStatus::Suspect { same, why, .. } => ("unknown", "Suspect", Some(why.clone()), None, Some(*same)),
-                RolloutStatus::Unknown { why } => ("unknown", "Unknown", Some(why.clone()), None, None),
-            };
-            let reading = self.reading(now, window_s);
-            let counts: Vec<Value> = self.counts[self.counts.len().saturating_sub(20)..]
-                .iter()
-                .map(|(at, sha, old)| serde_json::json!({"at": *at, "sha": sha, "old": *old}))
-                .collect();
-            serde_json::json!({
-                "status": status,
-                "kind": kind,
-                "rendered": st.render(),
-                "count": reading.map(|(cur, _)| cur),
-                "delta": reading.and_then(|(_, d)| d),
-                "window_min": (window_s as i64) / 60,
-                "checked_at": self.checked_at,
-                "why": why,
-                "age_s": age_s,
-                "unchanged_windows": same,
-                "revisions": self.counts.len(),
-                "counts": counts,
-            })
-        }
-
-        pub fn query_args(&self, args: &[String], now: f64, window_s: f64, cfg: &RolloutConfig) -> Vec<String> {
-            if args.iter().any(|a| a == "--json") {
-                let doc = self.query_json(now, window_s, cfg);
-                return vec![canonical_json(&doc).unwrap_or_else(|_| doc.to_string())];
-            }
-            self.query(now, window_s, cfg)
-        }
-    }
-}
 
 
 pub mod fabbind {
@@ -486,7 +336,6 @@ pub mod acts {
     pub const OPEN: &str = "open";
     pub const CLOSED: &str = "closed";
     pub const AGED: &str = "aged";
-    pub const REMEDY: &str = "act-aged";
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct ActClose { pub by: String, pub evidence: String, pub row: String, pub at: f64 }
@@ -570,17 +419,6 @@ pub mod acts {
 
 #[cfg(test)]
 mod prod_panic_audit_tests {
-    use super::rollout::{RolloutConfig, RolloutState};
-
-    #[test]
-    fn prod_panic_audit_rollout_query_handles_multibyte_sha() {
-        let mut st = RolloutState::default();
-        let sha = format!("a{}", "é".repeat(6));
-        st.apply(1_700_000_000.0, Some(&sha), Some(3), Some(1_700_000_000.0), None);
-        let lines = st.query(1_700_000_010.0, 3600.0, &RolloutConfig::default());
-        assert!(lines.len() >= 2);
-    }
-
     #[test]
     fn audit18_fabbind_corrupt_state_not_wiped() {
         use super::fabbind;

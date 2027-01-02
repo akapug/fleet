@@ -13,7 +13,7 @@ func isHelpWord(w string) bool {
 }
 
 func runRouted(args []string) int {
-	if len(args) > 0 && (args[0] == "mirror" || isHelpWord(args[0])) {
+	if len(args) > 0 && isHelpWord(args[0]) {
 		return run(args)
 	}
 	d := fabd.ResolveCall(args, fabd.RouteOptions{DeferSubmitOnboard: true})

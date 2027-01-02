@@ -6,7 +6,7 @@ const STOP_UNSEATED_NOTE =
   "[fleet] this session carries no seat stamp (FLEET_CHAT_NAME) and no roster binding, so its stop holds nothing of a seat's; `fleet chat join --seat <seat>` binds it. Said once per context.";
 
 const HOOKTEXT_SHORT_INBOX =
-  "An addressed row is waiting. Handled? `fleet chat ack <id> <id>` clears them. Else act: `fleet chat read --id <id> --full` prints a cut row whole; `fleet chat read --caught-up` passes the whole set. A re-stop passes.";
+  "Rows to you stand unread. Do what they ask: your reply ends an ask, `fleet chat ack <id> blocked --note WHY` says no, and a row that asks nothing needs no receipt. `fleet chat read --id <id> --full` prints a cut row whole; `fleet chat read --caught-up` passes the whole set. A re-stop passes.";
 
 const HOOKTEXT_SHORT_BEACON =
   "No live `fleet chat wait --seat <seat>`: nothing wakes this seat, rows wait unread, dispatch stalls. Arm it BEFORE ending the turn as a harness background task; a re-stop passes unless a wait you armed since has already exited.";

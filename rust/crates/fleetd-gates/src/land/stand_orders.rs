@@ -75,6 +75,7 @@ pub(super) enum Asks {
     NotMine { project: String, tip: String, by: String, why: String },
     /// `by` claims the cure hand for findings on this commit (or asks who already holds it).
     Hand { project: String, tip: String, by: String },
+    Retract { project: String, tip: String, by: String, why: String },
     /// `by` has read one area of the project whole, as it stands at this commit of main.
     Reread { project: String, area: String, commit: String, by: String },
     /// The first of these that nobody has in hand.
@@ -268,7 +269,15 @@ pub(super) fn has_file(home: &Path, name: &str) -> bool {
 
 /// Hands the standing process an order in the name of the one whose key the front proved, and waits so long for its answer.
 /// One that comes later is told to its author ([untaken]).
-pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wait: Duration) -> Result<(bool, Vec<String>), Fault> {
+pub(super) fn hand_over(home: &Path, name: &str, ask: Asks, seal: &Seal, wait: Duration) -> Result<(bool, Vec<String>), Fault> {
+    hand_over_out(home, name, ask, seal, wait, None)
+}
+
+pub(super) fn hand_over_taken(home: &Path, name: &str, ask: Asks, seal: &Seal, wait: Duration, taken: String) -> Result<(bool, Vec<String>), Fault> {
+    hand_over_out(home, name, ask, seal, wait, Some(taken))
+}
+
+fn hand_over_out(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wait: Duration, taken: Option<String>) -> Result<(bool, Vec<String>), Fault> {
     if let Asks::Undo(undo) | Asks::UndoReadFirst(undo) = &mut ask {
         let change = &mut undo.name;
         // One landing goes out, not whatever has the lane's name when the order is read.
@@ -288,13 +297,16 @@ pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wai
     let next = if matches!(ask, Asks::Try { .. }) {
         "Next: ask again. That is a new try, on main as it is then; this one's answer is told to nobody"
     } else {
-        "The work goes on, and the answer, landed or refused, comes by itself: do not ask again. A helper that has seen none 5 minutes after it was given runs the same `fleet land enter` once: it joins this one, nothing is done twice"
+        "The work goes on, and the answer, landed or refused, comes by itself: do not ask again. A helper that has seen none 10 minutes after it was given runs the same `fleet land enter` once: it joins this one, nothing is done twice"
     };
     let signed = serde_json::to_string(&Signed { id: next_id(), at_ms: Wall.now_ms(), ask }).map_err(|e| Fault(e.to_string()))?;
     let sig = seal(&[SEALED, signed.as_bytes()].concat()).map_err(|e| Fault(format!("the order was not signed: {e}")))?;
     let paper = Paper::Signed { signed, sig };
     if let Some(said) = waited(home, name, &paper, wait)? {
         return Ok((said.done, said.lines));
+    }
+    if let Some(taken) = taken {
+        return Ok((true, vec![taken]));
     }
     let other = tip.and_then(|(tip, by)| carried(home, name, &tip, &by)).unwrap_or_default();
     Err(Fault(format!("{}{other}{}{next}", words::NOT_YET, waits_on(home, name, &paper))))
@@ -358,6 +370,7 @@ pub(super) fn whose(ask: &Result<Came, Fault>) -> Option<Whose> {
         Ok(Came::Order(Asks::No { tip, by, .. }, true)) => (by.as_str(), format!("read {tip} --no")),
         Ok(Came::Order(Asks::NotMine { tip, by, .. }, true)) => (by.as_str(), format!("read {tip} --not-mine")),
         Ok(Came::Order(Asks::Hand { tip, by, .. }, true)) => (by.as_str(), format!("read {tip} --hand")),
+        Ok(Came::Order(Asks::Retract { tip, by, .. }, true)) => (by.as_str(), format!("read {tip} --retract")),
         Ok(Came::Order(Asks::Reread { area, commit, by, .. }, true)) => (by.as_str(), format!("read {area} whole at {commit}")),
         Ok(Came::Order(Asks::Round { by, .. }, true)) => (by.as_str(), "round".into()),
         _ => return None,
@@ -549,7 +562,7 @@ pub(super) struct Behind {
     pub(super) tries: u32,
     /// Not asked before this.
     pub(super) next_s: f64,
-    /// Since when main could not be fetched.
+    /// Since when main could not be fetched, or a git lock stands there.
     pub(super) failing_since_s: Option<f64>,
     /// The key of the last row the room has of it.
     pub(super) told: String,
@@ -609,7 +622,20 @@ pub(super) fn orders_dirs(home: &Path) -> impl Iterator<Item = (String, PathBuf)
     dirs.filter(|p| p.extension().is_some_and(|x| x == "orders")).filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p)))
 }
 
-/// A no wakes its author; that a change landed after all is a plain row.
+/// Whether the author's own line names this landed commit anyway ([to_authors]): a `told-` marker stays until that line is
+/// told, so the long answer beside it would be the same news twice. A `landed-` one is not decided yet. None: no marker.
+fn named_to_author(orders: &Path, sha: &str) -> Option<bool> {
+    let names = std::fs::read_dir(orders).into_iter().flatten().flatten().map(|e| e.path());
+    let marks = names.filter_map(|p| match p.file_name()?.to_str()? {
+        n if n.starts_with("told-") => Some((true, p)),
+        n if n.starts_with("landed-") && !n.ends_with(".new") => Some((false, p)),
+        _ => None,
+    });
+    let here = |p: &Path| std::fs::read(p).ok().and_then(|t| serde_json::from_slice::<LandedFile>(&t).ok()).is_some_and(|l| l.sha == sha); // fail-open-allow: unread names nothing, and the long answer goes
+    marks.filter(|(_, p)| here(p)).map(|(told, _)| told).max()
+}
+
+/// A no wakes its author; that a change landed after all is a plain row, where no line of his own names it.
 pub(super) fn untaken(home: &Path) -> Vec<Untaken> {
     let listed = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
     let mut found = Vec::new();
@@ -621,6 +647,15 @@ pub(super) fn untaken(home: &Path) -> Vec<Untaken> {
             }
             let read = || serde_json::from_slice::<Heard>(&std::fs::read(&file).ok()?).ok(); // fail-open-allow: gone or half written, and looked at again
             let Some((Heard { said, to: Some(to) }, name)) = read().zip(file.file_stem()) else { continue };
+            let landed = said.lines.iter().filter(|_| said.done).find_map(|l| l.strip_prefix("landed ")?.split(' ').next());
+            match landed.and_then(|sha| named_to_author(&orders, sha)) {
+                Some(true) => {
+                    let _ = std::fs::remove_file(&file); // fail-open-allow: looked at again
+                    continue;
+                }
+                Some(false) => continue,
+                None => {}
+            }
             let name = name.to_string_lossy().into_owned();
             let twin = found.iter().position(|u: &Untaken| u.project == project && u.to == to);
             let mut files = vec![file];

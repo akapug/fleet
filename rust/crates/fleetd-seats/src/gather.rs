@@ -1765,7 +1765,7 @@ pub(crate) fn own_turn_over(global: &Path, session: &str, now: f64, record: &Row
 
 /// The one reader of a session's hook turn (state.py `hook_turn`, 551): (BUSY | IDLE | ERRORED | WORKING | None, why).
 /// Its hook record's edges, else its transcript's API-error ending; a turn end the record dates after its last call is
-/// IDLE only when no work of its session is still in flight ([`crate::working::in_flight`]), else WORKING naming the
+/// IDLE only when no work of its session is still in flight ([`crate::working::in_flight_with_counters`]), else WORKING naming the
 /// signal. `bar` reads each bound by its setting key when the read needs it; `Err` is a bound that did not read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hook_word(
@@ -3648,7 +3648,7 @@ mod flight_teeth {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    // danger: stuck: a person is told to kill the seat's own waiter.
+    // danger: reached-people: a person is told to kill the seat's own waiter.
     /// The seat's own background waiter is no tool call ([`open_calls`]'s rule): alone it is no arrest, whose words would
     /// tell a person to kill the seat's beacon, and beside one held call it does not hide that call.
     #[test]

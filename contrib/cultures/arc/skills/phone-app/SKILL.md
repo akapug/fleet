@@ -61,6 +61,56 @@ to find it. A successful tap followed by the home screen can mean a crash:
 If you started the emulator, run `orca-ide emulator shutdown --json`; otherwise
 use `orca-ide emulator kill --json` to leave the phone running.
 
+## iPhone → simulator check (no phone, no account)
+
+A Mac with Xcode can install, launch, photograph and log a finished `.app` on
+an iOS Simulator with `xcrun simctl` alone — no device, no account, no build.
+On a borrowed Mac: work only in a folder of your own, install nothing on the
+host, accept no terms or sign-ins, delete the folder after.
+
+1. Check first: `xcrun simctl list devices available` — pick a Shutdown iPhone
+   under an iOS runtime. On someone else's Mac prefer
+   `xcrun simctl create <name> "iPhone 17" <runtime>` and `simctl delete` it
+   after, so no existing device changes. Then `xcrun simctl boot <udid>` and
+   `xcrun simctl bootstatus <udid> -b`; first boot runs data migration and the
+   wait can take a minute or two. (The loan Air prints "Install Failed:
+   Authorization is required to install the packages." on every simctl call —
+   host noise, ignore it.)
+2. Source a finished simulator `.app` — built for `iphonesimulator` (arm64 on
+   Apple Silicon), never an `.ipa`. A simulator app is not boxed in: it runs as
+   the Mac's logged-in user and can read what that user can. So take only a
+   `.app` the project under test built itself (its CI), never a stranger's
+   prebuilt release; a sha256 from the same publisher does not say who built
+   it. If none exists that is a finding; do not build one on a loan.
+3. `xcrun simctl install <udid> "<dir>/App.app"` then
+   `xcrun simctl launch <udid> <bundle-id>`; launch prints the PID. Find IDs
+   with `xcrun simctl listapps <udid>` or `xcrun simctl appinfo <udid>
+   <bundle-id>`.
+4. Look: `xcrun simctl io <udid> screenshot shot.png`, pull it back and open
+   it. A successful launch can still be a crash — read the picture; an agent
+   that cannot view images says so and stops, it never guesses at a PNG.
+   The app's own pictures can come out landscape where system shots stay
+   portrait — orientation alone is not a wrong-device sign.
+5. `simctl` cannot tap: `ui` sets appearance, contrast and text size only,
+   `io` does screenshots and video, and `idb` or XCUITest means installing or
+   building. Headless driving that does work: `xcrun simctl openurl <udid>
+   <url>` opens the URL in Safari; `xcrun simctl privacy <udid>
+   grant|revoke|reset <service> <bundle-id>` answers permission prompts ahead
+   of time (`grant all` verified to write the sim's TCC.db; a per-service
+   `grant location` wrote no row for the test app — prove grants in
+   `data/Library/TCC/TCC.db` if it matters); plus `terminate`, launch args
+   and env via `SIMCTL_CHILD_*`, `push` (reaches only an app with its own
+   remote-notification registration — otherwise UNErrorDomain 2003),
+   `location set`, `status_bar`, `pbcopy`. A real tap needs a person at the
+   Simulator window or software you may not install — say so and stop.
+6. Log: `xcrun simctl spawn <udid> log show --last 10m --predicate
+   'process CONTAINS[c] "<AppName>"' --style compact`, or relaunch with
+   `--console` (or `--stdout=<path>`/`--stderr=<path>`) to capture the app's
+   own output.
+7. Restore: `xcrun simctl uninstall <udid> <bundle-id>` if the sim is not
+   yours, `xcrun simctl shutdown <udid>`, `simctl delete <udid>` if you
+   created it, delete your folder, confirm with `ls` and `df -h`.
+
 ## iPhone → internal TestFlight
 
 1. On an authorized release machine check the EAS project, Apple team, bundle ID

@@ -33,6 +33,8 @@ pub(super) struct Back {
     pub read_first: bool,
     /// The file that says so.
     pub file: String,
+    /// The files of its own branch's landing of which nothing comes back: a merge of main took them out as the newer word.
+    pub missing: Vec<String>,
 }
 
 /// What the tests that took it out say of the change now.
@@ -102,7 +104,7 @@ impl Door<'_> {
             }
             let on = |stay: &Stay| paths.is_none_or(|paths| !paths.is_disjoint(&stay.landed.touched.paths));
             let because = |stay: &Stay| book.because(&stay.out.as_ref()?.place.commit).filter(|b| !matches!(b, Because::Word { by, .. } if is_own_word(by))).cloned();
-            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), read_first: book.is_sticky_undo(stay), file: String::new(), stay: stay.clone() })).take(LOOKED_AT).collect()
+            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), read_first: book.is_sticky_undo(stay), file: String::new(), missing: Vec::new(), stay: stay.clone() })).take(LOOKED_AT).collect()
         };
         // A file that is not there has no lines; a read that fails is not an empty file — what came back cannot be ruled out.
         let text = |commit: &Oid, path: &str| self.git.contents_or_none(&format!("{commit}:{path}")).map(|t| t.unwrap_or_default());
@@ -128,7 +130,16 @@ impl Door<'_> {
                     }
             }).cloned()
         };
-        outs.into_iter().filter_map(|back| Some(Back { file: back_in(&back)?, ..back })).collect()
+        // Another branch may well want a part of it only.
+        let missing = |back: &Back| {
+            let was = &back.stay.landed.place;
+            let ours = branch_of(&back.stay.landed.change) == branch_of(&c.id);
+            back.stay.landed.touched.paths.iter().filter(|p| ours && match (text(&was.parent, p), text(&was.commit, p), text(&new.parent, p), text(&new.commit, p)) {
+                (Ok(before), Ok(landed), Ok(main), Ok(new)) => new == main && Lines::of(&before, &landed, &main, &new).gone > 0,
+                _ => false,
+            }).cloned().collect()
+        };
+        outs.into_iter().filter_map(|back| Some(Back { file: back_in(&back)?, missing: missing(&back), ..back })).collect()
     }
 }
 
@@ -139,7 +150,7 @@ impl Way<'_> {
         self.back.get_or_init(|| {
             let backs = self.door.backs(c, self.take.over.is_some(), new, paths);
             if !backs.is_empty() {
-                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first, b.file.as_str()))));
+                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first, b.file.as_str(), b.missing.as_slice()))));
                 // fail-open-allow: the author reads one line less
                 let _ = self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did, ended: None });
             }

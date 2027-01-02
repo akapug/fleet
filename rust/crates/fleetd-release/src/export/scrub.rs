@@ -13,12 +13,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const NAMES_FILE: &str = "local-names.json";
-pub const NEEDLES_FILE: &str = "private-needles.txt";
-pub const SECRET_ADMIT: &str = ".fab/secret-admit";
-pub const ADMIT_ID_LEN: usize = 12;
+pub use super::private_lists::{
+    line_id, parse_secret_admissions, NeedleForm, ADMIT_ID_LEN, NAMES_FILE, NAMES_KEYS, NEEDLES_FILE, SECRET_ADMIT,
+};
+use super::private_lists::{collect_words, dash_encode, lower_bytes, parse_needle_forms, Folded};
 
-pub const NAMES_KEYS: [&str; 2] = ["private-names", "export-private-names"];
 pub const APPROVED_NAME_SPANS_KEY: &str = "export-reviewed-name-spans-sha256";
 pub const CLIENT_NAMES_KEY: &str = "client-names";
 pub const ESTATE_NAMES_KEYS: [&str; 14] = [
@@ -109,9 +108,6 @@ impl fmt::Display for ScrubFinding {
     }
 }
 
-/// Needle form: `(entry_number, lowercased_bytes, shape)`.
-pub type NeedleForm = (usize, Vec<u8>, &'static str);
-
 /// Loaded operator lists, secret patterns, and host/owner path forms.
 pub struct ScrubLists {
     pub names: Result<Vec<String>, String>,
@@ -169,18 +165,6 @@ impl ScrubLists {
         (base.join(NAMES_FILE), base.join(NEEDLES_FILE))
     }
 
-    pub fn load(names_path: &Path, needles_path: &Path, author_email: &str, patterns_setting: Option<&str>) -> Self {
-        let raw = LoadedListRaw::read(names_path, needles_path);
-        Self::from_raw(
-            names_path,
-            raw.names_raw.as_deref(),
-            needles_path,
-            raw.needles_raw.as_deref(),
-            author_email,
-            patterns_setting,
-        )
-    }
-
     pub fn from_raw(
         names_path: &Path,
         names_raw: Option<&[u8]>,
@@ -201,11 +185,10 @@ impl ScrubLists {
             }
             None => (Err(format!("{} cannot be read; a scan with no private-names list is not clean", names_path.display())), Vec::new(), Vec::new(), None),
         };
-        let own = author_email.trim().to_ascii_lowercase();
         let (needles, needles_empty) = match needles_raw {
             Some(raw) => {
                 let text = String::from_utf8_lossy(raw);
-                let forms = parse_needle_forms(&text, &own);
+                let forms = parse_needle_forms(&text, author_email);
                 let empty = text.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with('#'));
                 (Ok(forms), empty)
             }
@@ -248,19 +231,6 @@ struct ParsedNames {
     approved_name_spans_sha256: Option<String>,
 }
 
-fn push_unique_lower(dst: &mut Vec<String>, val: &str) {
-    let norm = val.trim().to_ascii_lowercase();
-    if !norm.is_empty() && !dst.contains(&norm) { dst.push(norm); }
-}
-
-fn collect_words(v: Option<&Value>, dst: &mut Vec<String>) {
-    match v {
-        Some(Value::Array(arr)) => for item in arr { if let Some(s) = item.as_str() { push_unique_lower(dst, s); } },
-        Some(Value::String(s)) => push_unique_lower(dst, s),
-        _ => {}
-    }
-}
-
 fn parse_names_table(raw: &[u8]) -> ParsedNames {
     let mut out = ParsedNames::default();
     let Ok(Value::Object(table)) = serde_json::from_slice::<Value>(raw) else { return out };
@@ -280,65 +250,46 @@ pub fn account_fleet_global() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".fleet").join("_global"))
 }
 
-fn dash_encode(s: &str) -> String {
-    s.trim_start_matches('~').chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
-
 fn collect_owner_needles() -> Vec<Vec<u8>> {
     let mut candidates = BTreeSet::new();
     let uid = fleetd_infra::peer::effective_uid();
     if let Ok(Some(home)) = account::home(Account::Uid(uid)) {
         let h = home.to_string_lossy().trim_end_matches('/').to_owned();
-        if h.len() > 1 { candidates.insert(h.to_ascii_lowercase()); }
+        if h.len() > 1 { candidates.insert(h); }
     }
     if let Ok(home) = std::env::var("HOME") {
         let h = home.trim_end_matches('/').to_owned();
-        if h.len() > 1 && h != "/root" && h != "/tmp" { candidates.insert(h.to_ascii_lowercase()); }
+        if h.len() > 1 && h != "/root" && h != "/tmp" { candidates.insert(h); }
     }
     let mut out = Vec::new();
     for h in candidates {
-        out.push(h.as_bytes().to_vec());
-        let dashed = dash_encode(&h);
-        if !dashed.trim_matches('-').is_empty() && dashed != h { out.push(dashed.into_bytes()); }
-    }
-    out
-}
-
-fn needle_shape(needle: &str) -> &'static str {
-    if needle.contains('@') { "address" } else if needle.contains('/') || needle.starts_with('~') { "path" } else { "word" }
-}
-
-fn parse_needle_forms(text: &str, own_email: &str) -> Vec<NeedleForm> {
-    let mut out = Vec::new();
-    for (idx, needle) in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).enumerate() {
-        let number = idx + 1;
-        let low = needle.to_ascii_lowercase();
-        if !own_email.is_empty() && low == own_email { continue; }
-        let shape = needle_shape(needle);
-        out.push((number, low.as_bytes().to_vec(), shape));
-        if shape == "path" {
-            let dashed = dash_encode(&low);
-            if !dashed.trim_matches('-').is_empty() && dashed != low { out.push((number, dashed.into_bytes(), shape)); }
+        let low = lower_bytes(h.as_bytes());
+        out.push(low.clone());
+        let dashed = dash_encode(&String::from_utf8_lossy(&low));
+        if !dashed.trim_matches('-').is_empty() && dashed.as_bytes() != low.as_slice() {
+            out.push(dashed.into_bytes());
         }
     }
     out
 }
 
 /// Pre-indexed ASCII word/hyphenated name matcher for O(1) lookup without per-word allocations.
-struct NameIndex<'a> {
-    map: HashMap<&'a str, usize>,
-    multi_first: HashSet<&'a str>,
+struct NameIndex {
+    map: HashMap<String, usize>,
+    multi_first: HashSet<String>,
 }
 
-impl<'a> NameIndex<'a> {
-    fn new(names: &'a [String]) -> Self {
+impl NameIndex {
+    fn new(names: &[String]) -> Self {
         let mut map = HashMap::with_capacity(names.len());
         let mut multi_first = HashSet::new();
         for (i, n) in names.iter().enumerate() {
-            map.entry(n.as_str()).or_insert(i + 1);
-            if let Some((first, _)) = n.split_once('-') {
-                multi_first.insert(first);
+            let parts: Vec<String> = ascii_words(n.as_bytes()).into_iter()
+                .map(|(s, e)| String::from_utf8_lossy(&n.as_bytes()[s..e]).to_ascii_lowercase()).collect();
+            if parts.len() > 1 {
+                multi_first.insert(parts[0].clone());
             }
+            map.entry(parts.join("-")).or_insert(i + 1);
         }
         Self { map, multi_first }
     }
@@ -363,7 +314,7 @@ impl<'a> NameIndex<'a> {
             joined.clear();
             joined.push_str(word);
             let mut cur_end = end;
-            for &(nstart, nend) in words.iter().skip(k + 1).take(3) {
+            for &(nstart, nend) in words.iter().skip(k + 1) {
                 if nstart == cur_end + 1 && matches!(b[cur_end], b'-' | b'.' | b'_') {
                     joined.push('-');
                     joined.push_str(&folded[nstart..nend]);
@@ -418,20 +369,6 @@ pub fn name_spans(line: &str, names: &[String]) -> Vec<(usize, usize, usize)> {
     let mut found = Vec::new();
     idx.spans_into(&folded, &words, &mut joined, &mut found);
     found
-}
-
-/// The names table's entries under `keys`, in key order, each trimmed, lower-cased and kept once: the land measure's list
-/// (export/land.rs), read by this module's loader from the same file the export reads, the keys named by the base's
-/// checks/settings.json (`leak.names_keys`). Err when the file does not read or lists nothing under those keys.
-/// Parses directly from already-read raw bytes so cache digesting and parsing share one exact read with zero TOCTOU window.
-pub(crate) fn names_for_keys_from_bytes(raw: &[u8], keys: &[String]) -> Result<Vec<String>, String> {
-    let Ok(Value::Object(table)) = serde_json::from_slice::<Value>(raw) else {
-        return Err("the names table is not a JSON object".to_owned());
-    };
-    let mut out = Vec::new();
-    for key in keys { collect_words(table.get(key.as_str()), &mut out); }
-    if out.is_empty() { return Err("the names table lists no name under the policy's keys".to_owned()); }
-    Ok(out)
 }
 
 pub fn name_parts(names: &[String]) -> Vec<Vec<String>> {
@@ -512,26 +449,24 @@ pub fn needle_hits(folded: &[u8], needles: &[NeedleForm]) -> Vec<(usize, &'stati
 
 /// Mask any private name or needle inside `text` so refusal messages never print raw values.
 pub fn mask_sensitive(text: &str, names: &[String], needles: &[NeedleForm]) -> String {
-    // Collect all spans against the original text in one pass so placeholders (`<private-name N>`,
-    // `<needle N>`) are never re-scanned (preventing infinite loops on needles like `"needle"` or
-    // `"1"`). ASCII-only lowercasing preserves 1-to-1 UTF-8 byte offsets even across case-expanding
-    // characters like `İ` (`U+0130`).
     let mut spans: Vec<(usize, usize, bool, usize)> = name_spans(text, names)
         .into_iter()
         .map(|(start, end, n)| (start, end, false, n))
         .collect();
     if !needles.is_empty() {
-        let low = text.to_ascii_lowercase();
-        debug_assert_eq!(low.len(), text.len());
+        let folded = Folded::new(text);
         for (number, needle, _) in needles {
-            let pat = String::from_utf8_lossy(needle).to_ascii_lowercase();
+            // The stored form is already folded; folding again is idempotent and keeps a
+            // hand-built NeedleForm (tests) honest.
+            let pat = String::from_utf8_lossy(needle).to_lowercase();
             if pat.is_empty() { continue; }
-            let mut cursor = 0usize;
-            while let Some(rel) = low[cursor..].find(&pat) {
-                let start = cursor + rel;
-                let end = start + pat.len();
+            let mut at = 0usize;
+            while let Some(rel) = folded.text[at..].find(pat.as_str()) {
+                let fs = at + rel;
+                let fe = fs + pat.len();
+                let (start, end) = folded.orig_span(fs, fe);
                 spans.push((start, end, true, *number));
-                cursor = end;
+                at = fe;
             }
         }
     }
@@ -540,31 +475,18 @@ pub fn mask_sensitive(text: &str, names: &[String], needles: &[NeedleForm]) -> S
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (start, end, is_needle, n) in spans {
-        if start < cursor { continue; }
+        if start < cursor {
+            // Overlapping: the masked span grows over the skipped one's tail, so a needle
+            // ending past a name it overlaps never prints its last bytes (mask_name_spans' rule).
+            cursor = cursor.max(end);
+            continue;
+        }
         out.push_str(&text[cursor..start]);
         let tag = if is_needle { format!("<needle {n}>") } else { format!("<private-name {n}>") };
         out.push_str(&tag);
         cursor = end;
     }
     out.push_str(&text[cursor..]);
-    out
-}
-
-pub fn line_id(line: &[u8]) -> String {
-    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-    sha256_hex(trimmed)[..ADMIT_ID_LEN].to_ascii_uppercase()
-}
-
-pub fn parse_secret_admissions(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for row in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if let Some((id, why)) = row.split_once([' ', '\t']) {
-            let why = why.trim();
-            if id.len() == ADMIT_ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit()) && !why.is_empty() {
-                out.insert(id.to_ascii_uppercase(), why.to_owned());
-            }
-        }
-    }
     out
 }
 
@@ -741,9 +663,9 @@ impl PatternPrefilter {
 
 struct ScrubPlan<'a> {
     cfg: &'a ScrubConfig<'a>,
-    names: NameIndex<'a>,
-    estate: NameIndex<'a>,
-    clients: NameIndex<'a>,
+    names: NameIndex,
+    estate: NameIndex,
+    clients: NameIndex,
     patterns: Vec<(&'a str, &'a Regex, PatternPrefilter)>,
 }
 
@@ -838,7 +760,7 @@ pub(crate) fn scrub_tree_with_verdicts(
     for (path, entry) in kept {
         let mut path_refusals = Vec::new();
         let seen = mask_sensitive(path, names, needles);
-        let folded_path = path.to_ascii_lowercase();
+        let folded_path = path.to_lowercase();
         fill_ascii_words(folded_path.as_bytes(), &mut words);
         plan.names.hits_into(&folded_path, &words, &mut joined, &mut hits);
         for &num in &hits {
@@ -1105,10 +1027,17 @@ fn scrub_content_with_plan(
                 }
             }
         }
+        let uni;
+        let hay: &[u8] = if raw_line.is_ascii() {
+            &folded_raw
+        } else {
+            uni = lower_bytes(raw_line);
+            &uni
+        };
         if !needles.is_empty() {
             needle_matches.clear();
             for (num, needle, shape) in needles {
-                if contains_bytes(&folded_raw, needle) {
+                if contains_bytes(hay, needle) {
                     needle_matches.push((*num, *shape));
                 }
             }
@@ -1123,7 +1052,7 @@ fn scrub_content_with_plan(
                 }
             }
         }
-        if cfg.lists.owner_needles.iter().any(|on| contains_bytes(&folded_raw, on)) {
+        if cfg.lists.owner_needles.iter().any(|on| contains_bytes(hay, on)) {
             let loc = line_loc(&mut loc_cache);
             refusals.push(ScrubFinding::new(ScrubClass::OwnerPath, loc, "names this account's home path"));
         }

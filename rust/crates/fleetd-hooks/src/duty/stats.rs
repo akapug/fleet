@@ -12,12 +12,11 @@ pub(super) struct EventStats {
     pub(super) over_limit: u64,
 }
 
-pub const CLIENT_MAX_BIRTHS_KEY: &str = "hooks.client_max_births_per_call";
-/// Default shipped bound for [`CLIENT_MAX_BIRTHS_KEY`] (matches `shipped_fleet.json`).
+/// Maximum total thread and process births allowed for one hook client call.
 pub const DEFAULT_CLIENT_MAX_BIRTHS: u64 = 4;
 
-pub(super) fn client_max_births_per_call(settings: &BTreeMap<String, Value>) -> u64 {
-    settings.get(CLIENT_MAX_BIRTHS_KEY).and_then(Value::as_u64).filter(|&n| n >= 1).unwrap_or(DEFAULT_CLIENT_MAX_BIRTHS)
+pub(super) fn client_max_births_per_call(_settings: &BTreeMap<String, Value>) -> u64 {
+    DEFAULT_CLIENT_MAX_BIRTHS
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -48,11 +47,11 @@ impl ClientBirthReading {
             Some(tree) => {
                 let total = tree.total();
                 let ok = total <= bound;
-                let error = (!ok).then(|| format!("hook client pid {pid} birthed {total} tasks (processes={} threads={}), over {CLIENT_MAX_BIRTHS_KEY}={bound}", tree.processes, tree.threads));
+                let error = (!ok).then(|| format!("hook client pid {pid} birthed {total} tasks (processes={} threads={}), over the birth bound={bound}", tree.processes, tree.threads));
                 ClientBirthReading { pid, processes: tree.processes, threads: tree.threads, total, bound, ok, error }
             }
             None => {
-                let error = Some(format!("hook client pid {pid} births unreadable from /proc ({CLIENT_MAX_BIRTHS_KEY}={bound})"));
+                let error = Some(format!("hook client pid {pid} births unreadable from /proc (birth bound={bound})"));
                 ClientBirthReading { pid, processes: 0, threads: 0, total: 0, bound, ok: false, error }
             }
         }

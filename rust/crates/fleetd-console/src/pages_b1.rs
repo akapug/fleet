@@ -4,11 +4,10 @@
 //! `render::escape_into`, reports unreadable sources as `UNKNOWN`, and draws owner write controls
 //! only as links onto the owner door's origin (`door`), never as dead JS-less buttons.
 
-use crate::{backing::PageData, decisions::free_text, owner_reads::UNREAD_SWITCHES, pages_b2::{form_link, qenc, row_window}, registry::Page, render::{esc, pill}, signed::{self, Column, SIGN_IN}};
+use crate::{backing::PageData, decisions::free_text, owner_reads::UNREAD_SWITCHES, pages_b2::{form_link, qenc, row_window, sv}, registry::Page, render::{esc, pill}, signed::{self, Column, SIGN_IN}};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-fn sv<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn sv2<'a>(v: &'a Value, a: &str, b: &str) -> &'a str { let x = sv(v, a); if x.is_empty() { sv(v, b) } else { x } }
 /// One step of the review order in plain words.
 fn rung_said(rung: &str) -> String {
@@ -222,8 +221,6 @@ fn gpu_card_rows(b: &Value, withheld: bool) -> String {
 /// A switch as a person would name it; the setting beside it is what is stored.
 pub(crate) fn switch_said(name: &str) -> String {
     match name {
-        "headline" => "One-line endings on turns nobody asked for",
-        "stop_ending" => "Hold agents to that ending",
         "notifications" => "Messages to your phone",
         "mood" => "Agents say their mood",
         "teammates" => "Thanks between agents",
@@ -246,6 +243,10 @@ pub(crate) fn unread_why(data: &PageData) -> String {
 }
 
 pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, write: bool, door: Option<&str>) -> String {
+    draw_with(page, data, query, write, door, "")
+}
+
+pub(crate) fn draw_with(page: &Page, data: &PageData, query: &Map<String, Value>, write: bool, door: Option<&str>, part: &str) -> String {
     // The land record is written at the first landing, so no file is a new fleet's state. A lost record looks the same, and
     // the words leave room for that. A read that failed any other way stays a warning with its reason.
     if page.key == "landed" && data.state == "unknown" && unread_why(data) == crate::backing::ReadError::NotFound.to_string() {
@@ -483,7 +484,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 format!("<details{}><summary>Older session experts <small>{}</small></summary>{older_nav}{}</details>", if open { " open" } else { "" }, older.len(), mktr_a("", cols, shown_older.iter().copied(), rfn))
             };
             let none = if lib.is_empty() && older.is_empty() && !(qq.is_empty() && qf.is_empty()) { r#"<p>No expert matches that.</p>"# } else { "" };
-            format!(r#"<h1>Experts <small>{} in library, {} older</small></h1><p class="sub">An expert is a saved agent session on one subject, kept so that it can be asked again.</p><form class="find"><input name="q" value="{}" placeholder="Find an expert" aria-label="Find an expert"> <input name="files" value="{}" placeholder="by a file it knows" aria-label="By a file it knows"> <button type="submit" class="button">Find</button></form>{none}{sw}<h2>Library</h2>{lib_nav}{}{oh}{}"#, lib.len(), older.len(), esc(qq), esc(qf), if lib.is_empty() { r#"<p class="sub">No expert is in the library.</p>"#.to_owned() } else { mktr_a("", cols, shown_lib.iter().copied(), rfn) }, if fa(data, "records").iter().any(|r| r.get("drift").is_none()) { r#"<p class="sub">Commits since is how many changes the code has had since an expert was built. Not read: no commit or repository is on record for it, or the repository did not answer.</p>"# } else { "" })
+            format!(r#"<h1>Experts <small>{} in library, {} older</small></h1><p class="sub">An expert is a saved agent session on one subject, kept so that it can be asked again.</p><form class="find"><input name="q" value="{}" placeholder="Find an expert" aria-label="Find an expert"> <input name="files" value="{}" placeholder="by a file it knows" aria-label="By a file it knows"> <button type="submit" class="button">Find</button></form>{none}{sw}{part}<h2>Library</h2>{lib_nav}{}{oh}{}"#, lib.len(), older.len(), esc(qq), esc(qf), if lib.is_empty() { r#"<p class="sub">No expert is in the library.</p>"#.to_owned() } else { mktr_a("", cols, shown_lib.iter().copied(), rfn) }, if fa(data, "records").iter().any(|r| r.get("drift").is_none()) { r#"<p class="sub">Commits since is how many changes the code has had since an expert was built. Not read: no commit or repository is on record for it, or the repository did not answer.</p>"# } else { "" })
         }
         "features" => {
             if let Some(pieces) = data.facts.get("pieces").and_then(Value::as_array) {

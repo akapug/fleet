@@ -338,7 +338,8 @@ mod tests {
             meanwhile();
             let (ticks, sleeps) = thread_sample(proc, pid, pid).unwrap();
             until("the toy has worked or waited on", || thread_sample(proc, pid, pid).is_some_and(|(t, v)| t >= ticks + 100 || v >= sleeps + 10));
-            moved(&a, &look(proc, pid, born, &transcript, now()).unwrap(), 0.2, 1.0)
+            // A proof of one second: at the product's 1 sleep a second a full box's few chance sleeps read as work (job_c3ba5efe6533bebddceb4cab).
+            moved(&a, &look(proc, pid, born, &transcript, now()).unwrap(), 0.2, 30.0)
         };
         assert_eq!(proof("while :; do :; done", &|| ()), None, "a spin with nothing moving is hung");
         let writes = proof("while :; do echo >/dev/null; done", &|| ());

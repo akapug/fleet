@@ -302,6 +302,8 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         Some(on) => map.insert(crate::seathooks::SMALL_CLIENT_KEY.to_owned(), on),
         None => map.remove(crate::seathooks::SMALL_CLIENT_KEY),
     };
+    // Whether any agent is waited for by fleet's hook; which ones, `chat.wait` asks at each call.
+    map.insert(crate::wake::waiters::HOOK_WAIT_KEY.to_owned(), json!(words_from_setting(&map, crate::wake::waiters::HOOK_WAIT_KEY, global_dir)));
     let statusline_dir = global_dir.join(fleetd_infra::STATUSLINE_DIR_REL);
     map.insert(crate::seathooks::STATUSLINE_DIR.to_owned(), json!(statusline_dir.to_string_lossy()));
     // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).

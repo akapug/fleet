@@ -277,13 +277,6 @@ fn remedy_with(seat: &str, names: &[&str], recipes: &[String]) -> String {
     fleetd_seats::wake::waiters::arm_said(&cmd)
 }
 
-/// The seat's own beacon arm, the one every text that teaches it uses (fleetd-seats `beacon_arm` over `arm_names`: its
-/// family's shipped arm recipe, then its harness's).
-/// None when the record names neither a family nor a harness: the `*` fallback is no reading of this seat's own beacon.
-pub fn seat_arm(settings: &Settings, record: &Map<String, Value>, seat: &str) -> Option<fleetd_seats::wake::waiters::Arm> {
-    (!fleetd_seats::recipe::arm_names(record).is_empty()).then(|| own_arm(settings, record, seat))
-}
-
 /// Seconds a seat's own-right attendance retains alarm-scope admission after its beat stops (prior default `beacons.attend_grace_s`).
 pub const ATTEND_GRACE_S: f64 = 86_400.0;
 /// Age in seconds of an oldest addressed undrained row that refines a covered seat to DEAF-IN-EFFECT (prior default `beacons.undrained_s`).
@@ -303,6 +296,12 @@ pub fn own_arm(settings: &Settings, record: &Map<String, Value>, seat: &str) -> 
 /// refusal and the remedy share.
 pub fn follow_not_this_seats_beacon(seat: &str, arm: &str) -> String {
     format!("this seat's beacon is `{arm}`, one-shot, re-armed each wake; --follow never ends a turn on this harness, so a row for {seat} waits unread")
+}
+
+pub(crate) const STARTS_AGAIN: &str = "Fleet starts its wait again with the next line it types.";
+
+pub(crate) fn hook_waited(seat: &str, seats: Option<&dyn SeatSide>, settings: Option<&Settings>) -> bool {
+    seats.zip(settings).is_some_and(|(seats, settings)| own_arm(settings, &seats.record(seat), seat).by_hook)
 }
 
 pub(crate) fn remedy_for_seat(seat: &str, fallback_harness: Option<&str>, recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
@@ -364,10 +363,8 @@ pub fn reading(rows: &[Value], complete: bool, selected: bool, factor: f64) -> V
     cardinality(&counts, factor)
 }
 
-fn g(x: f64) -> String { if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") } }
-
 pub fn cardinality_line(seat: &str, count: i64, baseline: f64, limit: f64) -> String {
-    format!("BEACON CARDINALITY SEAT {seat} — {count} live beacons against a fleet baseline of {} (over the {} threshold beacons.surplus_factor sets). A persistent Monitor re-arms itself and a wake is proof it is working, so a seat that re-arms on wake builds one beacon per wake; `fleet beacons --seat {seat}` names its live set.", g(baseline), g(limit))
+    format!("BEACON CARDINALITY SEAT {seat} — {count} live beacons against a fleet baseline of {} (over the {} threshold beacons.surplus_factor sets). A persistent `--follow` wait re-arms itself and a wake is proof it is working, so a seat that re-arms on wake builds one beacon per wake; `fleet beacons --seat {seat}` names its live set.", fleetd_infra::pyjson::num_word(baseline), fleetd_infra::pyjson::num_word(limit))
 }
 
 fn over_of(card: &Value) -> Vec<(String, i64)> {
@@ -377,7 +374,7 @@ fn over_of(card: &Value) -> Vec<(String, i64)> {
 fn cardinality_tail(card: Option<&Value>) -> String {
     let Some(card) = card else { return String::new() };
     match str_of(card, "verdict") {
-        Some("over") => format!("; CARDINALITY OVER baseline {}: {}", g(num(card.get("baseline")).unwrap_or(0.0)),
+        Some("over") => format!("; CARDINALITY OVER baseline {}: {}", fleetd_infra::pyjson::num_word(num(card.get("baseline")).unwrap_or(0.0)),
                                 over_of(card).iter().map(|(k, c)| format!("{k} {c}")).collect::<Vec<_>>().join(", ")),
         Some("UNKNOWN") => format!("; CARDINALITY UNKNOWN ({})", str_of(card, "why").unwrap_or("None")),
         _ => String::new(),
@@ -408,27 +405,32 @@ fn push_detail(out: &mut Vec<String>, rep: &Map<String, Value>, key: &str, tag: 
     }
 }
 
-fn push_remedy(out: &mut Vec<String>, rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>, spec: (&str, &str, &str, &str)) {
+fn push_remedy(out: &mut Vec<String>, rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>, settings: Option<&Settings>, spec: (&str, &str, &str, &str)) {
     let (key, tag, before, after) = spec;
     for row in rows_of(rep, key) {
         let seat = field(row, "seat");
-        out.push(format!("  {tag} SEAT {seat} — {}. {before}{}{after}", field(row, "why"), remedy_for_seat(seat, str_of(row, "harness"), recipes, seats)));
+        let remedy = if hook_waited(seat, seats, settings) {
+            STARTS_AGAIN.to_owned()
+        } else {
+            format!("{before}{}{after}", remedy_for_seat(seat, str_of(row, "harness"), recipes, seats))
+        };
+        out.push(format!("  {tag} SEAT {seat} — {}. {remedy}", field(row, "why")));
     }
 }
 
-pub fn detail_lines(rep: &Map<String, Value>) -> Vec<String> { detail_lines_with(rep, &[], None) }
+pub fn detail_lines(rep: &Map<String, Value>) -> Vec<String> { detail_lines_with(rep, &[], None, None) }
 
-fn detail_lines_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>) -> Vec<String> {
+fn detail_lines_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>, settings: Option<&Settings>) -> Vec<String> {
     let mut out = Vec::new();
-    push_remedy(&mut out, rep, recipes, seats, ("misrouted", "MISROUTED", "Re-arm from the top-level conversation, never a subagent: ", "."));
-    for (k, tag, tail) in [
-        ("waking", "WAKING", "Not DEAF: it reads DEAF only if the grace passes with no re-arm."),
-        ("busy", "BUSY", "The pane is working but its beacon is not armed; re-arm it after this turn."),
-        ("resting", "RESTING", "Not DEAF: it rests, so no beacon is owed until the rest ends."),
-    ] {
-        push_detail(&mut out, rep, k, tag, tail);
+    push_remedy(&mut out, rep, recipes, seats, settings, ("misrouted", "MISROUTED", "Re-arm from the top-level conversation, never a subagent: ", "."));
+    push_detail(&mut out, rep, "waking", "WAKING", "Not DEAF: it reads DEAF only if the grace passes with no re-arm.");
+    for row in rows_of(rep, "busy") {
+        let seat = field(row, "seat");
+        let tail = if hook_waited(seat, seats, settings) { STARTS_AGAIN } else { "The pane is working but its beacon is not armed; re-arm it after this turn." };
+        out.push(format!("  BUSY SEAT {seat} — {}. {tail}", field(row, "why")));
     }
-    push_remedy(&mut out, rep, recipes, seats, ("deaf", "DEAF", "It must re-arm ", " to be reachable here."));
+    push_detail(&mut out, rep, "resting", "RESTING", "Not DEAF: it rests, so no beacon is owed until the rest ends.");
+    push_remedy(&mut out, rep, recipes, seats, settings, ("deaf", "DEAF", "It must re-arm ", " to be reachable here."));
     push_detail(&mut out, rep, "deaf_in_effect", "DEAF-IN-EFFECT", "Re-arming fixes nothing: the pane itself has to take a turn.");
     for row in rows_of(rep, "seats").iter().filter(|r| truthy(r.get("undrained_hygiene"))) {
         let old = row.get("undrained_evidence").and_then(|e| e.get("oldest_row")).filter(|o| truthy(Some(o)));
@@ -453,7 +455,7 @@ fn detail_lines_with(rep: &Map<String, Value>, recipes: &[String], seats: Option
     out
 }
 
-pub(crate) fn render_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>) -> Vec<String> {
+pub(crate) fn render_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>, settings: Option<&Settings>) -> Vec<String> {
     let mut lines = vec!["fleet beacons — the inbox beacon is fleet's only wake path to a seat".to_owned()];
     if !truthy(rep.get("live_probe")) { lines.push("  the process census is incomplete — nothing below is a death claim".to_owned()); }
     if let Some(partial) = text(rep.get("roster_probe")).or_else(|| text(rep.get("no_beacon_probe"))) {
@@ -469,7 +471,7 @@ pub(crate) fn render_with(rep: &Map<String, Value>, recipes: &[String], seats: O
     for r in rows_of(rep, "unrolled").iter().filter(|r| field(r, "verdict") == "RESTING") {
         lines.push(format!("  {:<22} {:<9} {}", field(r, "seat"), field(r, "verdict"), field(r, "why")));
     }
-    lines.extend(if recipes.is_empty() && seats.is_none() { detail_lines(rep) } else { detail_lines_with(rep, recipes, seats) });
+    lines.extend(if recipes.is_empty() && seats.is_none() { detail_lines(rep) } else { detail_lines_with(rep, recipes, seats, settings) });
     lines.push(format!("  {}", summary(rep)));
     lines
 }
@@ -490,7 +492,7 @@ pub fn compact(rep: &Map<String, Value>) -> Map<String, Value> {
         small.insert("scanned".into(), json!(ev.get("scanned").and_then(Value::as_array).map_or(0, Vec::len)));
         small.insert("bounded".into(), json!({"rooms": bounded.len(), "by_reason": reasons,
                                                "first": bounded.keys().take(EVIDENCE_ROOMS_SHOWN).collect::<Vec<_>>()}));
-        with(row, json!({"undrained_evidence": Value::Object(small)}))
+        with(row.clone(), json!({"undrained_evidence": Value::Object(small)}))
     };
     let mut out: Map<String, Value> = rep.iter().map(|(k, v)| (k.clone(), match v {
         Value::Array(rows) => Value::Array(rows.iter().map(row_of).collect()),
@@ -702,14 +704,14 @@ fn descends(lineage: Option<&Lineage>, starttime: u64, incarnations: &BTreeSet<(
     lineage.is_some_and(|l| l.starttime == starttime && l.main > 0 && incarnations.contains(&(l.main, l.main_starttime)))
 }
 
-fn with(row: &Value, fields: Value) -> Value {
-    let mut out = row.as_object().cloned().unwrap_or_default();
+fn with(row: Value, fields: Value) -> Value {
+    let mut out = if let Value::Object(own) = row { own } else { Map::new() };
     if let Value::Object(more) = fields { out.extend(more); }
     Value::Object(out)
 }
 
 fn classify_beacon(dst: &mut Vec<Value>, beacons: &mut Vec<Value>, row: &Value, fields: Value) {
-    let item = with(row, fields);
+    let item = with(row.clone(), fields);
     dst.push(item.clone());
     beacons.push(item);
 }
@@ -989,7 +991,7 @@ impl Beacons {
                 blind = Some("beacon registry contains an unreadable row".to_owned());
                 json!({"unreadable": true})
             });
-            rows.entry(key).or_default().push(with(&body, json!({"pid": row.pid, "seat": row.stem, "written": row.mtime})));
+            rows.entry(key).or_default().push(with(body, json!({"pid": row.pid, "seat": row.stem, "written": row.mtime})));
         }
         (rows, blind)
     }
@@ -1147,9 +1149,13 @@ impl Beacons {
         let agent = facts.agent;
         let (mut beacons, mut live, mut unknown, mut expired, mut nonwaking, mut ghosts, mut terminal) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        // A seat whose own beacon is a one-shot (its harness takes a turn when a background task ENDS: agy, pi) is not
-        // covered by a live `--follow` wait, which never ends. Such a wait is a beacon that cannot wake it.
-        let one_shot = seat_arm(&self.settings, &record, seat).filter(|arm| !arm.warm).map(|arm| arm.command);
+        // A `--follow` wait's rows reach a seat only through Claude Code's streaming Monitor; every other named program
+        // takes its turn when a background task ends, which a follower never does, so for such a seat a live follower is a
+        // beacon that cannot wake it. A record naming no program proves nothing either way.
+        let names = fleetd_seats::recipe::arm_names(&record);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let one_shot = (!names.is_empty() && !fleetd_seats::wake::waiters::claude_program(&names))
+            .then(|| own_arm(&self.settings, &record, seat).command);
         let follow_why = one_shot.as_deref().map(|cmd| follow_not_this_seats_beacon(seat, cmd));
         let mut follow_held = false;
         let mut rows: Vec<Value> = registered.get(&folded).cloned().unwrap_or_default();
@@ -1171,7 +1177,7 @@ impl Beacons {
                 let proof = parts.time("census.prove", || self.seats.prove_for_seat(pid, &seat_pids));
                 let unregistered = truthy(row.get("unregistered"));
                 let row = match &proof {
-                    Some(p) if unregistered => with(&row, json!({"starttime": p.starttime})),
+                    Some(p) if unregistered => with(row, json!({"starttime": p.starttime})),
                     _ => row,
                 };
                 let (row_session, starttime, lineage) = (text(row.get("session")), row.get("starttime").and_then(Value::as_u64), procs.lineage.get(&pid));
@@ -1211,7 +1217,7 @@ impl Beacons {
             } else {
                 let item = registry::terminal_state(&row, now, &self.settings);
                 if let Some(past) = item.get("rearm_age").filter(|v| !v.is_null()).cloned() {
-                    expired.push(with(&item, json!({"lease_past": past})));
+                    expired.push(with(item.clone(), json!({"lease_past": past})));
                 }
                 terminal.push(item);
             }
@@ -1226,7 +1232,7 @@ impl Beacons {
         }
         if !blind.is_empty() {
             for item in std::mem::take(&mut live) {
-                let blinded = with(&item, json!({"sink": "BLIND", "rooms": blind, "why": blind_why}));
+                let blinded = with(item.clone(), json!({"sink": "BLIND", "rooms": blind, "why": blind_why}));
                 if let Some(b) = beacons.iter_mut().find(|b| **b == item) { *b = blinded.clone(); }
                 nonwaking.push(blinded);
             }
@@ -1511,7 +1517,7 @@ impl Beacons {
             let shown = if selected.is_some() { rep } else { compact(&rep) };
             serde_json::to_string_pretty(&Value::Object(shown)).unwrap_or_default().lines().map(str::to_owned).collect()
         } else {
-            render_with(&rep, &arm_recipes(&self.settings), Some(self.seats.as_ref()))
+            render_with(&rep, &arm_recipes(&self.settings), Some(self.seats.as_ref()), Some(&self.settings))
         };
         CliAnswer::out(0, lines)
     }
@@ -2014,7 +2020,7 @@ mod arm_recipes_tests {
         let recipes = vec!["*=fleet chat wait --seat {seat}".to_owned(), "agy=fleet chat wait --seat {seat} | cat".to_owned()];
         let mut rep = Map::new();
         rep.insert("deaf".into(), json!([{"seat": "neon", "why": "no waiter", "harness": "agy"}]));
-        let lines = detail_lines_with(&rep, &recipes, None);
+        let lines = detail_lines_with(&rep, &recipes, None, None);
         assert!(
             lines.iter().any(|l| l.contains("`fleet chat wait --seat neon | cat`")),
             "expected custom agy recipe template in DEAF remedy, got {lines:?}"
@@ -2022,7 +2028,7 @@ mod arm_recipes_tests {
     }
 
     #[test]
-    fn live_census_render_emits_warm_monitor_remedy_for_deaf_and_misrouted_claude_seats_under_shipped_defaults() {
+    fn live_census_render_emits_the_one_shot_remedy_for_deaf_and_misrouted_claude_seats_under_shipped_defaults() {
         let root = std::env::temp_dir().join(format!("fleetd-arm-e2e-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
@@ -2051,51 +2057,54 @@ mod arm_recipes_tests {
         records.insert("kimi-proxy".into(), make_record(json!({"seat": "kimi-proxy", "harness": "claude-proxy", "family": "morph-kimi", "session": "s-kimi"})));
         records.insert("agy-vendor".into(), make_record(json!({"seat": "agy-vendor", "harness": "vendor-cli", "cli": "agy", "session": "s-agy"})));
         records.insert("sub-native".into(), make_record(json!({"seat": "sub-native", "harness": "claude-native", "session": "s-sub"})));
+        records.insert("held-native".into(), make_record(json!({"seat": "held-native", "harness": "claude-native", "session": "s-held"})));
         let mut proofs = BTreeMap::new();
         proofs.insert(4242, Proof { seat: "sub-native".into(), starttime: 77, sink: Sink::Wakes });
 
         let seats = Arc::new(StubSeats { records, proofs });
-        // No settings.json override at all: must read shipped_fleet.json defaults for beacons.arm_recipes.
+        // No override of beacons.arm_recipes: must read the shipped_fleet.json default. Fleet's hook waits for held-native
+        // alone; the others run their own wait and keep their command.
+        std::fs::write(global.join("settings.json"), json!({"chat.hook_wait": ["*", "-neon-native", "-kimi-proxy", "-sub-native"]}).to_string()).unwrap();
         let beacons = Beacons::new(store.clone(), Settings::new(&global), seats.clone(), &proc_dir);
 
         let native_rep = beacons.census(Some(&["neon-native".into()]));
-        let native_rendered = render_with(&native_rep, &arm_recipes(&beacons.settings), Some(seats.as_ref())).join("\n");
+        let native_rendered = render_with(&native_rep, &arm_recipes(&beacons.settings), Some(seats.as_ref()), Some(&beacons.settings)).join("\n");
         assert!(
             native_rendered.contains("DEAF SEAT neon-native")
-                && native_rendered.contains("Bash(command: \"fleet chat wait --seat neon-native --replace\", run_in_background: true"),
-            "census() -> render_with() for DEAF claude-native seat must emit warm Monitor remedy; got:\n{native_rendered}"
+                && native_rendered.contains("`fleet chat wait --seat neon-native --replace` in background"),
+            "census() -> render_with() for DEAF claude-native seat must emit the one-shot remedy; got:\n{native_rendered}"
         );
+        assert!(!native_rendered.contains("Monitor(") && !native_rendered.contains("--follow"), "no Monitor teaching: {native_rendered}");
 
         let native_out = beacons.serve(&["--seat".into(), "neon-native".into()]).lines.join("\n");
         assert!(
             native_out.contains("DEAF SEAT neon-native")
-                && native_out.contains("Bash(command: \"fleet chat wait --seat neon-native --replace\", run_in_background: true"),
-            "DEAF claude-native seat must emit warm Monitor remedy under shipped defaults; got:\n{native_out}"
+                && native_out.contains("`fleet chat wait --seat neon-native --replace` in background"),
+            "DEAF claude-native seat must emit the one-shot remedy under shipped defaults; got:\n{native_out}"
         );
+
+        let held_out = beacons.serve(&["--seat".into(), "held-native".into()]).lines.join("\n");
         assert!(
-            !native_out.contains("in background (it stays up"),
-            "DEAF claude-native seat must not emit one-shot background text; got:\n{native_out}"
+            held_out.contains("DEAF SEAT held-native") && held_out.contains("Fleet starts its wait again with the next line it types.")
+                && !held_out.contains("must re-arm") && !held_out.contains("fleet chat wait"),
+            "a seat Fleet waits for is asked to arm nothing; got:\n{held_out}"
         );
 
         let proxy_out = beacons.serve(&["--seat".into(), "kimi-proxy".into()]).lines.join("\n");
         assert!(
             proxy_out.contains("DEAF SEAT kimi-proxy")
-                && proxy_out.contains("Bash(command: \"fleet chat wait --seat kimi-proxy --replace\", run_in_background: true")
-                && proxy_out.contains("Monitor(command: \"fleet chat wait --seat kimi-proxy --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"),
-            "DEAF claude-proxy (morph-kimi) seat must emit warm Monitor remedy under shipped defaults; got:\n{proxy_out}"
+                && proxy_out.contains("`fleet chat wait --seat kimi-proxy --replace` in background"),
+            "DEAF claude-proxy (morph-kimi) seat must emit the one-shot remedy under shipped defaults; got:\n{proxy_out}"
         );
-        assert!(
-            !proxy_out.contains("in background (it stays up"),
-            "DEAF claude-proxy seat must not emit one-shot background text; got:\n{proxy_out}"
-        );
+        assert!(!proxy_out.contains("Monitor(") && !proxy_out.contains("--follow"), "no Monitor teaching: {proxy_out}");
 
         let misrouted_out = beacons.serve(&["--seat".into(), "sub-native".into()]).lines.join("\n");
         assert!(
             misrouted_out.contains("MISROUTED SEAT sub-native")
-                && misrouted_out.contains("Bash(command: \"fleet chat wait --seat sub-native --replace\", run_in_background: true")
-                && misrouted_out.contains("Monitor(command: \"fleet chat wait --seat sub-native --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"),
-            "MISROUTED claude-native seat must emit warm Monitor remedy under shipped defaults; got:\n{misrouted_out}"
+                && misrouted_out.contains("`fleet chat wait --seat sub-native --replace` in background"),
+            "MISROUTED claude-native seat must emit the one-shot remedy under shipped defaults; got:\n{misrouted_out}"
         );
+        assert!(!misrouted_out.contains("Monitor(") && !misrouted_out.contains("--follow"), "no Monitor teaching: {misrouted_out}");
 
         let vendor_out = beacons.serve(&["--seat".into(), "agy-vendor".into()]).lines.join("\n");
         assert!(
@@ -2572,7 +2581,6 @@ mod down_verdict_reuse_tests {
         assert_eq!(rotated_ids, vec!["r3"], "rotating room log must invalidate backlog cache immediately");
     }
 
-    /// danger: stuck: unrelated settings.json writes bust backlog_cache for every seat on fleetd-beacon-pass, burning 38-59 MB per pass; relevant settings must still invalidate
     #[test]
     fn backlog_cache_survives_unrelated_settings_write_and_invalidates_on_relevant() {
         let root = std::env::temp_dir().join(format!(
@@ -2746,7 +2754,7 @@ mod down_verdict_reuse_tests {
     fn a_held_read_reuses_the_seats_census_cache_when_proc_roots_match() {
         let root = std::env::temp_dir().join(format!(
             "fleetd-chat-down-verdicts-shared-census-{}",
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("global");
@@ -2805,11 +2813,11 @@ mod down_verdict_reuse_tests {
         );
     }
 
-    /// danger: stuck: Beacons::light re-walks the entire /proc tree (16 MB) on every capacity-board call for any vacant/deaf seat milliseconds after programs()/verdicts() already walked /proc (0.635 MB/s, 30.58 MB/call)
+    /// danger: reached-people: Beacons::light re-walks the entire /proc tree (16 MB) on every capacity-board call for any vacant/deaf seat milliseconds after programs()/verdicts() already walked /proc (0.635 MB/s, 30.58 MB/call)
     #[cfg(target_os = "linux")]
     #[test]
     fn light_reuses_just_walked_census_without_double_walking_proc_for_vacant_or_deaf_seats() {
-        let root = std::env::temp_dir().join(format!("fleetd-chat-light-fresh-{}", crate::cursor::now_ns()));
+        let root = std::env::temp_dir().join(format!("fleetd-chat-light-fresh-{}", fleetd_infra::time::unix_now_ns().unwrap()));
         let _ = fs::remove_dir_all(&root);
         let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));
         fs::create_dir_all(global.join("seats")).unwrap();
@@ -2865,7 +2873,7 @@ mod down_verdict_reuse_tests {
         use std::io::Write;
         let root = std::env::temp_dir().join(format!(
             "fleetd-chat-serve-claims-rchar-{}",
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("global");
@@ -3089,7 +3097,7 @@ mod light_tests {
     #[test]
     fn board_and_census_say_one_word_for_each_planted_seat() {
         use fleetd_seats::census::{Census, Kind, Row, Source, SourceState};
-        let root = std::env::temp_dir().join(format!("t14612-one-reader-{}-{}", std::process::id(), crate::cursor::now_ns()));
+        let root = std::env::temp_dir().join(format!("t14612-one-reader-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap()));
         let _ = fs::remove_dir_all(&root);
         let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));
         fs::create_dir_all(global.join("seats")).unwrap();
@@ -3181,7 +3189,7 @@ mod light_tests {
         let root = std::env::temp_dir().join(format!(
             "t14188-board-beacons-resting-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("global");
@@ -3259,7 +3267,6 @@ mod light_tests {
         assert_eq!(plain_v, beacons::DEAF, "a stopped seat with no expert mark must still alarm: {plain_w}");
     }
 
-    /// danger: stuck: serve_seats re-reads .roster.json and re-fetches seat census once per roster seat (~120 MiB/call)
     #[cfg(target_os = "linux")]
     #[test]
     fn serve_seats_shares_census_and_verdict_pass_across_roster() {
@@ -3312,7 +3319,7 @@ mod light_tests {
         let root = std::env::temp_dir().join(format!(
             "t15716-blind-per-seat-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = fs::remove_dir_all(&root);
         let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));

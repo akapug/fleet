@@ -725,8 +725,9 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
             format!("[fleet chat] OWED INVITE: @{sender} invited you to a meeting in {place} {mins}m ago and you haven't joined. \
                 Join and speak: `fleet chat meld say {room} --marker YIELD \"...\"`, or `fleet chat ack {aid} done|blocked`: {text}")
         } else if crate::store::is_person_lane(&room) {
+            let reply = crate::render::reply_header(&aid);
             format!("[fleet chat] OWED ASK: @{sender}'s [ACT] {aid} in {place}, {mins}m ago, has no answer from you. It ends with \
-                `fleet chat reply {aid} 'your answer'`, or for work shown by a sha or a task, \
+                `{reply}` (your text on the next lines, EOF alone on the last), or for work shown by a sha or a task, \
                 `fleet chat ack {aid} done --reply ROWID|--sha SHA|--task ID` (`blocked --note WHY` if not done){maybe}: {text}")
         } else if room.starts_with(DM_PREFIX) {
             // A DM ask: a room reply to a private lane is always refused (postop.rs:1068), so name the lane form.
@@ -893,7 +894,7 @@ mod tests {
             append_room(&root, "fleet", &json!({"id": id, "from": "lead", "ts": "2026-09-21T13:00:00Z", "text": "@seat-a [ACT] review it"}));
         }
         append_room(&root, "fleet", &json!({"id": "bbbb0001", "from": "seat-a", "ts": "2026-09-21T13:05:00Z", "reply_to": "cccc0001", "text": "@lead reviewed"}));
-        let _ = crate::rows::read_checked(&store, "fleet");
+        let _ = crate::rows::read_checked_render(&store, "fleet");
         fs::create_dir_all(store.ack_path("fleet").parent().unwrap()).unwrap();
         fs::write(store.ack_path("fleet"), concat!(
             r#"{"row":"aaaa0004","seat":"@Old-A","state":"done"}"#, "\n",
@@ -1027,7 +1028,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: owedasks::due reads settings.json 7x during racy window and reads counters.json via Engagement on every PostToolUse even for told or outside-band asks
     #[test]
     fn due_skips_engagement_and_multi_settings_reads_for_told_and_outside_band_asks() {
         let (root, store) = chat("due-lazy-engagement-settings");
@@ -1257,7 +1257,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: owedasks::due cold-indexes a 12-37 MB room via span_index instead of preading 1 row via rowindex
     #[cfg(target_os = "linux")]
     #[test]
     fn owedasks_due_uses_rowindex_pread_instead_of_cold_indexing_whole_room() {
@@ -1328,7 +1327,6 @@ mod tests {
         assert!(read < 32 * 1024, "two warm owedasks::work passes read {read} B (expected < 32 KiB)");
     }
 
-    /// danger: stuck: owedasks::due re-reads each due ask's source row from disk on every PostToolUse (~24 KiB/call, #1 steady-state hook rung)
     #[cfg(target_os = "linux")]
     #[test]
     fn owedasks_due_caches_settled_gate_rows_across_repeated_calls() {

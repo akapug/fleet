@@ -702,6 +702,8 @@ pub fn render_subagent_start(
         );
     }
 
+    // Charge the helper's own path before admitting rules, but emit it after the shared prefix.
+    let scratch = head.iter().position(|line| helper_boundary_key(line) == Some("HELPER_SCRATCH:"));
     let mut lines = head;
     lines.extend(steers);
     let mut pinned_text = None;
@@ -728,6 +730,9 @@ pub fn render_subagent_start(
 
     if lines.is_empty() {
         return Ok(None);
+    }
+    if let Some(i) = scratch {
+        lines[i..].rotate_left(1);
     }
     let additional_context = lines.join("\n");
     let mut specific = Map::new();

@@ -37,6 +37,7 @@ mod climbs_page;
 mod owner_forms;
 mod choices_page;
 mod spend;
+mod guards_back;
 mod guards_page;
 pub mod linked;
 mod team_style_picker;
@@ -70,6 +71,8 @@ pub(crate) mod nodes_page;
 pub(crate) mod owner_reads;
 pub(crate) mod owner_writes;
 pub(crate) mod owner_writes_b2;
+pub(crate) mod owner_writes_dispatch;
+pub(crate) mod owner_writes_shared;
 pub(crate) mod page_opens;
 pub(crate) mod pages_b1;
 pub(crate) mod pages_b2;
@@ -102,34 +105,24 @@ pub(crate) mod voice;
 
 pub use engine_lands::seat_lands;
 pub use backing::{
-    BackingStore, DecisionCard, OwnerAsk, PageData,
+    BackingStore, PageData,
     ReadLimits, SeatRecord, SigningEntry, SigningSeats, SourceReport,
 };
 pub use chat::{ChatPage, UnreadSummary};
-pub use voice::briefing::LiveBriefing as VoiceBriefing;
-pub use voice::lookups::VoiceLookups;
+pub use voice::front::VoiceLookups;
 
 /// The names other files call the voice by.
 pub(crate) mod voice_call {
     pub(crate) use crate::voice::call_record::{note_lane_call, note_sign, now_epoch_ms, open_signs};
 }
 pub(crate) mod voice_front {
-    pub(crate) use crate::voice::briefing::{build_routing_table, extract_lead_headlines, extract_loop_now, summarize_capacity_board, summarize_landings, summarize_open_directives, summarize_p0_tasks, summarize_stack_output, BRIEFING_CACHE_TTL, LiveBriefing, LiveDigest};
     pub(crate) use crate::voice::front::{CallGates, VoiceFront};
-    pub(crate) use crate::voice::heard::{CallKey, Heard, NO_ANSWERS};
-    pub(crate) use crate::voice::settings::{FrontConfig, NO_MODEL};
+    pub(crate) use crate::voice::heard::{is_pure_small_talk, CallKey, Heard, HisTurn, NO_ANSWERS};
+    pub(crate) use crate::voice::settings::NO_MODEL;
     #[cfg(test)]
     pub(crate) use crate::voice::settings::asks_at;
 }
-pub(crate) mod voice_lookups {
-    #[cfg(test)]
-    pub(crate) use crate::voice::landed::his_asked;
-    pub(crate) use crate::voice::lookups::{recent_rows, VoiceLookups};
-}
-pub(crate) mod voice_stream {
-    pub(crate) use crate::voice::his_words::is_pure_small_talk;
-}
-pub use home_work::{TaskHealth, TaskRows, TasksById};
+pub use home_work::{TaskHealth, TaskRows};
 pub use decisions::{ConsoleDoorBackend, DecisionStore, KeeperTell};
 pub use owner_reads::{UNREAD_SWITCHES, UNREAD_SWITCH_SAYS};
 pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
@@ -149,6 +142,7 @@ pub use listen::{
     start_console_http, start_console_tls_http, start_door_http, validate_tailnet_door, ConnGuard,
     ConnectionLimiter, HttpServerHandle, ListenerKind, StreamGuard, TailnetDoor,
 };
+pub use owner_writes_shared::room_move_route;
 pub use live::{LiveSources, LocalOp, OwnerVerb, SettingsRead};
 pub use push::PushHub;
 #[cfg(any(test, feature = "test-support"))]
@@ -309,9 +303,6 @@ impl ConsoleDuty {
         }
     }
 
-    pub fn chat(&self) -> std::sync::Arc<ChatPage> {
-        std::sync::Arc::clone(&self.chat)
-    }
 }
 
 impl fleetd_infra::duty::Duty for ConsoleDuty {
@@ -353,7 +344,6 @@ fn read_only(_request: &serde_json::Map<String, serde_json::Value>) -> bool {
 mod dead_parts_none_tests {
     use super::*;
 
-    /// danger: false-green: a missing count is "none yet" only where no checkout is named; a count that is gone with one
     /// named, or a file that does not read, still refuses.
     #[test]
     fn a_missing_count_is_none_only_with_no_checkout_named() {
@@ -373,7 +363,7 @@ mod dead_parts_none_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: the count alone says how many parts stand, never which tree the reading judged.
+    /// danger: reached-people: the count alone says how many parts stand, never which tree the reading judged.
     #[test]
     fn the_reading_says_the_tree_it_judged() {
         let dir = std::env::temp_dir().join(format!("fleetd-deadparts-head-{}", std::process::id()));

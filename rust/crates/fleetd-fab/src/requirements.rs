@@ -210,7 +210,8 @@ pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCata
         if let Some(ask) = needs.iter().find(|n| widens(n)) {
             return Err(FabError::bad_request(format!("the source's Cargo.toml asks for {ask} in [workspace.metadata.fab.test_needs]: a source says what a node must have, never what its job may do. Take it out there; the sender asks for it with --require {ask}, under its own grant")));
         }
-        extend(&mut out, &mut added, Added::TestNeeds, needs.into_iter().collect());
+        let join = needs.into_iter().filter(|n| !(kind(n) == HOST_FACT && asks_an_os_other_than_linux(&out))).collect();
+        extend(&mut out, &mut added, Added::TestNeeds, join);
     }
     if let Some(t) = req.env.get("CARGO_BUILD_TARGET") { target(&mut out, &mut added, Added::EnvTarget, t); }
     let argv: Vec<_> = req.command.iter().map(String::as_str).collect();
@@ -918,6 +919,10 @@ pub(crate) fn unread_ms(node: &NodeRecord, kind: &str, now: u64) -> Option<u64> 
 /// The KIND of a KIND=VALUE requirement.
 pub(crate) fn kind(requirement: &str) -> &str { requirement.split_once('=').map_or(requirement, |(k, _)| k) }
 
+fn asks_an_os_other_than_linux(declared: &BTreeSet<String>) -> bool {
+    declared.iter().any(|ask| kind(ask) == "os" && !ask.split_once('=').is_some_and(|(_, v)| v.eq_ignore_ascii_case("linux")))
+}
+
 /// What the node's inventory names of `kind`, for the words of a refusal.
 pub(crate) fn held<'a>(node: &'a NodeRecord, kind: &str) -> Vec<&'a str> {
     if kind == RUST_TOOLCHAIN {
@@ -963,7 +968,7 @@ mod hardening_tests {
         let one: BTreeMap<String, Value> = BTreeMap::from([("requires".to_owned(), serde_json::json!([OWN_KERNEL_ASK]))]);
         let refused = |command: &[&str], extra| own_kernel_docker_refusal(&command.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), extra).is_some();
         assert!(refused(&["bash", "-c", "make; own-kernel -r -- walk"], &asks));
-        // fleet-demokc-grok's read: without -r the machine has no root either.
+        // fleet-demolc-grok's read: without -r the machine has no root either.
         assert!(refused(&["own-kernel", "--", "sh", "-c", "make; contrib/box/in-machine true"], &asks));
         assert!(refused(&["own-kernel", "-n", "walk", "-r"], &asks));
         assert!(!refused(&["own-kernel", "-r", "--", "walk"], &asks));
@@ -1106,6 +1111,56 @@ mod hardening_tests {
         assert_eq!(manifest_test_needs(manifest), BTreeMap::from([("fleetd-fab".to_owned(), vec!["host_fact=user_slice_cpu".to_owned()])]));
         assert!(manifest_test_needs("[workspace]\nmembers = []\n").is_empty());
         assert!(manifest_test_needs("not toml [").is_empty());
+    }
+
+    #[test]
+    fn test_needs_skip_the_linux_host_facts_for_a_job_that_asks_for_another_os() {
+        let dir = std::env::temp_dir().join(format!("fab-mac-needs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        // The workspace manifest with the needs its real Cargo.toml carries: the host facts of Linux kernels, and one
+        // need of another kind beside them: a need that is not host_fact joins whatever os the job asks.
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []\n\n[workspace.metadata.fab.test_needs]\nfleetd-infra = [\"host_fact=unix_sock_diag\"]\nfleetd-fab = [\"host_fact=user_slice_cpu\", \"cores=8\"]\n").unwrap();
+        git(&["add", "."]);
+        let tree = git(&["write-tree"]);
+        let job = |requires: &[&str]| SubmitRequest {
+            project: "p".into(), repo: "r".into(), command: vec!["bash".into(), "-c".into(), "scripts/mac-job".into()],
+            kind: Some("TEST".into()), workdir: None, tip: None, tree: None, source_bare_dir: Some(dir.join(".git")),
+            verified_tree: Some(tree.clone()), keyed: None, artifacts: Vec::new(),
+            env: BTreeMap::new(), min_cores: None, max_cores: None, pin_host: None, strict: false, exclude_hosts: Vec::new(),
+            land_priority: false, priority: "normal".into(), scratch_bytes: 0, timeout_secs: None, expected_wall_ms: None,
+            run_now: true, shared_fill: None, extra: BTreeMap::from([("requires".to_owned(), serde_json::json!(requires))]),
+        };
+        let needs = |req: &SubmitRequest| {
+            let (_requires, added) = crate::requirements::requested(req, &compiler_use::CompilerUseCatalog::default(), Duration::from_secs(30), false, true).unwrap();
+            added.iter().filter(|(_, by)| *by == Added::TestNeeds).map(|(r, _)| r.clone()).collect::<Vec<String>>()
+        };
+        assert_eq!(needs(&job(&["os=darwin"])), vec!["cores=8".to_owned()], "a Mac job takes no host_fact: no Mac can ever hold one; a need of another kind joins");
+        assert_eq!(needs(&job(&[])), vec!["cores=8".to_owned(), "host_fact=unix_sock_diag".to_owned(), "host_fact=user_slice_cpu".to_owned()], "no os ask takes them as today");
+        assert_eq!(needs(&job(&["os=linux"])), vec!["cores=8".to_owned(), "host_fact=unix_sock_diag".to_owned(), "host_fact=user_slice_cpu".to_owned()], "os=linux takes them as today");
+        // A need that widens is refused whatever os the caller asked for: the source says what a node must have, never what its job may do.
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []\n\n[workspace.metadata.fab.test_needs]\nfleetd-fab = [\"sandbox=bwrap\"]\n").unwrap();
+        git(&["add", "."]);
+        let tree = git(&["write-tree"]);
+        let widening = |requires: &[&str]| SubmitRequest {
+            project: "p".into(), repo: "r".into(), command: vec!["bash".into(), "-c".into(), "scripts/mac-job".into()],
+            kind: Some("TEST".into()), workdir: None, tip: None, tree: None, source_bare_dir: Some(dir.join(".git")),
+            verified_tree: Some(tree.clone()), keyed: None, artifacts: Vec::new(),
+            env: BTreeMap::new(), min_cores: None, max_cores: None, pin_host: None, strict: false, exclude_hosts: Vec::new(),
+            land_priority: false, priority: "normal".into(), scratch_bytes: 0, timeout_secs: None, expected_wall_ms: None,
+            run_now: true, shared_fill: None, extra: BTreeMap::from([("requires".to_owned(), serde_json::json!(requires))]),
+        };
+        let widened = crate::requirements::requested(&widening(&["os=darwin"]), &compiler_use::CompilerUseCatalog::default(), Duration::from_secs(30), false, true);
+        assert!(widened.is_err(), "a widening need is refused whatever os the caller asked for");
+        assert!(widened.map(|(_, _)| ()).unwrap_err().message.contains("sandbox=bwrap"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

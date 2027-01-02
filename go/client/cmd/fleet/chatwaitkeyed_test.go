@@ -51,9 +51,23 @@ func TestTheWaiterFlagIsRefusedWithoutDownAndWhenItIsNoWaiter(t *testing.T) {
 }
 
 func TestALiveWaiterSpellingIsNoFold(t *testing.T) {
-	for _, args := range [][]string{{"--down"}, {"--down", "--waiter", "5757:4321"}, {"--down", "--waiter=5757:4321"}} {
+	for _, args := range [][]string{{"--down"}, {"--down", "--waiter", "5757:4321"}, {"--down", "--waiter=5757:4321"}, {"--idle", "fleet-demopc"}} {
 		if got := chatWaitFoldText(args); got != "" {
 			t.Fatalf("%v: a live spelling was folded: %q", args, got)
+		}
+	}
+}
+
+func TestIdleWaitRefusesBeaconFlags(t *testing.T) {
+	if got := chatWaitRefusal(map[string]bool{"idle": true}, "", ""); got != "" {
+		t.Fatalf("--idle alone must be allowed, got %q", got)
+	}
+	if got := chatWaitRefusal(map[string]bool{"idle": true, "timeout": true}, "", ""); got != "" {
+		t.Fatalf("--idle with --timeout must be allowed, got %q", got)
+	}
+	for _, clash := range []string{"follow", "once", "ambient", "replace", "down", "waiter", "caught-up", "bundle", "room"} {
+		if got := chatWaitRefusal(map[string]bool{"idle": true, clash: true}, "", ""); !strings.Contains(got, "--"+clash) {
+			t.Fatalf("--idle with --%s must be refused, got %q", clash, got)
 		}
 	}
 }

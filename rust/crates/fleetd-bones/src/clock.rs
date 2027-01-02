@@ -8,7 +8,8 @@
 
 use crate::settings::Settings;
 use fleetd_infra::proc;
-use fleetd_infra::tail::{stat_key, Delta, StatKey, Tail};
+use fleetd_infra::filecache::{stat_key, FileStamp};
+use fleetd_infra::tail::{Delta, Tail};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::wait::{Signal, Waiter, Waker};
 use serde_json::Value;
@@ -18,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Wall-clock UTC timestamp via `fleetd_infra::time::UtcTimestamp`.
@@ -49,9 +50,7 @@ pub(crate) fn now_system_time() -> SystemTime {
 pub(crate) const MAX_DURATION_S: f64 = fleetd_infra::time::MAX_DURATION_S;
 const MAX_ARM: Duration = Duration::from_secs(86_400 * 365);
 
-pub(crate) fn safe_duration_secs(secs: f64) -> Duration {
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+pub(crate) use fleetd_infra::time::safe_duration_secs;
 
 pub(crate) fn safe_system_time(epoch_s: f64) -> SystemTime {
     fleetd_infra::time::safe_system_time(epoch_s)
@@ -867,10 +866,7 @@ pub struct Shared {
     pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
 
-/// Lock, taking over a lock a panicking holder left: the book is plain data, and a reader must still answer.
-pub fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+pub use fleetd_infra::heap::locked as hold;
 
 impl Shared {
     pub(crate) fn command(&self, c: Command) -> Result<(), String> {
@@ -1032,7 +1028,7 @@ struct Clock {
     /// directory -> the dir inputs on it.
     dirs: HashMap<PathBuf, Vec<String>>,
     /// A file or ledger input's last stat key: an event that leaves it as it was is no change.
-    keys: HashMap<String, Option<StatKey>>,
+    keys: HashMap<String, Option<FileStamp>>,
     paths: HashMap<String, PathBuf>,
     /// (job, ledger path) -> its cursor.
     tails: HashMap<(String, PathBuf), Tail>,
@@ -2279,18 +2275,12 @@ const JSONL_FILTER_MAX_BYTES: u64 = 256 * 1024;
 pub struct JsonlCursor {
     id: Option<(u64, u64)>,
     offset: u64,
-    last_key: Option<StatKey>,
+    last_key: Option<FileStamp>,
 }
 
-/// own-stamp: fold: StatKey is the identity as its own struct
-fn meta_stat_key(m: &std::fs::Metadata) -> StatKey {
-    StatKey {
-        dev: m.dev(),
-        ino: m.ino(),
-        size: m.size(),
-        mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
-        ctime_ns: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
-    }
+/// The cursor's own key: the metadata it already has, as the workspace's FileStamp.
+fn meta_stat_key(m: &std::fs::Metadata) -> FileStamp {
+    FileStamp::from_meta(m)
 }
 
 impl JsonlCursor {
@@ -2314,7 +2304,7 @@ impl JsonlCursor {
     /// Inspect only the bytes appended to `path` past the cursor. Returns `false` (skip the wake and advance the
     /// cursor) ONLY when the file strictly grew on the same inode with complete newline-terminated JSON objects
     /// carrying a non-empty string `"id"` and `relevant` returned `false` for every one of them — when the
-    /// exact `StatKey` was already inspected and rejected on the immediately preceding coalesced event — or
+    /// exact `FileStamp` was already inspected and rejected on the immediately preceding coalesced event — or
     /// when a concurrent ledger writer holding `<path>.lock` is mid-`write(2)` (leaving a partial tail or
     /// same-size mtime bump whose `IN_CLOSE_WRITE` has not yet landed, after every preceding complete line
     /// proved unrelated).
@@ -2332,10 +2322,10 @@ impl JsonlCursor {
         if self.last_key == Some(cur_key) {
             return false;
         }
-        if (cur_key.dev, cur_key.ino) != prev_id || cur_key.size < self.offset {
+        if (cur_key.dev, cur_key.ino) != prev_id || cur_key.len < self.offset {
             return true;
         }
-        if cur_key.size == self.offset {
+        if cur_key.len == self.offset {
             if fleetd_infra::fs::chain::lock_held(path) {
                 self.last_key = None;
                 return false;
@@ -2343,12 +2333,12 @@ impl JsonlCursor {
             let Ok(Some(rechecked)) = stat_key(path) else {
                 return true;
             };
-            if (rechecked.dev, rechecked.ino) != prev_id || rechecked.size <= self.offset {
+            if (rechecked.dev, rechecked.ino) != prev_id || rechecked.len <= self.offset {
                 return true;
             }
             cur_key = rechecked;
         }
-        if cur_key.size - self.offset > JSONL_FILTER_MAX_BYTES {
+        if cur_key.len - self.offset > JSONL_FILTER_MAX_BYTES {
             return true;
         }
         // fail-open-allow: returning true wakes the job so its canonical reader surfaces UNKNOWN on any open error
@@ -2367,17 +2357,17 @@ impl JsonlCursor {
                 return true;
             }
             let opened_key = meta_stat_key(&opened);
-            if (opened_key.dev, opened_key.ino) != prev_id || opened_key.size < self.offset {
+            if (opened_key.dev, opened_key.ino) != prev_id || opened_key.len < self.offset {
                 return true;
             }
-            if opened_key.size == self.offset {
+            if opened_key.len == self.offset {
                 if fleetd_infra::fs::chain::lock_held(path) {
                     self.last_key = None;
                     return false;
                 }
                 return true;
             }
-            let delta = opened_key.size - self.offset;
+            let delta = opened_key.len - self.offset;
             if delta > JSONL_FILTER_MAX_BYTES {
                 return true;
             }
@@ -2419,7 +2409,7 @@ impl JsonlCursor {
             let grew = |f: &std::fs::File| {
                 f.metadata()
                     .ok()
-                    .is_some_and(|m| m.is_file() && m.size() > opened_key.size)
+                    .is_some_and(|m| m.is_file() && m.size() > opened_key.len)
             };
             if grew(&file) {
                 continue;
@@ -3060,7 +3050,7 @@ mod hardening_tests {
         assert!(!cur.any_relevant(&path, |m| {
             m.get("refs").and_then(Value::as_array).is_some_and(|a| a.iter().any(|r| r == "match"))
         }));
-        // Coalesced repeat check with identical StatKey still returns false.
+        // Coalesced repeat check with identical FileStamp still returns false.
         assert!(!cur.any_relevant(&path, |_| true));
 
         // Appending a matching row returns true.

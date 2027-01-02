@@ -54,10 +54,10 @@ fn selfcheck_line(frame: Option<&str>, read_owed: Option<&str>) -> String {
     let goal = if raw.ends_with(['.', ';', '!', '?']) { raw.to_string() } else { format!("{raw};") };
     match read_owed {
         None => format!(
-            "FIRST TURN AFTER COMPACTION (mandatory self-check): (a) confirm your fleet chat waiter and any project beacon are armed; (b) {goal} (c) post one short self-check row to your standing meld with the lead (clear/aligned, what is missing, and anything where summary and carry disagree)."
+            "FIRST TURN AFTER COMPACTION (mandatory self-check): (a) {goal} (b) only if something is missing, or summary and carry disagree, tell your lead what in one row; if all is clear, write nothing."
         ),
         Some(read) => format!(
-            "FIRST TURN AFTER COMPACTION (mandatory self-check): {read}(b) confirm your fleet chat waiter and any project beacon are armed; (c) {goal} (d) post one short self-check row to your standing meld with the lead (clear/aligned, what is missing, and anything where summary and carry disagree)."
+            "FIRST TURN AFTER COMPACTION (mandatory self-check): {read}(b) {goal} (c) only if something is missing, or summary and carry disagree, tell your lead what in one row; if all is clear, write nothing."
         ),
     }
 }
@@ -173,6 +173,8 @@ impl<'a> CarryIds<'a> {
     pub(super) fn owner_entry(&self, w: &OwnerWord) -> String {
         let doubt = if w.id.starts_with(fleetd_infra::ownerwords::LISTED_ID) {
             " [NOT PROVEN his: agy's list does not say who typed it]".to_owned()
+        } else if w.family == super::owners::UNPROVEN {
+            " [NOT PROVEN his: an agent typed into this pane in those minutes, and fleet could not read what]".to_owned()
         } else if w.family == super::lineage::BY_PHONE {
             format!(" [{}]", fleetd_infra::ownerwords::heard_by_phone(self.shown(&w.id)))
         } else {
@@ -631,8 +633,24 @@ pub(super) fn verbatim_with_frame(
     let ov_str = at.to_string();
     let count_line = if missing > 0 { owner_inline.last().cloned() } else { None };
     let variants = not_inline_variants(&not_inline, spilled(&not_inline), &ov_str, count_line.as_deref());
+    let mut indexed = Vec::new();
+    // A late inbox refresh can be the only place these IDs appear. Try the existing file pointers
+    // with the IDs first, never displacing owner words or trading away the pointer for a bare list.
+    if not_inline.contains(&"OPEN OBLIGATIONS") {
+        let ids: Vec<_> = c.obligations.iter().filter(|r| r.get("revision").and_then(Value::as_str) == Some("chat"))
+            .filter_map(|r| r.get("id")?.as_str()).filter(|id| !id.is_empty() && !id.contains(char::is_whitespace)).collect();
+        if !ids.is_empty() {
+            let hint = format!("Chat IDs (check status): {}", ids.join(", "));
+            for (last, spill) in &variants {
+                if spill.is_empty() && last == &count_line { continue; }
+                let mut lines = spill.clone();
+                lines.push(hint.clone());
+                indexed.push((last.clone(), lines));
+            }
+        }
+    }
     let mut block = String::new();
-    for (last, spill) in variants {
+    for (last, spill) in indexed.into_iter().chain(variants) {
         let mut lines = vec![tag.clone()];
         if let Some(rep) = last {
             if let Some((_, init)) = owner_inline.split_last() {
@@ -731,7 +749,7 @@ pub(super) fn steering_hint_with_pending(c: &Carry<'_>, instructions: &str, max_
 }
 
 /// `stale_banner`: the line ahead of an out-of-date manifest's carry, why it is out of date and how old it is.
-pub fn stale_banner(captured_at: Option<f64>, reason: &str, now: f64) -> String {
+pub fn stale_banner(captured_at: Option<f64>, reason: &str, now: f64, refreshed: bool) -> String {
     let when = match captured_at {
         Some(at) => {
             let age_min = ((now - at) / 60.0).floor().max(0.0) as i64;
@@ -739,10 +757,10 @@ pub fn stale_banner(captured_at: Option<f64>, reason: &str, now: f64) -> String 
         }
         None => "captured at an unrecorded time".to_string(),
     };
+    let note = if refreshed { "pending chat was refreshed; its working tail, typed receipts" } else { "its working tail, obligations" };
     format!(
         "[fleet power-compact STALE: {reason} — this carry is the last PreCompact manifest, {when}. The owner words typed since \
-         are merged in, newest first; its working tail, obligations and workers are as of that capture: re-check them before \
-         acting on them.]"
+         are merged in, newest first; {note} and workers are as of that capture: re-check them before acting on them.]"
     )
 }
 

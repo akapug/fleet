@@ -9,6 +9,7 @@ pub(crate) mod kept_main;
 pub mod lanetask;
 pub mod lead;
 pub mod meter;
+pub mod proof_check;
 pub mod push_land;
 pub(crate) mod repogate;
 pub mod shared;

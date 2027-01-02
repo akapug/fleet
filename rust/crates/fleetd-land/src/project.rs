@@ -437,7 +437,7 @@ mod tests {
         vec![format!("fleet={doc}")]
     }
 
-    /// danger: false-green: tests_parts that omits release (or go/cargo) would silently drop tests and report green
+    /// danger: release: tests_parts that omits release (or go/cargo) would silently drop tests and report green
     #[test]
     fn named_refuses_incomplete_land_tests_parts_and_accepts_complete_set() {
         let cmd = |part: &str| serde_json::json!(["python3", "scripts/land-tests", "python3", "scripts/land-tests-cargo", "rust", "--all", part]);

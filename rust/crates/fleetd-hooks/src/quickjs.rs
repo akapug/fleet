@@ -43,8 +43,6 @@ pub enum Intrinsics {
     Full,
 }
 
-/// The setting the CPU wall bound is read from (`fleetd-rulehost/src/host.rs:31-37`).
-pub const WALL_BUDGET_KEY: &str = "hooks.rulehost.wall_budget_us";
 /// How the error of a load its CPU limit stopped begins: the host tries such a load once more, and no other failed load.
 pub const LOAD_PAST_WALL: &str = "the load was stopped: past its wall budget";
 pub const SETTLE_WALL_US: u64 = 1_000_000;
@@ -125,16 +123,6 @@ impl QuickJsLimits {
         if self.fact_weight_bytes > 0 { self.fact_weight_bytes } else { self.memory_bytes / 2 }
     }
 
-    pub fn with_settings(self, lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
-        let read = |key: &str, fallback: u64| match lookup(key).and_then(|value| value.as_i64()) {
-            Some(value) if value > 0 => value as u64,
-            _ => fallback,
-        };
-        Self {
-            wall_us: read(WALL_BUDGET_KEY, self.wall_us),
-            ..self
-        }
-    }
 }
 
 pub type FactProvider = Arc<dyn Fn(&Call) -> Box<dyn FactHost> + Send + Sync>;
@@ -403,15 +391,6 @@ impl QuickJsEngine {
             id: NEXT_ENGINE.fetch_add(1, Ordering::Relaxed),
             counts: Counters::default(),
         }
-    }
-
-    pub fn with_fact_provider(mut config: QuickJsConfig, provider: FactProvider) -> Self {
-        config.fact_provider = Some(provider);
-        Self::new(config)
-    }
-
-    pub fn limits(&self) -> QuickJsLimits {
-        self.config.limits
     }
 
     fn warm_key(&self) -> WarmKey {
@@ -775,19 +754,6 @@ struct FactBridge<'a> {
     host: &'a mut dyn FactHost,
 }
 
-fn fact_is_declared(declared: &[String], name: &str, args: &Json) -> bool {
-    if declared.iter().any(|entry| entry == name) {
-        return true;
-    }
-    if let Some(key) = args.as_str() {
-        let qualified = format!("{name}:{key}");
-        if declared.iter().any(|entry| entry == &qualified) {
-            return true;
-        }
-    }
-    false
-}
-
 #[allow(unsafe_code, reason = "reads a JS value as text through the C API; the C string is freed before return")]
 unsafe fn text_of(ctx: *mut q::JSContext, value: q::JSValue) -> Option<String> {
     let mut len: q::size_t = 0;
@@ -909,7 +875,7 @@ unsafe extern "C" fn fact_native(
         }
     };
     let declared = &*state.declared;
-    if !fact_is_declared(declared, &name, &parsed_args) {
+    if !crate::facts::CallFactHost::is_declared(declared, &name, &parsed_args) {
         let why = format!("rule asked undeclared fact {name:?}");
         state.denied = Some(why.clone());
         return throw_type_error(ctx, &why);

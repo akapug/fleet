@@ -172,6 +172,8 @@ fn unknown_key_detail(product: &Product, sub: &str, key: &str, project: Option<&
     }
     if let Some(where_s) = not_here_word(product.name, key) {
         detail.push_str(&format!("; a {where_s}"));
+    } else if product.known_elsewhere(key, sub).is_none() && product.cat.family_known(key) {
+        detail.push_str("; if a message named it, it is a fixed value in the program now, and nothing can set it");
     }
     detail
 }
@@ -1063,7 +1065,7 @@ pub fn parse_cli_value_marked(kind: &str, raw: &str, empty: bool, spaced: bool) 
             if spaced {
                 // A marked key holds words with blanks. A comma ends a word, blank or not, when the next blank-free
                 // token after it holds a "=" (a new word of the form NAME=…); a comma before a token with no "=" does
-                // not split, so callers=A,B stays whole. No comma: one word whole. (fleet-demoxc-claude's no on
+                // not split, so callers=A,B stays whole. No comma: one word whole. (fleet-demobd-claude's no on
                 // f58a9c06685.)
                 let mut parts = Vec::new();
                 let mut start = 0;
@@ -1149,7 +1151,7 @@ mod tests {
             parse_cli_value_marked("words", one_caller, false, true),
             Value::Array(vec![Value::Str(one_caller.to_string())])
         );
-        // A comma before a token that holds "=" starts a new word, blank or not (fleet-demoxc-claude's no).
+        // A comma before a token that holds "=" starts a new word, blank or not (fleet-demobd-claude's no).
         for two in ["alpha=http://x, beta=http://y", "a=https://x,b=https://y", "lantern/F1=KEY1 Kim laptop,lantern/F2=KEY2 Tom"] {
             assert_eq!(
                 parse_cli_value_marked("words", two, false, true),

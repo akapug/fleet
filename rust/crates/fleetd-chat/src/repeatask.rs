@@ -723,7 +723,7 @@ fn file_id(_meta: &std::fs::Metadata) -> (u64, u64) {
 
 /// Find `(dev, ino, last_complete_end)` for baseline without reading the whole room log.
 fn baseline_end(path: &Path) -> Option<(u64, u64, u64)> {
-    // fail-open-allow: absent, non-regular, or unreadable room log is skipped on baseline matching read_checked
+    // fail-open-allow: absent, non-regular, or unreadable room log is skipped on baseline matching read_checked_render
     let mut f = open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
@@ -773,7 +773,7 @@ fn read_room_delta(path: &Path, prior: Option<(u64, u64, u64)>) -> Option<RoomDe
             return Some(RoomDelta { dev: sdev, ino: sino, rows: Vec::new() });
         }
     }
-    // fail-open-allow: absent, symlink, or unreadable room log is skipped matching read_checked
+    // fail-open-allow: absent, symlink, or unreadable room log is skipped matching read_checked_render
     let mut f = open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
@@ -1089,7 +1089,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "fleetd-chat-repeatask-{tag}-{}-{}",
                 std::process::id(),
-                crate::cursor::now_ns()
+                fleetd_infra::time::unix_now_ns().unwrap()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("chat/dm")).unwrap();
@@ -1370,8 +1370,8 @@ mod tests {
         append(
             &path,
             &[
-                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demonc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
-                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demonc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
+                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demopc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
+                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demopc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
                 line("r-3", "stale-bot", "2026-12-24T21:10:00Z", "fleet stale sweep: 2 row(s) untouched past 3d (no owner recorded)\n  alpha/16 139d \"stale title one\"\n  beta/3 133d \"stale title two\""),
                 line("r-4", "stale-bot", "2026-12-24T21:15:00Z", "fleet stale sweep: 1 row(s) untouched past 3d (no owner recorded)\n  hub/7 140d \"another stale title\""),
                 line("r-5", "stale-bot", "2026-12-24T21:20:00Z", "fleet stale sweep: 0 row(s) untouched past 3d\n  1 row(s) whose number stands in a commit on the trunk"),
@@ -1506,7 +1506,6 @@ mod tests {
         assert!(text.contains("o-3") && text.contains("o-5"), "first and latest ids: {text}");
     }
 
-    /// danger: stuck: repeatask::sweep across 457 rooms must not read unchanged rooms whole or evict chat.rows.hold
     #[test]
     fn slice100_repeatask_reads_only_appended_bytes_without_thrashing_rows_hold() {
         let (scratch, store, settings) = setup_store("slice100-delta");

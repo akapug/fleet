@@ -45,21 +45,6 @@ pub fn lane_of(cwd: &str) -> Option<String> {
     (!name.is_empty() && !matches!(name.as_str(), "." | "..")).then(|| format!("wt/{name}"))
 }
 
-pub fn seat_of(cwd: &str) -> Option<String> {
-    let mut rest = cwd;
-    loop {
-        let at = rest.find("seats/")?;
-        let starts = at == 0 || rest.as_bytes()[at - 1] == b'/';
-        let after = &rest[at + 6..];
-        let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
-        let ends = after.len() == name.len() || after.as_bytes().get(name.len()) == Some(&b'/');
-        if starts && !name.is_empty() && !matches!(name.as_str(), "." | "..") && ends {
-            return Some(name);
-        }
-        rest = &rest[at + 6..];
-    }
-}
-
 impl CvSessions {
     pub fn pass(&mut self, read: Result<Vec<Value>, String>) -> Vec<Seen> {
         self.off = None;
@@ -140,9 +125,6 @@ mod hardening_w2_tests {
 
     #[test]
     fn seat_of_and_lane_of_reject_dot_and_dotdot_components() {
-        assert_eq!(seat_of("/work/repo/seats/.."), None);
-        assert_eq!(seat_of("/work/repo/seats/."), None);
-        assert_eq!(seat_of("/work/repo/seats/../other"), None);
         assert_eq!(lane_of("/work/repo-wt-.."), None);
         assert_eq!(lane_of("/work/repo-wt-."), None);
     }

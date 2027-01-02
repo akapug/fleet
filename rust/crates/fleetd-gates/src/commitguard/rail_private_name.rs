@@ -13,6 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::git::{self, show, Repo, GITLINK};
+use fleetd_release::export::private_lists::{self, NeedleForm};
+use fleetd_release::export::scrub::mask_sensitive;
 
 const TAG: &str = "[fab private-name]";
 pub const SKIP_ENV: &str = "FAB_PRIVATE_NAME_SKIP";
@@ -59,8 +61,7 @@ fn raw_names(repo: &Repo) -> Result<Vec<String>, String> {
     let Ok(serde_json::Value::Object(table)) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return Err(format!("unreadable: {} is not a JSON object", path.display()));
     };
-    let Some(serde_json::Value::Array(list)) = table.get("private-names") else { return Ok(Vec::new()) };
-    Ok(list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+    Ok(private_lists::name_entries(table.get("private-names")))
 }
 
 /// Whether a repo-relative path is a prose or docs file where entries shorter than `min_len_in_code` are still judged
@@ -544,10 +545,6 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     refuse_with_min_len(&repo, &audience, admit_file.as_deref(), id_len, min_len_in_code, err)
 }
 
-pub fn refuse(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usize, err: &mut dyn Write) -> i32 {
-    refuse_with_min_len(repo, audience, admit_file, id_len, MIN_LEN_IN_CODE, err)
-}
-
 fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usize, min_len_in_code: usize, err: &mut dyn Write) -> i32 {
     if !(1..=MIN_LEN_MAX).contains(&min_len_in_code) {
         let _ = writeln!(err, "{TAG} REFUSED: the private-name setting private_names.min_len_in_code is {min_len_in_code}; it must be 1-{MIN_LEN_MAX}");
@@ -858,16 +855,15 @@ fn judge(repo: &Repo, checks: &Path, guard: &Path, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// The needle file's entries: one per line, '#' comments and blank lines dropped (nevertrack's reader).
-fn needles(repo: &Repo) -> Result<Vec<String>, String> {
+fn needles(repo: &Repo) -> Result<Vec<NeedleForm>, String> {
     let path = repo.var("FAB_PRIVATE_NEEDLES").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| super::nevertrack::fleet_global().join("private-needles.txt"));
+        .unwrap_or_else(|| super::nevertrack::fleet_global().join(private_lists::NEEDLES_FILE));
     let raw = fleetd_infra::fs::read_regular(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("the private needle file {} is MISSING; an empty file declares this machine has none", path.display()),
         _ => format!("the private needle file {} cannot be read", path.display()),
     })?;
     let text = String::from_utf8(raw).map_err(|_| format!("the private needle file {} is not UTF-8", path.display()))?;
-    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_lowercase).collect())
+    Ok(private_lists::parse_needle_forms(&text, ""))
 }
 
 /// The repository's own names (each lowercased name -> why it belongs to this repository), or why none apply
@@ -1154,32 +1150,14 @@ fn cargo_name(manifest: &str) -> Option<&str> {
         .and_then(|(_, value)| value.trim().strip_prefix('"')?.split('"').next())
 }
 
-/// The path with each name and needle written as its number, so a refusal may be pasted anywhere. Where two overlap the
-/// first one's number stands for both.
-fn shown(path: &str, names: &[String], needles: &[String]) -> String {
-    use fleetd_release::export::scrub::{name_parts, word_name_spans};
-    let mut spans: Vec<(usize, usize, String)> = word_name_spans(path.as_bytes(), &name_parts(names)).into_iter()
-        .map(|(start, end, entry)| (start, end, format!("<private-name {entry}>"))).collect();
-    let folded = path.to_ascii_lowercase();
-    for (number, needle) in needles.iter().enumerate() {
-        spans.extend(folded.match_indices(needle.as_str()).map(|(at, hit)| (at, at + hit.len(), format!("<needle {}>", number + 1))));
-    }
-    spans.sort();
-    let (mut out, mut done) = (String::new(), 0);
-    for (start, end, kind) in spans {
-        if start >= done {
-            out.push_str(&path[done..start]);
-            out.push_str(&kind);
-        }
-        done = done.max(end);
-    }
-    out + &path[done..]
+fn shown(path: &str, names: &[String], needles: &[NeedleForm]) -> String {
+    mask_sensitive(path, names, needles)
 }
 
 /// What a push's refusal may say of a path: [`shown`], and its addresses masked too. A list this host does not have masks nothing.
 pub(super) struct Mask {
     names: Vec<String>,
-    needles: Vec<String>,
+    needles: Vec<NeedleForm>,
     addresses: Option<Addresses>,
 }
 
@@ -1211,22 +1189,7 @@ fn change_names(repo: &Repo, keys: &[String]) -> Result<Vec<String>, String> {
             wanted.push(key.to_owned());
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for key in &wanted {
-        match table.get(key.as_str()) {
-            Some(serde_json::Value::Array(items)) => for item in items {
-                if let Some(n) = item.as_str().map(str::trim).map(str::to_lowercase).filter(|n| !n.is_empty()) {
-                    if !out.contains(&n) { out.push(n); }
-                }
-            },
-            Some(serde_json::Value::String(n)) => {
-                let n = n.trim().to_lowercase();
-                if !n.is_empty() && !out.contains(&n) { out.push(n); }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
+    Ok(private_lists::names_for_keys(&table, &wanted))
 }
 
 /// The e-mail addresses in a path (checks/leak.go leakHitsCore, class EMAIL), which a refusal masks. The pattern and
@@ -1355,7 +1318,7 @@ mod tests {
         repo.env.push(("FAB_PRIVATE_NAMES_FILE".into(), list.to_string_lossy().into_owned()));
         let ask = |repo: &Repo| {
             let mut err = Vec::new();
-            let rc = refuse(repo, "WORLD", None, ADMIT_ID_LEN, &mut err);
+            let rc = refuse_with_min_len(repo, "WORLD", None, ADMIT_ID_LEN, MIN_LEN_IN_CODE, &mut err);
             (rc, String::from_utf8(err).unwrap())
         };
         let (rc, said) = ask(&repo);

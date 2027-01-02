@@ -5,7 +5,7 @@ use crate::agreement::{self, RoomRecord};
 use crate::landing::{self, Landing};
 use crate::postop::{Poster, Refused};
 use crate::render::{Line, Row};
-use crate::rows::read_checked;
+use crate::rows::read_checked_render;
 use crate::store::{seat_key, slug, ChatStore};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -350,7 +350,7 @@ impl Room {
     }
 
     fn read(store: &ChatStore, room: &str) -> R<Self> {
-        let got = read_checked(store, room);
+        let got = read_checked_render(store, room);
         if got.fault.as_deref() == Some("unreadable") {
             return Err(refused(t("unreadable", &[kv("room", room)])));
         }
@@ -2559,7 +2559,7 @@ impl Door<'_> {
                 out.push((seat.clone(), text.to_string()));
                 continue;
             }
-            let got = read_checked(self.store, &converge::blind_room(room, epoch as i128, seat));
+            let got = read_checked_render(self.store, &converge::blind_room(room, epoch as i128, seat));
             if let Some(fault) = &got.fault {
                 out.push((seat.clone(), format!("[diagnosis unreadable: {fault}]")));
                 continue;
@@ -2954,7 +2954,7 @@ fn seed_norms(seed: &str, settings: &crate::settings::Settings) -> meeting::Norm
 fn team_norms(settings: &crate::settings::Settings) -> meeting::Norms {
     meeting::Norms {
         style: Some(settings.text(meeting::STYLE)),
-        stall_m: Some(settings.int(meeting::STALL)),
+        stall_m: Some(meeting::STALL_M),
         abandon_h: Some(meeting::ABANDON_AFTER_H),
         quote: Some(meeting::QUOTE_RULE),
         ..meeting::Norms::default()
@@ -3093,7 +3093,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
 
 pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option<(String, String)>> {
     if slug(room) != room || !(is_minted(room) || is_pair(room)) { return Ok(None); }
-    let got = read_checked(store, room);
+    let got = read_checked_render(store, room);
     if got.fault.is_some() || got.identity.is_none() { return Err(std::io::ErrorKind::InvalidData.into()); }
     let (_, author, seed) = Room::of(got.rows.clone()).seed(None, false);
     let tip = seed.and_then(|s| meeting::read_norms(&s, &meeting::Norms::default()).tip);
@@ -3140,7 +3140,7 @@ pub fn block_of(store: &ChatStore, row: &Map<String, Value>, room: &str, pending
         None => format!("{} {tip}", parsed.get("outcome").map(String::as_str).unwrap_or("AGREED")),
     };
     let seat = row.get("from").and_then(Value::as_str).unwrap_or("");
-    let got = read_checked(store, room);
+    let got = read_checked_render(store, room);
     let rows: Vec<Row> = if got.fault.is_none() { got.rows.clone() } else { Vec::new() };
     let wrote = got.fault.is_none()
         && rows.iter().chain(pending).any(|m| {
@@ -3155,7 +3155,7 @@ pub fn block_of(store: &ChatStore, row: &Map<String, Value>, room: &str, pending
 
 /// `unheard`: the one line a close the agreement record has not heard prints, here and in the client that could not tell it.
 pub fn unheard(store: &ChatStore, room: &str, tip: &str) -> String {
-    let got = read_checked(store, room);
+    let got = read_checked_render(store, room);
     let reviewers = if got.fault.is_none() { Room::of(got.rows.clone()).reviewers(None) } else { Vec::new() };
     unheard_line(room, tip, &reviewers)
 }
@@ -3918,7 +3918,6 @@ mod prod_panic_audit2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: owed_melds re-reads multi-MB standing meld rooms from disk on every owed-by-refresh when chat.rows.hold evicts them
     #[test]
     fn owed_melds_caches_settled_standing_meld_rooms_and_invalidates_on_append() {
         use std::io::Write;
@@ -4023,7 +4022,6 @@ mod prod_panic_audit2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: load_cached_meld_room keyed on unsettled FileStamp so a same-second rewrite could serve stale meld epochs
     #[test]
     fn load_cached_meld_room_requires_settled_stamp_and_does_not_cache_racy_writes() {
         let dir = std::env::temp_dir().join(format!(
@@ -4087,7 +4085,7 @@ mod prod_panic_audit2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: chat.meld.room_cache byte accounting omitted Said.text/from copies, undercounting heap memory by ~2x
+    /// danger: reached-people: chat.meld.room_cache byte accounting omitted Said.text/from copies, undercounting heap memory by ~2x
     #[test]
     fn build_cached_meld_room_accounts_for_said_text_and_heap_strings() {
         let now = crate::readop::now_epoch();
@@ -4138,7 +4136,7 @@ mod prod_panic_audit2_tests {
         );
     }
 
-    /// danger: stuck: owed-asks calling meeting_ended on historical or absent epochs falls through MELD_ROOM_CACHE to full Room::read every PostToolUse and evicts hot rooms from chat.rows.hold
+    /// danger: reached-people: owed-asks calling meeting_ended on historical or absent epochs falls through MELD_ROOM_CACHE to full Room::read every PostToolUse and evicts hot rooms from chat.rows.hold
     #[test]
     fn meeting_ended_caches_historical_and_missing_epochs_without_polluting_rows_hold() {
         use std::io::Write;
@@ -4255,7 +4253,6 @@ mod prod_panic_audit2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: historical epochs can leave a quiet cache over its byte bound until the next read.
     #[test]
     fn the_meld_room_cache_byte_bound_counts_each_rooms_extra_epochs() {
         let mut cache = MeldRoomCache::default();
@@ -4286,7 +4283,7 @@ mod prod_panic_audit2_tests {
         assert!(Arc::ptr_eq(&current.get_extra_epoch(2).unwrap(), &second));
     }
 
-    /// danger: stuck: stray .meldread files pointing at ordinary multi-MB project rooms caused owed_melds to re-read the entire project log on every refresh
+    /// danger: revert: stray .meldread files pointing at ordinary multi-MB project rooms caused owed_melds to re-read the entire project log on every refresh
     #[test]
     fn owed_melds_skips_non_meld_room_meldread_without_reading_it() {
         use std::io::Write;

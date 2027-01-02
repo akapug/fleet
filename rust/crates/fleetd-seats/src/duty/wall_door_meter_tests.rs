@@ -60,7 +60,7 @@ impl Estate {
         self.looks.set(self.looks.get() + 1);
         let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
         let tell = |_: &str, text: &str, _: &str| self.told.borrow_mut().push(text.to_owned());
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
         let ending = |_: &Map<String, Value>| self.page.borrow().as_ref().map(|(at, text)| json!({"uuid": format!("p-{at}"), "at": at, "error": "rate_limit", "text": text}));
         let meter = |cli: &str, window: &str, _: f64| {
             self.asked.borrow_mut().push((cli.to_owned(), window.to_owned()));
@@ -210,7 +210,7 @@ fn a_running_turn_writing_after_the_wall_closes_as_resumed_while_draft_and_pre_w
         let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
         let tell = |_: &str, text: &str, _: &str| e.told.borrow_mut().push(text.to_owned());
         let waker = FixedWaker(status, detail);
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None, page: None };
         door.tick(&seams, end + 1.0);
         assert_eq!(e.entry()["resumed"].is_number(), want_resumed, "{label}: {}", e.entry());
         if want_resumed {
@@ -306,7 +306,7 @@ fn look_recorded(e: &Estate, page: &str, ended: f64, now: f64) -> Vec<String> {
     fs::write(dir.join("counters.json"), json!({"call-edges": 2, "turn-ended-at": ended, "turn-ended-error": "rate_limit", "turn-ended-prompt": "p-1", "turn-ended-text": page}).to_string()).unwrap();
     let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
     let tell = |_: &str, text: &str, _: &str| e.told.borrow_mut().push(text.to_owned());
-    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
     let ending = |record: &Map<String, Value>| crate::health_read::recorded_failure(&e.global, record.get("session").and_then(Value::as_str).unwrap_or(""), now);
     e.duty.wall_door_turn(&Door::new(&e.global), &seams, &ending, &|_, _, _| Err("no meter is bound here".into()), now)
 }
@@ -532,7 +532,6 @@ fn a_wall_lift_before_its_date_binds_the_pane_waker() {
 /// (`switchrule.excluded_homes`) must never be lifted early (whether excluded at entry, added later, or switched
 /// onto); unreadable settings and non-email / unreadable / empty `.claude.json` must fail closed; a manual rest
 /// set by a hand over the wall rest must never be lifted.
-// danger: stuck: an account excluded after the wall keeps a seat that left it resting to the wall's date.
 #[test]
 fn an_excluded_home_or_unreadable_settings_or_non_email_is_never_lifted_early() {
     // (a) Excluded at entry: never lifted when `.claude.json` changes.

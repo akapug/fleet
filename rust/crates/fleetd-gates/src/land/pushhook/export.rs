@@ -5,8 +5,8 @@
 use super::super::git::{self, is_oid};
 use super::reach::{self, FactsCache};
 use super::GitBounds;
-use crate::commitguard::nevertrack::needle_shape;
 use crate::patch_lines::{self, Row};
+use fleetd_release::export::private_lists::{self, NeedleForm};
 use fleetd_release::export::scrub::{mask_sensitive, name_hits, needle_hits};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -352,14 +352,10 @@ where
 }
 
 
-pub const NAMES_FILE: &str = "local-names.json";
-pub const NEEDLES_FILE: &str = "private-needles.txt";
-pub const NAMES_KEYS: [&str; 2] = ["private-names", "export-private-names"];
-pub const SECRET_ADMIT: &str = ".fab/secret-admit";
-const ADMIT_ID_LEN: usize = 12;
+pub use fleetd_release::export::private_lists::{ADMIT_ID_LEN, NAMES_FILE, NAMES_KEYS, NEEDLES_FILE, SECRET_ADMIT};
 
 /// [(needle number, lower-cased bytes, shape)]: each needle and a path needle's dash-encoded form.
-type Needles = Vec<(usize, Vec<u8>, &'static str)>;
+type Needles = Vec<NeedleForm>;
 
 /// The lists the lines half reads, and a digest of every byte of them, which keys the kept --check pass.
 pub struct ExportLists {
@@ -385,7 +381,7 @@ impl ExportLists {
         };
         let needles = match &needles_raw {
             None => Err(format!("PRIVATE_NEEDLES_UNKNOWN: {} does not read; an empty file is the documented opt-out, an absent one is not", needles_path.display())),
-            Some(raw) => Ok(needle_forms(&String::from_utf8_lossy(raw))),
+            Some(raw) => Ok(private_lists::parse_needle_forms(&String::from_utf8_lossy(raw), "")),
         };
         let compiled = patterns_setting.filter(|t| !t.is_empty()).map(fleetd_infra::regex::secret_patterns);
         let patterns = match compiled {
@@ -426,44 +422,16 @@ impl ExportLists {
 }
 
 fn private_names(raw: &[u8]) -> Vec<String> {
-    let Ok(Value::Object(table)) = serde_json::from_slice::<Value>(raw) else { return Vec::new() };
-    let mut out: Vec<String> = Vec::new();
-    for key in NAMES_KEYS {
-        for n in table.get(key).and_then(Value::as_array).into_iter().flatten() {
-            if let Some(n) = n.as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-                if !out.contains(&n) {
-                    out.push(n);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn needle_forms(text: &str) -> Needles {
-    let mut out = Vec::new();
-    let loaded = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
-    for (i, needle) in loaded.enumerate() {
-        let (number, low, shape) = (i + 1, needle.to_lowercase(), needle_shape(needle));
-        out.push((number, low.as_bytes().to_vec(), shape));
-        let dashed: String = low.trim_start_matches('~').chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        if shape == "path" && !dashed.trim_matches('-').is_empty() && dashed != low {
-            out.push((number, dashed.into_bytes(), shape));
-        }
-    }
-    out
+    let Ok(table) = serde_json::from_slice::<Value>(raw) else { return Vec::new() };
+    private_lists::names_for_keys(&table, &NAMES_KEYS[..])
 }
 
 // `name_spans`/`name_hits`/`needle_hits` are the export scrub's one matcher (fleetd_release::export::scrub), shared with
-// the export pass: a whole word or up to four hyphen/dot/underscore-joined words, never a second copy here.
+// the export pass: a whole word or hyphen/dot/underscore-joined words, never a second copy here. The needle FORMS
+// they match are `private_lists::parse_needle_forms` — the same parse the scrub door runs.
 
 fn shown(path: &str, names: &[String], needles: &[(usize, Vec<u8>, &'static str)]) -> String {
     mask_sensitive(path, names, needles)
-}
-
-fn line_id(line: &[u8]) -> String {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    fleetd_infra::crypto::sha256_hex(line)[..ADMIT_ID_LEN].to_uppercase()
 }
 
 /// The secret-shaped lines `commit` admits in SECRET_ADMIT: {line id: reason}. A malformed row admits nothing.
@@ -474,10 +442,8 @@ fn admitted(repo: &Path, commit: &str, bound: Duration) -> std::collections::BTr
         return out;
     }
     for row in got.out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if let Some((id, why)) = row.split_once([' ', '\t']) {
-            if id.len() == ADMIT_ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit()) && !why.trim().is_empty() {
-                out.insert(id.to_uppercase(), why.trim().to_owned());
-            }
+        if let Some((id, why)) = private_lists::admit_row(row, ADMIT_ID_LEN) {
+            out.insert(id, why);
         }
     }
     out
@@ -547,12 +513,12 @@ pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportL
         for n in name_hits(&text, names) {
             refusals.push(format!("PRIVATE_NAME: {where_} names private-name entry {n}"));
         }
-        for (n, shape) in needle_hits(&line.to_ascii_lowercase(), needles) {
+        for (n, shape) in needle_hits(&private_lists::lower_bytes(line), needles) {
             refusals.push(format!("PRIVATE_NEEDLE: {where_} carries needle {n} ({shape})"));
         }
         let trimmed = text.strip_suffix('\r').unwrap_or(&text);
         if let Some((label, _)) = lists.patterns.iter().find(|(_, rx)| rx.is_match(trimmed)) {
-            let lid = line_id(line);
+            let lid = private_lists::line_id(line);
             if !admits.contains_key(&lid) {
                 refusals.push(format!("SECRET: {where_} matches {label:?}, line id {lid} (admit it in {SECRET_ADMIT} only if it is a fixture)"));
             }

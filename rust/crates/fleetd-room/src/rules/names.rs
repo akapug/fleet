@@ -31,10 +31,13 @@ impl Setup {
     /// [`calls`] of this project. Of people only the ids are known here: a home that knows their names adds
     /// [`leave_to_people`].
     pub fn calls(&self) -> Calls {
-        let agents = self.agents.list.iter();
-        let own = |a: &Agent| a.fleet_id == LOCAL_FLEET_ID;
+        self.calls_for(&self.agents.list)
+    }
+
+    /// Resolve competing names only among agents visible to this reader.
+    pub fn calls_for(&self, agents: &[Agent]) -> Calls {
         calls(
-            agents.map(|a| (a.id.as_str(), a.name.as_str(), own(a))),
+            agents.iter().map(|a| (a.id.as_str(), a.name.as_str(), a.fleet_id == LOCAL_FLEET_ID)),
             &people_keys(self),
         )
     }
@@ -78,30 +81,38 @@ pub fn called(calls: &Calls, text: &str) -> Vec<String> {
 
 /// What each @word of `text` stands for in `calls`, in their order; a word that is not there is left out.
 pub(super) fn named(calls: &Calls, text: &str) -> Vec<Option<String>> {
+    let text = text.to_lowercase();
+    matches(calls, &text).filter_map(|(_, id)| id.cloned()).collect()
+}
+
+/// An address-shaped word missing from the roster, not a word the roster explicitly reserves.
+/// Quoted code is for the caller to take out before.
+pub fn has_unlisted_call(calls: &Calls, text: &str) -> bool {
+    if !text.contains('@') { return false; }
+    let text = text.to_lowercase();
+    let unlisted = matches(calls, &text).any(|(after, id)| id.is_none() && after.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+    unlisted
+}
+
+fn matches<'a, 't>(calls: &'a Calls, text: &'t str) -> impl Iterator<Item = (&'t str, Option<&'a Option<String>>)> {
     // Not in scripts that write no space after a name.
     let letter = |c: char| c == '_' || (c.is_alphanumeric() && c < '\u{2E80}');
-    let ends = |rest: &str| {
-        let mut next = rest.chars();
-        match next.next() {
-            Some('.' | '-' | ':' | '/') => !next.next().is_some_and(letter),
-            next => !next.is_some_and(letter),
-        }
-    };
-    let text = text.to_lowercase();
-    let mut ids = vec![];
-    for (at, _) in text.match_indices('@') {
+    text.match_indices('@').filter_map(move |(at, _)| {
         let before = text[..at].chars().next_back();
         if before.is_some_and(|c| letter(c) || matches!(c, '.' | '-')) {
-            continue;
+            return None;
         }
-        let here = |word: &str| after(&text[at + 1..], word).is_some_and(ends);
-        let word = calls.iter().filter(|(word, _)| here(word));
-        ids.extend(
-            word.max_by_key(|(word, _)| word.len())
-                .map(|(_, id)| id.clone()),
-        );
-    }
-    ids
+        let rest = &text[at + 1..];
+        let ends = |rest: &str| {
+            let mut next = rest.chars();
+            match next.next() {
+                Some('.' | '-' | ':' | '/') => !next.next().is_some_and(letter),
+                next => !next.is_some_and(letter),
+            }
+        };
+        let word = calls.iter().filter(|(word, _)| after(rest, word).is_some_and(ends));
+        Some((rest, word.max_by_key(|(word, _)| word.len()).map(|(_, id)| id)))
+    })
 }
 
 /// The word that calls this agent and no other: its name, else its id. None when both call somebody else.

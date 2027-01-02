@@ -271,7 +271,7 @@ impl Enter for SinceBroken<'_> {
             self.stopped.store(found, Ordering::SeqCst);
             found
         };
-        let end = self.enter.undo_unless(change, commit, because, read_first, &Cure { red_on: self.red_on, stops: &stops });
+        let end = self.enter.undo_unless(change, commit, because, read_first, &Cure { red_on: self.red_on, stops: &stops, by_heads: false });
         // It can have been stopped by one that never landed, and have gone after all, or have failed by itself.
         self.stopped.fetch_and(matches!(end, Ok(None)), Ordering::SeqCst);
         end

@@ -1046,7 +1046,7 @@ impl Tick {
             }
             Action::Unproven => {
                 let record = self.duty.register().get_map(&row.seat).ok().flatten();
-                let arm = crate::wake::waiters::seat_arm_said(&self.duty.register().global_dir(), record.as_ref(), &row.seat);
+                let arm = crate::wake::waiters::seat_arm(&self.duty.register().global_dir(), record.as_ref(), &row.seat).typed();
                 seat_type_as(&self.duty, &row.seat, "panewake", &crate::wake::panewake::nag_line(&row.seat, false, false, &arm));
             }
             _ => {}
@@ -2332,7 +2332,6 @@ mod proxy_follow_tests {
         }
     }
 
-    /// danger: stuck: follow_proxies calls duty.verdicts on all 190 seats (native, archived, external) before filtering to claude-proxy, burning ~820ms/call and ~20 MB/call on every 30s seat-wake tick
     #[test]
     fn follow_proxies_skips_verdicts_for_native_archived_and_external_proxy_seats() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2590,7 +2589,7 @@ mod start_reads_no_live_set_tests {
         assert!(estate.bones.job(TICK).map_or(0, |j| j.runs) > runs, "the look that found it ran: runs {} against {runs}", estate.bones.job(TICK).map_or(0, |j| j.runs));
     }
 
-    // danger: stuck: seat-wake calls read_record three times every 30 s; uncached reads of a 40 KiB seat-wake.json inflate steady-state front read rates.
+    // danger: reached-people: seat-wake calls read_record three times every 30 s; uncached reads of a 40 KiB seat-wake.json inflate steady-state front read rates.
     #[cfg(target_os = "linux")]
     #[test]
     fn seat_wake_record_reads_zero_warm_bytes_and_invalidates_on_save() {

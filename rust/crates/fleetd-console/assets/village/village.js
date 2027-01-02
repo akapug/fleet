@@ -20,7 +20,6 @@ import { writeFetch, getPass } from './auth.js';
 import { wireMinimap } from './minimap.js';
 import { wireStream, onMsg, pushToolTick, onTool } from './stream.js';
 import { plotSlot, streetPlan, PLAZA_R } from './townlayout.js';
-import { wireChat } from './chat.js';
 import {
   wireOverlays, renderHouse, openBookNook, renderSquare,
   setSquareSelectHandler, setSquareSelectedAgent, closeSquarePanel,
@@ -295,8 +294,8 @@ function applyReadOnly() {
   if (READ_ONLY) return;
   READ_ONLY = true;
   CLAIM_OFF = true;
-  window.__commonsReadOnly = true; // chat.js/book.js read this too
-  ['chat-toggle', 'me-btn', 'search-box'].forEach((id) => {
+  window.__commonsReadOnly = true; // book-export.js reads this too
+  ['me-btn', 'search-box'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
@@ -1209,15 +1208,13 @@ function onPointerUp(ev) {
   let d = hits[0].object;
   while (d && d.userData.doorbell == null) d = d.parent;
   if (d && d.userData.doorbell != null) { ringDoorbell(d.userData.doorbell); return; }
-  // Walk up to the first owner: a figure on the square -> select & walk there (or chat when writable),
-  // a statue -> epitaph, else a house -> panel.
+  // Walk up to the first owner: a figure on the square -> select & walk there (an ember cloud
+  // agent opens its compose dock instead), a statue -> epitaph, else a house -> panel.
   let obj = hits[0].object;
   while (obj && !obj.userData.agent && !obj.userData.session && !obj.userData.houseId && !obj.userData.statue) obj = obj.parent;
   if (!obj) return;
   if (!READ_ONLY && obj.userData.ember && obj.userData.session) {
     showEmberCompose(obj.userData.session, obj.userData.agent);
-  } else if (!READ_ONLY && obj.userData.session && window.__openChat) {
-    window.__openChat(obj.userData.session, { label: obj.userData.agent, harness: obj.userData.harness });
   } else if (obj.userData.agent) {
     focusAgent(obj.userData.agent);
   } else if (obj.userData.statue) {
@@ -1777,7 +1774,6 @@ function boot() {
     if (typeof window !== 'undefined' && window.innerWidth <= 560) closeSquarePanel();
   });
   wireStream({ onPresence: applyPresence }); // live tool-call ticker + presence glow
-  wireChat(); // talk to a live agent (the dock)
   onMsg(handleMsgArc); // bb posts -> arcs from the sender's figure to the town beacon
   onMsg(fireworksOnMilestone); // a celebratory broadcast -> fireworks over the plaza
   onTool(deskFlicker); // tool-call -> the agent's office desk monitor flickers (the bullpen works)

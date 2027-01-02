@@ -16,7 +16,7 @@ use super::chat_stop::sanitize_segment;
 use crate::door_store::ScopeRead;
 use crate::facts::git::{cached_registry, file_sig};
 use crate::facts::reply_cache::{
-    cached_prompt_census, cached_stop_reply_file, empty_census_value, project_census_for_entries,
+    cached_prompt_census, empty_census_value, project_census_for_entries,
 };
 use crate::facts::seat::resolved_seat;
 use crate::facts::{is_py_space, read_json_opt, realpath, LiveFactContext};
@@ -33,13 +33,8 @@ struct HeldReplyIndex {
 }
 
 pub(super) fn read_stop_reply_data(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let (entries, df) = match cached_stop_reply_file(&ctx.global_dir, ctx.now_epoch) {
-        Some(doc) => (doc.entries.clone(), doc.df.clone()),
-        None => {
-            let built = build_reply_index_v2(ctx);
-            (built.0.clone(), built.1.clone())
-        }
-    };
+    let built = build_reply_index_v2(ctx);
+    let (entries, df) = (built.0.clone(), built.1.clone());
     let census = if entries.is_empty() {
         empty_census_value()
     } else {
@@ -448,11 +443,14 @@ pub(super) fn read_env_grep(caller: Option<i32>, args: &Value) -> Result<Value, 
 }
 
 /// Grep prints lines, so a value's own later lines count too, under the variable they belong to.
+/// `multiline` reports whether any variable in the caller's environment holds a line break (`\n` or `\r`), so
+/// `env | cut -d= -f1` and `env | grep -c ^PREFIX` stay refused whenever a multi-line value could spill past `=`.
 fn env_grep(raw: &[u8], words: &[(&str, bool)], ignore_case: bool) -> Value {
     let fold = |t: &str| if ignore_case { t.to_lowercase() } else { t.to_owned() };
     let words: Vec<(String, bool)> = words.iter().map(|(t, a)| (fold(t), *a)).collect();
-    let (mut names, mut opaque) = (BTreeSet::new(), false);
+    let (mut names, mut opaque, mut multiline) = (BTreeSet::new(), false, false);
     for pair in raw.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        multiline |= pair.contains(&b'\n') || pair.contains(&b'\r');
         let pair = String::from_utf8_lossy(pair);
         let name = pair.split('=').next().unwrap_or_default();
         let pem = pair.contains("-----BEGIN ");
@@ -464,7 +462,7 @@ fn env_grep(raw: &[u8], words: &[(&str, bool)], ignore_case: bool) -> Value {
             }
         }
     }
-    json!({ "names": names, "opaque": opaque })
+    json!({ "names": names, "opaque": opaque, "multiline": multiline })
 }
 
 /// A value with a credential's shape: a URL carrying credentials (authority `@` or secret query parameter), a PEM

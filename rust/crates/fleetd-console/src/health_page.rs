@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn agent_check_speed_tile_waits_for_hook_p95_min_samples() {
         let metrics = crate::cache::PageMetrics::new(32);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let settings = crate::settings::ConsoleSettings::default(); // health_hook_p95_ms = 100.0
 
         // 20 hook calls with p95 = 200.24 ms (< 100 samples): tile must not warn, matching health::read_at.

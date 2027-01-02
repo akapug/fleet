@@ -813,7 +813,6 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// danger: stuck: the mark of a stop outlives the start that should end it, or a start eats a serving front's record
     #[test]
     fn a_start_takes_only_the_mark_of_a_stop_away() {
         let dir = tmp_dir("asked-to-stop");

@@ -2,7 +2,7 @@
 //! agents by name for a friend, or both. Each grant is asked for itself, and [`fleetd_room::people::may`] alone answers.
 
 use crate::decisions::DecisionStore;
-use crate::guards_page::{press_key, presses, seen, Put, ROUTE};
+use crate::guards_page::{press_key, presses, question, seen, Put, ROUTE};
 use crate::owner_writes::{e400, e503, WriteRes};
 use crate::press::{form, END};
 use crate::render::esc;
@@ -59,7 +59,7 @@ pub(crate) fn let_in_at(state_root: &Path, one: &Listed) -> i64 {
 pub(crate) fn section(held: Option<&Value>, end: Option<f64>, press: bool, sites: &[String]) -> String {
     let lines = lines(held);
     if !press { return String::new(); }
-    let mut out = r#"<h2>People of this Fleet</h2><p class="sub">Somebody you let in opens this console’s address on a phone or laptop signed in to your Tailscale network with their own login, or comes in by a link you make here, which works once. With a role in a project they see its rooms and have a room of their own with each of its agents; a friend sees the rooms and agents you name, and there only what is said from then on. Nobody but you sees any other page, a setting or a key. Their words stand under their name and never count as yours. An agent they write to works on this computer and can read what lies on it.</p><div class="gds">"#.to_owned();
+    let mut out = r#"<h2>People of this Fleet</h2><details class="gd-run"><summary>What a person you let in may do, and what they may not</summary><p class="sub">Somebody you let in opens this console’s address on a phone or laptop signed in to your Tailscale network with their own login, or comes in by a link you make here, which works once. With a role in a project they see its rooms and have a room of their own with each of its agents; a friend sees the rooms and agents you name, and there only what is said from then on. They can call only agents of a kind named in <code>seat.shared_families</code>; an agent on a personal plan, such as Claude or Codex, refuses them. Nobody but you sees any other page, a setting or a key. Their words stand under their name and never count as yours. An agent they write to works on this computer and can read what lies on it.</p></details><div class="gds">"#.to_owned();
     let expected = seen(&lines.join("\n"), end);
     for line in &lines {
         let list = |names: &[String]| if names.is_empty() { "none".to_owned() } else { names.join(", ") };
@@ -76,8 +76,8 @@ pub(crate) fn section(held: Option<&Value>, end: Option<f64>, press: bool, sites
             }
             None => ((*line).to_owned(), "This line does not read, so it lets nobody in.".to_owned()),
         };
-        let _ = write!(out, r#"<article class="gd" data-visitor><h3>{}</h3><p class="gd-eg">{}</p>"#, esc(&title), esc(says.trim_end()));
         let id = format!("{ID}{line}");
+        let _ = write!(out, r#"<article {} class="gd" data-visitor><h3>{}</h3><p class="gd-eg">{}</p>"#, question(&id, &title, "people of this Fleet visitor sign in"), esc(&title), esc(says.trim_end()));
         presses(&mut out, ROUTE, &id, &json!({"id": id, "expected": expected}), &[("link", "Make a link to come in"), ("no", "Take off the list")], "", None);
         out.push_str("</article>");
     }

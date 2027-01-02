@@ -91,14 +91,8 @@ pub(crate) fn apply_cv_env(cmd: &mut Command, global: &Path, tmpdir: &str) {
     }
 }
 
-/// Python's `%g` of the timeout bound, for the timeout sentence.
-pub(crate) fn bound_g(bound: f64) -> String {
-    if bound.fract() == 0.0 && bound.abs() < 1e15 {
-        format!("{}", bound as i64)
-    } else {
-        format!("{bound}")
-    }
-}
+/// Python's `%g` of the timeout bound, for the timeout sentence (see [`fleetd_infra::pyjson::num_word`]).
+pub(crate) use fleetd_infra::pyjson::num_word as bound_g;
 
 enum Rows {
     Found(Vec<Value>),

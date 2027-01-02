@@ -47,6 +47,9 @@ pub struct Budget {
 
 /// Default seconds a board call waits for its worker before answering the held board (or warming).
 pub const BOARD_BUDGET_S: f64 = 8.0;
+/// The longest wait a cold board call (no last board of this shape held, e.g. just after a restart) makes for its worker
+/// before answering `board_warming`. `set_budget_s` clamps to it, and a cold call never waits past it either.
+pub const BOARD_BUDGET_MAX_S: f64 = 25.0;
 /// Default seconds a repeat board call of one shape is answered by the last completed board.
 pub const BOARD_FRESH_S: f64 = 30.0;
 const HELD_YOUNG_S: f64 = 120.0;
@@ -55,7 +58,6 @@ const HELD_WAIT_S: f64 = 1.0;
 impl Budget {
     /// Test-only override for the board wait budget (clamped to 25 s).
     pub fn set_budget_s(&self, secs: f64) {
-        const BOARD_BUDGET_MAX_S: f64 = 25.0;
         let v = if secs.is_finite() && secs > 0.0 { secs.min(BOARD_BUDGET_MAX_S) } else { BOARD_BUDGET_S };
         *self.inner.budget_s.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
     }
@@ -106,6 +108,7 @@ impl Budget {
         budget_s: f64,
         fresh_s: f64,
         now: f64,
+        deadline_param: Option<std::time::Instant>,
         compute: impl FnOnce(Stage<'_>) -> Result<Value, String> + Send + 'static,
     ) -> Bounded {
         let held = self
@@ -123,6 +126,8 @@ impl Budget {
             if now - at <= HELD_YOUNG_S {
                 budget_s = budget_s.min(HELD_WAIT_S);
             }
+        } else if budget_s < BOARD_BUDGET_MAX_S {
+            budget_s = BOARD_BUDGET_MAX_S;
         }
         let flight = {
             let mut flights = self.inner.flights.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,6 +186,7 @@ impl Budget {
             }
         };
         let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(budget_s.max(0.0));
+        let deadline = deadline.min(deadline_param.unwrap_or(deadline));
         let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if st.done {

@@ -124,9 +124,6 @@ impl Usage {
         self.tick = tick;
     }
 
-    /// Arm coverage for `seat` at `at` (a test drives the window's start; the resident only gets it from a note).
-    pub fn since_for_test(&mut self, seat: &str, at: f64) { self.since.insert(seat.to_owned(), at); }
-
     /// `gap`: a discontinuity in what could be observed resets coverage.
     pub fn gap(&mut self) { self.since.clear(); }
 
@@ -187,13 +184,6 @@ impl Usage {
         }
     }
 
-    /// `close`: drop the db and the in-memory state.
-    pub fn close(&mut self) {
-        self.db = None;
-        self.loaded = false;
-        self.since.clear();
-        self.uses.clear();
-    }
 }
 
 /// The servers a launch projection keeps (`seats/mcp.py` `Projection.prepare`): at UNKNOWN every inventory server
@@ -237,7 +227,7 @@ mod hardening_w3_tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut usage = Usage::new(&root).with_clocks(fixed_clock, fixed_mono);
         usage.note("seat-a", "mcp__srv__tool", Some(1000.0));
-        usage.close();
+        drop(usage);
         let db = root.join(".state").join("mcp-use").join("uses.sqlite3");
         let conn = Connection::open(&db).unwrap();
         conn.execute("UPDATE uses SET calls = ?1", rusqlite::params![i64::MAX]).unwrap();
@@ -259,7 +249,7 @@ mod hardening_w3_tests {
         assert!(usage.since.contains_key("seat-a"));
         usage.note("seat-a", "mcp__srv__tool", Some(f64::NAN));
         assert!(usage.since.is_empty(), "NaN timestamp must clear coverage");
-        usage.since_for_test("seat-a", 1000.0);
+        usage.since.insert("seat-a".to_owned(), 1000.0);
         assert_eq!(usage.evidence("seat-a", 1000.0, -10.0).status, "unknown");
         assert_eq!(usage.evidence("seat-a", f64::INFINITY, 7.0).status, "unknown");
         let _ = std::fs::remove_dir_all(&root);

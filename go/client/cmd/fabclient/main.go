@@ -28,10 +28,8 @@ import (
 )
 
 const (
-	topUsage    = "usage: fab <test|run|build|job|nodes|capacity|whoami|tail|logs|status|book|maint|kill|gc|input|artifacts|agreement|mirror> [args...]"
-	nodesUsage  = "usage: fab nodes [--json] [--client-root DIR]"
-	whoamiUsage = "usage: fab whoami [--json] [--own-connection] [--project P] [--client-root DIR]"
-	testUsage   = "usage: fab test|run|build [OPTIONS] -- CMD [ARGS...]\n" +
+	topUsage  = "usage: fab <test|run|build|job|book|maint|gc|input> [args...]"
+	testUsage = "usage: fab test|run|build [OPTIONS] -- CMD [ARGS...]\n" +
 		"  --repo DIR, --ref REF, --tree SHA, --project P, --fabd-repo R, --kind KIND\n" +
 		"  --patch FILE|- (run REF, else HEAD, with a -p1 diff applied, as one commit made here)\n" +
 		"  --cores N[:M], --cores-max N, --memory-gb N, --scratch-gb N, --wall-min N\n" +
@@ -45,6 +43,8 @@ const (
 		"  --docker                      the node's docker socket for this job; needs the grant job.docker\n" +
 		"      a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs user namespaces, which a job does not get;\n" +
 		"      --require probe=own-kernel runs the command in a small machine of its own, which has them\n" +
+		"      (there bwrap --unshare-net does not cut the internet: test a network wall with -- own-kernel -n -- CMD, and start\n" +
+		"      what must not be reached inside CMD)\n" +
 		"      a Playwright test needs none: --require browser=chromium_headless_shell-1217 places the job where that build is\n" +
 		"      installed (the number is in Playwright's \"Executable doesn't exist\" path); the job uses it and installs nothing\n" +
 		"  --require probe=quiet-sync    fsync and sync return at once and write nothing (a whole project: ci.quiet_sync\n" +
@@ -112,40 +112,20 @@ func run(args []string) int {
 			return 0
 		}
 		return run(normalizeRoutedLine([]string{args[1], "--help"}))
-	case "nodes":
-		return cmdNodes(args[1:])
-	case "capacity":
-		return cmdCapacity(args[1:])
-	case "whoami":
-		return cmdWhoami(args[1:])
 	case "test":
 		return cmdTest(args[1:])
 	case "build", "run":
 		return run(normalizeRoutedLine(args))
 	case "job":
 		return cmdJob(args[1:])
-	case "tail":
-		return cmdTail(args[1:])
-	case "logs", "log":
-		return cmdLogs(args[1:])
-	case "status":
-		return cmdStatus(args[1:])
 	case "book":
 		return cmdBook(args[1:])
 	case "maint":
 		return cmdMaint(args[1:])
-	case "kill":
-		return cmdKill(args[1:])
 	case "gc":
 		return cmdGC(args[1:])
 	case "input":
 		return cmdInput(args[1:])
-	case "artifacts":
-		return cmdArtifacts(args[1:])
-	case "agreement":
-		return cmdAgreement(args[1:])
-	case "mirror":
-		return cmdMirror(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "fabclient: unknown command %q\n", args[0])
 		return 1
@@ -186,137 +166,6 @@ func classifyTestErr(err error, key string) int {
 	}
 	fmt.Fprintf(os.Stderr, "fab: %v\n", err)
 	return 1
-}
-
-func cmdNodes(args []string) int {
-	clientRoot := ""
-	asJSON := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		flagName, eqVal, hasEq := a, "", false
-		if strings.HasPrefix(a, "--") {
-			flagName, eqVal, hasEq = strings.Cut(a, "=")
-		}
-		switch flagName {
-		case "-h", "--help":
-			if hasEq {
-				fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n", a)
-				return 1
-			}
-			fmt.Println(nodesUsage)
-			return 0
-		case "--json":
-			if hasEq {
-				fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n", a)
-				return 1
-			}
-			asJSON = true
-		case "--client-root":
-			if hasEq {
-				clientRoot = eqVal
-			} else {
-				if i+1 >= len(args) {
-					fmt.Fprintln(os.Stderr, "fab: --client-root needs a value")
-					return 1
-				}
-				i++
-				clientRoot = args[i]
-			}
-		default:
-			fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n", a)
-			return 1
-		}
-	}
-	b, err := fabd.Bind(clientRoot)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
-	}
-	nodes, err := fabd.NodeList(b)
-	if err != nil {
-		return exitForErr(err)
-	}
-	if asJSON {
-		out, err := json.Marshal(nodes)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "fab: %v\n", err)
-			return 1
-		}
-		fmt.Println(string(out))
-		return 0
-	}
-	fmt.Print(renderNodes(nodes))
-	return 0
-}
-
-func cmdWhoami(args []string) int {
-	clientRoot := ""
-	project := ""
-	ownConnection := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		flagName, eqVal, hasEq := a, "", false
-		if strings.HasPrefix(a, "--") {
-			flagName, eqVal, hasEq = strings.Cut(a, "=")
-		}
-		switch flagName {
-		case "-h", "--help":
-			fmt.Println(whoamiUsage)
-			return 0
-		case "--json":
-		case "--own-connection":
-			ownConnection = true
-		case "--client-root":
-			if hasEq {
-				clientRoot = eqVal
-			} else {
-				if i+1 >= len(args) {
-					fmt.Fprintln(os.Stderr, "fab: --client-root needs a value")
-					return 1
-				}
-				i++
-				clientRoot = args[i]
-			}
-		case "--project":
-			if hasEq {
-				project = eqVal
-			} else {
-				if i+1 >= len(args) {
-					fmt.Fprintln(os.Stderr, "fab: --project needs a value")
-					return 1
-				}
-				i++
-				project = args[i]
-			}
-		default:
-			fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n", args[i])
-			return 1
-		}
-	}
-	b, err := fabd.Bind(clientRoot)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
-	}
-	if project != "" {
-		b.Project = project
-	}
-	if ownConnection && b.Gateway != nil {
-		door := *b.Gateway
-		door.NoMux = true
-		b.Gateway = &door
-	}
-	reply, err := fabd.Whoami(b)
-	if err != nil {
-		return exitForErr(err)
-	}
-	out, err := json.Marshal(reply)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "fab: %v\n", err)
-		return 1
-	}
-	fmt.Println(string(out))
-	return 0
 }
 
 func refFlagAdvice(flag string) string {
@@ -1218,7 +1067,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	// Looked up in the commit this job ships, so a test that comes with --patch or --ref is there.
 	if len(names) > 0 {
 		prefix, _ := fabd.Git(repoDir, "rev-parse", "--show-prefix")
-		built, lines, err := byname.Command(repoDir, tip, prefix, names)
+		built, lines, err := byname.CommandBy(repoDir, tip, prefix, names, fabd.TestByNameWords(project))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -1883,6 +1732,10 @@ func cmdJob(args []string) int {
 					asJSON = true
 					continue
 				}
+				if verb == "list" {
+					fmt.Fprintf(os.Stderr, "fab job list: unknown flag %q. It takes --project P, --running, --waiting, --failed, --since T, --before T, --limit N, --json. It lists the jobs of a project, not of one folder.\n", a)
+					return 1
+				}
 				fmt.Fprintf(os.Stderr, "fab job %s: unknown flag %q (%s)\n", verb, a, jobUsage)
 				return 1
 			}
@@ -1935,7 +1788,7 @@ func cmdJob(args []string) int {
 		return 1
 	}
 	if verb == "list" && len(positional) != 0 {
-		fmt.Fprintf(os.Stderr, "fab job list: unknown argument(s): %s\n", strings.Join(positional, " "))
+		fmt.Fprintf(os.Stderr, "fab job list: unknown argument(s): %s; a project goes as --project WORD\n", strings.Join(positional, " "))
 		return 1
 	}
 	if verb == "priority" && len(positional) != 2 {
@@ -2405,7 +2258,6 @@ func wholeJobID(b *fabd.Binding, project, job string) (string, error) {
 	fmt.Fprintf(os.Stderr, "fab: %s is cut: read as %s, the one job of this project that starts so\n", job, whole)
 	return whole, nil
 }
-
 func cmdTail(args []string) int {
 	var clientRoot, project string
 	var lines int
@@ -2476,10 +2328,6 @@ func cmdTail(args []string) int {
 		return exitForErr(err)
 	}
 	return code
-}
-
-func cmdLogs(args []string) int {
-	return cmdTail(args)
 }
 
 func leftOut(repo, tree string) []string {

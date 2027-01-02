@@ -214,6 +214,12 @@ fn run_check_inner(
 }
 
 fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // What this version asks of its own hook before it goes live. It needs no home and no setting, so nothing of the host can
+    // refuse the follower that judges this release.
+    if matches!(args, [follow, verb] if follow == "follow" && verb == fleetd_release::release_follower::PROBE_CASES_VERB) {
+        let _ = writeln!(out, "{}", fleetd_release::release_follower::probe_cases_json());
+        return 0;
+    }
     let worker = args.first().is_some_and(|arg| arg == CHECK_WORKER);
     let (args, root) = if worker {
         if !fleetd_release::duty::is_export_check(&args[1..]) { return 2; }
@@ -536,7 +542,7 @@ pub(crate) fn follower_settings_in(global: &Path, fab: Option<PathBuf>, now: u64
         route_unit_global: Some(global.to_path_buf()),
         min_behind: 1,
         quiet_s: num("release.follow.quiet_s", 1100),
-        min_interval_s: 600,
+        min_interval_s: 1200,
         flip_at_behind: 50,
         quiet_start: String::new(),
         quiet_end: String::new(),
@@ -851,6 +857,7 @@ struct TickHost<'a> {
 
 impl fleetd_release::release_follower::Host for TickHost<'_> {
     fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) { self.real.run(argv, cwd) }
+    fn run_within(&mut self, argv: &[String], cwd: &Path, limit_s: u64) -> (i32, String) { self.real.run_within(argv, cwd, limit_s) }
     fn run_fenced(&mut self, argv: &[String], cwd: &Path, lock: &fleetd_infra::fs::InheritedLock) -> (i32, String) { self.real.run_fenced(argv, cwd, lock) }
     fn run_fenced_within(&mut self, argv: &[String], cwd: &Path, lock: &fleetd_infra::fs::InheritedLock, limit_s: u64) -> (i32, String) { self.real.run_fenced_within(argv, cwd, lock, limit_s) }
     fn sleep(&mut self, secs: u64) { self.real.sleep(secs); }
@@ -1296,13 +1303,9 @@ fn owner_words(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     rc
 }
 
-pub fn setting(global: &std::path::Path, key: &str) -> serde_json::Value {
-    use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet_arc())
-        .lookup(key, None)
-        .and_then(|(v, _)| serde_json::from_str(&fleetd_infra::pyjson::dumps(&v)).ok())
-        .unwrap_or(serde_json::Value::Null)
-}
+/// One fleet setting as the resident reads it (see [`crate::settings::setting`], which lives beside the other readers
+/// so no module takes a reader from this one).
+pub use crate::settings::setting;
 
 pub use fleetd_infra::fabhome::fab_home;
 pub use fleetd_release::release_follower::expand;
@@ -2361,6 +2364,33 @@ fn testsize_reading(report: &Value) -> Vec<(String, f64)> {
     out
 }
 
+/// The folder whose files grew most in `log` (`git log --first-parent -m --no-renames --numstat --format=@%h %s`), its net
+/// lines, and the five landings that brought most of them: a crate that only grows is seen the next morning.
+fn testsize_folder(log: &str) -> Option<String> {
+    use std::collections::BTreeMap;
+    let (mut folders, mut landing) = (BTreeMap::<String, BTreeMap<&str, i64>>::new(), "");
+    for line in log.lines() {
+        if let Some(named) = line.strip_prefix('@') {
+            landing = named;
+            continue;
+        }
+        let mut cols = line.splitn(3, '\t');
+        let (Some(Ok(more)), Some(Ok(less)), Some(path)) = (cols.next().map(str::parse::<i64>), cols.next().map(str::parse::<i64>), cols.next()) else { continue };
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.contains(&"vendor") {
+            continue;
+        }
+        let deep = if parts.get(1) == Some(&"crates") { 3 } else { 2 };
+        *folders.entry(parts[..deep.min(parts.len() - 1)].join("/")).or_default().entry(landing).or_default() += more - less;
+    }
+    let (folder, by) = folders.into_iter().max_by_key(|(_, by)| by.values().sum::<i64>())?;
+    let net: i64 = by.values().sum();
+    let mut by: Vec<_> = by.into_iter().filter(|(_, n)| *n > 0).collect();
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let most: String = by.iter().take(5).map(|(name, n)| format!("\n  +{n} lines  {name}")).collect();
+    (net > 0).then(|| format!("\nThe folder that grew most that day, code and tests: {folder}, +{net} lines net. Its largest landings:{most}"))
+}
+
 /// Who reads the list: the project's own fab setting `tests.reader`, else the fleet's fab home's; else its lead.
 fn testsize_named_reader(fab_home: &Path, project: &str) -> Option<String> {
     [project, "_global"].iter().find_map(|folder| {
@@ -2422,6 +2452,9 @@ fn testsize_pass(args: &[String]) -> Result<String, String> {
     if files.len() > 60 {
         list.push_str(&format!("\n  and {} smaller ones, in testsize-report.json", files.len() - 60));
     }
+    let (since, until) = (format!("--since={day}"), format!("--until={}", day + 86_400));
+    let log = fleetd_gates::land::git::run(&repo, &["log", "--first-parent", "-m", "--no-renames", "--numstat", "--format=@%h %s", &since, &until, "origin/HEAD"], Duration::from_secs(60), &[("GIT_CONFIG_GLOBAL", "/dev/null")]);
+    list.push_str(&testsize_folder(&log.out).unwrap_or_default());
     // One cause a project: while its row is open, a later day is counted onto it and its list joins the row.
     let mut filing = fleetd_gates::land::ports::Filing {
         cause: "testsize-reading".to_owned(),

@@ -661,17 +661,8 @@ pub fn parse_act_from(raw: &str) -> Option<f64> {
 }
 
 /// Find every leftover candidate in `table` and `panes`, reusing
-/// `fleetd_bones::work_passes::find_leftover_candidates` while preserving lazy `/proc` deep reads.
-pub fn candidates(
-    table: &ProcTable,
-    cfg: &ResolvedConfig,
-    panes: Option<&dyn PaneSource>,
-    fresh_panes: bool,
-) -> (Vec<Candidate>, Vec<String>) {
-    candidates_in(None, table, cfg, panes, fresh_panes)
-}
-
-/// [`candidates`], resolving each process's frozen `FLEET_CHAT_NAME` through `<global>/.state/actors.json` when `global` is known.
+/// `fleetd_bones::work_passes::find_leftover_candidates` while preserving lazy `/proc` deep reads, and resolving each
+/// process's frozen `FLEET_CHAT_NAME` through `<global>/.state/actors.json` when `global` is known.
 pub fn candidates_in(
     global: Option<&Path>,
     table: &ProcTable,
@@ -1366,12 +1357,12 @@ mod atomic_append_tests {
             };
             let before = rchar();
             let table = read_table(&dir);
-            let (items, _notes) = candidates(&table, &cfg, None, false);
+            let (items, _notes) = candidates_in(None, &table, &cfg, None, false);
             let delta = rchar().saturating_sub(before);
             assert!(items.is_empty());
             assert!(
                 delta < 256_000,
-                "leftovers read_table+candidates must not eagerly read 32 KiB environ of 40 ineligible procs (read {delta} bytes)"
+                "leftovers read_table+candidates_in must not eagerly read 32 KiB environ of 40 ineligible procs (read {delta} bytes)"
             );
         }
         let _ = fs::remove_dir_all(&dir);

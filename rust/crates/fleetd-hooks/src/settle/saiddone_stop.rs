@@ -37,11 +37,6 @@ pub fn ledger_max_bytes(_settings: &BTreeMap<String, Value>) -> u64 {
     DEFAULT_MAX_BYTES
 }
 
-pub fn record(global_dir: &Path, effect: &ValidatedEffect) {
-    record_under(global_dir, effect, ledger_max_bytes(&BTreeMap::new()));
-}
-
-/// `record` under an explicit byte cap (the settings layer's `saiddone.ledger_max_bytes`, [`ledger_max_bytes`]).
 pub fn record_under(global_dir: &Path, effect: &ValidatedEffect, max_bytes: u64) {
     if let Err((exc, msg)) = write_record(global_dir, &effect.args, max_bytes) { swallow(global_dir, WHERE, exc, &msg); }
 }

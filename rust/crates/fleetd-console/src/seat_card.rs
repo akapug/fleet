@@ -14,9 +14,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The eleven traits, in the order a row draws them.
-pub const TRAITS: [&str; 11] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness"];
-
 /// The writer the end-date archive names in the book (by and role).
 pub const AUTO_ARCHIVE_BY: (&str, &str) = ("fleet-console", "auto-archive");
 
@@ -29,10 +26,14 @@ fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>
 }
 
 fn read_json_object(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
-    json_object(path, read_regular_bounded(path, max_bytes)?)
+    match crate::owner_reads::read_json_opt(path, max_bytes)? {
+        Some((Value::Object(map), _)) => Ok(Some(map)),
+        Some(_) => Err(format!("{} is not a JSON object", path.display())),
+        None => Ok(None),
+    }
 }
 
-fn json_object(path: &Path, bytes: Option<Vec<u8>>) -> Result<Option<Map<String, Value>>, String> {
+pub(crate) fn json_object(path: &Path, bytes: Option<Vec<u8>>) -> Result<Option<Map<String, Value>>, String> {
     let Some(bytes) = bytes else { return Ok(None) };
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(Some(map)),
@@ -636,23 +637,23 @@ mod tests {
         let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
         let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
         let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
-            let mut m = json!({"seat": "fleet-demonc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            let mut m = json!({"seat": "fleet-demopc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
             if let Some(s) = sess { m["session"] = json!(s); }
-            traits("fleet-demonc", "fleet-demonc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+            traits("fleet-demopc", "fleet-demopc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
         };
         let ended = base_ts + 200.0;
         let waiting = badge_standing("no turn yet on this login");
         put(&counters, &json!({"turn-ended-at": ended}).to_string());
-        put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demopc": {"at": base_ts + 50.0}}}).to_string());
         // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
         assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
         // Account switched at or after last turn -> badge_standing (not green).
         for at in [ended, ended + 10.0] {
-            put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": at}}}).to_string());
+            put(&autoswitch, &json!({"agy": {"fleet-demopc": {"at": at}}}).to_string());
             assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
         }
         // Restarted since last turn or no session known -> badge_standing.
-        put(&autoswitch, &json!({"agy": {"fleet-demonc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demopc": {"at": base_ts + 50.0}}}).to_string());
         assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
         assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
         // Missing cred_home stays red even when a turn finished.
@@ -660,8 +661,8 @@ mod tests {
         // Non-agy harness stays unchanged.
         let claude_dir = root.join("claude-home");
         put(&claude_dir.join("settings.json"), "{}");
-        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demowb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
-        assert_eq!(traits("fleet-demowb-claude", "fleet-demowb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
+        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demoxb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
+        assert_eq!(traits("fleet-demoxb-claude", "fleet-demoxb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
         let _ = fs::remove_dir_all(&root);
     }
 }

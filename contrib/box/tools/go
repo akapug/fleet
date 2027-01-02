@@ -1,0 +1,12 @@
+#!/bin/bash
+# the language Go, from its maker's own archive
+set -euo pipefail
+check() { go version; }
+[ "${1:-}" != --check ] || { check; exit; }
+read -r f sum <<<"$(curl --proto '=https' --tlsv1.2 -fsSL 'https://go.dev/dl/?mode=json&include=all' | node -p 'const [arch, v] = process.argv.slice(1), all = JSON.parse(require("fs").readFileSync(0)); const f = all.find((r) => v ? r.version === "go" + v : r.stable).files.find((f) => f.os === "linux" && f.kind === "archive" && f.arch === arch); f.filename + " " + f.sha256' "$(dpkg --print-architecture)" "${BOX_TOOL_VERSION:-}")"
+s=$(mktemp /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL "https://go.dev/dl/$f" -o "$s"
+echo "$sum  $s" | sha256sum -c --quiet
+tar xzf "$s" -C /opt
+ln -sf /opt/go/bin/* /usr/local/bin/
+check

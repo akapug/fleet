@@ -36,12 +36,13 @@ func localUsage(verb string) (usage string) {
 	case "fleet door":
 		usage = doorUsage
 	case "fleet chat read":
-		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--id ID[,ID]] [--last N] [--since N | --after ID] [--caught-up [--room ROOM]]\n" +
+		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--id ID[,ID]] [--last N] [--since N | --after ID] [--full] [--caught-up [--room ROOM]]\n" +
+			"An agent reads a room one line a row, up to 500 characters of it; what is addressed to it stands whole. --full prints every row whole, --id ID --full one.\n" +
 			"[n] numbers messages within one room and skips reactions. --json answers one object per row: id, room, from, at, text, reply-to, acts. It is not a time or wait cursor. --since N is a zero-based row offset including reactions.\n" +
 			"Resume with --after ID using the exact row ID from the room's continuation command. For mentions, use fleet chat wait: confirming a ring advances the wake cursor, not the read cursor.\n" +
 			"--dm alone is your inbox: your DM lane, then every row addressed to you in a room that you have not acked. A positional names a seat's DM lane, not a room. Use --room ROOM for a shared room.\n--caught-up MOVES your read position in every room you read (or the one --room names) to now and prints how many rows it passed over, by sender; it prints no row, and an ask among them stays yours to answer."
 	case "fleet chat post":
-		usage = "usage: fleet chat post [--idempotency-key KEY] [--room ROOM] [--dm SEAT] [--reply-to ID] [--hold-why design-fork|owner|large|in-progress] 'TEXT'\n--idempotency-key before the body binds one authenticated caller operation to the same body and room across process retries; changed requests refuse. Requires an upgraded signed-prepare handler; never falls back on an older server.\n--hold-why declares the allowed reason on a review HOLD verdict that names no cure sha; without it or a cure sha the post refuses.\nPass chat text on stdin or in single quotes (`<<'EOF'` or `'...'`). Use --stdin or --body-file PATH for a body, or -- before literal body flags. A service identity enrolled for it may name a foreign source with --foreign-service S --foreign-channel C --foreign-author A --foreign-id M; a seat passing one is refused by name.\n" + tagsHowTo + "\nNothing is sent by help."
+		usage = "usage: fleet chat post [--idempotency-key KEY] [--room ROOM] [--dm SEAT] [--reply-to ID] [--hold-why design-fork|owner|large|in-progress] 'TEXT'\n--idempotency-key before the body binds one authenticated caller operation to the same body and room across process retries; changed requests refuse. Requires an upgraded signed-prepare handler; never falls back on an older server.\n--hold-why declares the allowed reason on a review HOLD verdict that names no cure sha; without it or a cure sha the post refuses.\nPass chat text on stdin or in single quotes (`<<'EOF'` or `'...'`). Use --stdin or --body-file PATH for a body, or -- before literal body flags. A service identity enrolled for it may name a foreign source with --foreign-service S --foreign-channel C --foreign-author A --foreign-id M [--foreign-owner OWNER]; a seat passing one is refused by name.\n" + tagsHowTo + "\nNothing is sent by help."
 	case "fleet chat send":
 		usage = "usage: fleet chat send ROOM TEXT...\nA seat's spelling of a post: the call goes out as `fleet chat post --room ROOM TEXT...`, the room its first word. A call that already names --room keeps it.\nNothing is sent by help.\n"
 	case "fleet chat reply":
@@ -56,21 +57,18 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet chat rooms [--show-last]\nThe shared rooms on this host; --show-last adds each room's newest row.\nexample: fleet chat rooms --show-last"
 	case "fleet chat wait":
 		usage = "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--bundle SECONDS] [--replace ROTATES your wait (an older wait of this seat stands down), needing seats.manage when --seat names another seat] [--down RETIRES this seat's wait and arms nothing, or with --waiter PID:START ONLY the wait of that one process incarnation, the one a census record judged]\n" +
-			"Arm it by your harness. Where the harness streams a background command's output (Claude Code: setting beacons.arm_recipes " +
-			"names a --follow recipe for claude-native and claude-proxy) arm it WARM, once: " + chatWarmArm("S") + ". Each row " +
-			"reaches you as its event while it runs, so nothing re-arms per row; arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs). " +
-			"Setting beacons.lease_s sets that timeout. A seat whose harness has no streaming monitor (a vendor CLI) arms the one-shot: " +
-			"`fleet chat wait --seat S` as a Bash run_in_background task. It stays up through your working " +
+			"Claude Code arms none: Fleet waits for it (setting chat.hook_wait). Every other program arms as `fleet seat boot-brief` says: " +
+			"`fleet chat wait --seat S` as a harness background task (a Bash run_in_background task where the harness has one). It stays up through your working " +
 			"turns, whose tool-boundary hook hands you each row, and prints and exits only to wake you idle (or for a row the hook " +
-			"left past the 300 s busy-hook window); the exit is the wake, so re-arm once per wake. Nothing waits by help.\n" +
+			"left past the 300 s busy-hook window); the exit is the wake, so re-arm once per wake.\n" +
+			"--follow streams each row as it comes instead of exiting, under the harness's own streaming task (a Monitor on Claude Code); nothing in Fleet asks for it. " +
+			"It is refused (follow_not_this_seats_beacon) for a program that is not Claude Code, and (no_reader) unless a streaming reader takes its output: never arm it as a " +
+			"Bash background redirect, whose file is read only on exit and a follower never exits.\n" +
 			"--bundle SECONDS holds plain rows and names them in one line (whole ids, senders and first words, for fleet chat read --id) that many seconds after the first, " +
-			"with the next urgent row, or a minute before a Monitor ends; the owner's rows, DMs (not an [FYI] or a [NO REPLY]), asks of you and [P0] come at once. The recipe of a Claude Code lead or expert has it.\n" +
+			"with the next urgent row, or a minute before a Monitor ends; the owner's rows, DMs (not an [FYI] or a [NO REPLY]), asks of you, answers to you and [P0] come at once. The recipe of a Claude Code lead or expert has it.\n" +
 			"Is my beacon armed? fleet beacons --seat SEAT --json reports the seat's verdict (covered, WAKING, DEAF, RESTING or UNPROVEN), " +
 			"each live waiter's pid and state, and whether its output reaches a reader (a blind sink proves it refutes), and it changes " +
-			"nothing. pgrep/ps are not a census: they match shell wrappers and other seats' waiters.\n" +
-			"A --follow wait is refused (follow_not_this_seats_beacon) for a seat whose recipe is the one-shot, and (no_reader) unless a " +
-			"streaming reader takes its output: arm it as a Monitor, never as a Bash background redirect, whose file is read only on " +
-			"exit and a follower never exits."
+			"nothing. pgrep/ps are not a census: they match shell wrappers and other seats' waiters."
 	case "fleet chat ack":
 		usage = "usage: fleet chat ack ID [ID ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--note TEXT]\nMarks rows sent to you as handled (done by default). A done on an [ACT] ask needs one of --reply, --sha or --task, and closes one ask.\nNothing is acked by help.\nexample: fleet chat ack 39fcb662cf24 done"
 	case "fleet chat react":
@@ -78,7 +76,7 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat redact":
 		usage = "usage: fleet chat redact ID --because TEXT\nReplaces the row's body with a tombstone in the store, delivery queues, caches, indexes, and journal, keeping the row id and recording who redacted and why. Nothing is redacted by help."
 	case "fleet chat search":
-		usage = "usage: fleet chat search [PATTERN] [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full]\nWith --room or --seat, omit PATTERN or use . for all matching rows. Put -- before a literal pattern, including . or one starting with -. Search changes nothing. --until drops every row at or after that instant; --count seat,day prints one line per seat and day over ALL matching rows, past the read budget, and a total; --limit N is this client's own cap on the lines it prints, and never drops the total.\nexample: fleet chat search 'joined tree' --since 2h"
+		usage = "usage: fleet chat search [PATTERN] [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--meaning]\n--room LINE:ROOM sends words to that joined home for exact search. Add --meaning to send them for a separate ranked meaning search instead.\nWith --room or --seat, omit PATTERN or use . for all matching rows. Put -- before a literal pattern, including . or one starting with -. Search changes nothing. --until drops every row at or after that instant; --count seat,day prints one line per seat and day over ALL matching rows, past the read budget, and a total; --limit N is this client's own cap on the lines it prints, and never drops the total.\nexample: fleet chat search 'joined tree' --since 2h"
 	case "fleet chat verify":
 		usage = "usage: fleet chat verify [--room R]\nRecomputes each row's signed payload and checks its key signature, a bot row's under this machine's key; exits 1 on any MISMATCH or BAD-SIG, 3 (UNKNOWN) when a row could not be read. Verify changes nothing."
 	case "fleet chat transport":

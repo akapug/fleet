@@ -1,19 +1,16 @@
-//! The posture files' ONE writer, in Rust: `owner-away` (the away flag) and `owner-notice` (the
-//! standing notice), beside the presence-latch spelling the `turn_door` settle advances.
+//! The posture files' ONE writer, in Rust: `owner-away` (the away flag), beside the presence-latch spelling the `turn_door` settle advances.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::pyjson::{self, PyJson};
-use fleetd_infra::time::UtcTimestamp;
-use serde_json::{Map, Value};
+use serde_json::Value;
+
+use crate::facts::setting;
 
 type Settings = BTreeMap<String, Value>;
 
-/// `ownernotice.NOTICE_NAME`: the standing notice's file name, the flag's sibling.
-pub(crate) const NOTICE_NAME: &str = "owner-notice";
 /// `away.LIFT_VERB`: `/back` lifts the flag instead of declaring it.
 pub(crate) const LIFT_VERB: &str = "/back";
 /// `away.PRESENT` / `away.PRESENCE_OWED`: the two legacy plain-word latch bodies.
@@ -23,21 +20,6 @@ const PRESENCE_OWED: &str = "owed";
 pub(crate) type Outcome = Option<(String, Option<String>)>;
 
 // ------------------------------------------------------------------ paths -----
-
-#[allow(dead_code)] // the parity tooth resolves the store through this
-pub(crate) fn chat_dir(global_dir: &Path, bound: Option<&Path>, env: &BTreeMap<String, String>) -> PathBuf {
-    if let Some(named) = env
-        .get("FLEET_CHAT_DIR")
-        .or_else(|| env.get("MELD_CHAT_DIR"))
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(named);
-    }
-    if let Some(bound) = bound {
-        return bound.to_path_buf();
-    }
-    fleetd_chat::store::resolve_store_paths(global_dir, None).0
-}
 
 /// `away.marker_path()`: `<chat_dir>/owner-away`. `Err` is Python's `MarkerUnresolvable` — the
 /// store could not be located, so no flag path can be honest, and a caller must refuse rather
@@ -50,17 +32,7 @@ pub(crate) fn marker_path(chat_dir: &Path) -> Result<PathBuf, String> {
     Ok(fleetd_chat::owneraway::path(chat_dir))
 }
 
-/// `ownernotice.notice_path()`: the flag's sibling, so both facts share one private directory.
-pub(crate) fn notice_path(chat_dir: &Path) -> Result<PathBuf, String> {
-    let flag = marker_path(chat_dir)?;
-    Ok(flag.with_file_name(NOTICE_NAME))
-}
-
 // ------------------------------------------------------------- settings -----
-
-fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key))
-}
 
 /// The door prefix a typed `/away` is recorded under.
 pub(crate) fn prompt_door_prefix(_settings: &Settings) -> String {
@@ -72,12 +44,6 @@ pub(crate) fn prompt_verbs(_settings: &Settings) -> Vec<String> {
     vec!["/away".to_string(), "/afk".to_string(), "/back".to_string()]
 }
 
-const NOTICE_MAX: i64 = 240;
-
-/// `ownernotice.notice_max`: maximum owner notice length in characters.
-pub(crate) fn notice_max(_settings: &Settings) -> i64 {
-    NOTICE_MAX
-}
 
 // ---------------------------------------------------------------- owner -----
 
@@ -126,18 +92,6 @@ pub(crate) fn getuser() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-// ---------------------------------------------------------------- rails -----
-
-/// `away.is_owner_rail`: web/tui/telegram, or a door that starts with the prompt-door prefix and
-/// is longer than it (a bare prefix is not a door). `len` counts code points, as Python's does.
-pub(crate) fn is_owner_rail(door: Option<&str>, settings: &Settings) -> bool {
-    let Some(door) = door else { return false };
-    if matches!(door, "web" | "tui" | "telegram") {
-        return true;
-    }
-    let prefix = prompt_door_prefix(settings);
-    !prefix.is_empty() && door.starts_with(&prefix) && door.chars().count() > prefix.chars().count()
-}
 
 // -------------------------------------------------------------- declare -----
 
@@ -159,214 +113,7 @@ pub(crate) fn lift(chat_dir: &Path) -> Result<(String, Option<String>), String> 
     Ok(if fleetd_chat::owneraway::lift(chat_dir)? { ("back".to_string(), None) } else { ("already".to_string(), None) })
 }
 
-// --------------------------------------------------------------- notice -----
 
-/// `ownernotice.write_notice(text, by)` where `by` is the prompt door (`owner-prompt:<seat>`).
-/// Writes `{v,text,by,door,ts}` as Python's default-spelling `json.dumps` + "\n", then reads it
-/// back: a write the reader cannot type is reported as not-written, so the turn never believes a
-/// notice the console will call UNKNOWN.
-pub(crate) fn write_notice(
-    chat_dir: &Path,
-    settings: &Settings,
-    text: &str,
-    door: &str,
-) -> (Option<Value>, Option<String>) {
-    let text = collapse_ws(text);
-    if text.is_empty() {
-        return (None, Some("a notice needs some words".to_string()));
-    }
-    let cap = notice_max(settings);
-    let n = text.chars().count() as i64;
-    if n > cap {
-        return (None, Some(format!("a notice is at most {cap} characters and this one is {n}")));
-    }
-    let path = match notice_path(chat_dir) {
-        Ok(p) => p,
-        Err(e) => return (None, Some(format!("cannot set the notice: {e}"))),
-    };
-    let parent = match path.parent() {
-        Some(p) => p.to_path_buf(),
-        None => return (None, Some("cannot set the notice: no parent".to_string())),
-    };
-    let d = match private_parent(&parent) {
-        Ok(d) => d,
-        Err(e) => return (None, Some(e)),
-    };
-    let path = d.join(path.file_name().unwrap_or_default());
-    let rec = notice_record(&text, &owner_name(settings), door);
-    let body = notice_bytes(&rec);
-    if let Err(e) = fleetd_infra::fs::replace_atomic(&path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
-        return (None, Some(format!("could not write the notice at {}: {e}", path.display())));
-    }
-    // `ownernotice.read_notice(path)` -> SET with the same text, else the write is not trustworthy.
-    let back = read_notice(&path, settings);
-    let state = back.get("state").and_then(Value::as_str).unwrap_or("");
-    let got = back.get("text").and_then(Value::as_str).unwrap_or("");
-    if state != "set" || got != text {
-        let why = back
-            .get("why")
-            .and_then(Value::as_str)
-            .or_else(|| back.get("state").and_then(Value::as_str));
-        return (None, Some(format!(
-            "the notice was written, but reading it back did not show it, so agents may not see it: {}",
-            why.unwrap_or("unknown")
-        )));
-    }
-    (Some(back), None)
-}
-
-/// The notice record `{v:1, text, by, door, ts}` — insertion order matters only for the compact
-/// spelling; `dumps_spaced_utf8` prints the pairs in their stored order, and Python's `json.dumps`
-/// preserves dict insertion order, so this order reproduces Python's bytes for a fixed clock.
-fn notice_record(text: &str, by: &str, door: &str) -> PyJson {
-    PyJson::obj([
-        ("v", PyJson::int(1)),
-        ("text", PyJson::str(text)),
-        ("by", PyJson::str(by)),
-        ("door", PyJson::str(door)),
-        ("ts", PyJson::str(&now_ts())),
-    ])
-}
-
-/// `json.dumps(rec, ensure_ascii=False) + "\n"`: DEFAULT separators `", "`/`": "`, a trailing
-/// newline. This is NOT the indent=2 `write_py_json` spelling.
-fn notice_bytes(rec: &PyJson) -> String {
-    format!("{}\n", pyjson::dumps_spaced_utf8(rec))
-}
-
-/// `ownernotice.read_notice(path)` + `_typed`: the standing notice as a `{"state": ...}` object
-/// with SET carrying text/by/door/ts. O_NOFOLLOW — a symlink at the path is not the owner's notice.
-pub(crate) fn read_notice(path: &Path, settings: &Settings) -> Value {
-    let mut out = Map::new();
-    let mut f = match open_nofollow_plain(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            out.insert("state".into(), Value::String("none".into()));
-            return Value::Object(out);
-        }
-        Err(e) => {
-            out.insert("state".into(), Value::String("unknown".into()));
-            out.insert(
-                "why".into(),
-                Value::String(format!("cannot read the notice at {}: {}", path.display(), py_oserror(&e))),
-            );
-            return Value::Object(out);
-        }
-    };
-    let mut raw = Vec::new();
-    if std::io::Read::by_ref(&mut f).take(8192).read_to_end(&mut raw).is_err() {
-        out.insert("state".into(), Value::String("unknown".into()));
-        out.insert(
-            "why".into(),
-            Value::String(format!("the notice at {} is unreadable (OSError)", path.display())),
-        );
-        return Value::Object(out);
-    }
-    let Ok(text) = String::from_utf8(raw) else {
-        out.insert("state".into(), Value::String("unknown".into()));
-        out.insert(
-            "why".into(),
-            Value::String(format!("the notice at {} is unreadable (UnicodeDecodeError)", path.display())),
-        );
-        return Value::Object(out);
-    };
-    let Ok(v) = fleetd_infra::json::decode_strict(text.as_bytes()) else {
-        out.insert("state".into(), Value::String("unknown".into()));
-        out.insert(
-            "why".into(),
-            Value::String(format!("the notice at {} is unreadable (JSONDecodeError)", path.display())),
-        );
-        return Value::Object(out);
-    };
-    typed_notice(&v, settings)
-}
-
-/// `ownernotice._typed(rec)`: SET / UNKNOWN / IGNORED on the record's own fields.
-fn typed_notice(v: &Value, settings: &Settings) -> Value {
-    let mut out = Map::new();
-    let text = v.get("text").and_then(Value::as_str);
-    let cap = notice_max(settings);
-    let ok_text = text.filter(|t| !t.trim().is_empty() && t.chars().count() as i64 <= cap);
-    let Some(text) = ok_text else {
-        out.insert("state".into(), Value::String("unknown".into()));
-        out.insert(
-            "why".into(),
-            Value::String("the notice file does not hold a notice this console wrote".into()),
-        );
-        return Value::Object(out);
-    };
-    let door = v.get("door").and_then(Value::as_str);
-    if !is_owner_rail(door, settings) {
-        out.insert("state".into(), Value::String("ignored".into()));
-        out.insert(
-            "why".into(),
-            Value::String(format!(
-                "the file names door {}, which is not one of the owner's doors",
-                py_repr_value(v.get("door").unwrap_or(&Value::Null))
-            )),
-        );
-        return Value::Object(out);
-    }
-    let ts = v.get("ts").and_then(Value::as_str).unwrap_or("").to_string();
-    let by = v.get("by").and_then(Value::as_str).unwrap_or("").to_string();
-    out.insert("state".into(), Value::String("set".into()));
-    out.insert("text".into(), Value::String(text.to_string()));
-    out.insert("by".into(), Value::String(by));
-    out.insert("door".into(), Value::String(door.unwrap_or("").to_string()));
-    out.insert("ts".into(), Value::String(ts));
-    Value::Object(out)
-}
-
-// ------------------------------------------------------- private parent -----
-
-/// `ownerposture._private_parent`: the keeper's (fleetd-chat owneraway::private_parent), one bar for the flag and the notice.
-pub(crate) fn private_parent(d: &Path) -> Result<PathBuf, String> {
-    fleetd_chat::owneraway::private_parent(d)
-}
-
-
-// --------------------------------------------------------------- files -----
-
-pub(crate) fn open_nofollow_plain(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    let f = fleetd_infra::fs::open_no_follow(path, &mut options, true)?;
-    if !f.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    Ok(f)
-}
-
-/// `exc.strerror or str(exc)` for the posture readers' why strings.
-pub(crate) fn py_oserror(e: &std::io::Error) -> String {
-    let s = e.to_string();
-    s.split(" (os error").next().unwrap_or(s.as_str()).to_string()
-}
-
-/// Python's `repr()` of a JSON value for a why string: a string gets single-quoted repr, other
-/// scalars their `str`, containers their compact Python-canonical JSON. Only reachable on the
-/// `IGNORED` why path, so the exact quoting matters only for the notice file's `door` field.
-fn py_repr_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => fleetd_infra::text::repr(s),
-        Value::Null => "None".to_string(),
-        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        Value::Number(n) => n.to_string(),
-        other => pyjson::dumps_utf8(&PyJson::from(other)),
-    }
-}
-
-/// `str.split()` collapsed to one space: the notice body's own normalisation.
-fn collapse_ws(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `pk.now_ts()`: `epoch_ts(time.time())` = `"%Y-%m-%dT%H:%M:%SZ"` UTC.
-fn now_ts() -> String {
-    UtcTimestamp::now()
-        .map(|t| t.format_utc_seconds())
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
-}
 
 // ---------------------------------------------------- presence latch ------
 

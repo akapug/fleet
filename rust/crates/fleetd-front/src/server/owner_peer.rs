@@ -56,18 +56,25 @@ fn daemon(
     {
         return None;
     }
-    // Only the system daemon, never a caller-supplied socket. The console's
-    // bounded worker pool also limits time spent waiting for connect itself.
-    let path = "/var/run/tailscale/tailscaled.sock";
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_socket() || meta.uid() != 0 {
-        return None;
-    }
+    let path = socket()?;
     let fetch = move |target: &str| {
         deadline.checked_duration_since(Instant::now())?;
         request(UnixStream::connect(path).ok()?, target, limit, deadline)
     };
     Some((peer, fetch))
+}
+
+/// Only the system daemon, never a caller-supplied socket. The console's
+/// bounded worker pool also limits time spent waiting for connect itself.
+fn socket() -> Option<&'static str> {
+    let path = "/var/run/tailscale/tailscaled.sock";
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.file_type().is_socket() && meta.uid() == 0).then_some(path)
+}
+
+/// The system daemon's own status with every device of the network, or None where no daemon answers.
+pub(crate) fn status(limit: usize, timeout: Duration) -> Option<Value> {
+    request(UnixStream::connect(socket()?).ok()?, "status?peers=true", limit, Instant::now().checked_add(timeout)?)
 }
 
 fn request(mut socket: UnixStream, path: &str, limit: usize, deadline: Instant) -> Option<Value> {

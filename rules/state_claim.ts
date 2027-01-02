@@ -591,7 +591,7 @@ function targetOf(
   // A task is owned by its id, never by a phrase about it.
   if (hit.read === "assigned") return null;
   if (hit.read === "stuck") {
-    // A seat is one joined identifier (`fleet-demovc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
+    // A seat is one joined identifier (`fleet-demoxc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
     return JOINED_WORD.test(phrase) && isSeatToken(phrase) ? { text: phrase, command: false } : null;
   }
   if (hit.read === "live" || hit.read === "exists") {

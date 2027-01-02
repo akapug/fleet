@@ -49,7 +49,7 @@ fn the_front_binds_the_censuses_so_a_folded_seat_relaunches_unless_its_work_live
     let _ = fs::remove_dir_all(&root);
 }
 
-/// danger: stuck: seed_row_reader resolving 40 rows from a 1.3 MiB room must not re-read the whole room per row
+/// danger: revert: seed_row_reader resolving 40 rows from a 1.3 MiB room must not re-read the whole room per row
 #[test]
 fn slice99_seed_row_reader_reads_room_without_quadratic_rescan() {
     let pid = std::process::id();

@@ -61,13 +61,9 @@ fn say(answer: Answer) -> Got<Decision> {
     Ok(Decision::Say(answer))
 }
 
-/// The one call. Same snapshot and request, same decision, wherever it runs.
-pub fn decide(snap: &Snapshot, ask: &Request) -> Decision {
-    CallContext::default().decide(snap, ask)
-}
-
 impl CallContext {
-    /// Like `decide`, with the home's current admin ids and owners of its agents.
+    /// The one call. Same snapshot and request, same decision, wherever it runs, with the home's current admin ids and
+    /// owners of its agents.
     pub fn decide(&self, snap: &Snapshot, ask: &Request) -> Decision {
         let decision = match (&snap.project, &ask.op) {
             (None, Op::Begin(setup)) => Rules {
@@ -91,6 +87,11 @@ impl CallContext {
             hide(snap, answer);
             if let Some(project) = &snap.project {
                 visit::cover(project, &ask.caller, rows_of(answer));
+                if ask.caller.sort == Sort::Fleet {
+                    for row in rows_of(answer) {
+                        carry::show_bound(project, &ask.caller, row);
+                    }
+                }
             }
         }
         decision
@@ -154,6 +155,7 @@ fn start(setup: &Setup) -> Project {
         core: 0,
         rules,
         work: Default::default(),
+        waiting: Default::default(),
         cards: Default::default(),
         talked: false,
         moving: None,
@@ -188,6 +190,12 @@ pub fn fold(project: Option<Project>, entry: &Entry) -> Option<Project> {
     }
     set(&mut project.moving, change.moving.map(Some));
     project.given_up.extend(change.given_up);
+    for (id, waiting) in change.waiting {
+        match waiting {
+            Some(question) => project.waiting.insert(id, question),
+            None => project.waiting.remove(&id),
+        };
+    }
     for (id, work) in change.work {
         match work {
             Some(open) => project.work.insert(id, open),
@@ -712,8 +720,7 @@ impl<'a> Rules<'a> {
             visit::runs(&a.visit, self.ask.now)
                 && (me.visit.is_none() || rooms.iter().any(|r| visit::stands(a, r, self.ask.now)))
         });
-        let mut calls = setup.calls();
-        calls.retain(|_, id| id.as_ref().is_none_or(|id| agents.iter().any(|a| a.id == *id)));
+        let calls = setup.calls_for(&agents);
         say(Answer::Home(Box::new(Home {
             call_ends_after_hours: Some(self.project.rules.call_ends_after_hours()),
             id: setup.id.clone(),
@@ -1616,7 +1623,14 @@ impl<'a> Rules<'a> {
             ..part
         });
         let mut guests = newer(&new.guests, &held.guests);
-        if team.is_none() && rooms.is_none() && agents.is_none() && guests.is_none() {
+        let unchanged = team.is_none() && rooms.is_none() && agents.is_none() && guests.is_none();
+        // Only the home's roster can carry evidence, never OwnAgents. An exact retry
+        // can supply it later; stale or conflicting rosters cannot speak for this one.
+        let evidence = !self.project.waiting.is_empty()
+            && !new.follower_fleets.is_empty()
+            && self.ask.caller.sort != Sort::Guest
+            && (agents.is_some() || new.agents.as_ref() == Some(&held.agents));
+        if unchanged && !evidence {
             return say(Answer::Same);
         }
         let kind = match team {
@@ -1698,6 +1712,24 @@ impl<'a> Rules<'a> {
             new.reason.as_ref().is_none_or(|r| r.len() <= SHORT_MAX),
             "a reason is at most 2 KB",
         )?;
+        if evidence {
+            for (id, question) in &self.project.waiting {
+                let Some(room) = after.rooms.list.iter().find(|r| r.id == question.room_id) else { continue };
+                let follower = after.agents.list.iter().find(|a| {
+                    a.id == question.agent_id && !blank(&a.fleet_id)
+                        && new.follower_fleets.contains(&a.fleet_id)
+                        && a.visit.as_ref().is_some_and(|v| question.n > v.after)
+                        && visit::stands(a, room, self.ask.now)
+                });
+                if let Some(agent) = follower {
+                    entry.kept.change.waiting.insert(id.clone(), None);
+                    entry.kept.change.work.insert(id.clone(), Some(question.bind(agent, self.ask.now)));
+                }
+            }
+        }
+        if unchanged && entry.kept.change.waiting.is_empty() {
+            return say(Answer::Same);
+        }
         entry.adds.reason = new.reason.clone();
         quiet::drop_gone(self, &after, &mut entry);
         vote::drop_gone(self, &after, &mut entry);
@@ -1821,7 +1853,8 @@ fn each_id_once(setup: &Setup) -> Got<()> {
     Ok(())
 }
 
-fn breaks_a_line(c: char) -> bool {
+/// Whether a sign ends a line or hides where it ends: a control sign, U+2028/U+2029, or a bidi override.
+pub fn breaks_a_line(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }

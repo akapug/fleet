@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::transcript::{
     put_warm_tail, read_full_tail, read_tail_if_warm_with, read_warm_suffix_with,
-    MAX_HOLD_BYTES, MAX_TAIL_ENTRIES as MAX_ENTRIES,
+    tail_stat_ns as stat_ns, MAX_HOLD_BYTES, MAX_TAIL_ENTRIES as MAX_ENTRIES,
 };
 pub use fleetd_infra::transcript::{
     read_tail_with, TailRead, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES,
@@ -84,10 +84,6 @@ pub fn idle_ttl(_settings: &BTreeMap<String, Value>) -> Option<Duration> {
 
 fn now_unix_ns() -> Option<i64> {
     fleetd_infra::time::unix_now_ns().and_then(|ns| i64::try_from(ns).ok())
-}
-
-fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
 fn is_settled(mtime_ns: Option<i64>, ctime_ns: Option<i64>, now_ns: Option<i64>) -> bool {
@@ -771,7 +767,6 @@ mod tests {
         );
     }
 
-    /// danger: stuck: find_prompt_in_tail re-reads 8 MiB from disk on a PromptIndexCache miss even when TailCache already holds the warm window, and evicts ~42 KiB prompt indices after 3 min
     #[test]
     fn find_prompt_in_tail_reuses_warm_tail_cache_and_keeps_index_past_3m_idle() {
         let scratch = Scratch::new("prompt-index-warm");
@@ -828,7 +823,7 @@ mod tests {
         }
     }
 
-    /// danger: stuck: read_tail falls back to a full read when a cached suffix is widened after a small append, re-reading megabytes already in RAM
+    /// danger: revert: read_tail falls back to a full read when a cached suffix is widened after a small append, re-reading megabytes already in RAM
     #[cfg(target_os = "linux")]
     #[test]
     fn read_tail_append_plus_widen_reuses_held_suffix() {

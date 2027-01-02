@@ -82,10 +82,6 @@ impl TranscriptCache {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -150,9 +146,7 @@ pub trait Seams {
     fn post(&self, text: &str, dm: &str, key: &str) -> Result<(), String>;
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use crate::pytext::one_line as collapse_ws;
 
 pub fn sanitize_condition(condition: &str) -> Option<String> {
     let clean: String = condition.chars().filter(|&c| (c as u32) >= 32 && (c as u32) != 127).collect();

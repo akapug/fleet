@@ -38,6 +38,14 @@ pub enum Kind {
 
 pub const FRONT_PIECE: &str = "fleetd.";
 
+pub fn setting(global: &std::path::Path, key: &str) -> Value {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    Product::fleet(global, None, Catalog::shipped_fleet_arc())
+        .lookup(key, None)
+        .and_then(|(v, _)| serde_json::from_str(&fleetd_infra::pyjson::dumps(&v)).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// Read one settings key from `<global>/settings.json` as a trimmed non-empty string, or None.
 pub fn read_setting_str(global: &std::path::Path, key: &str) -> Option<String> {
     let bytes = fleetd_infra::fs::read_regular(&global.join(SETTINGS_FILE)).ok()?;
@@ -127,12 +135,6 @@ pub fn unread_entries_at(global: &std::path::Path, state_root: &std::path::Path)
     unread_entries_with_fab(global, &fab_home)
 }
 
-/// Every key in Fleet's and Fab's host (or registered project) settings files this release does not know, with stored
-/// value and current status/replacement: an update leaves them where they are, and they change nothing.
-pub fn unread_entries(global: &std::path::Path) -> Vec<fleetd_store::settings::products::UnreadEntry> {
-    let fab_home = fleetd_infra::fabhome::for_global(global);
-    unread_entries_with_fab(global, &fab_home).all()
-}
 
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
     let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
@@ -580,13 +582,7 @@ pub fn hold_awake(pid: u32) {
     }
 }
 
-fn py_bound(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
-        format!("{}", x as i64)
-    } else {
-        format!("{x}")
-    }
-}
+use fleetd_infra::pyjson::num_word as py_bound;
 
 /// A relative path with no `..`, no empty and no absolute part: a file beneath the state root.
 fn confined(name: &str) -> bool {

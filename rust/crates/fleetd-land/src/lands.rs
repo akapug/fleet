@@ -61,12 +61,32 @@ pub struct Land {
     /// or `fleet land read SHA --no WHY` recorded as `words::No`) on this landing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finding_by: Vec<String>,
+    /// The findings their finders took back (`fleet land read SHA --retract WHY`, a `words::Retract`): seat and reason, oldest first, at most one per seat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracted: Vec<Retracted>,
     /// Who named the commit that cures the last finding, and that commit. None while that finding waits for its cure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cured: Option<(String, Oid)>,
+    /// The same, named by the author's own side — his seat or his family — whose read never counts as another family's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cured_by_author: Option<(String, Oid)>,
     /// Clean other-family `(seat, family)` readers kept to evaluate `readers::enough` when `author_family` is unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     clean_readers: Vec<(String, String)>,
+}
+
+impl Land {
+    /// Whether `seat`'s finding still stands: it is in `finding_by` and was not taken back
+    /// ([`Self::retracted`]).
+    pub fn finding_stands(&self, seat: &str) -> bool {
+        self.finding_by.iter().any(|f| f.eq_ignore_ascii_case(seat))
+            && !self.retracted.iter().any(|r| r.by.eq_ignore_ascii_case(seat))
+    }
+
+    /// Whether any finding of another family still stands on this landing.
+    pub fn has_open_finding(&self) -> bool {
+        self.finding_by.iter().any(|f| self.finding_stands(f))
+    }
 }
 
 /// A change that was sent back to its author.
@@ -80,6 +100,12 @@ pub struct Back {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retracted {
+    pub by: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SeenRead {
     by: String,
     family: String,
@@ -88,6 +114,9 @@ struct SeenRead {
     finding: bool,
     #[serde(default)]
     fix: Option<Oid>,
+    /// A retract's reason (`words::Retract`): this row marks a finding taken back, not a read of it.
+    #[serde(default)]
+    retract: Option<String>,
 }
 
 /// Follows one log.
@@ -176,7 +205,9 @@ impl Lands {
                     read_by: Vec::new(),
                     clean_read_at_ms: None,
                     finding_by: Vec::new(),
+                    retracted: Vec::new(),
                     cured: None,
+                    cured_by_author: None,
                     clean_readers: Vec::new(),
                 };
                 for r in &seen_reads {
@@ -186,12 +217,12 @@ impl Lands {
             }
             Event::Read { tip, by, family, .. } => {
                 let who = seat_of(&by).to_owned();
-                self.record_read(&tip, SeenRead { by: who, family, at_ms, finding: false, fix: None });
+                self.record_read(&tip, SeenRead { by: who, family, at_ms, finding: false, fix: None, retract: None });
             }
             Event::ReadAfter { change, commits, by, family, fix, why } => {
                 let who = seat_of(&by).to_owned();
                 let finding = fix.is_some() || !why.trim().is_empty();
-                let read = SeenRead { by: who, family, at_ms, finding, fix };
+                let read = SeenRead { by: who, family, at_ms, finding, fix, retract: None };
                 self.record_read(&change, read.clone());
                 for c in commits {
                     self.record_read(&c, read.clone());
@@ -200,7 +231,15 @@ impl Lands {
             Event::Beat { did, .. } => {
                 if let Some(no) = crate::words::no(&did) {
                     let who = seat_of(&no.by).to_owned();
-                    self.record_read(&no.tip, SeenRead { by: who, family: no.family, at_ms, finding: true, fix: None });
+                    self.record_read(&no.tip, SeenRead { by: who, family: no.family, at_ms, finding: true, fix: None, retract: None });
+                } else if let Some(r) = crate::words::retract(&did) {
+                    // The finding's own row stays; this marks it taken back on every commit of the change.
+                    let who = seat_of(&r.by).to_owned();
+                    let read = SeenRead { by: who, family: r.family, at_ms, finding: false, fix: None, retract: Some(r.why) };
+                    self.record_read(&r.tip, read.clone());
+                    for c in &r.commits {
+                        self.record_read(c, read.clone());
+                    }
                 }
             }
             Event::TakenOut { change, commit, .. } => {
@@ -215,30 +254,62 @@ impl Lands {
     }
 
     fn apply_read(land: &mut Land, read: &SeenRead) {
-        let SeenRead { by: who, family, at_ms, finding, fix } = read;
+        let SeenRead { by: who, family, at_ms, finding, fix, retract } = read;
+        if let Some(why) = retract {
+            Self::apply_retract(land, who, family, *at_ms, why);
+            return;
+        }
         let af = land.author_family.as_deref().unwrap_or(crate::readers::UNKNOWN);
         if !crate::readers::counts(who, family, &land.author, af) {
+            if *finding && !crate::readers::is_unknown(family) {
+                land.cured_by_author = fix.clone().map(|commit| (who.clone(), commit));
+            }
             return;
         }
         if *finding {
             land.cured = fix.clone().map(|commit| (who.clone(), commit));
+            land.cured_by_author = None;
             if !land.finding_by.iter().any(|r| r == who) {
                 land.finding_by.push(who.to_owned());
             }
+            // A newer finding of theirs stands again over the retract that took the last one back.
+            land.retracted.retain(|r| !r.by.eq_ignore_ascii_case(who));
             land.clean_read_at_ms = None;
             return;
         }
+        Self::count_clean(land, who, family, *at_ms);
+    }
+
+    /// Counts `who`'s clean read of `family` toward `land`'s readers: `read_by` and `clean_readers`
+    /// grow, and `clean_read_at_ms` is set once enough other families have read it clean and no
+    /// finding still stands — the same bar a retract's clean read meets.
+    fn count_clean(land: &mut Land, who: &str, family: &str, at_ms: u64) {
         if !land.read_by.iter().any(|r| r == who) {
             land.read_by.push(who.to_owned());
         }
         if !land.clean_readers.iter().any(|(r, f)| r == who && f == family) {
             land.clean_readers.push((who.to_owned(), family.to_owned()));
         }
-        if land.finding_by.is_empty()
+        let af = land.author_family.as_deref().unwrap_or(crate::readers::UNKNOWN);
+        if !land.has_open_finding()
             && land.clean_read_at_ms.is_none()
             && crate::readers::enough(&land.author, af, &land.clean_readers)
         {
-            land.clean_read_at_ms = Some(*at_ms);
+            land.clean_read_at_ms = Some(at_ms);
+        }
+    }
+
+    fn apply_retract(land: &mut Land, who: &str, family: &str, at_ms: u64, why: &str) {
+        if !land.finding_by.iter().any(|f| f.eq_ignore_ascii_case(who)) {
+            return;
+        }
+        land.retracted.retain(|r| !r.by.eq_ignore_ascii_case(who));
+        land.retracted.push(Retracted { by: who.to_owned(), why: why.to_owned() });
+        // The cure it named goes with it: another seat's finding waits for its own.
+        land.cured.take_if(|(by, _)| by.eq_ignore_ascii_case(who));
+        let af = land.author_family.as_deref().unwrap_or(crate::readers::UNKNOWN);
+        if crate::readers::counts(who, family, &land.author, af) {
+            Self::count_clean(land, who, family, at_ms);
         }
     }
 
@@ -697,6 +768,112 @@ mod tests {
         assert!(lands.landed[3].finding_by.is_empty());
         lands.take(Entry::new(10, 32_000, Event::Read { tip: m4, by: "codex".into(), family: "gpt".into() , said: None , why: None}));
         assert_eq!(lands.landed[3].clean_read_at_ms, Some(32_000));
+    }
+
+    #[test]
+    fn a_same_family_fix_is_the_authors_cure_and_never_settles() {
+        let mut lands = Lands::default();
+        let (t1, m1) = (oid('1'), oid('a'));
+        lands.add(land_rows("lane/author-cure", "claude", &t1, &m1, 1_000));
+        let after = |seq: u64, at: u64, on: &Oid, by: &str, family: &str, fix: Option<Oid>| Entry::new(seq, at, Event::ReadAfter {
+            change: on.clone(), commits: vec![on.clone()], by: by.into(), family: family.into(),
+            fix, why: "bug".into(),
+        });
+        // The author's own family names the cure: kept as cured_by_author; nothing else moves.
+        lands.take(after(3, 2_000, &m1, "bob", "anthropic", Some(oid('f'))));
+        let l = &lands.landed[0];
+        assert_eq!(l.cured_by_author, Some(("bob".to_owned(), oid('f'))));
+        assert!(l.cured.is_none() && l.finding_by.is_empty() && l.read_by.is_empty());
+        assert_eq!(l.clean_read_at_ms, None);
+        // A reader whose family nobody knows names one too: it is no cure of the author's side.
+        lands.take(after(4, 3_000, &m1, "mystery", "unknown", Some(oid('e'))));
+        assert_eq!(lands.landed[0].cured_by_author, Some(("bob".to_owned(), oid('f'))));
+        // Another family's finding names its own cure: that is `cured`, settling as before.
+        lands.take(after(5, 4_000, &m1, "gem", "gemini", Some(oid('9'))));
+        let l = &lands.landed[0];
+        assert_eq!(l.cured, Some(("gem".to_owned(), oid('9'))));
+        assert_eq!(l.finding_by, vec!["gem"]);
+        // The author's side withdrawing its cure (a finding with no fix) clears only its own mark.
+        lands.take(after(6, 5_000, &m1, "bob", "anthropic", None));
+        assert!(lands.landed[0].cured_by_author.is_none());
+        assert_eq!(lands.landed[0].cured, Some(("gem".to_owned(), oid('9'))));
+        // A cure named before the next finding says nothing of that one.
+        lands.take(after(61, 6_000, &m1, "bob", "anthropic", Some(oid('f'))));
+        lands.take(after(62, 7_000, &m1, "gem", "gemini", None));
+        assert_eq!((&lands.landed[0].cured, &lands.landed[0].cured_by_author), (&None, &None));
+
+        // The same read before the landing carries onto it the same way.
+        let (t2, m2) = (oid('2'), oid('b'));
+        lands.take(after(7, 19_500, &t2, "bob", "anthropic", Some(oid('7'))));
+        lands.add(land_rows("lane/pre-author-cure", "claude", &t2, &m2, 20_000));
+        let l = &lands.landed[1];
+        assert_eq!(l.cured_by_author, Some(("bob".to_owned(), oid('7'))));
+        assert!(l.cured.is_none() && l.finding_by.is_empty());
+    }
+
+    #[test]
+    fn a_retracted_finding_leaves_the_open_set_and_its_line_stays() {
+        let mut lands = Lands::default();
+        let retract_beat = |seq: u64, at: u64, tip: &Oid, commits: Vec<Oid>, by: &str, family: &str, why: &str| {
+            let r = crate::words::Retract { tip: tip.clone(), commits, by: by.into(), family: family.into(), why: why.into() };
+            Entry::new(seq, at, Event::Beat { tally: None, part: "enter".into(), round: 0, did: crate::words::say_retract(&r), ended: None })
+        };
+        let finding = |seq: u64, at: u64, on: &Oid, by: &str, family: &str, why: &str| Entry::new(seq, at, Event::ReadAfter {
+            change: on.clone(), commits: vec![on.clone()], by: by.into(), family: family.into(),
+            fix: None, why: why.into(),
+        });
+
+        // 1. A finding on the landed commit, taken back by its finder: the mark is kept, the seat's
+        //    line stays in finding_by, and the retract is its clean read — clean_read_at_ms is set.
+        let (t1, m1) = (oid('1'), oid('a'));
+        lands.add(land_rows("lane/retract-one", "claude", &t1, &m1, 1_000));
+        lands.take(finding(3, 2_000, &m1, "gem", "gemini", "false alarm"));
+        assert_eq!(lands.landed[0].finding_by, vec!["gem"]);
+        assert_eq!(lands.landed[0].clean_read_at_ms, None);
+        lands.take(retract_beat(4, 3_000, &m1, vec![], "gem", "gemini", "looked again: nothing there"));
+        let l = &lands.landed[0];
+        assert_eq!(l.finding_by, vec!["gem"], "the finding's line stays");
+        assert_eq!(l.retracted, vec![Retracted { by: "gem".into(), why: "looked again: nothing there".into() }]);
+        assert!(!l.has_open_finding());
+        assert_eq!(l.clean_read_at_ms, Some(3_000), "the retract is the finder's clean read");
+        assert_eq!(l.read_by, vec!["gem"]);
+
+        // 2. A retract by a seat that posted no finding marks nothing and reads nothing.
+        let (t2, m2) = (oid('2'), oid('b'));
+        lands.add(land_rows("lane/retract-stranger", "claude", &t2, &m2, 10_000));
+        lands.take(retract_beat(5, 11_000, &m2, vec![], "gem", "gemini", "not mine to take back"));
+        assert!(lands.landed[1].retracted.is_empty() && lands.landed[1].finding_by.is_empty());
+        assert_eq!(lands.landed[1].clean_read_at_ms, None, "a retract of nothing is no read");
+
+        // 3. Two finders: one takes back, the other's finding still stands and holds the read.
+        let (t3, m3) = (oid('3'), oid('c'));
+        lands.add(land_rows("lane/retract-one-of-two", "claude", &t3, &m3, 20_000));
+        lands.take(finding(6, 21_000, &m3, "gem", "gemini", "one"));
+        lands.take(finding(7, 22_000, &m3, "deep", "deepseek", "two"));
+        lands.take(Entry::new(71, 22_500, Event::ReadAfter { change: m3.clone(), commits: vec![], by: "gem".into(), family: "gemini".into(), fix: Some(oid('9')), why: "cured".into() }));
+        lands.take(retract_beat(8, 23_000, &m3, vec![], "gem", "gemini", "mine was wrong"));
+        let l = &lands.landed[2];
+        assert_eq!(l.cured, None, "the cure gem named goes with its word");
+        assert!(l.has_open_finding(), "deep's finding still stands");
+        assert_eq!(l.clean_read_at_ms, None);
+        assert!(l.finding_stands("deep") && !l.finding_stands("gem"));
+
+        // 4. A newer finding of the same seat stands again over its retract.
+        lands.take(finding(9, 24_000, &m3, "gem", "gemini", "found it again"));
+        let l = &lands.landed[2];
+        assert!(l.retracted.is_empty(), "the newer finding stands over the mark");
+        assert!(l.has_open_finding());
+
+        // 5. Pre-landing: a finding and its retract on the asked tip carry onto the Land.
+        let (t4, m4) = (oid('4'), oid('d'));
+        lands.take(finding(10, 29_500, &t4, "gem", "gemini", "pre-land"));
+        lands.take(retract_beat(11, 29_700, &t4, vec![], "gem", "gemini", "withdrew"));
+        lands.add(land_rows("lane/pre-retract", "claude", &t4, &m4, 30_000));
+        let l = &lands.landed[3];
+        assert_eq!(l.finding_by, vec!["gem"]);
+        assert_eq!(l.retracted.len(), 1);
+        assert!(!l.has_open_finding());
+        assert_eq!(l.clean_read_at_ms, Some(29_700));
     }
 
     #[test]

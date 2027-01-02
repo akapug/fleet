@@ -16,6 +16,7 @@ use std::fs::OpenOptions;
 pub struct PostOptions {
     pub sign_seed: Option<[u8; 32]>,
     pub origin: Option<String>,
+    pub call: Option<String>,
     pub idem_key: Option<String>,
     pub ts_override: Option<String>,
     pub row_key: Option<String>,
@@ -357,6 +358,7 @@ fn post_with_meld_marker(
     row.origin = opts.origin.clone();
     row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
+    row.call = opts.call.clone().filter(|call| !call.is_empty());
     if let Some(next) = &opts.next {
         row.extra
             .insert("next".into(), serde_json::Value::String(next.clone()));
@@ -483,6 +485,7 @@ pub fn reply(
     row.origin = opts.origin.clone();
     row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
+    row.call = opts.call.clone().filter(|call| !call.is_empty());
 
     commit_row(store, &resolved, row, opts)
 }
@@ -528,6 +531,7 @@ pub(crate) fn dm_before(store: &ChatStore, recipient: &str, from: &str, text: &s
     row.origin = opts.origin.clone();
     row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
+    row.call = opts.call.clone().filter(|call| !call.is_empty());
     // A lane row says whose it is, as `fleet chat dm` stamps it: without the field only words that name the agent reach its turn.
     row.extra.insert("dm".into(), recipient.trim().into());
 
@@ -704,7 +708,7 @@ pub fn owner_react(
         Ok(Some(Some(pair))) => pair,
         Ok(Some(None)) => return Err(format!("no row {row_id} in {room}")),
         Ok(None) | Err(_) => {
-            let checked = crate::rows::read_checked(store, room);
+            let checked = crate::rows::read_checked_render(store, room);
             if checked.fault.as_deref() == Some("unreadable") {
                 return Err(format!("the room index can't answer for {room} yet; nothing was written"));
             }
@@ -780,9 +784,50 @@ mod failopen_hardening_tests {
         }
     }
 
-    // danger: lost-data: a key hit could acknowledge a message held only in RAM and never ring its reader.
+    // danger: lost-data: a key hit could acknowledge a message held only in RAM and never ring its reader; a standing
+    // foreign handoff is rechecked against the journal before its ACK, and a local person's card press waits for the
+    // same barrier.
     #[test]
     fn critical_ack_waits_for_journal_even_on_retry() {
+        // The relay door: a standing foreign handoff is refused while the journal is unavailable, and ACKed once it is not.
+        {
+            let scratch = Scratch::new("ack-relay");
+            let store = scratch.store();
+            let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+            fs::create_dir_all(&log).unwrap();
+            assert!(foreign_row(&store, "ops", "one", &[13; 32], "once", serde_json::json!({"service":"room"})).is_err());
+            let lookup = || keyed_row(&store, "ops", RELAY, "once");
+            assert!(lookup().is_err());
+            fs::remove_dir(&log).unwrap();
+            assert_eq!(lookup().unwrap().unwrap().text.as_deref(), Some("one"));
+            assert!(fs::metadata(log).unwrap().len() > 0);
+        }
+        // The card-press door: a project member's answer waits for the same journal barrier as the owner's.
+        {
+            use crate::owner_cards::{Chat, PressChat};
+            let scratch = Scratch::new("local-press");
+            let store = scratch.store();
+            let press = PressChat {
+                store: &store, seed: [7; 32], who: "member".into(), place: "here".into(), key: "press-1".into(), label: "Approve".into(),
+                foreign: serde_json::json!({"service": fleetd_infra::outside::PERSON, "person":{"id":"sample"}}),
+                row: Default::default(),
+            };
+            let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
+            fs::create_dir_all(&log).unwrap();
+            let answer = || press.dm("recipient", "approve", "member");
+            assert!(answer().is_err(), "acknowledged a local card answer without a journal");
+            assert!(press.row.lock().unwrap().is_none());
+            fs::remove_dir(&log).unwrap();
+            let id = answer().unwrap();
+            assert_eq!(answer().unwrap(), id);
+            let body = fs::read_to_string(store.room_path(&dm_room("recipient"))).unwrap();
+            assert_eq!(body.lines().count(), 1);
+            assert!(pressed_here(&serde_json::from_str(&body).unwrap()));
+            let row: ChatRow = serde_json::from_str(&body).unwrap();
+            let line = crate::rotate_flush::row_line(&row, &dm_room("recipient")).unwrap();
+            let frame = crate::rotate_flush::framed_record(&line);
+            assert_eq!(fs::read_to_string(log).unwrap().matches(&frame).count(), 1);
+        }
         for key in [None, Some(false), Some(true)] {
             let scratch = Scratch::new("critical-ack");
             let store = scratch.store();
@@ -847,7 +892,8 @@ mod failopen_hardening_tests {
         assert!(fs::metadata(log).unwrap().len() > 0);
     }
 
-    // danger: lost-data: a visible relay can survive a failed room sync without a journal frame.
+    // danger: lost-data: a visible relay can survive a failed room sync without a journal frame, and a rotated relay
+    // never syncs the replacement room.
     #[test]
     fn relay_handoff_retries_the_active_room_barrier_before_the_journal() {
         let scratch = Scratch::new("relay-room-sync");
@@ -872,10 +918,8 @@ mod failopen_hardening_tests {
         assert_eq!(lookup().unwrap(), Some(row));
         assert!(fs::metadata(log).unwrap().len() > 0);
         assert_eq!(fs::read_to_string(path).unwrap(), line);
-    }
 
-    #[test]
-    fn rotated_relay_does_not_sync_the_replacement_room() {
+        // The negative case: a rotated relay's refs name a room this relay did not write, so the sync must not touch it.
         let scratch = Scratch::new("relay-rotated");
         let store = scratch.store();
         let id = keyed_id_for_room("ops", RELAY, "once");
@@ -889,24 +933,16 @@ mod failopen_hardening_tests {
     }
 
     #[test]
-    fn critical_ack_rechecks_a_standing_foreign_handoff() {
-        let scratch = Scratch::new("ack-relay");
-        let store = scratch.store();
-        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
-        fs::create_dir_all(&log).unwrap();
-        assert!(foreign_row(&store, "ops", "one", &[13; 32], "once", serde_json::json!({"service":"room"})).is_err());
-        let lookup = || keyed_row(&store, "ops", RELAY, "once");
-        assert!(lookup().is_err());
-        fs::remove_dir(&log).unwrap();
-        assert_eq!(lookup().unwrap().unwrap().text.as_deref(), Some("one"));
-        assert!(fs::metadata(log).unwrap().len() > 0);
-    }
-
-    #[test]
     fn critical_ack_uses_producer_metadata_not_the_words_or_a_retry_key() {
         let scratch = Scratch::new("ack-classes");
         let store = scratch.store();
         let settings = store.settings();
+        for text in ["[P0] please check", "@seat [ACT] P0: check", "[CLEAR] continue", "main is RED"] {
+            assert!(ChatRow::new(now_ts(), "test-agent", text).immediate_ack(&settings), "{text}");
+        }
+        for text in ["[ACT] please check", "the report said P0 yesterday", "example: `[P0]`", "urgent"] {
+            assert!(!ChatRow::new(now_ts(), "test-agent", text).immediate_ack(&settings), "{text}");
+        }
         let mut row = ChatRow::new(now_ts(), "test-agent", "money, key, deletion, card and answer");
         row.idem_key = Some("key".into());
         assert!(!row.immediate_ack(&settings));
@@ -953,34 +989,6 @@ mod failopen_hardening_tests {
         assert!(post(&store, "ops", "test-agent", "money, key or deletion", &opts).is_ok());
         let keyed = PostOptions { row_key: Some("one".into()), ..opts };
         assert!(post(&store, "ops", "test-agent", "two", &keyed).is_ok());
-    }
-
-    // danger: lost-data: a project member's answer must wait for the same journal barrier as the owner's.
-    #[test]
-    fn critical_ack_for_a_local_persons_card_press() {
-        use crate::owner_cards::{Chat, PressChat};
-        let scratch = Scratch::new("local-press");
-        let store = scratch.store();
-        let press = PressChat {
-            store: &store, seed: [7; 32], who: "member".into(), place: "here".into(), key: "press-1".into(), label: "Approve".into(),
-            foreign: serde_json::json!({"service": fleetd_infra::outside::PERSON, "person":{"id":"sample"}}),
-            row: Default::default(),
-        };
-        let log = store.journal_dir().join(format!("chat-{}.log", crate::store::today_utc_date()));
-        fs::create_dir_all(&log).unwrap();
-        let answer = || press.dm("recipient", "approve", "member");
-        assert!(answer().is_err(), "acknowledged a local card answer without a journal");
-        assert!(press.row.lock().unwrap().is_none());
-        fs::remove_dir(&log).unwrap();
-        let id = answer().unwrap();
-        assert_eq!(answer().unwrap(), id);
-        let body = fs::read_to_string(store.room_path(&dm_room("recipient"))).unwrap();
-        assert_eq!(body.lines().count(), 1);
-        assert!(pressed_here(&serde_json::from_str(&body).unwrap()));
-        let row: ChatRow = serde_json::from_str(&body).unwrap();
-        let line = crate::rotate_flush::row_line(&row, &dm_room("recipient")).unwrap();
-        let frame = crate::rotate_flush::framed_record(&line);
-        assert_eq!(fs::read_to_string(log).unwrap().matches(&frame).count(), 1);
     }
 
     #[test]
@@ -1104,7 +1112,7 @@ mod failopen_hardening_tests {
     fn owner_react_uses_span_index_instead_of_rereading_oversized_room() {
         let scratch = Scratch::new("react-span");
         let store = scratch.store();
-        // Cap chat.rows_hold_bytes below the room's parsed heap so rows::read_checked cannot hold it.
+        // Cap chat.rows_hold_bytes below the room's parsed heap so rows::read_checked_render cannot hold it.
         fs::write(store.global_dir.join("settings.json"), r#"{"chat.rows_hold_bytes": 262144}"#).unwrap();
         let room_path = store.room_path("oversized");
         let pad = "p".repeat(1600);

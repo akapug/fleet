@@ -2192,13 +2192,6 @@ pub fn room_project<'a>(room: &str, names: impl IntoIterator<Item = &'a str>) ->
         .map(str::to_owned)
 }
 
-pub fn project_key(label: &str, registry_names: &[&str], checkout_owners: &BTreeMap<String, BTreeSet<String>>) -> Option<String> {
-    if registry_names.contains(&label) { return Some(label.to_owned()); }
-    if let Some(key) = room_project(label, registry_names.iter().copied()) { return Some(key); }
-    let hit = room_project(label, checkout_owners.keys().map(String::as_str))?;
-    checkout_owners.get(&hit).filter(|owners| owners.len() == 1).and_then(|o| o.iter().next().cloned())
-}
-
 // -------------------------------------------------------------------------------------------------
 // rename lineage and the RECORD HALF of the one rename transaction
 // -------------------------------------------------------------------------------------------------
@@ -2542,38 +2535,6 @@ impl<'a> RenameRecordSide<'a> {
         }
     }
 
-    pub fn plan(&self, canon: Option<&dyn seams::CanonCheck>) -> Result<(), Error> {
-        if self.old.to_lowercase() == self.new.to_lowercase() {
-            return Err(Error::refused("the new name is the old one"));
-        }
-        match self.register.get_map(&self.old) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(Error::refused(format!("no seat record names {}", self.old))),
-            Err(err) => {
-                return Err(Error::refused(format!(
-                    "no seat record names {} ({err})",
-                    self.old
-                )))
-            }
-        }
-        if self.register.get_map(&self.new)?.is_some() {
-            return Err(Error::refused(format!(
-                "a seat record already names {}",
-                self.new
-            )));
-        }
-        if let Some(check) = canon {
-            if let Some(why) = check.refusal(&self.old, &self.new) {
-                return Err(Error::refused(why));
-            }
-        }
-        match lineage_refusal(self.global_dir, &self.old, &self.new)? {
-            Some(why) => Err(Error::refused(why)),
-            None => Ok(()),
-        }
-    }
-
-    /// The record half's two steps AS NAMED UNDOS, for the composing verb that owns the whole four-step transaction.
     pub fn step_undos(&self, said: &mut Vec<String>) -> Result<Vec<(&'static str, Undo)>, Error> {
         let mut done: Vec<(&'static str, Undo)> = Vec::new();
         for (name, step) in [("record", Step::Record), ("lineage", Step::Lineage)] {
@@ -2613,10 +2574,6 @@ impl<'a> RenameRecordSide<'a> {
             }
         }
         Ok(done)
-    }
-
-    pub fn apply(&self, said: &mut Vec<String>) -> Result<(), Error> {
-        self.step_undos(said).map(drop)
     }
 
     fn step(&self, step: Step) -> Result<StepDone, Error> {
@@ -3015,30 +2972,13 @@ fn vendor_comm_cache_remove(path: &Path) {
     }
 }
 
-/// The projects a seat of today names as its own: the records of the seat register this home keeps, those put away
-/// left out, each by the seat's name for it and by the registry's key. A record that does not read names none;
-/// None: the list does not read.
-///
-/// A caller with a routed state root passes it here; a caller with none takes [`seat_projects_of`], which finds the
-/// register the seats duty itself reads.
-pub fn seat_projects(state_root: &Path, global: &Path) -> Option<BTreeSet<String>> {
-    let records = state_root.join("seats");
-    // No register stands there: no list, never an empty one. `own_names` reads a missing directory as an empty list,
-    // and `shelved` would take that for a project nobody works on (`fleetd_seats::team::shelved`).
-    if !holds_records(&records) {
-        return None;
-    }
-    let register = Register::new(records, global.join("seats")).with_global_dir(global.to_path_buf());
-    seat_projects_by(&register, global)
-}
-
 /// Whether a register's records directory holds seats.
 fn holds_records(records: &Path) -> bool {
     read_dir_names(records).map(|names| !names.is_empty()).unwrap_or(false)
 }
 
-/// [`seat_projects`] over the one seat register this home keeps. [`crate::carryoptin::record_of`] reads a seat's
-/// record in the same order.
+/// The projects a seat of today names as its own over the one seat register this home keeps.
+/// [`crate::carryoptin::record_of`] reads a seat's record in the same order.
 ///
 /// A register stands on its records: a directory that holds none answers as none.
 pub fn seat_projects_of(global: &Path) -> Option<BTreeSet<String>> {
@@ -3107,10 +3047,6 @@ pub fn seat_register_stands(state_root: &Path) -> bool {
 fn records_unreadable(state_root: &Path) -> bool {
     let front = state_root.join("fleetd-front").join("seats");
     [front, state_root.join("seats")].iter().any(|records| read_dir_names(records).is_err())
-}
-
-fn seat_projects_by(register: &Register, global: &Path) -> Option<BTreeSet<String>> {
-    seat_project_counts_by(register, global).map(|m| m.into_keys().collect())
 }
 
 fn seat_project_counts_by(register: &Register, global: &Path) -> Option<std::collections::BTreeMap<String, usize>> {

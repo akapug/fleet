@@ -1,0 +1,35 @@
+#!/bin/sh
+# The wall around a box, for one whose agents do what strangers ask. Built from outside, in the box's network, with a right
+# the box itself has not: nobody in it takes the wall down. It is gone when the container stops, so each start builds it anew.
+#   docker run --rm --network container:BOX -u 0 --cap-drop ALL --cap-add NET_ADMIN --entrypoint box-fence fleet-box [--only] IP:PORT...
+# Behind it the box reaches the internet and each IP:PORT named (its model server, its room), and no other private address:
+# not the computer it runs on, not the house's network, not another container. Nobody opens a connection to the box, no port
+# of it can be published, and no mail goes out. With --only it reaches the IP:PORT named and nothing else: no internet, and
+# not docker's name server, which asks the outside for whoever asks it, so words can leave in names (give the box the names
+# it needs with --add-host). Last it prints which network it stands in: fleet-box started with BOX_FENCE=FILE does nothing
+# before that word stands in FILE. Take the word out of FILE before the container is started again, or use --only, whose word
+# holds for one start.
+set -eu
+only=
+if [ "${1:-}" = --only ]; then only=1; shift; fi
+in_and_out() {
+  "$1" -F INPUT; "$1" -F OUTPUT
+  "$1" -A INPUT -i lo -j ACCEPT; "$1" -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; "$1" -A INPUT -j DROP
+  [ -z "$only" ] || [ "$1" != iptables ] || "$1" -A OUTPUT -d 127.0.0.11 -j REJECT
+  "$1" -A OUTPUT -o lo -j ACCEPT; "$1" -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+}
+in_and_out iptables
+for to in "$@"; do iptables -A OUTPUT -d "${to%:*}" -p tcp --dport "${to##*:}" -j ACCEPT; done
+if [ -n "$only" ]; then
+  iptables -A OUTPUT -j REJECT
+else
+  for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4; do
+    iptables -A OUTPUT -d "$net" -j REJECT
+  done
+  iptables -A OUTPUT -p tcp --dport 25 -j REJECT
+fi
+# The internet of version 4 alone: whoever writes down every private address of version 6 forgets one.
+# (Read, not measured: the size of a file in /proc is always 0.)
+if [ -n "$(cat /proc/net/if_inet6 2>/dev/null)" ]; then in_and_out ip6tables; ip6tables -A OUTPUT -j REJECT; fi
+# docker gives a stopped box's network number to its next start, so a closed box's word also names this start's line out.
+echo "$(readlink /proc/self/ns/net)${only:+ $(cat /sys/class/net/eth0/iflink)}"

@@ -21,10 +21,9 @@ pub mod ops_passes;
 pub mod outbound;
 pub mod panehost;
 pub mod precompute;
-pub mod pressure;
+pub mod proc_events;pub mod pressure;
 pub mod q;
 pub mod registry;
-pub mod rollout;
 pub mod row_block;
 pub mod say;
 pub mod seat_passes;
@@ -231,11 +230,6 @@ impl Bones {
         }
     }
 
-    /// The bound measured checkout, None before the front binds it.
-    pub fn measured(&self) -> Option<land_passes::Measured> {
-        hold(&self.measured).clone()
-    }
-
     pub fn note_test_front_gated(&self, ids: &[&str]) {
         let mut book = hold(&self.shared.book);
         for id in ids {
@@ -350,13 +344,6 @@ impl Bones {
     /// A handle another duty keeps to post events (`Bones::post`) from its own threads.
     pub fn poster(&self) -> Poster {
         Poster { shared: Arc::clone(&self.shared) }
-    }
-
-    pub fn emit(&self, etype: &str, key: &str, data: Value) -> Result<(), String> {
-        // The event goes to the jobs that declared its kind with its key and data (Command::Heard, the width lane's one
-        // event path: Bones::post and ctx.emit), never as a bare kind.
-        let event = hold(&self.shared.book).emit(self.shared.settings.ring_events, etype.into(), key.into(), data, "kernel");
-        self.shared.command(Command::Heard(vec![event]))
     }
 
     /// Mount a remedy body. One owner per name.

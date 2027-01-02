@@ -58,6 +58,10 @@ pub struct Conf {
     /// Absent or 0 = as today (begin a round as soon as main moves).
     #[serde(default)]
     pub apart_ms: u64,
+    /// So many landings behind the last listed head end that pause too: what one red round has to search stays bounded.
+    /// Absent or 0 = no bound.
+    #[serde(default)]
+    pub apart_landings: u64,
     /// So long a pass stands although what the test reads has changed, where no landing since it changed a file of the
     /// test's crate: the runner is sent [UNTOUCHED] for it. A test that reads the tree stands so for `guard_ms` at most, and
     /// not at all where it ever took a change out. Every other test that did, and one that guards a named danger, whichever
@@ -133,6 +137,8 @@ pub struct Round {
     pub waiting_until: Option<u64>,
     /// Whether this round listed a new head, and it was the newest landing: an older one is not the head that an ask named.
     pub listed_new: bool,
+    /// Why this round began on its new head when it did, and not after the pause. None where no new head began.
+    pub why_now: Option<&'static str>,
 }
 
 /// The seconds in the words "N s of test time": how long each test took by its own clock, added up. That is no CPU,
@@ -191,6 +197,9 @@ impl Round {
         })
     }
 }
+
+/// [Round::why_now] where the caller hurried it: only the caller knows for whom.
+pub const HURRIED: &str = "hurried";
 
 /// After the number of tests of [Round::unread].
 const UNREAD: &str = "not read at this head";
@@ -349,6 +358,8 @@ struct State {
     cure_branches: HashSet<String>,
     /// When the last full round of this program began (None until a round of this program has ended).
     last_began_ms: Option<u64>,
+    /// Landings before this index in `landed` had their own test files asked in a pause ([State::own_tests]).
+    own_asked: usize,
     past: HashMap<TestId, Past>,
     /// Tests that a change was ever taken out for: left unread for [Conf::guard_ms] at most, and never where they read the tree.
     caught: HashSet<TestId>,
@@ -752,9 +763,6 @@ impl State {
                     self.cure_branches.insert(crate::desk::branch_of(change).to_owned());
                 }
                 Event::ReadAfter { change: of, commits, fix: Some(commit), .. } => {
-                    if let Some(&at) = self.landed_at.get(commit) {
-                        self.last_cure = Some(self.last_cure.map_or(at, |prev| prev.max(at)));
-                    }
                     // A commit named as the fix of a change on main may be the cure of that change's reds.
                     for oid in std::iter::once(of).chain(commits.iter()) {
                         if let Some(&li) = self.landed_at.get(oid) {
@@ -938,59 +946,83 @@ impl State {
         rows.sort_unstable();
         rows.into_iter().map(|(_, t, c)| (t.clone(), c)).collect()
     }
-    /// Whether a guarded danger (`guard_ms`) or late test (`longest_age_ms`) is already due at `now_ms`.
+    /// Why a guarded danger (`guard_ms`) or late test (`longest_age_ms`) is already due at `now_ms`; None where none is.
     /// `out`: the tests that are out for a second look.
-    fn guard_or_late_due(&self, conf: &Conf, now_ms: u64, listed_at: Option<usize>, out: &HashSet<TestId>) -> bool {
+    fn guard_or_late_due(&self, conf: &Conf, now_ms: u64, listed_at: Option<usize>, out: &HashSet<TestId>) -> Option<&'static str> {
         if self.kept.values().any(|&(until, danger, _)| danger && until <= now_ms) {
-            return true;
+            return Some("a danger test's kept green ran out");
         }
         if self.due.values().any(|d| d.danger && (d.by_clock || now_ms.saturating_sub(d.since_ms) >= conf.guard_ms)) {
-            return true;
+            return Some("a danger test is due");
         }
-        // Late, or not asked yet on the listed head, as after a round without an answer: the wait would leave it so.
-        if self.order(conf, now_ms).iter().any(|(t, _)| !out.contains(t)) {
-            return true;
+        // Late, or not asked yet on the listed head, as after a round without an answer: the wait would leave it so. One
+        // that skipped itself when last asked has no answer to wait for: the next round asks it.
+        if self.order(conf, now_ms).iter().any(|(t, _)| !out.contains(t) && !self.past.get(t).is_some_and(|p| p.skips)) {
+            return Some("a test has no answer on the last head");
         }
         if self.kept.values().any(|&(until, _, _)| until <= now_ms && now_ms.saturating_sub(until) > conf.longest_age_ms) {
-            return true;
+            return Some("a kept green is too old");
         }
         if let Some(first_new) = listed_at.and_then(|l| self.landed.get(l + 1)) {
             if now_ms.saturating_sub(first_new.0) > conf.longest_age_ms {
-                return true;
+                return Some("a landing waited too long");
             }
         }
-        false
+        None
     }
 
-    /// Earliest start time (ms) if this new head must wait out `conf.apart_ms`; `None` to begin at once.
-    fn pause_until(&self, conf: &Conf, now_ms: u64, hurry: bool, out: &HashSet<TestId>) -> Option<u64> {
-        if conf.apart_ms == 0 || hurry {
-            return None;
+    /// The tests whose own file a landing behind the listed head changed, and that nobody answered since: asked beside the
+    /// pause, as the round that has them first in line may be `apart_ms` away. Each landing names its own once.
+    fn own_tests(&mut self, at: usize) -> Vec<TestId> {
+        let listed = self.listed.as_ref().and_then(|c| self.landed_at.get(c)).map_or(at, |l| *l);
+        let from = self.own_asked.max(listed + 1);
+        self.own_asked = self.own_asked.max(at + 1);
+        let answered = |t: &TestId, n: usize| self.past.get(t).is_some_and(|p| p.at >= n);
+        (from..=at)
+            .flat_map(|n| {
+                let l = &self.landed[n].1;
+                l.chosen.iter().filter(move |t| !answered(t, n) && crate::choose::own_file_in(t, &l.touched.paths)).cloned()
+            })
+            .collect()
+    }
+
+    /// Earliest start time (ms) if this new head must wait out `conf.apart_ms`; `Err` with the reason to begin at once.
+    /// `at`: the landing the round would begin on.
+    fn pause_until(&self, conf: &Conf, now_ms: u64, hurry: bool, out: &HashSet<TestId>, at: usize) -> Result<u64, &'static str> {
+        if conf.apart_ms == 0 {
+            return Err("no pause is set");
+        }
+        if hurry {
+            return Err(HURRIED);
         }
         // (c) Engine just started and no round of this program ended yet.
-        let began = self.last_began_ms?;
+        let began = self.last_began_ms.ok_or("the first round of this program")?;
         let earliest = began.saturating_add(conf.apart_ms);
         // Before it began: the clock was set back, and the wait would be as much longer.
         if !(began..earliest).contains(&now_ms) {
-            return None;
+            return Err(if now_ms < began { "the clock was set back" } else { "the pause is over" });
         }
         let listed_at = self.listed.as_ref().and_then(|c| self.landed_at.get(c).copied());
         // (a) Red is open, half red, or main moved by a take-out or a cure since the last listed head.
-        let has_red = !self.clocks.red_tests().is_empty()
-            || self.past.iter().any(|(t, p)| {
-                (p.red.is_some() || p.half_red(conf.reruns))
-                    && (self.names.contains(t) || listed_at.is_none_or(|l| p.at > l))
-            });
-        let moved_by_out_or_cure = self.last_out.is_some_and(|out| listed_at.is_none_or(|l| out > l))
-            || self.last_cure.is_some_and(|cure| listed_at.is_none_or(|l| cure > l));
-        if has_red || moved_by_out_or_cure {
-            return None;
+        let open = |red: fn(&Past, u32) -> bool| self.past.iter().any(|(t, p)| red(p, conf.reruns) && (self.names.contains(t) || listed_at.is_none_or(|l| p.at > l)));
+        if !self.clocks.red_tests().is_empty() || open(|p, _| p.red.is_some()) {
+            return Err("a test is red");
+        }
+        if open(Past::half_red) {
+            return Err("a test failed once");
+        }
+        let since_listed = |n: Option<usize>| n.is_some_and(|n| listed_at.is_none_or(|l| n > l));
+        if since_listed(self.last_out) {
+            return Err("a change was taken out");
+        }
+        if since_listed(self.last_cure) {
+            return Err("a cure landed");
+        }
+        if conf.apart_landings > 0 && listed_at.is_some_and(|l| at.saturating_sub(l) as u64 >= conf.apart_landings) {
+            return Err("enough landings wait");
         }
         // (d) Guarded danger or late test is due (`guard_ms`, `longest_age_ms`).
-        if self.guard_or_late_due(conf, now_ms, listed_at, out) {
-            return None;
-        }
-        Some(earliest)
+        self.guard_or_late_due(conf, now_ms, listed_at, out).map_or(Ok(earliest), Err)
     }
 }
 
@@ -1029,12 +1061,8 @@ impl<S: Shop> Standing<S> {
 
     /// One round of the standing runner, which calls it again and again inside [Self::beside]: it ends when its tests have
     /// their first answer and waits for no second look. `on_each` is told right after that, with the clocks from before the
-    /// round, the head it ran on, and the proofs it got.
-    pub fn pass(&self, log: &dyn Log, time: &dyn Time, on_each: impl FnOnce(&Clocks, &Landed, &[Proof])) -> Result<Round, Fault> {
-        self.tell(log, time, on_each, false, false)
-    }
-
-    /// Like [`Self::pass`], with `hurry` true when an outside caller asked for a round now or a hunt is active.
+    /// round, the head it ran on, and the proofs it got. With `hurry` true when an outside caller asked for a round now or
+    /// a hunt is active.
     pub fn pass_with(&self, log: &dyn Log, time: &dyn Time, hurry: bool, on_each: impl FnOnce(&Clocks, &Landed, &[Proof])) -> Result<Round, Fault> {
         self.tell(log, time, on_each, false, hurry)
     }
@@ -1134,11 +1162,13 @@ impl<S: Shop> Standing<S> {
         let began = time.now_ms();
         let new_head = s.listed.as_ref() != Some(&head.place.commit);
         let newest = at + 1 == s.landed.len();
-        let waiting_until = if new_head { s.pause_until(conf, began, hurry, &self.looks.held().tests) } else { None };
+        let pause = new_head.then(|| s.pause_until(conf, began, hurry, &self.looks.held().tests, at));
+        let (waiting_until, why_now) = (pause.and_then(Result::ok), pause.and_then(Result::err));
         if waiting_until.is_some() {
             if let Some(fault) = self.looks.held().fault.take() {
                 return Err(fault);
             }
+            self.looks.ask(place, s.own_tests(at));
             return Ok(Round { head: Some(head), waiting_until, ..Round::default() });
         }
         let until = began.saturating_add(conf.round_ms);
@@ -1482,7 +1512,7 @@ impl<S: Shop> Standing<S> {
         if new_head {
             s.last_began_ms = Some(began);
         }
-        Ok(Round { proofs, reds: s.reds(), late, carried, unread, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), unbuilt: s.landed.len() - 1 - at, head: Some(head), ended, silent: None, no_answer, twice, waiting_until: None, listed_new: new_head && newest })
+        Ok(Round { proofs, reds: s.reds(), late, carried, unread, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), unbuilt: s.landed.len() - 1 - at, head: Some(head), ended, silent: None, no_answer, twice, waiting_until: None, listed_new: new_head && newest, why_now })
     }
 }
 
@@ -1752,7 +1782,7 @@ mod tests {
         assert!(due(&mut s4, 2, named(true)), "marked test on a tree without a door pass is due");
     }
 
-    /// danger: stuck: on a new head the cure of a red waits behind every test that merely came due
+    /// danger: reached-people: on a new head the cure of a red waits behind every test that merely came due
     #[test]
     fn a_red_test_is_asked_first_on_a_new_head() {
         let conf: Conf = serde_json::from_value(serde_json::json!({
@@ -1903,7 +1933,7 @@ mod tests {
         assert_eq!(state.past.get(&t1).map(|p| p.core_ms), Some(75));
     }
 
-    /// danger: false-green: `fleet land heads --whole-green` hands a script the sha it may take as
+    /// danger: reached-people: `fleet land heads --whole-green` hands a script the sha it may take as
     /// proven; a tally that reads a partial or red round as whole names a head nobody proved.
     #[test]
     fn a_rounds_beat_word_reads_back_as_its_tally() {
@@ -2067,7 +2097,7 @@ mod tests {
             Entry::new(6, 60, Event::Answered(passed)),
         ];
         let now = crate::fold::YOUNG_MS + 100;
-        let conf = Conf { cores: 1, round_ms: 1, longest_age_ms: 1_000_000, keep_ms: 1, guard_ms: 1, reruns: 1, wall_ms: 1, guess_core_ms: 1, danger_weight: 1, beat_ms: 1, apart_ms: 0, whole_ms: 0 };
+        let conf = Conf { cores: 1, round_ms: 1, longest_age_ms: 1_000_000, keep_ms: 1, guard_ms: 1, reruns: 1, wall_ms: 1, guess_core_ms: 1, danger_weight: 1, beat_ms: 1, apart_ms: 0, apart_landings: 0, whole_ms: 0 };
         let retries = |log: &[Entry]| {
             let mut state = State::default();
             state.read(log, conf.reruns);
@@ -2085,7 +2115,7 @@ mod tests {
     #[test]
     fn a_row_that_names_the_first_of_its_chosen_ranks_those_as_the_whole_list_did() {
         let all = crate::kinds::NAMED_CHOSEN + 5;
-        let conf = Conf { cores: 1, round_ms: 1, longest_age_ms: 1_000_000, keep_ms: 1, guard_ms: 1, reruns: 1, wall_ms: 1, guess_core_ms: 1, danger_weight: 1, beat_ms: 1, apart_ms: 0, whole_ms: 0 };
+        let conf = Conf { cores: 1, round_ms: 1, longest_age_ms: 1_000_000, keep_ms: 1, guard_ms: 1, reruns: 1, wall_ms: 1, guess_core_ms: 1, danger_weight: 1, beat_ms: 1, apart_ms: 0, apart_landings: 0, whole_ms: 0 };
         let Event::Landed(mut long) = landed_entry(1, 1, None).event.clone() else { unreachable!() };
         long.chosen = (0..all).rev().map(test_id).collect();
         let due = |row: Landed| {
@@ -2135,6 +2165,7 @@ mod tests {
             danger_weight: 4,
             beat_ms: 10_000,
             apart_ms: 0,
+            apart_landings: 0,
             whole_ms: 0,
         }
     }
@@ -2232,7 +2263,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: a part dying before its whole-line must never write a partial listing; the round must say so and fall back to list then ask
+    /// danger: reached-people: a part dying before its whole-line must never write a partial listing; the round must say so and fall back to list then ask
     #[test]
     fn part_dying_before_whole_line_makes_no_listing_and_falls_back_to_list_then_ask() {
         let log = MemLog::default();
@@ -2344,7 +2375,7 @@ mod tests {
         }
     }
 
-    /// danger: stuck: one test that no part answered, built from cold in a job of its own, held the whole round for minutes
+    /// danger: reached-people: one test that no part answered, built from cold in a job of its own, held the whole round for minutes
     #[test]
     fn a_test_left_over_by_the_parts_holds_no_round_and_is_still_answered() {
         let log = MemLog::default();
@@ -2362,7 +2393,7 @@ mod tests {
         };
         let standing = Standing::new(parts_conf(), &shop);
         standing.beside(&log, &FixedClock(1000), || {
-            let round = standing.pass(&log, &FixedClock(1000), |_, _, _| {}).unwrap();
+            let round = standing.pass_with(&log, &FixedClock(1000), false, |_, _, _| {}).unwrap();
             assert_eq!(round.ended.map(|e| (e.asked, e.answered)), Some((2, 1)), "it was asked and has no answer yet");
             assert_eq!(round.due, 1);
             release.send(()).unwrap();
@@ -2372,7 +2403,44 @@ mod tests {
         assert!(rows.iter().any(|e| matches!(&e.event, Event::Answered(p) if p.check == Check::Test(test_id(2)) && p.answer == Answer::Passed)), "answered later");
     }
 
-    /// danger: false-green: a test that the parts leave over round after round, and that its own job does not answer either, is named
+    #[test]
+    fn a_landings_own_test_files_are_asked_in_the_pause() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let shop = OneLeft {
+            head: Mutex::new([1, 2].map(|n| test_proof(&test_id(n), &p1, Answer::Passed, "r1", "box-a")).to_vec()),
+            run: Box::new(move |a| {
+                let Check::Test(t) = &a.check else { unreachable!() };
+                seen.lock().unwrap().push((t.clone(), a.place.commit.clone()));
+                test_proof(t, &a.place, Answer::Failed, "r1", "box-b")
+            }),
+        };
+        let standing = Standing::new(Conf { apart_ms: 100_000, ..parts_conf() }, &shop);
+        standing.round(&log, &FixedClock(1000)).unwrap();
+
+        let own = TestId::try_from(["workers/room".to_string(), "vitest".into(), "test/inbox.test.ts".into()]).unwrap();
+        let Event::Landed(mut l) = landed_entry(2, 2, None).event.clone() else { unreachable!() };
+        l.touched.paths = ["workers/room/test/inbox.test.ts".to_string(), "workers/room/src/inbox.ts".into()].into();
+        l.chosen = vec![test_id(1), own.clone()];
+        let p2 = l.place.clone();
+        log.append(1010, Event::Landed(l)).unwrap();
+        log.append(1011, Event::Answered(Proof { check: Check::Types(Default::default()), ..test_proof(&own, &p2, Answer::Passed, "r1", "fab") })).unwrap();
+        standing.beside(&log, &FixedClock(1100), || {
+            let round = standing.pass_with(&log, &FixedClock(1100), false, |_, _, _| {}).unwrap();
+            assert_eq!(round.waiting_until, Some(101_000), "the round waits all the same");
+            standing.looks.idle();
+        });
+        let first = asked.lock().unwrap().clone();
+        assert!(!first.is_empty() && first.iter().all(|a| *a == (own.clone(), p2.commit.clone())), "only its own file, on the new head: {first:?}");
+        let mut s = standing.held();
+        s.catch_up(&log, 1).unwrap();
+        assert!(s.own_tests(1).is_empty(), "named once");
+        assert!(s.pause_until(&standing.conf, 1200, false, &HashSet::new(), s.landed.len() - 1).is_err(), "its red ends the pause");
+    }
+
+    /// danger: reached-people: a test that the parts leave over round after round, and that its own job does not answer either, is named
     #[test]
     fn a_test_left_over_in_two_rounds_in_a_row_is_named() {
         let log = MemLog::default();
@@ -2392,7 +2460,7 @@ mod tests {
         assert_eq!(twice.tests, vec![test_id(2)]);
     }
 
-    /// danger: false-green: a test that disappeared from every part must be told as gone in Event::Listed, never forgotten in silence
+    /// danger: reached-people: a test that disappeared from every part must be told as gone in Event::Listed, never forgotten in silence
     #[test]
     fn test_absent_from_all_parts_is_told_as_gone_in_listed_event() {
         let log = MemLog::default();
@@ -2440,7 +2508,7 @@ mod tests {
         assert_eq!(gone, Some(vec![t_gone]), "absent test must be told in Event::Listed::gone");
     }
 
-    /// danger: false-green: the same test appearing in two parts must be counted once in both listing and answers
+    /// danger: reached-people: the same test appearing in two parts must be counted once in both listing and answers
     #[test]
     fn same_test_in_two_parts_is_counted_once() {
         let log = MemLog::default();
@@ -2511,7 +2579,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: answers of a part that lived must not stand in for the tests the old way asked and got nothing of, nor hide its reds as known ones
+    /// danger: reached-people: answers of a part that lived must not stand in for the tests the old way asked and got nothing of, nor hide its reds as known ones
     #[test]
     fn answers_of_a_part_beside_a_dead_one_hide_no_unanswered_test_and_no_new_red() {
         let log = MemLog::default();
@@ -2521,7 +2589,7 @@ mod tests {
         let shop = CutParts { told: vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a")], list: vec![listed(&t1), listed(&t2)] };
         let standing = Standing::new(parts_conf(), &shop);
         let mut known_red = None;
-        let round = standing.pass(&log, &FixedClock(1000), |before, _, _| known_red = Some(before.red(&t1).is_some())).unwrap();
+        let round = standing.pass_with(&log, &FixedClock(1000), false, |before, _, _| known_red = Some(before.red(&t1).is_some())).unwrap();
         let ended = round.ended.unwrap();
         assert_eq!((ended.asked, ended.answered), (2, 1), "one of two tests has no answer, and the round says so");
         assert_eq!(known_red, Some(false), "the clocks from before the round do not hold its own reds");
@@ -2562,7 +2630,7 @@ mod tests {
         assert_eq!(round.reds.len(), 1, "red twice, so it counts: {:?}", round.reds);
     }
 
-    /// danger: false-green: a red that waits for its second look on the head before is not asked on a newer one, or that look says nothing and it never counts
+    /// danger: reached-people: a red that waits for its second look on the head before is not asked on a newer one, or that look says nothing and it never counts
     #[test]
     fn a_part_answers_nothing_for_a_test_that_is_out_for_a_second_look() {
         let log = MemLog::default();
@@ -2581,7 +2649,7 @@ mod tests {
         };
         let standing = Standing::new(parts_conf(), &shop);
         standing.looks.held().tests.insert(t1.clone());
-        let round = standing.pass(&log, &FixedClock(1000), |_, _, _| {}).unwrap();
+        let round = standing.pass_with(&log, &FixedClock(1000), false, |_, _, _| {}).unwrap();
         let rows = log.after(0, usize::MAX).unwrap();
         let told = |t: &TestId| {
             rows.iter().any(|e| match &e.event {
@@ -2595,7 +2663,7 @@ mod tests {
         assert_eq!(round.due, 1, "it stays due on this head");
     }
 
-    /// danger: stuck: what a part said of a test that was out for a second look is dropped, and the round asks it again as a job of its own that builds for minutes
+    /// danger: reached-people: what a part said of a test that was out for a second look is dropped, and the round asks it again as a job of its own that builds for minutes
     #[test]
     fn a_part_word_held_for_a_look_counts_when_the_look_is_back() {
         struct Waits {
@@ -2648,7 +2716,7 @@ mod tests {
                 standing.looks.held().tests.remove(t1);
                 answers.send(()).unwrap();
             });
-            standing.pass(&log, &FixedClock(1000), |_, _, _| {}).unwrap()
+            standing.pass_with(&log, &FixedClock(1000), false, |_, _, _| {}).unwrap()
         });
         assert!(shop.shop.each_asked.lock().unwrap().is_empty(), "the part answered it: no job of its own");
         let rows = log.after(0, usize::MAX).unwrap();
@@ -2877,7 +2945,7 @@ mod tests {
             run_calls: AtomicU64::new(0),
         };
         let standing = Standing::new(conf.clone(), &shop);
-        let round = standing.pass(&log, &clock, |_, _, _| {}).unwrap();
+        let round = standing.pass_with(&log, &clock, false, |_, _, _| {}).unwrap();
 
         assert_eq!(*shop.seen_round_ms.lock().unwrap(), Some(500), "round_ms must be passed to round_parts");
         assert_eq!(*shop.keep1.lock().unwrap(), Some(true), "wave before until keeps going");
@@ -2896,7 +2964,7 @@ mod tests {
             vec![test_proof(&t1, &p2, Answer::Passed, "r1", "box-a"), test_proof(&t2, &p2, Answer::Passed, "r1", "box-a")],
             vec![test_proof(&t3, &p2, Answer::Passed, "r1", "box-b")],
         );
-        let round2 = standing.pass(&log, &clock, |_, _, _| {}).unwrap();
+        let round2 = standing.pass_with(&log, &clock, false, |_, _, _| {}).unwrap();
         assert!(round2.twice.is_none(), "tests left unanswered because the round hit until are not missed-twice faults");
         assert_eq!(round2.due, 1, "t4 remains due after round 2 hits until");
 
@@ -2933,12 +3001,11 @@ mod tests {
             seen_round_ms: Mutex::new(None),
             run_calls: AtomicU64::new(0),
         };
-        let err = Standing::new(conf, &shop_b).pass(&bad_log, &clock_b, |_, _, _| {}).unwrap_err();
+        let err = Standing::new(conf, &shop_b).pass_with(&bad_log, &clock_b, false, |_, _, _| {}).unwrap_err();
         assert!(err.0.contains("disk full"), "log fault must propagate: {err:?}");
         assert_eq!(*shop_b.keep1.lock().unwrap(), Some(false), "log fault must return keep=false");
     }
 
-    /// danger: false-green: red, half-red, unsteady, no-digest, expired guard, pre-take-out, and 1-green-after-red are never carried
     #[test]
     fn carried_excludes_unsafe_passes() {
         let mut conf = parts_conf();
@@ -2997,7 +3064,7 @@ mod tests {
         assert_eq!(post.tests.keys().cloned().collect::<Vec<_>>(), vec![t_ok]);
     }
 
-    /// danger: false-green: carried round skips unchanged tests, counts "N passed, M carried", and parses whole green in tally
+    /// danger: reached-people: carried round skips unchanged tests, counts "N passed, M carried", and parses whole green in tally
     #[test]
     fn round_parts_carries_green_and_reports_tally() {
         struct CarryShop { listing: Mutex<Vec<Listed>>, seen: Mutex<Vec<Carried>>, ran: Mutex<Vec<TestId>> }
@@ -3085,7 +3152,7 @@ mod tests {
         assert_eq!((waiting.proofs.len(), waiting.due), (0, 1));
     }
 
-    /// danger: stuck: a pass that runs out while the parts run was asked once more in a job of its own, and the head was not whole.
+    /// danger: reached-people: a pass that runs out while the parts run was asked once more in a job of its own, and the head was not whole.
     #[test]
     fn a_pass_that_runs_out_during_the_parts_runs_with_the_next_round() {
         struct Late<'a> { now: &'a AtomicU64, ran: Mutex<usize> }
@@ -3117,7 +3184,7 @@ mod tests {
         assert_eq!(*shop.ran.lock().unwrap(), 2, "it held no more when these parts were sent");
     }
 
-    /// danger: false-green: a test outside the touched crates is left out for ever, or a red found late is searched for over too few landings
+    /// danger: reached-people: a test outside the touched crates is left out for ever, or a red found late is searched for over too few landings
     #[test]
     fn a_test_of_an_untouched_crate_waits_for_the_whole_round_and_keeps_its_old_green() {
         // It runs what the runner would: all it was not sent the digest of, and what was sent UNTOUCHED it lists as that.
@@ -3461,7 +3528,7 @@ mod tests {
         log.append(100, Event::Answered(proof)).unwrap();
     }
 
-    /// danger: false-green: a project with no type check had one landing with a part of its own, its check answered "no command", and
+    /// danger: reached-people: a project with no type check had one landing with a part of its own, its check answered "no command", and
     /// no landing after it was ever tested behind main
     #[test]
     fn a_type_check_nobody_has_holds_no_head_back() {
@@ -3478,7 +3545,7 @@ mod tests {
         assert!(builds.owes().is_none(), "nobody is asked for a check there is no command for: {:?}", builds.owes());
     }
 
-    /// danger: stuck: while main does not build, what was answered further down main was asked again on the head before it every round
+    /// danger: reached-people: while main does not build, what was answered further down main was asked again on the head before it every round
     #[test]
     fn a_head_held_back_asks_nothing_answered_further_down_and_says_so() {
         let log = MemLog::default();

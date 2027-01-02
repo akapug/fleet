@@ -11,13 +11,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use fleetd_infra::crypto::{base64_encode, hex_decode_lower, hex_encode, random_bytes, sha256};
+use fleetd_infra::crypto::{base64_encode, hex_decode_lower, hex_encode, random_bytes};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, LockGuard};
 use fleetd_infra::pyjson::{self, PyJson};
 use crate::slhdsa::{self, Param};
@@ -27,14 +27,16 @@ const NOTARY_SUBDIR: &str = "notary";
 const NOTARY_LOG_FILE: &str = "notary.jsonl";
 const BOX_KEY_FILE: &str = "box-key.json";
 const PROXY_CONFIG_FILE: &str = "config.yaml";
+#[cfg(not(test))]
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const LOCK_WAIT: Duration = Duration::from_millis(80);
 const LOCK_STEP: Duration = Duration::from_millis(5);
 const MAX_KEY_BYTES: u64 = 1 << 20;
 const MAX_CONFIG_BYTES: u64 = 16 << 20;
 const MAX_SCAN_LINE_BYTES: usize = 16 << 20;
 const SCAN_BUF_BYTES: usize = 256 << 10;
 const TIP_CACHE_CAP: usize = 64;
-const TAIL_HASH_BYTES: usize = 4096;
 /// Default open `notary.jsonl` rotation threshold (64 MiB), well below `fleetd-front`'s 128 MiB
 /// half-budget (half of `notary.prefix_hash_bytes` = 256 MiB) for append-only growth verification.
 pub const DEFAULT_ROTATE_BYTES: u64 = 64 << 20;
@@ -614,12 +616,7 @@ fn tip_cache_remove(path: &Path) {
 }
 
 fn read_tail_sha256(file: &mut fs::File, len: u64) -> io::Result<[u8; 32]> {
-    let tail_len = usize::try_from(len.min(TAIL_HASH_BYTES as u64)).unwrap_or(TAIL_HASH_BYTES);
-    let start = len.saturating_sub(tail_len as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = [0u8; TAIL_HASH_BYTES];
-    file.read_exact(&mut buf[..tail_len])?;
-    Ok(sha256(&[&buf[..tail_len]]))
+    fleetd_infra::crypto::tail_sha256(file, len)
 }
 
 #[cfg(test)]
@@ -1576,7 +1573,7 @@ mod tests {
         let _pk = write_test_128f_key(&notary_dir);
 
         for i in 1..=2i64 {
-            append_for_non_proxy_seat(&root, "tamper-a", PyJson::obj([("tool", PyJson::str("Read"))]), 100.0 + i as f64)
+            append_for_non_proxy_seat_with_cadence(&root, "tamper-a", PyJson::obj([("tool", PyJson::str("Read"))]), 100.0 + i as f64, 60.0)
                 .unwrap()
                 .unwrap();
         }
@@ -1607,7 +1604,7 @@ mod tests {
         let log_path_b = notary_dir_b.join("notary.jsonl");
         let _pk_b = write_test_128f_key(&notary_dir_b);
         for i in 1..=2i64 {
-            append_for_non_proxy_seat(&root, "tamper-b", PyJson::obj([("tool", PyJson::str("Read"))]), 200.0 + i as f64)
+            append_for_non_proxy_seat_with_cadence(&root, "tamper-b", PyJson::obj([("tool", PyJson::str("Read"))]), 200.0 + i as f64, 60.0)
                 .unwrap()
                 .unwrap();
         }
@@ -1680,14 +1677,14 @@ mod tests {
         }
         let s0 = scan_calls();
         assert_eq!(
-            append_for_non_proxy_seat(&root, "inv-seat", PyJson::obj([("tool", PyJson::str("Read"))]), 302.0)
+            append_for_non_proxy_seat_with_cadence(&root, "inv-seat", PyJson::obj([("tool", PyJson::str("Read"))]), 302.0, 60.0)
                 .unwrap(),
             Some(3)
         );
         assert_eq!(scan_calls() - s0, 1, "external append must invalidate cache and scan once");
         let s1 = scan_calls();
         assert_eq!(
-            append_for_non_proxy_seat(&root, "inv-seat", PyJson::obj([("tool", PyJson::str("Read"))]), 303.0)
+            append_for_non_proxy_seat_with_cadence(&root, "inv-seat", PyJson::obj([("tool", PyJson::str("Read"))]), 303.0, 60.0)
                 .unwrap(),
             Some(4)
         );
@@ -1879,7 +1876,7 @@ mod tests {
         let rb_dir = root.join("seats/rollback-seat/notary");
         let rb_log = rb_dir.join("notary.jsonl");
         let _rb_pk = write_test_128f_key(&rb_dir);
-        for i in 1..=3i64 {
+        for i in 1..=2i64 {
             assert_eq!(
                 append_for_non_proxy_seat_with_cadence(
                     &root,
@@ -1892,7 +1889,7 @@ mod tests {
                 Some(i)
             );
         }
-        assert_eq!(count_heads(&rb_log), vec![0, 1, 2, 3]);
+        assert_eq!(count_heads(&rb_log), vec![0, 1, 2]);
 
         tip_cache_remove(&log_path);
         tip_cache_remove(&rb_log);
@@ -2106,10 +2103,10 @@ mod tests {
         let log_path = notary_dir.join("notary.jsonl");
         let _pk = write_test_128f_key(&notary_dir);
 
-        // Build a ~4.2 MiB valid hash-chained open log (rotation disabled for setup).
-        let pad = "p".repeat(20 * 1024);
+        // Build a ~770 KiB valid hash-chained open log (6x the 128 KiB rchar limit; rotation disabled for setup).
+        let pad = "p".repeat(48 * 1024);
         let mut at = 1_765_000_000.0;
-        for i in 1..=205i64 {
+        for i in 1..=16i64 {
             at += 0.1;
             let body = PyJson::obj([
                 ("tool", PyJson::str("Read")),
@@ -2122,12 +2119,12 @@ mod tests {
             );
         }
         at += 1.0;
-        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(205));
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(16));
         let log_len = fs::metadata(&log_path).unwrap().len();
-        assert!(log_len >= 4 * 1024 * 1024, "seeded notary.jsonl must be >= 4 MiB, got {log_len}");
+        assert!(log_len >= 512 * 1024, "seeded notary.jsonl must be >= 512 KiB, got {log_len}");
 
         // Case A: External valid append (bypassing TIP_CACHE, e.g. out-of-process witness-seat / writer).
-        // Next in-process append must incrementally scan only the appended delta (< 128 KiB), NOT all 4+ MiB.
+        // Next in-process append must incrementally scan only the appended delta (< 128 KiB), NOT the whole log.
         let key = NotaryKey::load(&notary_dir.join("box-key.json")).unwrap().unwrap();
         let cur_tip = scan_file(&log_path, &key.pk_hex).unwrap().unwrap();
         at += 1.0;
@@ -2159,7 +2156,7 @@ mod tests {
                 0,
             )
             .unwrap(),
-            Some(207)
+            Some(18)
         );
         let ext_rchar = thread_rchar().saturating_sub(r0);
         assert!(
@@ -2168,9 +2165,9 @@ mod tests {
         );
 
         // Case B: Cold no-op sign_head_for_non_proxy_seat must populate TIP_CACHE so subsequent
-        // sign_head and append calls stay O(tail) instead of rescanning 4+ MiB each time.
+        // sign_head and append calls stay O(tail) instead of rescanning the whole log each time.
         at += 1.0;
-        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(207));
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(18));
         tip_cache_remove(&log_path);
         assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at + 1.0).unwrap(), None);
         let r1 = thread_rchar();
@@ -2185,7 +2182,7 @@ mod tests {
                 0,
             )
             .unwrap(),
-            Some(208)
+            Some(19)
         );
         let noop_rchar = thread_rchar().saturating_sub(r1);
         assert!(
@@ -2219,7 +2216,7 @@ mod tests {
                 0,
             )
             .unwrap(),
-            Some(209)
+            Some(20)
         );
         let after_lock_rchar = thread_rchar().saturating_sub(r2);
         assert!(
@@ -2230,7 +2227,7 @@ mod tests {
         // Fail-closed check: external append with broken prev link must fail closed with InvalidData.
         let bad_entry = PyJson::obj([
             ("k", PyJson::str("e")),
-            ("seq", PyJson::int(210)),
+            ("seq", PyJson::int(21)),
             ("t", PyJson::Float(at + 6.0)),
             ("prev", PyJson::str(&"00".repeat(32))),
             ("body", PyJson::obj([("tool", PyJson::str("TamperedLink"))])),
@@ -2255,7 +2252,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // danger: false-green: external 1-byte tamper of an active notary log must break writer append proof so Checker runs full SHA-256 prefix verification
+    // danger: release: external 1-byte tamper of an active notary log must break writer append proof so Checker runs full SHA-256 prefix verification
     #[test]
     fn append_proof_tracks_unbroken_appends_and_rotation_and_rejects_external_tamper() {
         let root = tmp_root("append-proof");

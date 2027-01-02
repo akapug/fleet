@@ -13,15 +13,13 @@ use fleetd_infra::regex::{python as compile_python_regex, Regex};
 use fleetd_store::store_model::{routes, StoreEntry};
 use serde_json::Value;
 
+use crate::facts::setting;
+
 type Settings = BTreeMap<String, Value>;
 
 pub(crate) const LINE_CAP: usize = 400;
 const FIRST_SENTENCE_MIN: usize = 24;
 pub(crate) const LINE_KINDS: &[&str] = &["store", "who", "nudges", "brief", "posture", "phase", "state", "reflex"];
-
-fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key))
-}
 
 /// Fixed per-prompt total byte budget (0 leaves each lane on its own cap when `pinned_budget` is raised).
 pub(crate) const PROMPT_BUDGET: usize = 2400;
@@ -272,31 +270,11 @@ pub(crate) fn window_cap(_settings: &Settings, seat_window: Option<i64>, flat: u
     WINDOW_CAP_LADDER.last().map_or(flat, |&(_, cap)| cap)
 }
 
-/// Resolve the seat's context window tokens from `<global_dir>/.state/autofold-fill.json`,
-/// falling back to `seat.model_windows` for `FLEET_MODEL_FAMILY` / seat record if present.
-/// Unreadable or unknown -> None (keeps flat arrival cap unchanged).
+/// Resolve the seat's context window tokens from `seat.model_windows` for `FLEET_MODEL_ID` / `FLEET_MODEL_FAMILY`.
 pub(crate) fn seat_window_tokens(
-    global_dir: &Path,
     settings: &Settings,
     environ: &BTreeMap<String, String>,
-    seat: Option<&str>,
 ) -> Option<i64> {
-    if let Some(seat) = seat.filter(|s| !s.is_empty()) {
-        let fill_path = global_dir.join(".state").join("autofold-fill.json");
-        if let Ok(bytes) = read_regular(&fill_path) {
-            if let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(win) = doc
-                    .get(seat)
-                    .and_then(Value::as_object)
-                    .and_then(|r| r.get("window"))
-                    .and_then(Value::as_i64)
-                    .filter(|&w| w > 0)
-                {
-                    return Some(win);
-                }
-            }
-        }
-    }
     let arr = setting(settings, "seat.model_windows").and_then(Value::as_array)?;
     let lookup = |model: &str| {
         let model = model.trim();
@@ -324,7 +302,6 @@ pub(crate) fn seat_window_tokens(
 }
 
 pub(crate) fn seat_prose_budget(
-    global_dir: &Path,
     settings: &Settings,
     environ: &BTreeMap<String, String>,
     seat: Option<&str>,
@@ -345,7 +322,7 @@ pub(crate) fn seat_prose_budget(
         .or_else(|| environ.get("FLEET_MODEL_ID").and_then(|m| named(m)))
         .or_else(|| environ.get("FLEET_MODEL_FAMILY").and_then(|m| named(m)))
         .or_else(|| {
-            seat_window_tokens(global_dir, settings, environ, seat).map(|w| window_cap(settings, Some(w), usize::MAX))
+            seat_window_tokens(settings, environ).map(|w| window_cap(settings, Some(w), usize::MAX))
         })
         .filter(|n| *n > 0 && *n != usize::MAX)
 }

@@ -269,7 +269,8 @@ const COMPUTER_NAME: &str = "this computer";
 
 /// The `fleet doctor` line: what kind of computer this is, and whether Fleet starts again after a restart there. Always
 /// OK — it tells, it finds no fault, and a fresh install still exits 0. "yes" needs the service and, on Linux/WSL,
-/// linger; a Mac needs the plist only; a container answers "unknown". A "no" names the one missing thing.
+/// linger; a Mac needs the plist only; a container answers "unknown" and adds that tests run without a wall here. A
+/// "no" names the one missing thing.
 pub fn check_computer(computer: &Computer) -> Check {
     let lowered = computer.proc_version.to_ascii_lowercase();
     let kind = if computer.container {
@@ -284,7 +285,7 @@ pub fn check_computer(computer: &Computer) -> Check {
         computer.os
     };
     let back: String = if computer.container {
-        "unknown".to_string()
+        "unknown; tests run without a wall here".to_string()
     } else if computer.os == "macos" {
         if computer.service_enabled { "yes".to_string() } else { "no, because the login service is not set up (sh install --service)".to_string() }
     } else {

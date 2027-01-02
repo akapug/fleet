@@ -317,11 +317,16 @@ pub(crate) enum StopTurnProvenance {
     Unknown,
 }
 
+/// A message of the session's inbox, which opens a turn as a typed prompt does though it is stamped `isMeta`.
+pub(crate) fn by_inbox(d: &Object) -> bool {
+    d.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("peer")
+}
+
 fn is_turn_opening_record(d: &Object, session: &str) -> bool {
     if d.get("type").and_then(Value::as_str) != Some("user")
         || d.get("sessionId").and_then(Value::as_str) != Some(session)
         || d.get("isSidechain").is_some_and(truthy)
-        || d.get("isMeta").is_some_and(truthy)
+        || (d.get("isMeta").is_some_and(truthy) && !by_inbox(d))
         || d.get("isCompactSummary").is_some_and(truthy)
         || carries_tool_result(d)
     {
@@ -366,6 +371,15 @@ fn parse_stop_turn(session: &str, raw: &[u8], truncated: bool) -> Option<StopTur
         }
     }
     None
+}
+
+/// As many words of an agent answer a person; fewer are a dot, a headline or a word on the way.
+const ANSWER_WORDS: usize = 8;
+
+/// Whether `row` holds what may be a person's words, typed while a turn ran.
+fn typed_in(row: &Object) -> bool {
+    let Some(att) = row.get("attachment").and_then(Value::as_object) else { return false };
+    text(att, "type") == Some("queued_command") && (att.get("humanTurn").is_some_and(truthy) || !injected_prompt(att))
 }
 
 impl StopTurn {
@@ -413,6 +427,7 @@ impl StopTurn {
     /// The opening record's prompt words (`prompt_words`), None when it carries none.
     pub(crate) fn prompt(&self) -> Option<String> {
         prompt_words(self.open.get("message").and_then(Value::as_object).and_then(|m| m.get("content")))
+            .map(|words| fleetd_chat::wake::hook_wake(&words).unwrap_or(words))
     }
 
     /// The tool calls the turn's own assistant records made (`tool_use` blocks; a subagent's sidechain is not counted).
@@ -440,7 +455,76 @@ impl StopTurn {
             None if ledgers.is_proven_owner(&self.open) => 0,
             None => return false,
         };
-        !self.after[since..].iter().filter(here)
+        !self.said(&self.after[since..]).iter().any(|said| !said.is_empty() && *said != marker)
+    }
+
+    /// A chat wake has machine provenance even when one of the rows inside is his. Look only at actual delivery
+    /// surfaces of this turn, not tool output, a helper, or the contents of a quoted reply. No change to provenance.
+    pub(crate) fn unanswered_chat(&self, seat: &str, store: impl FnOnce() -> fleetd_chat::ChatStore) -> Option<String> {
+        let (open, after) = self.current_turn();
+        let store = std::cell::LazyCell::new(store);
+        let non_chat_notice = |block: &str| {
+            block.split_once("<summary>").and_then(|(_, r)| r.split_once("</summary>")).is_some_and(|(s, _)| {
+                let s = s.trim();
+                s.starts_with("Agent ") || (s.starts_with("Background command ") && !s.contains("chat wait"))
+            })
+        };
+        let scan_lines = |text: &str| text.lines().map(str::trim_start).find_map(|line| {
+            let line = line.strip_prefix("<event>").or_else(|| line.strip_prefix("<result>")).unwrap_or(line);
+            if !line.starts_with("[fleet chat ") { return None; }
+            fleetd_chat::wake::unanswered_owner_line(&store, seat, line)
+        });
+        let scan = |mut text: &str| -> Option<String> {
+            while let Some(at) = text.find("<task-notification>") {
+                if let Some(id) = scan_lines(&text[..at]) { return Some(id); }
+                let after = &text[at + "<task-notification>".len()..];
+                let (block, rest) = after.split_once("</task-notification>").unwrap_or((after, ""));
+                if !non_chat_notice(block) {
+                    if let Some(id) = scan_lines(block) { return Some(id); }
+                }
+                text = rest;
+            }
+            scan_lines(text)
+        };
+        let check = |body: &str| scan(body).or_else(|| fleetd_chat::wake::hook_wake(body).as_deref().and_then(&scan));
+        let mut words = 0;
+        for d in after.iter().rev() {
+            if text(d, "sessionId") != Some(&self.session) || d.get("isSidechain").is_some_and(truthy) { continue; }
+            if text(d, "type") == Some("assistant") {
+                words += self.answer_words(std::slice::from_ref(d));
+                if words >= ANSWER_WORDS { return None; }
+                continue;
+            }
+            let Some(att) = d.get("attachment").and_then(Value::as_object) else { continue };
+            let pending = match text(att, "type") {
+                Some("queued_command") => prompt_words(att.get("prompt")).as_deref().and_then(check),
+                Some("hook_additional_context") => match att.get("content") {
+                    Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).find_map(check),
+                    Some(Value::String(text)) => check(text),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if pending.is_some() { return pending; }
+        }
+        prompt_words(open.get("message").and_then(|m| m.get("content"))).as_deref().and_then(check)
+    }
+
+    /// Whether the agent's own words, more than a few ([`ANSWER_WORDS`]), stand behind the last row of the turn that may be a person's: its opener, or one typed into it while it ran.
+    pub(crate) fn answered(&self) -> bool {
+        let (_, after) = self.current_turn();
+        let since = after.iter().rposition(typed_in).map_or(0, |at| at + 1);
+        self.answer_words(&after[since..]) >= ANSWER_WORDS
+    }
+
+    fn answer_words(&self, rows: &[Object]) -> usize {
+        self.said(rows).iter().map(|said| said.split_whitespace().count()).sum()
+    }
+
+    /// The words the agent itself wrote in `rows`.
+    fn said<'a>(&self, rows: &'a [Object]) -> Vec<&'a str> {
+        let here = |d: &&Object| d.get("sessionId").and_then(Value::as_str) == Some(self.session.as_str()) && !d.get("isSidechain").is_some_and(truthy);
+        rows.iter().filter(here)
             .filter(|d| {
                 d.get("type").and_then(Value::as_str) == Some("assistant")
                     && !["isMeta", "isSynthetic", "isCompactSummary", "isApiErrorMessage", "agentId", "agent_id"]
@@ -453,7 +537,7 @@ impl StopTurn {
             .flatten()
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::trim))
-            .any(|said| !said.is_empty() && said != marker)
+            .collect()
     }
 
     /// Ending a turn requires positive machine evidence, not merely a lack of proof that the owner spoke.
@@ -463,10 +547,7 @@ impl StopTurn {
         let machine = injected_prompt(open) || Ledgers::new(global, settings).fleet_typed(
             open.get("message").and_then(|m| m.get("content")), open.get("timestamp"), Some(&self.session),
         ) == Some(true);
-        machine && !after.iter().any(|row| {
-            let Some(att) = row.get("attachment").and_then(Value::as_object) else { return false };
-            text(att, "type") == Some("queued_command") && (att.get("humanTurn").is_some_and(truthy) || !injected_prompt(att))
-        })
+        machine && !after.iter().any(typed_in)
     }
 
     /// The record that opened the turn closing at Stop. [`StopTurn::read`] passes over the `isMeta` prompt a timer, a wake
@@ -1498,6 +1579,19 @@ impl<'a> Ledgers<'a> {
         false
     }
 
+    /// The (via, to) of a pane send whose text did not read and that may have typed what `session` heard at `epoch`.
+    fn blind_hit(&self, epoch: Option<f64>, session: Option<&str>) -> Option<(Option<String>, Option<String>)> {
+        let epoch = Some(epoch?);
+        self.pane_sends().ok()?.iter()
+            .find(|s| s.digest.is_none() && near(epoch, Some(s.at), TYPED_WINDOW_S.min(RELAY_WINDOW_S)) && self.blind_send_applies(s, session))
+            .map(|s| (s.via.clone(), s.to.clone()))
+    }
+
+    /// The same question for the power-compact carry: the owner-words record passes such a prompt over, the carry says that it is not proven.
+    pub(crate) fn blind_at(&self, at: &str, session: Option<&str>) -> bool {
+        self.blind_hit(UtcTimestamp::parse_iso_utc(at).map(UtcTimestamp::as_unix_f64), session).is_some()
+    }
+
     /// If the most recent `backfill_row_at` call returned `Ok(None)` because a blind pane send shadowed the
     /// candidate prompt, returns `Some((via, to))` of that blind send so callers write it down as unknown.
     pub(crate) fn last_blind_send(&self) -> Option<(Option<String>, Option<String>)> {
@@ -1560,18 +1654,11 @@ impl<'a> Ledgers<'a> {
         }
         let relay_window = RELAY_WINDOW_S;
         let (records, horizons) = self.relays().ok()?;
-        let typed_window = TYPED_WINDOW_S;
-        let sends = self.pane_sends().ok()?;
-        let blind = typed_window.min(relay_window);
-        if epoch.is_some() {
-            if let Some(hit) = sends
-                .iter()
-                .find(|s| s.digest.is_none() && near(epoch, Some(s.at), blind) && self.blind_send_applies(s, session))
-            {
-                self.blind.set(true);
-                self.blind_send.replace(Some((hit.via.clone(), hit.to.clone())));
-                return None;
-            }
+        self.pane_sends().ok()?;
+        if let Some(hit) = self.blind_hit(epoch, session) {
+            self.blind.set(true);
+            self.blind_send.replace(Some(hit));
+            return None;
         }
         let Some(ts) = epoch else { return Some(false) };
         let tomb = horizons.iter().any(|(to, at)| ts <= at + relay_window && self.applies(Some(to), session))

@@ -1,7 +1,8 @@
 
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_planner::proxymgmt::{self, parse_top_scalar, valid_secret_filename};
+use fleetd_planner::proxymgmt::{self, parse_top_scalar};
+use fleetd_infra::fs::plain_file_name as valid_secret_filename;
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::ledger_resume::{daily_path_for_day, latest_daily_day, utc_day};
 use fleetd_infra::time::{now_epoch as now_epoch_f64, UtcTimestamp};
@@ -93,7 +94,7 @@ const METER_EVERY_S: u64 = 60;
 
 impl Default for MeterSettings {
     fn default() -> Self {
-        Self { management_path: "/v0/management/usage-queue".into(), pop_count: 500, max_pages: 200, secret_file: "mgmt.token".into(), timeout_s: 2.0 }
+        Self { management_path: "/v8/management/observability/usage/queue".into(), pop_count: 500, max_pages: 200, secret_file: "mgmt.token".into(), timeout_s: 2.0 }
     }
 }
 
@@ -1070,7 +1071,7 @@ mod tests {
 
         let r1 = http_pop(
             port,
-            "/v0/management\r\nX-Injected: evil",
+            "/v8/management\r\nX-Injected: evil",
             10,
             "ok-secret",
             Duration::from_millis(200),
@@ -1083,7 +1084,7 @@ mod tests {
 
         let r2 = http_pop(
             port,
-            "/v0/management",
+            "/v8/management",
             10,
             "ok-secret\r\nX-Injected: evil",
             Duration::from_millis(200),
@@ -1571,6 +1572,52 @@ mod tests {
             "proxyusage.seen grew past cap ({SEAT_CACHE_MAX}): got {final_len}"
         );
     }
+
+    #[test]
+    fn the_meter_pops_the_v8_usage_queue_address() {
+        let root = std::env::temp_dir().join(format!("g5proxyusage-v8path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{}"#).unwrap();
+        let dir = root.join("seats").join("alpha");
+        let auth_dir = dir.join("auth");
+        fs::create_dir_all(&auth_dir).unwrap();
+        fs::write(auth_dir.join("acct.json"), r#"{"type":"codex","email":"a@example.invalid"}"#).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (srv, s2, lg) = (Arc::new(listener), Arc::clone(&stop), Arc::clone(&lines));
+        let handle = thread::spawn(move || {
+            while !s2.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = srv.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 { continue; }
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
+                lg.lock().unwrap().push(line);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+                let _ = stream.flush();
+            }
+        });
+        fs::write(dir.join("config.yaml"), format!("port: {port}\nauth-dir: {}\n", auth_dir.display())).unwrap();
+        fs::write(dir.join("mgmt.token"), "sec\n").unwrap();
+        let register = fleetd_seats::record::Register::new(root.join("seats"), root.join("seats"));
+        let mut rec = json!({"seat": "alpha", "family": "codex", "harness": "claude-proxy", "directory": dir.to_str().unwrap()})
+            .as_object().cloned().unwrap();
+        fleetd_seats::record::put_map(&register, "alpha", &mut rec).unwrap();
+        let mut meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        meter.pop_count_override = Some(1);
+        meter.run_pass(now_epoch_f64());
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = handle.join();
+        let got = lines.lock().unwrap();
+        assert_eq!(got.len(), 1, "one pop call: {got:?}");
+        assert_eq!(got[0], "GET /v8/management/observability/usage/queue?count=1 HTTP/1.1");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1659,4 +1706,5 @@ mod live_register_tests {
         assert!(gate(now + 180.0).is_some(), "the vendor says the account is empty");
         let _ = fs::remove_dir_all(&root);
     }
+
 }

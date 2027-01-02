@@ -718,13 +718,6 @@ pub struct Now {
 }
 
 impl Now {
-    /// Folds the rows a look brought.
-    pub fn read(&mut self, rows: &[Entry]) {
-        for row in rows {
-            self.take(row);
-        }
-    }
-
     /// The newest commit that landed, undo landings too: the head of main the log is at.
     pub fn commit(&self) -> Option<&Oid> {
         self.head.as_ref()
@@ -885,7 +878,7 @@ mod tests {
         (dir, log)
     }
 
-    /// danger: false-green: what goes to the public waits for every test. The log leaves out what no reader of main asks for from
+    /// danger: reached-people: what goes to the public waits for every test. The log leaves out what no reader of main asks for from
     /// time to time, listings too, and an old commit's list of three tests is then one of the one test that is left, and green.
     #[test]
     fn a_commit_whose_list_was_thinned_is_not_known_and_one_without_every_answer_is_open() {
@@ -904,7 +897,6 @@ mod tests {
         assert_eq!(said.unwrap(), BTreeMap::from([(new, Stand { tests: 3, red: vec![], open: vec!["p s three".into()], red_at_ms: 0 })]));
     }
 
-    /// danger: false-green: red+green on the same commit or borrowed inputs is green only after at least two greens follow the
     /// latest red; red with fewer than two greens after it stays RED (never green, never stuck open); empty inputs lend nothing.
     #[test]
     fn red_and_green_requires_two_greens_after_red_and_empty_inputs_lend_nothing() {
@@ -956,7 +948,7 @@ mod tests {
         assert_eq!(said, BTreeMap::from([(commit, Stand { tests: 1, ..Stand::default() })]));
     }
 
-    /// danger: false-green: required project checks refuse missing, NotAnswered, and swap-without-scan commits while honoring
+    /// danger: refusal: required project checks refuse missing, NotAnswered, and swap-without-scan commits while honoring
     /// `.`-only commits whose parent built and a clean secret scan on the exact same `(tree, parent)`.
     #[test]
     fn required_checks_refuse_missing_not_answered_and_swap_without_scan_and_honor_same_tree_parent_scan() {
@@ -1064,7 +1056,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: `fleet q main` says how many of the head's tests have answered; a test that
+    /// danger: reached-people: `fleet q main` says how many of the head's tests have answered; a test that
     /// did not run again on the same inputs still counts, one with no answer does not, and the head's
     /// own red is its own.
     #[test]
@@ -1093,17 +1085,17 @@ mod tests {
         let (dir, log) = write_log("now", &rows, None);
         let rows = crate::log::read(&log).unwrap();
         let mut now = Now::default();
-        now.read(&rows[..9]);
+        for row in &rows[..9] { now.take(row); }
         let stand = now.stand().expect("the head is listed");
         assert_eq!((stand.tests, stand.red.len(), stand.open.len()), (4, 0, 1), "{stand:?}");
         assert_eq!(stand.open, ["p s four"]);
-        now.read(&rows[9..]);
+        for row in &rows[9..] { now.take(row); }
         let stand = now.stand().unwrap();
         assert_eq!((stand.tests, stand.red, stand.open), (4, vec!["p s one".to_owned()], vec!["p s four".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: `fab release proofs` calls `answered::on_with_checks` on the landing log (237 MiB live);
+    /// danger: release: `fab release proofs` calls `answered::on_with_checks` on the landing log (237 MiB live);
     /// repeated calls and small appends must reuse an incremental cache rather than re-reading the whole log from byte 0.
     #[cfg(target_os = "linux")]
     #[test]

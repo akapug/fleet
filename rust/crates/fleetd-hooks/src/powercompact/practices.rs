@@ -191,11 +191,12 @@ pub(crate) fn stage_first_turn(state_root: &Path, session: &str, text: &str, gen
 /// The staged first-turn message and its digest, for the session's next prompt answer; None when none waits.
 pub(crate) fn pending_first_turn(state_root: &Path, session: &str) -> Option<(String, String)> {
     let path = first_turn_path(state_root, session)?;
-    // fail-open-allow: no staged message, or one this read cannot take whole, adds nothing to the prompt's answer.
-    let (bytes, cut) = fleetd_infra::fs::read_no_follow(&path, FIRST_TURN_MAX_BYTES, false).ok()?;
+    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(&path, FIRST_TURN_MAX_BYTES, false).ok()?;
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
     let text = String::from_utf8(bytes).ok().filter(|t| !cut && !t.trim().is_empty())?;
     let text = text.split(PART).next().unwrap_or_default().to_owned();
-    Some((fleetd_infra::crypto::sha256_hex(text.as_bytes()), text))
+    let receipt = format!("{:?}:{}", stamp.identity(), fleetd_infra::crypto::sha256_hex(text.as_bytes()));
+    Some((receipt, text))
 }
 
 /// The first-turn message reached the seat: its next part takes its place, or it is removed, unless a newer start staged another since (its digest differs).
@@ -278,6 +279,9 @@ mod tests {
         assert!(pending_first_turn(&d, "s-1").is_none(), "delivered once, gone");
         stage_first_turn(&d, "s-1", "NEWER", 2);
         assert!(pending_first_turn(&d, "s-1").is_none(), "replay after delivery");
+        stage_first_turn(&d, "s-1", "NEWER", 3);
+        first_turn_delivered(&d, "s-1", &newer);
+        assert!(pending_first_turn(&d, "s-1").is_some(), "identical text in a later fold is a fresh delivery");
         stage_first_turn(&d, "s-1", "", 4);
         stage_first_turn(&d, "s-1", "STALE", 3);
         assert!(pending_first_turn(&d, "s-1").is_none(), "older stage after clear");

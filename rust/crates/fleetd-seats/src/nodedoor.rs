@@ -151,7 +151,7 @@ impl Ports for DutyPorts<'_> {
 
     fn recipe(&mut self, seat: &str, record: &Map<String, Value>) -> Map<String, Value> {
         let mut recipe = Map::new();
-        for key in ["session", "config_home", "model", "harness", "family", "provider", "worktree", "handle", "pane_host", "claude_exe", "agent_cmd", "proxy_unit", "face"] {
+        for key in ["session", "config_home", "model", "harness", "family", "provider", "worktree", "handle", "pane_host", "claude_exe", "agent_cmd", "proxy_unit", "proxy_exe", "face"] {
             if let Some(v) = record.get(key).filter(|v| !v.is_null()) { recipe.insert(key.into(), v.clone()); }
         }
         let pid = Self::main_pid(self.census(), seat);

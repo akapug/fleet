@@ -244,8 +244,7 @@ pub(crate) fn grant_room(grant: &Map<String, Value>) -> Option<&str> {
 }
 
 /// Whether `room` is a readable git worktree directory with zero uncommitted or untracked changes.
-/// Fails closed (`Err`) on missing, non-directory, non-worktree, or unreadable rooms (`Unread room = holds`).
-pub(crate) fn room_is_clean(room: &Path) -> Result<bool, String> {
+pub fn room_is_clean(room: &Path) -> Result<bool, String> {
     let meta = std::fs::symlink_metadata(room)
         .map_err(|e| format!("lane room {} did not read: {e}", room.display()))?;
     if !meta.is_dir() {

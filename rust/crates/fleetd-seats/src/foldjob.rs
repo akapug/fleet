@@ -103,11 +103,6 @@ impl Limits {
             self.memory_bytes
         ))
     }
-
-    /// Whether the fold may run on `source_bytes`, by whatever window [`Self::window`] names.
-    pub fn admit(&self, source_bytes: u64) -> Result<(), String> {
-        self.window(source_bytes).map(|_| ())
-    }
 }
 
 /// What runs one fold job: the job's JSON in, the child's one JSON answer out (`crate::foldchild::answer_for`'s shape:
@@ -559,7 +554,7 @@ mod hardening_tests {
             receipt_wait: Duration::ZERO,
             source_tail_bytes: 0,
         };
-        assert!(nan_limits.admit(1_000_000).is_err(), "NaN working_set_ratio must fail closed, not admit");
+        assert!(nan_limits.window(1_000_000).is_err(), "NaN working_set_ratio must fail closed, not admit");
     }
 }
 

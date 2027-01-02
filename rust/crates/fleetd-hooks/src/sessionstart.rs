@@ -384,7 +384,7 @@ pub fn answer(a: &Answering<'_>) -> Value {
         line.push_str(&what);
     }
     if matches!(source, "compact" | "clear") {
-        let memory = fleetd_seats::expert_demotb::after_summary(a.global_dir, &seat, session);
+        let memory = fleetd_seats::expert_demovb::after_summary(a.global_dir, &seat, session);
         for said in memory.into_iter().chain(fleetd_seats::duty::wish_of_seat(a.global_dir, &seat)) {
             line.push('\n');
             line.push_str(&said);
@@ -407,28 +407,13 @@ pub fn answer(a: &Answering<'_>) -> Value {
 
 /// How old a seat's slots memo may be and still say its width at a start: a seat back from days away is told its last one.
 const WIDTH_MEMO_S: f64 = 7.0 * 86_400.0;
-const ORCHESTRATOR_LINE: &str = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u{2014} first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u{2014} and keep your own calls for choosing, reading results and landing.";
-const ORCHESTRATOR_LINE_HEADLESS: &str = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nFleet starts a helper for each row of yours whose brief is whole. Your calls are for reading what comes back, answering, landing, closing and completing briefs; start by hand only what no row holds.";
-
-/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as
-/// lane-fill's `names` reads it (fleetd-front/src/lib.rs `words_seat_on`). A setting that does not read names nobody.
-fn words_seat_on(value: &Value, seat: &str) -> bool {
-    let Some(words) = value.as_array() else { return false };
-    let mut on = false;
-    for word in words.iter().filter_map(Value::as_str) {
-        if let Some((name, flag)) = word.split_once('=') {
-            if name.trim().eq_ignore_ascii_case(seat.trim()) {
-                on = flag.trim().eq_ignore_ascii_case("on");
-            }
-        }
-    }
-    on
-}
+const ORCHESTRATOR_LINE: &str = "[fleet seat] You orchestrate up to {width} helpers. A job that fits in one head goes whole to ONE helper; split only what can be read and landed apart.\nTake each ready row to a helper with a brief \u{2014} area expert first, then a worker with room; an own helper only between areas \u{2014} keeping your calls for choosing, reading and landing.";
+const ORCHESTRATOR_LINE_HEADLESS: &str = "[fleet seat] You orchestrate up to {width} helpers. A job that fits in one head goes whole to ONE helper; split only what can be read and landed apart.\nFleet starts a helper for each whole-brief row. Use your calls to read, answer, land, close and write briefs; start by hand only what no row holds.";
 
 /// Whether lane-fill would start a headless helper for `seat`: `bones.lanefill.enabled` on AND `lanefill.headless_seats` names the seat `=on`.
 fn lane_fill_headless(settings: &BTreeMap<String, Value>, seat: &str) -> bool {
     settings.get("bones.lanefill.enabled").and_then(Value::as_bool) == Some(true)
-        && words_seat_on(settings.get("lanefill.headless_seats").unwrap_or(&Value::Null), seat)
+        && fleetd_tasks::handoff::words_seat_on(settings.get("lanefill.headless_seats"), seat)
 }
 
 /// What a seat with helper places is, in two lines: said with every start and every compaction that starts a session, and beside agy's carry.
@@ -480,7 +465,7 @@ fn unenrolled_banner(caller: &Caller, global_dir: &Path, _settings: &BTreeMap<St
 
 fn scope_clause(home_room: Option<&str>) -> String {
     match home_room {
-        Some(room) if room != "main" => format!("; your home room {room} does NOT wake you row-by-row — catch up with fleet chat read when you wake, or arm the beacon with --ambient if the room is quiet"),
+        Some(room) if room != "main" => format!("; your home room {room} does NOT wake you row-by-row — catch up with fleet chat read when you wake"),
         _ => String::new(),
     }
 }
@@ -585,20 +570,24 @@ fn join_banner(
             guide_or_dot(), arc
         );
     }
-    // The one arm every beacon text teaches (fleetd_seats::wake::waiters::beacon_arm): the seat's `beacons.arm_recipes`
-    // recipe, where it follows the background wait first and a Monitor --follow for expected rows, else the one-shot.
     let names = seam.0.arm_names(seat);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let arm = fleetd_seats::wake::waiters::beacon_arm(&names, seat, &|k| settings.get(k).cloned());
-    let (monitor, expiry) = (&arm.first(), arm.expiry);
+    if arm.by_hook {
+        return format!(
+            "[fleet chat] seat '{seat}' in room {room} — mentions, DMs and @all wake you{scope}. {}{}{}\n{CV_LINE}",
+            fleetd_seats::seatwords::HOOK_WAITS, guide_or_dot(), arc
+        );
+    }
+    let (call, expiry) = (&arm.call, arm.expiry);
     if let Some(covered) = covered {
         return format!(
-            "[fleet chat] seat '{seat}' in room {room}. Your fleet chat waiter is already armed for this session ({covered}); catch up with `fleet chat read`. {PROJECT_BEACON} If the waiter dies, or you are addressed and do not wake, re-arm it — {monitor}; {expiry} ({SEATS_ONLY}){}{}\n{CV_LINE}",
+            "[fleet chat] seat '{seat}' in room {room}. Your fleet chat waiter is already armed for this session ({covered}); catch up with `fleet chat read`. {PROJECT_BEACON} If the waiter dies, or you are addressed and do not wake, re-arm it — {call}; {expiry} ({SEATS_ONLY}){}{}\n{CV_LINE}",
             guide_or_dot(), arc
         );
     }
     format!(
-        "[fleet chat] seat '{seat}' in room {room} — mentions, DMs and @all wake you between tool calls{scope}. First action ({SEATS_ONLY}): arm your beacon — {monitor}; {expiry}. {PROJECT_BEACON}{}{}\n{CV_LINE}",
+        "[fleet chat] seat '{seat}' in room {room} — mentions, DMs and @all wake you between tool calls{scope}. First action ({SEATS_ONLY}): arm your beacon — {call}; {expiry}. {PROJECT_BEACON}{}{}\n{CV_LINE}",
         guide.map_or_else(String::new, |g| format!(" See {g}")), arc
     )
 }
@@ -732,22 +721,28 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
 /// Drop `<seen_dir>/<slug>.json` under its lock and clear any prior post-compact tool claim.
 /// On contention defer the drop, not the epoch: PostCompact must never overwrite a vouched
 /// SessionStart marker or modify a busy seen file.
-fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
+fn drop_seen_file(seen_dir: &Path, session: &str, mark: impl FnOnce()) -> bool {
     crate::settle::prompt::release_post_compact_tool_claim(seen_dir, session);
     let slug = fleetd_infra::text::pk_slug(session, 60);
     let (seen, lock) = (seen_dir.join(format!("{slug}.json")), seen_dir.join(format!("{slug}.json.lock")));
-    if !seen_dir.is_dir() {
-        return true;
+    if !seen_dir.is_dir() && fs::create_dir_all(seen_dir).is_err() {
+        return false;
     }
     let lock_ok = fleetd_infra::fs::open_no_follow(&lock, OpenOptions::new().append(true).create(true), true)
         .and_then(|f| f.metadata()).is_ok_and(|m| m.is_file());
     if !lock_ok { return false; }
     match LockGuard::exclusive_until(&lock, Instant::now() + SEEN_LOCK_WAIT, COUNTERS_LOCK_STEP) {
-        Ok(held) => drop_locked_seen(&seen, &held),
+        Ok(held) => {
+            if !drop_locked_seen(&seen, &held) { return false; }
+            mark();
+            true
+        }
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             let pending = seen.with_extension("json.reset");
-            fleetd_infra::fs::open_no_follow(&pending, OpenOptions::new().write(true).create_new(true), true)
-                .is_ok() || reset_pending(&seen)
+            let deferred = fleetd_infra::fs::open_no_follow(&pending, OpenOptions::new().write(true).create_new(true), true)
+                .is_ok() || reset_pending(&seen);
+            if deferred { mark(); }
+            deferred
         }
         Err(_) => false,
     }
@@ -781,53 +776,56 @@ pub(crate) fn forget_seen_only(
         return true;
     }
     let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
-    drop_seen_file(&seen_dir, session)
+    drop_seen_file(&seen_dir, session, || {})
 }
 
-/// Promote `<seen_dir>/<slug>.json.epoch` to `{"source":"compact","vouch":"postcompact"}` on
-/// `PostCompact`, without overwriting an already-vouched `SessionStart(compact)` marker.
-pub(crate) fn promote_postcompact_epoch(
+/// Rotate the marker under the same lock that fences late seen writes. Preserve a
+/// vouched SessionStart byte for byte, but not its file identity across two folds.
+pub(crate) fn reset_postcompact(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
     daemon_home: Option<&str>,
     session: &str,
 ) {
-    if session.is_empty() {
-        return;
-    }
+    // Resolve the same named root as the context_epoch reader at the point of publication.
     let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
-    if !crate::settle::prompt::is_vouched_compact_epoch(&seen_dir, session) {
-        crate::settle::prompt::release_post_compact_tool_claim(&seen_dir, session);
-        let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
-        let _ = fs::remove_file(&path);
-        if fs::create_dir_all(&seen_dir).is_ok() {
-            let mut doc = PyJson::Object(Vec::new());
-            doc.set("source", PyJson::str("compact"));
-            doc.set("vouch", PyJson::str("postcompact"));
-            write_py_json_atomic(&path, &doc);
-            sweep_epochs(&seen_dir);
+    let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
+    let mark = || {
+        if crate::settle::prompt::is_vouched_compact_epoch(&seen_dir, session) {
+            if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&path, 4 << 20, false) {
+                let _ = fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o644 });
+            }
+        } else {
+            // A tool could claim the old epoch while we waited for the seen lock.
+            crate::settle::prompt::release_post_compact_tool_claim(&seen_dir, session);
+            write_epoch(&path, Some(&json!({"source":"compact", "vouch":"postcompact"})));
         }
-    }
+    };
+    // A broken seen path (e.g. a directory) must not suppress the boundary itself.
+    // As before, a missing or unreadable digest then means "say the rules".
+    if !drop_seen_file(&seen_dir, session, mark) { mark(); }
+    sweep_epochs(&seen_dir);
 }
 
 fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool {
-    if !drop_seen_file(seen_dir, session) {
-        return false;
-    }
-    mark_epoch(seen_dir, session, epoch);
-    true
+    let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
+    let dropped = drop_seen_file(seen_dir, session, || {
+        crate::settle::prompt::release_post_compact_tool_claim(seen_dir, session);
+        write_epoch(&path, epoch);
+    });
+    if dropped { sweep_epochs(seen_dir); }
+    dropped
 }
 
-fn mark_epoch(seen_dir: &Path, session: &str, epoch: Option<&Value>) {
-    crate::settle::prompt::release_post_compact_tool_claim(seen_dir, session);
-    let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
-    let _ = fs::remove_file(&path);
-    let Some(Value::Object(map)) = epoch else { return };
-    if map.is_empty() || fs::create_dir_all(seen_dir).is_err() { return; }
+/// Replace the old marker atomically, without an absent-marker window between folds.
+fn write_epoch(path: &Path, epoch: Option<&Value>) {
+    let Some(map) = epoch.and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+        let _ = fs::remove_file(path);
+        return;
+    };
     let mut doc = PyJson::Object(Vec::new());
     for (k, v) in map { doc.set(k, v.as_str().map_or_else(|| PyJson::Null, PyJson::str)); }
-    write_py_json_atomic(&path, &doc);
-    sweep_epochs(seen_dir);
+    write_py_json_atomic(path, &doc);
 }
 
 fn sweep_epochs(seen_dir: &Path) {

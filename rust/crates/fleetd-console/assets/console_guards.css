@@ -1,10 +1,15 @@
 /* The Guards page (crate::guards_page): a phone's width first. */
 .gds{max-width:44rem}
 /* One line between two blocks: the shell's own article and details rules are taken off. */
-.gd{padding:12px 0;border-top:1px solid var(--line);border-bottom:0;overflow-wrap:anywhere}
+.gd{margin:0;padding:12px 0;border-top:1px solid var(--line);border-bottom:0;overflow-wrap:anywhere}
 .gd:target{scroll-margin-top:5rem;outline:2px solid var(--accent);outline-offset:6px;border-radius:2px}
 .gds .gd-run{margin:0}
+.gds .press label.tick{display:flex;align-items:center;gap:10px;min-height:36px;margin:0;color:var(--fg)}
+.gds .press .tick input{width:20px;min-height:20px;margin:0;flex:none}
+.gd .press button.soft[value=back]{border-color:var(--line);color:var(--fg)}
 .gd h3{margin:0;font-size:var(--t-base)}
+/* One site folds into its line: the head stands in the summary, what it holds under the fold. */
+.gd>summary{margin:0;font-size:var(--t-base)}
 .gd p{margin:4px 0 0;max-width:none;font-size:var(--t-sm)}
 .gd small{color:var(--mut)}
 .gd .press{display:flex;flex-wrap:wrap;align-items:center;gap:6px;max-width:none;margin:8px 0 0}
@@ -14,3 +19,6 @@
 .gd-run{border-top:1px solid var(--line)}
 .gd-run summary{padding:12px 0;cursor:pointer;font-weight:600}
 .gd-run .gd{padding-left:12px}
+
+
+.gd-mark{outline:2px solid var(--accent);outline-offset:6px;border-radius:2px;scroll-margin-top:5rem}

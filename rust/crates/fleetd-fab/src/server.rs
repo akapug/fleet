@@ -134,7 +134,6 @@ const READ_LIVE: &[&str] = &[
     crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CREDITS_WRITTEN, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
     crate::engine::REQUIRE_TEST_NEEDS,
     crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::SPILL_WARM_WAIT_S, crate::engine::WARM_KIND_EXTRA_MAX_S,
-    crate::hot_quota::MODES_SETTING, crate::hot_quota::HEADROOM_GB_SETTING,
     "fab.shares", "fab.share_alarm_min",
     "artifact.error_exit", "ci.shell_compiler_use", "ci.compiler_use_default",
     crate::engine::RUSTC_RAM_TEMPS, "job.checkout_mount", "job.sccache_mount",
@@ -339,11 +338,16 @@ impl RpcDispatcher {
                     ReceiptMatch::Conflict {
                         expected_hash,
                         actual_hash,
+                        of,
                     } => {
+                        let names = match of.filter(|_| op == "job.submit") {
+                            Some(job) => format!(": it names job {job}, which was given another commit, patch, command or option; nothing ran now. Take another key, or none"),
+                            None => String::new(),
+                        };
                         return Err(FabError::with_details(
                             crate::ErrorCode::PayloadConflict,
                             format!(
-                                "idempotency_key '{key}' reused with different canonical payload"
+                                "idempotency_key '{key}' reused with different canonical payload{names}"
                             ),
                             json!({
                                 "expected_payload_hash": expected_hash,
@@ -890,12 +894,6 @@ impl RpcDispatcher {
             crate::engine::DISK_OVERFLOW_KEEPS => {
                 crate::engine::parse_overflow_keeps(&value).map_err(FabError::bad_request)?;
             }
-            crate::hot_quota::MODES_SETTING => {
-                crate::hot_quota::parse_modes(&value).map_err(FabError::bad_request)?;
-            }
-            crate::hot_quota::HEADROOM_GB_SETTING if !value.is_u64() => {
-                return Err(FabError::bad_request(format!("policy.{key} must be a whole number of GiB")));
-            }
             crate::node_gc::GC_CACHE_HOLD => {
                 crate::node_gc::parse_cache_hold(&value).map_err(FabError::bad_request)?;
             }
@@ -1003,9 +1001,6 @@ impl RpcDispatcher {
         if key == crate::engine::DISK_OVERFLOW_KEEPS {
             if let Some(stray) = crate::engine::overflow_keeps_strays(&value, &guard.snapshot().nodes) { return Err(FabError::bad_request(stray)); }
         }
-        if key == crate::hot_quota::MODES_SETTING {
-            if let Some(stray) = crate::hot_quota::stray_hosts(&value, &guard.snapshot().nodes) { return Err(FabError::bad_request(stray)); }
-        }
         // Durable first (crate::policy_file): the store keeps these settings for the process only, so a value fabd's
         // policy file does not hold came back as the file's at the next restart. Refused here, nothing changes.
         let written = by.map(|(actor, why)| crate::policy_file::write(ctx.config, key, Some(&value), actor, why, guard.snapshot().settings.get(key))).transpose()?;
@@ -1076,6 +1071,8 @@ impl RpcDispatcher {
 
     fn op_member_onboard(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let (project, seat, login) = (req_str(params, "project")?, req_str(params, "seat")?, req_str(params, "login")?);
+        // Where the front found the registered checkout's main (ci.shared_base by itself). One not taken stops no first test.
+        let origin = params.get("origin").and_then(Value::as_str).filter(|o| crate::project_config::first_test_origin(o));
         let mut guard = ctx.lock_store()?;
         ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
         // Only the trusted front has the box's settings and enrollment records. Require its prefix, not a
@@ -1140,7 +1137,8 @@ impl RpcDispatcher {
             name: project.to_owned(), description: String::new(), created_ms: at_ms, extra: BTreeMap::from([(ONBOARDED_KEY.to_owned(), record)]),
         });
         snap.repos.insert(repo_key.clone(), Repo {
-            project: project.to_owned(), name: project.to_owned(), default_branch: "main".to_owned(), created_ms: at_ms, extra: BTreeMap::new(),
+            project: project.to_owned(), name: project.to_owned(), default_branch: "main".to_owned(), created_ms: at_ms,
+            extra: origin.map(|o| (crate::project_config::REPO_ORIGIN_KEY.to_owned(), json!(o))).into_iter().collect(),
         });
         for cap in ONBOARD_HELD_CAPS {
             Self::hold_grant(guard.snapshot_mut(), Grant {
@@ -4595,8 +4593,8 @@ impl RpcDispatcher {
             Some(format!("{} {how}", j.job_id))
         }).collect();
         if !jobs.is_empty() { return refused(jobs.join(", ")); }
-        // A node carries several bookings: every live one, a displaced one too, keeps its record.
-        if let Some(b) = snap.bookings.on(host).iter().filter(|b| b.stands(now)).chain(snap.displaced_bookings.live_on(host, now)).max_by_key(|b| b.expires_ms) {
+        // A node carries several bookings: every standing one, a displaced or planned one too, keeps its record.
+        if let Some(b) = snap.bookings.on(host).iter().filter(|b| b.stands(now)).chain(snap.displaced_bookings.on(host).iter().filter(|b| b.stands(now))).max_by_key(|b| b.expires_ms) {
             return refused(format!("{} has it booked for {} more min (fab book {host} end)", b.owner, b.expires_ms.saturating_sub(now) / 60_000));
         }
         let hold = forget_node(guard.snapshot_mut(), host);
@@ -4844,8 +4842,11 @@ impl RpcDispatcher {
             }
             let taken = ctx.node_gc.taken_lines(host, i64::try_from(crate::now_ms() / 1000).unwrap_or(0));
             if !taken.is_empty() {
-                report.push_str(&format!("what its passes took or moved in the last 7 days, oldest first ({} lines):\n", taken.len()));
-                for line in taken { report.push_str(&line); report.push('\n'); }
+                // The whole of it buried the inventory: 6 lines on top of 5,997.
+                let from = taken.len().saturating_sub(20);
+                let rest = if from > 0 { format!("; the {from} before them: {}", ctx.node_gc.taken_path().display()) } else { String::new() };
+                report.push_str(&format!("what its passes took or moved in the last 7 days, the newest {} of {}, oldest first{rest}:\n", taken.len() - from, taken.len()));
+                for line in &taken[from..] { report.push_str(line); report.push('\n'); }
             }
             report.push_str("gc-sum: freed_bytes=0\n");
             return Ok(json!({
@@ -8112,14 +8113,14 @@ mod effective_policy_tests {
         svc.dispatch("root", "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["*"], "repos": ["r"]})).unwrap();
         let sub = svc.dispatch("seat-a", "job.submit", json!({
             "project": "p", "repo": "r", "command": ["true"], "key": "key-ended-1",
-            "serves": {"seat": "fleet-demovc-qwen-2", "lane": "lane/demo"}
+            "serves": {"seat": "fleet-demoxc-qwen-2", "lane": "lane/demo"}
         })).unwrap();
         let ended_id = sub["job"].as_str().unwrap().to_owned();
         svc.dispatch("seat-a", "job.cancel", json!({"project": "p", "job": &ended_id, "key": "key-cancel-1"})).unwrap();
         let sub_q = svc.dispatch("seat-a", "job.submit", json!({
             "project": "p", "repo": "r", "command": ["true"], "key": "key-queued-1",
             "placement": {"exclude_hosts": ["local"]},
-            "serves": {"seat": "fleet-demovc-qwen-2", "lane": "lane/wait"}
+            "serves": {"seat": "fleet-demoxc-qwen-2", "lane": "lane/wait"}
         })).unwrap();
         let queued_id = sub_q["job"].as_str().unwrap().to_owned();
 

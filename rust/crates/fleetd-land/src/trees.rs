@@ -218,7 +218,7 @@ mod only_takes_out {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: false-green: Go, Python, JS/TS and shell tests outside a tests/ folder were counted as product code in the landed answer.
+    // danger: reached-people: Go, Python, JS/TS and shell tests outside a tests/ folder were counted as product code in the landed answer.
     #[test]
     fn non_rust_test_files_count_as_tests_not_code() {
         for p in ["checks/exportdecides_test.go", "scripts/test_alpha.py", "pkg/a_test.py", "web/app.test.ts", "web/app.spec.js", "web/__tests__/a.js", "scripts/land-gate-test"] {

@@ -1,0 +1,10 @@
+#!/bin/bash
+# herdr holds the agents' windows in place of tmux (BOX_WINDOWS=herdr)
+set -euo pipefail
+check() { herdr --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "tools/herdr is written for x86_64, this is $(uname -m)" >&2; exit 1; }
+d=$(mktemp -d /tmp/box-tool.XXXXXX); cd "$d"
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/herdrdev/herdr/releases/latest/download/herdr-linux-x86_64 -o herdr
+install -m 755 herdr /usr/local/bin/herdr
+check

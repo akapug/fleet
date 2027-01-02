@@ -490,7 +490,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
             crate::owner::asks::notify_owner_ask_task_state(t.root(), t.chat.as_ref(), &row, &from_state, &to_state, by, &reason);
         }
     }
-    if out.gave.as_ref().is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(by)) {
+    if out.gave.as_ref().is_some_and(|made| made.0.eq_ignore_ascii_case(by)) {
         let union = Settings::load(t.root()).and_then(|st| t.union_rows(&st));
         verbs::after_add(t, &mut out, by, Some(&union));
     }
@@ -652,7 +652,7 @@ fn step_row(
     }
     let got = create(r, "task", Some(rid), &fields, by, roster, dry);
     // A row this call made: its filer is told what it now holds, once the record is free.
-    let made = got.as_ref().ok().filter(|_| !dry).map(|row| (s(row, "owner").to_owned(), rid.to_owned()));
+    let made = got.as_ref().ok().filter(|_| !dry).map(|row| Box::new((s(row, "owner").to_owned(), rid.to_owned())));
     let mut say = answer(say, got, &[]);
     say.gave = made;
     (say, None)

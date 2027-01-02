@@ -1,7 +1,7 @@
 (() => {
 const $ = s => document.querySelector(s), field = s => $("#file-" + s), key = document.body.dataset.key;
 if (!key) return;
-const store = window.sessionStorage, slot = id => "arc.decide.draft." + id;
+const store = window.localStorage, slot = id => "arc.decide.draft." + id;
 function drafts() {
   for (const box of document.querySelectorAll("main .card[data-id] textarea[data-draft]"))
     if (box.value ||= store?.getItem(slot(box.closest(".card").dataset.id)) || "") box.closest("details").open = true;

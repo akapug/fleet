@@ -1,16 +1,15 @@
 //! `Presence` answers where an item stands in the code that runs, at one commit: present, gone, or a refusal measured
-//! from its source's last change. Its git runs in the `heal-presence` job, outside the lock `look`/`owner` readers
+//! from its source's last change. Its git runs in the `heal-presence` job, outside the lock `look` readers
 //! take; the answers are published under it in one assignment. Unbound (no git, no ref) or unreadable, every item reads
 //! present: presence only ever quiets an item, so a doubt keeps it judged.
 
-use super::pytop::PyTop;
 use super::{Fold, HealNow};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::land_passes::{Checkout, GitRun, Measured};
 use crate::{Bones, Mounter};
 use fleetd_infra::regex::{python, Regex};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,15 +24,6 @@ fn git_out(git: &GitRun, args: &[&str]) -> Result<String, String> {
         let said = a.err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         Err(format!("git {} exited {}{}", args.join(" "), a.code, if said.is_empty() { String::new() } else { format!(": {said}") }))
     }
-}
-
-fn git_show(git: &GitRun, spec: &str) -> Result<Option<String>, String> {
-    let a = (git)(&["show", spec])?;
-    Ok((a.code == 0).then_some(a.out))
-}
-
-fn module_file(module: &str) -> String {
-    format!("{}.py", module.replace('.', "/"))
 }
 
 fn slug_pattern(slug: &str) -> Option<(Regex, Vec<String>)> {
@@ -67,19 +57,6 @@ fn holds(line: &str, pattern: &Regex, words: &[String]) -> bool {
     false
 }
 
-fn owner_seat(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn declared_owner(source: Option<&str>) -> Option<String> {
-    let top = PyTop::scan(source.unwrap_or(""));
-    top.strings
-        .iter()
-        .find(|(k, _)| k == "FLEET_TEST_OWNER")
-        .map(|(_, v)| v.clone())
-        .filter(|v| owner_seat(v))
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
     Present,
@@ -88,14 +65,6 @@ pub enum Look {
     Gone(String),
     /// `{"since": epoch, "files": [...]}`: a refusal measured from its source's last change.
     Since { since: f64, files: Vec<String> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnerAnswer {
-    Pending,
-    Seat(String),
-    /// Read with no declaration (or unbound): the caller falls back.
-    NoSeat,
 }
 
 #[derive(Clone, Debug)]
@@ -111,8 +80,6 @@ struct Inner {
     paths: Vec<String>,
     /// (sha, commit time, {item: answer}).
     published: Option<(String, f64, BTreeMap<String, Answer>)>,
-    /// {item: declared owner seat} at the published commit, read in poll.
-    owners: HashMap<String, Option<String>>,
     wanted: HashSet<String>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     greps: u64,
@@ -139,7 +106,6 @@ impl Presence {
                 git_ref: String::new(),
                 paths: Vec::new(),
                 published: None,
-                owners: HashMap::new(),
                 wanted: HashSet::new(),
                 wake: None,
                 greps: 0,
@@ -156,7 +122,7 @@ impl Presence {
         inner.paths = paths;
     }
 
-    /// Register a waker called (outside the lock) whenever `look`/`owner` adds a new `wanted` item.
+    /// Register a waker called (outside the lock) whenever `look` adds a new `wanted` item.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         hold(&self.inner).wake = Some(wake);
     }
@@ -195,30 +161,9 @@ impl Presence {
         }
         out
     }
-
-    pub fn owner(&self, item: &str) -> OwnerAnswer {
-        let (out, wake) = {
-            let mut inner = hold(&self.inner);
-            if !Self::bound(&inner) {
-                return OwnerAnswer::NoSeat;
-            }
-            match inner.owners.get(item) {
-                Some(Some(seat)) => (OwnerAnswer::Seat(seat.clone()), None),
-                Some(None) => (OwnerAnswer::NoSeat, None),
-                None => {
-                    let wake = inner.wanted.insert(item.to_string()).then(|| inner.wake.clone()).flatten();
-                    (OwnerAnswer::Pending, wake)
-                }
-            }
-        };
-        if let Some(w) = wake {
-            w();
-        }
-        out
-    }
 }
 
-type Looked = Result<(Answer, Option<(String, Option<String>)>), String>;
+type Looked = Result<Answer, String>;
 
 fn look_item(git: &GitRun, paths: &[String], item: &str, sha: &str, greps: &mut u64) -> Looked {
     *greps += 1;
@@ -226,26 +171,7 @@ fn look_item(git: &GitRun, paths: &[String], item: &str, sha: &str, greps: &mut 
     if item.starts_with("guard:") {
         return look_guard(git, paths, item, sha, &short);
     }
-    if item == "pinned-lane" || item.starts_with("store:") {
-        return Ok((Answer::Present, None));
-    }
-    let (path, name) = item.split_once(':').map_or((item, ""), |(p, n)| (p, n));
-    let path = if name.is_empty() { module_file(item) } else { path.to_string() };
-    let source = match git_show(git, &format!("{sha}:{path}"))? {
-        Some(s) => s,
-        None => {
-            // A file gone from the running tree declares no owner: record it as read with no declaration, so it falls
-            // back (keeper's episode seat, then the lead) instead of reading PENDING forever.
-            return Ok((Answer::Gone(format!("{path} is not in the tree at {short}")), Some((item.to_string(), None))));
-        }
-    };
-    // Record the declared owner (None when the file declares none) so `owner()` answers for every item it has read.
-    let owner = declared_owner(Some(&source));
-    let owner_update = Some((item.to_string(), owner));
-    if !name.is_empty() && !PyTop::scan(&source).names.contains(name) {
-        return Ok((Answer::Gone(format!("{path} defines no {name} at {short}")), owner_update));
-    }
-    Ok((Answer::Present, owner_update))
+    Ok(Answer::Present)
 }
 
 fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str) -> Looked {
@@ -259,7 +185,7 @@ fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str
         }
     };
     let Some((pattern, words)) = slug_pattern(slug) else {
-        return Ok((Answer::Present, None));
+        return Ok(Answer::Present);
     };
     let pat = pattern.as_str().to_string();
     let mut args: Vec<String> = vec!["grep".into(), "-i".into(), "-E".into(), "-e".into(), pat, sha.to_string(), "--".into()];
@@ -281,21 +207,18 @@ fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str
         }
     }
     if files.is_empty() {
-        return Ok((
-            Answer::Gone(format!("no code at {short} holds its text ({})", slug.replace('-', " "))),
-            None,
-        ));
+        return Ok(Answer::Gone(format!("no code at {short} holds its text ({})", slug.replace('-', " "))));
     }
     let mut largs: Vec<String> = vec!["log".into(), "-1".into(), "--format=%ct".into(), sha.to_string(), "--".into()];
     largs.extend(files.iter().cloned());
     let lrefs: Vec<&str> = largs.iter().map(String::as_str).collect();
     let changed = (git)(&lrefs)?.out.trim().to_string();
     if changed.is_empty() {
-        return Ok((Answer::Present, None));
+        return Ok(Answer::Present);
     }
     let since = changed.parse::<f64>().unwrap_or(0.0);
     let shown: Vec<String> = files.iter().take(4).cloned().collect();
-    Ok((Answer::Since { since, files: shown }, None))
+    Ok(Answer::Since { since, files: shown })
 }
 
 pub struct PresenceJob {
@@ -357,16 +280,10 @@ impl Body for PresenceJob {
         }
         let mut greps = 0u64;
         let mut fresh: Vec<(String, Answer)> = Vec::new();
-        let mut owner_updates: Vec<(String, Option<String>)> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for item in &todo {
             match look_item(&git, &paths, item, &sha, &mut greps) {
-                Ok((answer, owner)) => {
-                    if let Some(u) = owner {
-                        owner_updates.push(u);
-                    }
-                    fresh.push((item.clone(), answer));
-                }
+                Ok(answer) => fresh.push((item.clone(), answer)),
                 Err(_) => failed.push(item.clone()),
             }
         }
@@ -380,16 +297,12 @@ impl Body for PresenceJob {
             BTreeMap::new()
         };
         for item in &failed {
-            // unread, not read-and-empty: drop it from the answers and the owners so the SAME commit retries it.
+            // unread, not read-and-empty: drop it from the answers so the SAME commit retries it.
             answers.remove(item);
-            inner.owners.remove(item);
         }
         for (item, answer) in fresh {
             answers.insert(item.clone(), answer);
             inner.wanted.remove(&item);
-        }
-        for (item, owner) in owner_updates {
-            inner.owners.insert(item, owner);
         }
         inner.published = Some((sha.clone(), at, answers));
         inner.generation += 1;
@@ -487,33 +400,45 @@ mod tests {
     use crate::land_passes::GitAnswer;
     use std::time::SystemTime;
 
-    /// A git that answers rev-parse/log/show for one commit; `grep` finds nothing (rc 1 is an answer, not a fault).
+    /// A git that answers rev-parse/log for one commit; `grep` finds `live-guard` and misses anything else.
     fn git() -> GitRun {
         Arc::new(|args: &[&str]| -> Result<GitAnswer, String> {
-            let out = match args[0] {
-                "rev-parse" => "abc123def456\n".to_string(),
-                "log" => "1700000000\n".to_string(),
-                "show" => "FLEET_TEST_OWNER = \"seat-x\"\n\ndef helper():\n    pass\n".to_string(),
-                _ => String::new(),
-            };
-            let code = if args[0] == "grep" { 1 } else { 0 };
-            Ok(GitAnswer { code, out, err: String::new() })
+            match args[0] {
+                "rev-parse" => Ok(GitAnswer { code: 0, out: "abc123def456\n".into(), err: String::new() }),
+                "log" => Ok(GitAnswer { code: 0, out: "1700000000\n".into(), err: String::new() }),
+                "grep" => {
+                    let pat = args.get(4).copied().unwrap_or("");
+                    if pat.contains("live") {
+                        Ok(GitAnswer {
+                            code: 0,
+                            out: "abc123def456:guards.py:refuse: live guard\n".into(),
+                            err: String::new(),
+                        })
+                    } else {
+                        Ok(GitAnswer { code: 1, out: String::new(), err: String::new() })
+                    }
+                }
+                _ => Ok(GitAnswer { code: 0, out: String::new(), err: String::new() }),
+            }
         })
     }
 
     #[test]
     fn presence_pending_then_published() {
         let p = Presence::new();
-        assert_eq!(p.look("tests/test_x.py:helper", None), Look::Present);
-        assert_eq!(p.owner("tests/test_x.py:helper"), OwnerAnswer::NoSeat);
+        assert_eq!(p.look("store:noisy", None), Look::Present);
+        assert_eq!(p.look("guard:x:live-guard", None), Look::Present);
         p.bind(git(), "HEAD", vec!["*.py".into()]);
-        assert_eq!(p.look("tests/test_x.py:helper", None), Look::Pending);
-        assert_eq!(p.owner("tests/test_x.py:helper"), OwnerAnswer::Pending);
+        assert_eq!(p.look("store:noisy", None), Look::Pending);
+        assert_eq!(p.look("guard:x:live-guard", None), Look::Pending);
         let mut ctx = Ctx::for_test(SystemTime::now());
         let mut job = PresenceJob::new(Arc::clone(&p));
         assert_eq!(job.run(&mut ctx), Outcome::Changed);
-        assert_eq!(p.look("tests/test_x.py:helper", None), Look::Present);
-        assert_eq!(p.owner("tests/test_x.py:helper"), OwnerAnswer::Seat("seat-x".into()));
+        assert_eq!(p.look("store:noisy", None), Look::Present);
+        assert_eq!(
+            p.look("guard:x:live-guard", None),
+            Look::Since { since: 1_700_000_000.0, files: vec!["guards.py".into()] }
+        );
         assert_eq!(job.run(&mut ctx), Outcome::Unchanged);
         // A guard item whose text no commit holds reads gone, and discharges an obligation as earned out.
         p.look("guard:x:missing-guard", None);

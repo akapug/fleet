@@ -1,0 +1,68 @@
+#!/bin/bash
+# A box from setup.json by the one command, and what the description promises: the agents know our way of working, answer, test,
+# and land a change; nothing private is in the image; and what the cleaners would take, by name and age, with nothing taken.
+# Run as `walk` is run (see its head) with --memory-gb 16. WITH names tools for more room; NO_AGENTS=1 leaves the agents' part out.
+set -u
+cd "$(dirname "$0")" || exit 1
+: "${BOX_MODEL_URL:?}"
+n=setup red=0
+export BOX_BUILD="--network none" BOX_CONSOLE_PORT=0
+ok() { echo "OK $*"; }
+no() { echo "RED $*"; red=1; }
+# The address of the model server stays out of the log.
+x() { timeout "${T:-120}" docker exec -w /state/box $n bash -c "$1" 2>&1 | sed -u "s#${BOX_MODEL_URL%/v1}#http://HOST:PORT#g"; }
+rel=(); [ ! -e "${FAB_INPUT_DIR:-}/install" ] || rel=(--release "$FAB_INPUT_DIR")
+t=$SECONDS; ./up "$BOX_MODEL_URL" --name $n --with "${WITH:-}" ${rel[@]+"${rel[@]}"} --network none -e BOX_CONSOLE_PORT 2>&1 | sed -u "s#$BOX_MODEL_URL#http://HOST:PORT/v1#g"; [ "${PIPESTATUS[0]}" = 0 ] || { no 'up failed'; exit 1; }; echo "== up ended after $((SECONDS - t)) s; image $(($(docker image inspect -f '{{.Size}}' fleet-box) / 1048576)) MiB"
+docker logs $n 2>&1 | grep -q '^Ready' && ok 'one command, and the agents are ready' || { no 'the agents are not ready'; x 'tail -60 $HOME/.fleet/_global/box.log'; }
+[ "$(x 'id -un')" = agent ] && ok 'the box runs as an ordinary user' || no "it runs as $(x 'id -un')"
+
+echo '#### what differs from the file'; x 'box-setup compare box' | tee /tmp/compare
+tail -1 /tmp/compare | grep -q '^nothing differs' && ok 'nothing differs from the file' || no 'it differs from its own file'
+x 'fleet settings get inject.enabled; fleet store counts | head -4; fleet culture check arc | tail -3; fleet seat list; fleet team box | head -12; cat ~/.fleet/_global/settings.json'
+
+if [ -z "${NO_AGENTS:-}" ]; then
+echo '#### the agents'
+said() { local t=$SECONDS; while [ $((SECONDS - t)) -lt "$3" ]; do x 'fleet chat read --room box --last 30' | grep -E "ago $1( ↳.*)?: .*$2" && { ok "$1 said it after $((SECONDS - t)) s"; return; }; sleep 3; done; no "$1 did not say $2 in $3 s"; x 'fleet chat read --room box --last 10'; x "box-look --text $1" | tail -30; }
+a=$(x 'fleet seat list' | awk 'NR == 2 {print $1}')
+x "fleet chat post --room box '@$a What is 17 times 23? Say the number here in the room.'" >/dev/null; said "$a" 391 240
+x "fleet chat post --room box '@$a Setup check: load the build skill with your skill tool and confirm it loaded by replying SKILL- and its work loop steps.'" >/dev/null; said "$a" 'SKILL-' 240
+# Not of the lead: what a person wishes it keeps off main until they say keep.
+b=$(x 'fleet seat list' | awk 'NR == 3 && /^box-/ {print $1}'); b=${b:-$a}
+x "fleet chat post --room box '@$b Please make a small program sum.py that adds the numbers it gets as arguments, and test_sum.py with three checks by unittest. Take a lane, run the tests, commit, and hand it in the way your guide says, until it is on main. Then say here LANDED- and the commit id.'" >/dev/null; said "$b" 'LANDED-' 900
+x 'git fetch -q; git log --format="%h %an %s" -5 origin/main; git show --stat origin/main | tail -5'
+x 'cd /tmp && rm -rf m && git clone -q /state/box.git m && cd m && python3 -m unittest 2>&1 | tail -3' | grep -q '^OK' && ok 'what is on main passes its tests' || no 'main holds no passing test'
+
+echo '#### what an agent has as its first words'
+x 'f=$(ls -d $HOME/.fleet/_global/seats/*/opencode/config/fleet-seat-guide.md | head -1); wc -c "$f"; ls $HOME/.claude/skills | wc -l'
+fi
+echo '#### what the cleaners would take: nothing is taken'
+# What stands about after two weeks, each by the program that leaves it.
+x 'cd $HOME/.trash 2>/dev/null || mkdir -p $HOME/.trash && cd $HOME/.trash
+  o=$(date -u -d "15 days ago" +%Y%m%dT%H%M%SZ); y=$(date -u -d "1 day ago" +%Y%m%dT%H%M%SZ)
+  mkdir -p gcloop/$o/logs gcloop/$y/logs work-gc/$o/box a-persons-notes a-persons-clone $HOME/.cache/go-build/00 $HOME/.npm/_cacache
+  echo old >gcloop/$o/logs/box-server.log.1; echo new >gcloop/$y/logs/box-server.log.1; echo note >a-persons-notes/note.txt
+  git clone -q /state/box.git work-gc/$o/box/a-lane; git clone -q /state/box.git a-persons-clone/c
+  find a-persons-notes a-persons-clone gcloop/$o work-gc/$o $HOME/.cache/go-build $HOME/.npm -exec touch -h -d "15 days ago" {} +
+  for l in landed-lane open-lane; do git -C /state/box worktree add -q -b lane/$l /state/box-lane-$l origin/main; done
+  cd /state/box-lane-open-lane && echo work >work.txt && git add work.txt && git commit -qm "work nobody landed"
+  find /state/box-lane-* /state/box/.git/worktrees -exec touch -h -d "15 days ago" {} +'
+x 'fleet settings get trash.reap_apply; fleet settings get disk.auto_apply; fleet settings get gcloop.worktree_auto_apply
+  for s in retention trash-reap disk work-gc retire-rooms seat-archive; do echo "--- $s"; fleet gc --step $s --dry --wait; done
+  for f in $(find $HOME/.fleet $HOME/.fab $HOME/.trash -name "*.jsonl" -mmin -3 | xargs grep -l would-delete); do echo "--- the list $f"; cut -c1-400 $f; done; find $HOME/.trash -maxdepth 3 | sort'
+echo '#### scan of what the box holds'
+# Shapes only: which names are ours is known on our own computer, and the parts are read there before they come here.
+docker exec -u 0 $n bash -c 'cd / && grep -rInE "\\b(100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|192\\.168|10\\.[0-9]+)\\.[0-9]+\\.[0-9]+\\b|[A-Za-z0-9._-]+@(gmail|hotmail|outlook|icloud)\\.|/home/[a-z]|tail[0-9a-f]{6}\\.ts\\.net|\\b(sk|ghp|gho|xox[bp])[-_][A-Za-z0-9_-]{20}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|[Oo]wner, verbatim|[Oo]wner[ (]+(20[0-9]{2}-)?[0-9]{1,2}-[0-9]{2}" opt/box state/.fleet/_global/seats state/.fleet/_global/settings.json' | grep -vF "${BOX_MODEL_URL%/v1}" | cut -c1-260 >/tmp/scan
+[ -s /tmp/scan ] && { no "$(wc -l </tmp/scan) lines"; head -40 /tmp/scan; } || ok 'no address, sign-in, key, home folder or dated word of a person'
+id=$(docker inspect -f '{{.Id}}' $n); echo "MEM now $(($(cat /sys/fs/cgroup/docker/$id/memory.current) / 1048576)), most $(($(cat /sys/fs/cgroup/docker/$id/memory.peak) / 1048576)) MiB; disk of the volume $(x 'du -sm /state 2>/dev/null | cut -f1') MB"
+# A new container on the same folder, with the programs of --input where some were handed in.
+if [ -z "${NO_AGENTS:-}" ]; then
+  echo '#### a test through Fab, in the box'
+  ./with-input; docker rm -f $n >/dev/null
+  docker run -d --name $n --network none --memory 4g --cpus 2 -v $n:/state -e BOX_MODEL_URL -e BOX_CONSOLE_PORT fleet-box >/dev/null
+  for _ in $(seq 240); do docker logs $n 2>&1 | grep -q '^Ready' && break; sleep 1; done
+  x "cd /tmp/m 2>/dev/null || git clone -q /state/box.git /tmp/m; cd /state/box && git pull -q; ls"
+  T=300 x 'cd /state/box && fab test -- python3 -m unittest' >/tmp/fabtest; tail -15 /tmp/fabtest
+  grep -qE 'Ran [1-9][0-9]* test' /tmp/fabtest && grep -q 'exit=0\|SUCCEEDED' /tmp/fabtest && ok 'fab test runs the project tests in the box' || { no 'fab test did not run them'; x 'tail -20 $HOME/.fleet/_global/box.log'; }
+fi
+docker rm -f $n >/dev/null
+exit $red

@@ -133,19 +133,6 @@ fn opens_turn(d: &Value) -> bool {
         && !flag("isCompactSummary")
 }
 
-/// [`load`] over bytes already in hand: the child may have the file's tail, not its path.
-pub fn parse(raw: &[u8]) -> Vec<Record> {
-    let mut out = Vec::new();
-    for (i, line) in raw.split(|b| *b == b'\n').enumerate() {
-        if let Ok(d) = serde_json::from_slice::<Value>(line) {
-            if d.is_object() {
-                out.push((i as i64 + 1, d));
-            }
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
     pub dev: u64,
@@ -244,16 +231,6 @@ pub(crate) fn digest_prefix(file: impl Read, size: u64) -> std::io::Result<(Stri
 pub enum Refused {
     Why(String),
     OverBound(crate::fold::OverBound),
-}
-
-impl Refused {
-    /// The refusal's words: the reason, or the over-bound fold's JSON numbers.
-    pub fn why(&self) -> &str {
-        match self {
-            Refused::Why(why) => why,
-            Refused::OverBound(over) => &over.why,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

@@ -237,10 +237,6 @@ impl<'a> ShippedView<'a> {
         resolve_from_map(self.overrides, key)
     }
 
-    pub fn int(&self, key: &str) -> i64 {
-        as_i64_val(&self.value(key)).unwrap_or(0)
-    }
-
     pub fn number(&self, key: &str) -> f64 {
         as_f64_val(&self.value(key)).unwrap_or(0.0)
     }
@@ -394,6 +390,20 @@ impl ShippedSettings {
     /// for a key the catalog does not hold.
     pub fn value(&self, key: &str) -> Value {
         resolve_from_map(&self.overrides, key)
+    }
+
+    /// `key`'s words value, returning `None` when `settings.json` is broken or holds a malformed override for `key`
+    /// rather than silently falling back to a shipped empty list that could hide a recorded refusal.
+    pub fn strict_words_value(&self, key: &str) -> Option<Value> {
+        if self.broken.is_some() { return None; }
+        if let Some(raw) = self.raw_overrides.get(key) {
+            if !raw.as_array().is_some_and(|w| w.iter().all(Value::is_string))
+                && crate::settings_keyed::parse_delta(raw).is_none()
+            {
+                return None;
+            }
+        }
+        Some(self.value(key))
     }
 
     pub fn bool(&self, key: &str) -> bool {

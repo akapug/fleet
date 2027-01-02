@@ -30,9 +30,7 @@ const DISK_READ_MAX: u64 = 16 << 20;
 /// The kept git answers about named commits (`crate::kept::Saved`), beside it.
 const SETTLED_FILE: &str = "board-settled.ckpt";
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use fleetd_infra::heap::locked as lock;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Answer {
@@ -50,8 +48,7 @@ impl Answer {
         Answer { stdout: String::new(), stderr: format!("{line}\n"), code }
     }
 
-    /// This walked board as `actor` reads it now (`board::seen_by`), `json` naming which rendering it is.
-    fn seen_by(mut self, duty: &Env, st: &Settings, json: bool, actor: Option<&str>) -> Answer {
+    fn seen_by(mut self, duty: &Env, st: &Settings, json: bool, actor: Option<&str>, lane: Option<&str>) -> Answer {
         if self.stdout.is_empty() {
             return self;
         }
@@ -59,6 +56,12 @@ impl Answer {
             return Answer::fail(1, board::CLAIMS_UNREAD);
         };
         self.stdout = board::seen_by(&self.stdout, json, actor, &grants);
+        if let Some(lane) = lane {
+            match board::filter_lane(&self.stdout, json, lane) {
+                Ok(filtered) => self.stdout = filtered,
+                Err(line) => return Answer::fail(2, &line),
+            }
+        }
         self
     }
 }
@@ -565,12 +568,12 @@ impl Gate {
         actor: Option<&str>,
         left: Duration,
     ) -> Answer {
-        let (root, all, json) = match board::question(args, cwd) {
+        let (root, all, json, lane) = match board::question(args, cwd) {
             Ok(question) => question,
             Err(say) => return Answer::of(&say),
         };
         let key: Key = (root, all);
-        let seen = |answer: Answer| answer.seen_by(duty, st, json, actor);
+        let seen = |answer: Answer| answer.seen_by(duty, st, json, actor, lane.as_deref());
 
         // A kept board is the answer at once, whatever its age inside the stale bound: young while its walk is
         // within work.board_kept_s, STALE with its measured age past it, the re-read running behind on the gate's

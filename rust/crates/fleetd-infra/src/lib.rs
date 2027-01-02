@@ -97,6 +97,7 @@ pub mod fs;
 #[cfg(unix)]
 pub mod gcmounts;
 pub mod glob;
+pub mod git;
 pub mod gitstore;
 #[cfg(unix)]
 pub mod guardhooks;
@@ -108,6 +109,7 @@ pub mod heap;
 #[cfg(unix)]
 pub mod heapsites;
 pub mod helperplaces;
+pub mod hostname;
 pub mod http;
 pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -119,6 +121,9 @@ pub mod startmode;
 pub mod json;
 #[cfg(unix)]
 pub mod ledger;
+/// A ledger's fold, written down for the reader that starts after the one that made it.
+#[cfg(unix)]
+pub mod folds;
 #[cfg(unix)]
 pub mod ledger_resume;
 pub mod lines;
@@ -168,7 +173,6 @@ pub mod plural;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod proc;
 pub mod programtext;
-pub mod proc_events;
 pub mod people_list;
 pub mod phoneline;
 pub mod pushproof;

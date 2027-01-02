@@ -328,12 +328,7 @@ pub fn announce_unread_settings_for_version(
 
 /// A start by hand that is ready says what the person needs on their terminal: it runs, where the console is, what to do
 /// next, and the file every other line went to (`fleetd_infra::hand_start`). Any other start says nothing here.
-/// `unread`: settings of theirs this release does not read (`settings::unread_entries`).
-pub fn welcome(unread: &[fleetd_store::settings::products::UnreadEntry]) {
-    welcome_products(unread, &[]);
-}
-
-/// As [`welcome`], keeping Fleet and Fab unread counts separate so the diff hint names whichever product(s) hold them.
+/// Keeps Fleet and Fab unread counts separate (`settings::unread_entries_with_fab`) so the diff hint names whichever product(s) hold them.
 pub fn welcome_products(
     fleet: &[fleetd_store::settings::products::UnreadEntry],
     fab: &[fleetd_store::settings::products::UnreadEntry],

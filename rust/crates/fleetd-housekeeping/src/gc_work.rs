@@ -187,6 +187,9 @@ pub struct RunOut {
     pub landed_unread: u64,
     /// The lanes whose unpushed commits went to their own name on the remote.
     pub pushed: Vec<Value>,
+    pub dirty_rescue_mode: Option<String>,
+    pub dirty_rescue_candidates: Vec<Value>,
+    pub dirty_rescue_rescued: Vec<Value>,
     pub status_deferred_max_passes: Option<i64>,
     pub counts: Map<String, Value>,
     pub trash_bound: Option<Value>,
@@ -216,6 +219,7 @@ pub struct Walk<'a> {
 fn walk_doc(out: &RunOut, done: &[String], started_at: i64, apply: bool, sources: &[PathBuf]) -> Value {
     json!({"v": WALK_V, "started_at": started_at, "apply": apply, "done": done, "lines": out.lines, "acts": out.acts, "would": out.would,
         "errors": out.errors, "refusals": out.refusals, "judged_rooms": out.judged_rooms, "landed": out.landed, "landed_unread": out.landed_unread, "pushed": out.pushed, "counts": out.counts,
+        "dirty_rescue_mode": out.dirty_rescue_mode, "dirty_rescue_candidates": out.dirty_rescue_candidates, "dirty_rescue_rescued": out.dirty_rescue_rescued,
         "status_deferred_max_passes": out.status_deferred_max_passes, "sources": sources})
 }
 
@@ -238,6 +242,9 @@ fn walk_back(doc: &Value, apply: bool) -> Option<(RunOut, Vec<String>, i64, Vec<
         landed: held(doc, "landed")?,
         landed_unread: held(doc, "landed_unread")?,
         pushed: held(doc, "pushed")?,
+        dirty_rescue_mode: held(doc, "dirty_rescue_mode").unwrap_or_default(),
+        dirty_rescue_candidates: held(doc, "dirty_rescue_candidates").unwrap_or_default(),
+        dirty_rescue_rescued: held(doc, "dirty_rescue_rescued").unwrap_or_default(),
         status_deferred_max_passes: held(doc, "status_deferred_max_passes")?,
         counts: held(doc, "counts")?,
         trash_bound: None,
@@ -268,6 +275,17 @@ fn repository(out: &mut RunOut, key: &str, got: Result<Value, String>) {
     out.judged_rooms.extend(words("judged_rooms"));
     out.acts.extend(words("names_retired").into_iter().map(|n| json!(["lane-name", format!("{key} {n}")])));
     out.pushed.extend(got.get("pushed").and_then(Value::as_array).cloned().unwrap_or_default());
+    if let Some(dr) = got.get("dirty_rescue").and_then(Value::as_object) {
+        if out.dirty_rescue_mode.is_none() {
+            out.dirty_rescue_mode = dr.get("mode").and_then(Value::as_str).map(str::to_owned);
+        }
+        if let Some(cands) = dr.get("candidates").and_then(Value::as_array) {
+            out.dirty_rescue_candidates.extend(cands.iter().cloned());
+        }
+        if let Some(rescued) = dr.get("rescued").and_then(Value::as_array) {
+            out.dirty_rescue_rescued.extend(rescued.iter().cloned());
+        }
+    }
     out.landed.extend(got.pointer("/landed/rows").and_then(Value::as_array).cloned().unwrap_or_default());
     out.landed_unread += got.pointer("/landed/unread").and_then(Value::as_u64).unwrap_or(0);
     out.errors += n("failed") as usize;

@@ -6,7 +6,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const STYLE: &str = "meeting.style";
-pub const STALL: &str = "meeting.stall_after_m";
+/// Minutes with no row from anyone after which a meeting is stalled: the default a meeting with no stamped norm reads.
+pub const STALL_M: i64 = 30;
 /// Hours of inactivity after which a meeting is abandoned.
 pub const ABANDON_AFTER_H: i64 = 24;
 /// Whether the meeting quote rule is enabled by default.
@@ -44,7 +45,7 @@ impl Norms {
         self.style.as_deref().unwrap_or("")
     }
     pub fn stall_m(&self) -> i64 {
-        self.stall_m.unwrap_or(0)
+        self.stall_m.unwrap_or(STALL_M)
     }
     pub fn abandon_h(&self) -> i64 {
         self.abandon_h.unwrap_or(0)

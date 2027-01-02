@@ -181,20 +181,6 @@ fn safe_detail(text: &str, limit: usize) -> String {
     flat.chars().take(limit).collect()
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
-}
-
 fn format_utc(epoch_s: f64) -> String {
     UtcTimestamp::from_unix_parts(epoch_s.floor() as i64, 0)
         .map(|t| t.format_utc_seconds())
@@ -374,7 +360,7 @@ impl ForkWatch {
         if cfg.clone_dir.is_empty() {
             self.global.join("proxy-fork").join("CLIProxyAPI")
         } else {
-            expand_tilde(&cfg.clone_dir)
+            fleetd_infra::fs::configwrite::expand_path(&cfg.clone_dir, None)
         }
     }
 

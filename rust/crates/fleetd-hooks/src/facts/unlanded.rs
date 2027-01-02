@@ -19,19 +19,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Map, Value};
 
-use super::git::{run_git_bounded_ex, GitRun};
 use super::{LiveFactContext, LiveReader};
+use fleetd_tasks::lanes_unlanded::{self as ask, unusable};
 
 pub(crate) static READERS: &[(&str, LiveReader)] =
     &[("lanes.unlanded", read_lanes_unlanded), ("lanes.content_landed", read_lanes_content_landed)];
 
 /// git's own output cap (facts/git.rs): an answer this close to it may be cut, so its counts are lower bounds.
-const OUTPUT_CAP: usize = 512 << 10;
-const NEAR_CAP: usize = OUTPUT_CAP - (4 << 10);
 /// The deadline of a read behind: nobody waits on it, so a loaded hub's slow git still lands a reading.
 const BEHIND_S: f64 = 30.0;
-/// The most tips one `lanes.content_landed` call judges.
-const CONTENT_MAX: usize = 200;
 
 #[derive(Clone)]
 struct Held {
@@ -96,64 +92,10 @@ fn keep_latest(at: &str, found: &[(String, bool)]) {
     }
 }
 
-fn is_oid(s: &str) -> bool {
-    s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 use fleetd_infra::time::now_epoch;
 
 fn text_arg<'a>(fact: &str, args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| format!("{fact} wants {key}"))
-}
-
-/// Why an `at`/`base`/`refs` argument cannot be handed to git, or None.
-fn unusable(at: &str, words: &[&str]) -> Option<String> {
-    if !at.starts_with('/') {
-        return Some(format!("{at} is not an absolute path"));
-    }
-    words.iter().find(|w| w.starts_with('-')).map(|w| format!("{w} may not start with '-'"))
-}
-
-/// One `for-each-ref` row: `<lane>\0<tip>\0<committer epoch>\0<Fleet-Seat values, comma-joined>`.
-fn parse_rows(out: &str) -> Vec<Value> {
-    out.lines()
-        .filter_map(|row| {
-            let mut it = row.split('\0');
-            let lane = it.next()?.trim();
-            let tip = it.next()?.trim();
-            let epoch: f64 = it.next()?.trim().parse().ok()?;
-            let seats: Vec<Value> = it
-                .next()
-                .unwrap_or("")
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .collect();
-            (!lane.is_empty() && !tip.is_empty()).then(|| json!({ "lane": lane, "tip": tip, "epoch": epoch, "seats": seats }))
-        })
-        .collect()
-}
-
-fn git_out(at: &str, args: &[&str], seconds: f64, stdin: Option<&[u8]>) -> Result<String, String> {
-    let run = match stdin {
-        None => run_git_bounded_ex(at, args, seconds),
-        Some(bytes) => {
-            let secs = if seconds.is_finite() { seconds.clamp(0.005, 30.0) } else { 3.0 };
-            match fleetd_infra::child::capped(super::git::hardened("git", at).args(args), Some(bytes), fleetd_infra::time::safe_duration_secs(secs), OUTPUT_CAP) {
-                Ok(got) if got.finished() => GitRun::Exited(got.code().unwrap_or(1), got.out_text()),
-                Ok(_) => GitRun::OutOfTime,
-                Err(_) => GitRun::Failed,
-            }
-        }
-    };
-    let verb = args.first().copied().unwrap_or("git");
-    match run {
-        GitRun::Exited(rc, out) if rc == 0 || (verb == "merge-tree" && rc == 1) => Ok(out),
-        GitRun::Exited(rc, out) => Err(format!("git {verb} in {at} exited {rc}: {}", out.trim().chars().take(200).collect::<String>())),
-        GitRun::OutOfTime => Err(format!("git {verb} in {at} ran past {seconds} s")),
-        GitRun::Failed => Err(format!("git did not run in {at}")),
-    }
 }
 
 /// The rescue verdicts file: tab-separated `lane, tip, verdict, evidence, ...` with a header row. A row whose verdict
@@ -270,11 +212,9 @@ fn answer(
 
 /// One `for-each-ref` of `refs` not merged into `base`, kept under `key`.
 fn read_and_keep(key: String, at: &str, base: &str, refs: &str, seconds: f64) -> Result<Held, String> {
-    let no_merged = format!("--no-merged={base}");
-    let format = "--format=%(refname:lstrip=2)%00%(objectname)%00%(committerdate:unix)%00%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)";
     let read_epoch = now_epoch();
-    let out = git_out(at, &["for-each-ref", no_merged.as_str(), format, refs], seconds, None)?;
-    let h = Held { read_epoch, partial: out.len() >= NEAR_CAP, lanes: Arc::new(parse_rows(&out)) };
+    let (rows, partial) = ask::lanes_off_main(at, base, refs, seconds)?;
+    let h = Held { read_epoch, partial, lanes: Arc::new(rows.into_iter().map(|l| l.to_value()).collect()) };
     if let Ok(mut m) = held().lock() {
         m.insert(key, h.clone());
     }
@@ -357,25 +297,6 @@ fn read_lanes_unlanded(ctx: &LiveFactContext, args: &Value) -> Result<Value, Str
     })
 }
 
-/// `merge-tree --stdin -z` answers, one a merge: status (1 clean, 0 conflicted), tree, conflicted paths, an empty field.
-fn parse_merges(out: &str) -> Vec<(bool, String)> {
-    let mut merges = Vec::new();
-    let mut fields = out.split('\0');
-    while let Some(status) = fields.next() {
-        if status.is_empty() {
-            continue;
-        }
-        let Some(tree) = fields.next() else { break };
-        merges.push((status == "1", tree.to_string()));
-        for f in fields.by_ref() {
-            if f.is_empty() {
-                break;
-            }
-        }
-    }
-    merges
-}
-
 /// Args `{at, base, tips, seconds, behind}`: which of `tips` (full shas) the base holds by content. Answer `{landed,
 /// checked, base, why}`: `checked` every tip judged, `why` what cut the judging short. With `behind` (advise) no git runs
 /// in the call: the answer is the latest judgments kept, at whatever base, and the judging runs behind it. Without
@@ -418,35 +339,18 @@ fn read_lanes_content_landed(ctx: &LiveFactContext, args: &Value) -> Result<Valu
 
 /// [`read_lanes_content_landed`]'s judging: the tips not yet judged at this base commit, by one `merge-tree --stdin`.
 fn judge(at: &str, base: &str, tips: &[String], seconds: f64) -> Value {
-    let commit_ref = format!("{base}^{{commit}}");
-    let tree_ref = format!("{base}^{{tree}}");
-    let (base_commit, base_tree) = match git_out(at, &["rev-parse", &commit_ref, &tree_ref], seconds, None) {
-        Ok(out) => {
-            let mut it = out.lines().map(str::trim);
-            match (it.next(), it.next()) {
-                (Some(c), Some(t)) if is_oid(c) && is_oid(t) => (c.to_string(), t.to_string()),
-                _ => return json!({ "landed": [], "checked": [], "base": null, "why": format!("{base} did not resolve in {at}") }),
-            }
-        }
+    let (base_commit, base_tree) = match ask::trunk_ids(at, base, seconds) {
+        Ok(ids) => ids,
         Err(why) => return json!({ "landed": [], "checked": [], "base": null, "why": why }),
     };
     let mut known: HashMap<String, bool> = judged().lock().map(|m| recall(&m, at, &base_commit, tips)).unwrap_or_default();
-    let mut todo: Vec<&String> = tips.iter().filter(|t| !known.contains_key(*t)).collect();
+    let todo: Vec<String> = tips.iter().filter(|t| !known.contains_key(*t)).cloned().collect();
     let mut why: Option<String> = None;
-    if todo.len() > CONTENT_MAX {
-        why = Some(format!("{} tips asked, {CONTENT_MAX} judged a call", todo.len()));
-        todo.truncate(CONTENT_MAX);
-    }
     if !todo.is_empty() {
-        let input: String = todo.iter().map(|t| format!("{base_commit} {t}\n")).collect();
-        match git_out(at, &["merge-tree", "--stdin", "--no-messages", "--name-only", "-z"], seconds, Some(input.as_bytes())) {
-            Ok(out) => {
-                let merges = parse_merges(&out);
-                if merges.len() < todo.len() {
-                    why = Some(format!("merge-tree answered {} of {} tips", merges.len(), todo.len()));
-                }
-                let found: Vec<(String, bool)> =
-                    todo.iter().zip(merges.iter()).map(|(tip, (clean, tree))| ((*tip).clone(), *clean && *tree == base_tree)).collect();
+        match ask::content_landed(at, &base_commit, &base_tree, &todo, seconds) {
+            Ok((found, cut)) => {
+                why = cut.or_else(|| why.take());
+                let found: Vec<(String, bool)> = found.into_iter().filter(|(tip, _)| todo.contains(tip)).collect();
                 for (tip, landed) in &found {
                     known.insert(tip.clone(), *landed);
                 }
@@ -481,7 +385,8 @@ mod tests {
 
     #[test]
     fn rows_parse_with_and_without_a_seat() {
-        let rows = parse_rows("lane/a\x00abc123\x001796800000\x00cred-steward-seat-next\nlane/b\x00def456\x001796700000\x00\nbroken\n");
+        let rows: Vec<Value> = ask::parse_rows("lane/a\x00abc123\x001796800000\x00cred-steward-seat-next\nlane/b\x00def456\x001796700000\x00\nbroken\n")
+            .into_iter().map(|l| l.to_value()).collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["seats"], json!(["cred-steward-seat-next"]));
         assert_eq!(rows[1]["seats"], json!([]));
@@ -500,11 +405,6 @@ mod tests {
         assert_eq!(held["/r"].1.len(), 1, "the hold is one base's size");
     }
 
-    #[test]
-    fn merges_parse_clean_and_conflicted() {
-        let out = "1\x00aaa\x00\x000\x00bbb\x00x.rs\x00y.rs\x00\x001\x00ccc\x00\x00";
-        assert_eq!(parse_merges(out), vec![(true, "aaa".into()), (false, "bbb".into()), (true, "ccc".into())]);
-    }
 }
 
 #[cfg(test)]
@@ -525,7 +425,7 @@ mod hardening_tests {
     fn git_out_nan_timeout_does_not_panic() {
         let dir = fresh_dir("nan-timeout");
         let at = dir.to_string_lossy().into_owned();
-        let _ = git_out(&at, &["status"], f64::NAN, Some(b""));
+        let _ = ask::git_out(&at, &["status"], f64::NAN, Some(b""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -542,9 +442,9 @@ mod hardening_tests {
         )
         .unwrap();
         let at = dir.to_string_lossy().into_owned();
-        let fsm = git_out(&at, &["config", "--get", "core.fsmonitor"], 5.0, Some(b""));
-        let hooks = git_out(&at, &["config", "--get", "core.hooksPath"], 5.0, Some(b""));
-        let proto = git_out(&at, &["config", "--get", "protocol.ext.allow"], 5.0, Some(b""));
+        let fsm = ask::git_out(&at, &["config", "--get", "core.fsmonitor"], 5.0, Some(b""));
+        let hooks = ask::git_out(&at, &["config", "--get", "core.hooksPath"], 5.0, Some(b""));
+        let proto = ask::git_out(&at, &["config", "--get", "protocol.ext.allow"], 5.0, Some(b""));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fsm.as_deref(), Ok("false\n"));
         assert_eq!(hooks.as_deref(), Ok("/dev/null\n"));

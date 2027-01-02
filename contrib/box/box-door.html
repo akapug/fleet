@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent's page</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 10px; font: 16px/1.4 system-ui, sans-serif; background: #fff; color: #111; }
+  main { max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  p { margin: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select, input[type=text], input[type=password] { font: inherit; min-height: 44px; padding: 8px 12px; border: 1px solid #888; border-radius: 6px; background: #f2f2f2; color: inherit; }
+  input[type=text], input[type=password] { flex: 1 1 200px; min-width: 0; background: #fff; }
+  #done { background: #0b5; border-color: #084; color: #fff; font-weight: 600; width: 100%; }
+  #ask { padding: 8px 12px; background: #fff3c4; border: 1px solid #d9a800; border-radius: 6px; overflow-wrap: anywhere; }
+  #url, .quiet { color: #555; font-size: 14px; overflow-wrap: anywhere; }
+  #view { overflow: auto; border: 1px solid #888; max-height: 75vh; }
+  #shot { display: block; width: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .closer #shot { width: 1280px; touch-action: manipulation; }
+  [hidden] { display: none !important; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #eee; }
+    button, select { background: #2a2a2a; } input[type=text], input[type=password] { background: #1b1b1b; }
+    #ask { background: #3b3000; } #url, .quiet { color: #aaa; }
+  }
+</style>
+<main>
+  <p id="say">Looking for the agent's page ...</p>
+  <div id="seen" hidden>
+    <main>
+      <div class="row">
+        <select id="which" aria-label="Which agent's page"></select>
+        <button id="closer" type="button">Look closer</button>
+      </div>
+      <p id="url"></p>
+      <p id="ask" hidden></p>
+      <div id="view"><img id="shot" tabindex="0" alt="The agent's web page, live" draggable="false"></div>
+      <p class="quiet">The agent sees what you type here.</p>
+      <div class="row">
+        <input id="type" type="text" placeholder="Tap a field above, then type here" aria-label="Type into the page" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <label><input id="hide" type="checkbox"> Hide it</label>
+      </div>
+      <div class="row">
+        <button type="button" data-key="Enter">Enter</button>
+        <button type="button" data-key="Tab">Next field</button>
+        <button type="button" data-key="Backspace">Delete</button>
+      </div>
+      <button id="done" type="button">Done, your turn</button>
+      <p id="told" class="quiet"></p>
+    </main>
+  </div>
+</main>
+<script>
+"use strict";
+const el = (id) => document.getElementById(id);
+const which = el("which"), shot = el("shot"), view = el("view"), type = el("type");
+let pages = [], session = "", socket = null, size = null, seq = null, typed = "";
+
+const send = (m) => { if (socket && socket.readyState === 1) socket.send(JSON.stringify(m)); };
+const ack = () => { if (seq !== null) send({ type: "ack", seq }); seq = null; };
+shot.onload = shot.onerror = ack;
+
+function join() {
+  if (socket) { socket.onclose = null; socket.close(); socket = null; }
+  shot.removeAttribute("src");
+  if (!session) return;
+  const at = new URL("live?session=" + encodeURIComponent(session), location.href);
+  at.protocol = at.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(at);
+  socket.onmessage = ({ data }) => {
+    const m = JSON.parse(data);
+    if (m.type === "frame") { seq = m.seq; size = m.metadata; shot.src = "data:image/jpeg;base64," + m.data; }
+    if (m.type === "url") el("url").textContent = m.url;
+    if (m.type === "tabs") el("url").textContent = (m.tabs.find((t) => t.active) || {}).url || "";
+  };
+  socket.onclose = () => { socket = null; setTimeout(() => { if (!socket) join(); }, 2000); };
+}
+
+function show() {
+  el("seen").hidden = !pages.length;
+  el("say").hidden = pages.length > 0;
+  if (!pages.length) el("say").textContent = "No agent has a web page open right now.";
+  const names = pages.map((p) => p.session);
+  if (which.dataset.names !== names.join()) {
+    which.dataset.names = names.join();
+    which.replaceChildren(...pages.map(({ session: s, who }) => {
+      const own = s.split("/").at(-1), of = [who, own === "default" ? "" : own].filter(Boolean).join(", ");
+      return new Option(of ? "Page of " + of : "The agent's page", s);
+    }));
+  }
+  const asking = pages.find((p) => p.asks);
+  const next = names.includes(session) ? session : (asking || pages[0] || {}).session || "";
+  which.value = next;
+  which.disabled = names.length < 2;
+  if (next !== session) { session = next; el("told").textContent = ""; join(); }
+  const page = pages.find((p) => p.session === session);
+  el("ask").hidden = !(page && page.asks);
+  if (page && page.asks) el("ask").textContent = page.asks.who + " asks: " + page.asks.words;
+}
+
+async function look() {
+  try {
+    const r = await fetch("pages", { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(r.status);
+    pages = (await r.json()).pages;
+    show();
+  } catch {
+    el("say").hidden = false;
+    el("say").textContent = "The box does not answer. If this stays, open the page again from its project.";
+  }
+  setTimeout(look, 3000);
+}
+which.onchange = () => { session = which.value; join(); show(); };
+el("closer").onclick = () => { el("closer").textContent = view.classList.toggle("closer") ? "See it whole" : "Look closer"; };
+
+// Where on the agent's page a spot of the picture lies.
+function spot(e) {
+  const r = shot.getBoundingClientRect();
+  return { x: Math.round((e.clientX - r.left) / r.width * size.deviceWidth), y: Math.round((e.clientY - r.top) / r.height * size.deviceHeight) };
+}
+const mouse = (eventType, e, more) => send({ type: "input_mouse", eventType, ...spot(e), ...more });
+const buttons = ["left", "middle", "right"];
+const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+let moved = 0;
+for (const [name, eventType] of [["pointerdown", "mousePressed"], ["pointerup", "mouseReleased"], ["pointermove", "mouseMoved"]]) {
+  shot.addEventListener(name, (e) => {
+    if (!size || e.pointerType === "touch") return;
+    if (eventType === "mouseMoved") { if (e.timeStamp - moved < 80) return; moved = e.timeStamp; }
+    else { e.preventDefault(); shot.focus(); shot.setPointerCapture(e.pointerId); }
+    const held = eventType === "mouseMoved" ? (e.buttons & 1 ? "left" : "none") : buttons[e.button] || "left";
+    mouse(eventType, e, { button: held, clickCount: eventType === "mouseMoved" ? 0 : Math.max(1, e.detail), modifiers: mods(e) });
+  });
+}
+shot.addEventListener("wheel", (e) => {
+  if (!size || view.classList.contains("closer")) return;
+  e.preventDefault();
+  mouse("mouseWheel", e, { deltaX: e.deltaX, deltaY: e.deltaY });
+}, { passive: false });
+shot.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// A finger: seen whole, it is the finger on the agent's page. Seen closer, it moves your view, and a tap is a click.
+for (const [name, eventType] of [["touchstart", "touchStart"], ["touchmove", "touchMove"], ["touchend", "touchEnd"], ["touchcancel", "touchCancel"]]) {
+  shot.addEventListener(name, (e) => {
+    if (!size || view.classList.contains("closer")) return;
+    e.preventDefault();
+    send({ type: "input_touch", eventType, touchPoints: [...e.touches].map((t) => ({ ...spot(t), id: t.identifier })) });
+  }, { passive: false });
+}
+shot.addEventListener("click", (e) => {
+  if (!size || !view.classList.contains("closer") || e.pointerType !== "touch") return;
+  for (const eventType of ["mousePressed", "mouseReleased"]) mouse(eventType, e, { button: "left", clickCount: 1 });
+});
+
+const CODES = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
+function press(key, code = key, modifiers = 0, vk = CODES[key] || 0) {
+  const text = key === "Enter" ? "\r" : key.length === 1 && !(modifiers & 6) ? key : undefined;
+  send({ type: "input_keyboard", eventType: "keyDown", key, code, modifiers, windowsVirtualKeyCode: vk, ...(text && { text }) });
+  send({ type: "input_keyboard", eventType: "keyUp", key, code, modifiers, windowsVirtualKeyCode: vk });
+}
+// One message a character: Chromium takes at most four in one key event and drops a longer one whole.
+const write = (text) => { for (const c of text) send({ type: "input_keyboard", eventType: "char", text: c }); };
+// Keys on the picture itself, at a computer. Ctrl and V is left to the paste below.
+shot.addEventListener("keydown", (e) => {
+  if (e.isComposing || ["Shift", "Control", "Alt", "Meta"].includes(e.key) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v")) return;
+  e.preventDefault();
+  press(e.key, e.code, mods(e), e.keyCode);
+});
+document.addEventListener("paste", (e) => {
+  if (document.activeElement !== shot) return;
+  e.preventDefault();
+  write(e.clipboardData.getData("text"));
+});
+// The field below the picture, for a phone's keyboard: what changes in it changes on the page.
+type.addEventListener("input", () => {
+  const now = type.value;
+  let same = 0;
+  while (same < typed.length && typed[same] === now[same]) same++;
+  for (let i = [...typed.slice(same)].length; i > 0; i--) press("Backspace");
+  if (now.length > same) write(now.slice(same));
+  typed = now;
+});
+const clear = () => { type.value = typed = ""; };
+type.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); press(e.key); clear(); }
+  else if (e.key === "Backspace" && !type.value) press("Backspace");
+});
+for (const b of document.querySelectorAll("[data-key]")) {
+  // Without the press taking the field's place, so a phone's keyboard stays open.
+  b.addEventListener("pointerdown", (e) => e.preventDefault());
+  b.onclick = () => {
+    if (b.dataset.key === "Backspace") { type.value = typed = typed.slice(0, -1); }
+    else clear();
+    press(b.dataset.key);
+  };
+}
+el("hide").onchange = (e) => { type.type = e.target.checked ? "password" : "text"; };
+
+el("done").onclick = async () => {
+  clear();
+  try {
+    const r = await fetch("done", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session }), signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(r.status);
+    el("told").textContent = (await r.json()).done ? "Done. The agent goes on." : "No agent was waiting for this page.";
+    el("ask").hidden = true;
+  } catch {
+    el("told").textContent = "That did not arrive. Press again.";
+  }
+};
+look();
+</script>
+</html>

@@ -1,9 +1,9 @@
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
@@ -23,6 +23,7 @@ const GOAL_BACK_MAX: u64 = GOAL_CHUNK as u64;
 const GOAL_CURSOR_CACHE_MAX: usize = 64;
 const GOAL_PROBE_BYTES: u64 = 64;
 const GOAL_RACY_NS: i128 = 2_000_000_000;
+const GOAL_SCAN_BYTES: u64 = 41_943_040;
 
 type GoalState = Option<(String, Option<String>)>;
 type MetState = Option<(Option<String>, String)>;
@@ -476,13 +477,35 @@ fn scan_goal_backward(
     (goal, ended, cleared, met, final_offset.unwrap_or(floor), lowest_read)
 }
 
+/// Whether `transcript` currently has an unmet `/goal`, read through the warm cursor and tail caches.
+/// Returns `None` when `transcript` cannot be read as a regular file.
+pub(crate) fn live_goal(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    transcript: &str,
+    session: &str,
+) -> Option<bool> {
+    let (goal, _ended, _cleared, cursor) = harness_goal_at(global_dir, settings, transcript, session, GOAL_SCAN_BYTES);
+    cursor.map(|_| goal.is_some())
+}
+
 pub(super) fn harness_goal(
     ctx: &LiveFactContext,
     transcript: &str,
     session: &str,
     scan_bytes: u64,
 ) -> (GoalState, Option<String>, Option<Value>, Option<Value>) {
-    let cursor_path = crate::settle::session_dir(&ctx.global_dir, session).join("refocus_goal.json");
+    harness_goal_at(&ctx.global_dir, &ctx.settings, transcript, session, scan_bytes)
+}
+
+fn harness_goal_at(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    transcript: &str,
+    session: &str,
+    scan_bytes: u64,
+) -> (GoalState, Option<String>, Option<Value>, Option<Value>) {
+    let cursor_path = crate::settle::session_dir(global_dir, session).join("refocus_goal.json");
     let state: Map<String, Value> = super::seat::read_json_cached(&cursor_path)
         .ok()
         .flatten()
@@ -613,8 +636,8 @@ pub(super) fn harness_goal(
     };
 
     // Check already-warm `transcript_tail` once so forward deltas and tail-hit cold scans avoid disk reads.
-    let warm_tail = (crate::transcript_tail::hold_bytes(&ctx.settings) > 0)
-        .then(|| crate::transcript_tail::read_warm_suffix(&tpath, &ctx.settings))
+    let warm_tail = (crate::transcript_tail::hold_bytes(settings) > 0)
+        .then(|| crate::transcript_tail::read_warm_suffix(&tpath, settings))
         .flatten()
         .filter(|t| (t.dev, t.ino) == (dev_u, ino_u) && t.size == size);
 

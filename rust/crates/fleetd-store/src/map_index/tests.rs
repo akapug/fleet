@@ -169,14 +169,14 @@ fn a_restart_over_an_unchanged_estate_reads_no_source_body() {
     let estate = Estate::new("still");
     let _settled = Estate::settle();
     let first = estate.index();
-    first.warm();
+    first.refresh();
     assert!(first.source_reads() >= 3, "the first build read {} source bodies", first.source_reads());
     let answers = every_hit(&first, estate.git);
     assert!(answers.iter().all(|h| !h.is_empty()), "the first build answered {answers:?}");
     drop(first);
 
     let again = estate.index();
-    again.warm();
+    again.refresh();
     assert_eq!(again.source_reads(), 0, "a restart over an unchanged estate re-read its source bodies");
     assert_eq!(every_hit(&again, estate.git), answers);
 }
@@ -186,7 +186,7 @@ fn a_restart_replays_only_what_moved_and_never_answers_from_the_old_bytes() {
     let estate = Estate::new("moved");
     let _settled = Estate::settle();
     let first = estate.index();
-    first.warm();
+    first.refresh();
     drop(first);
     // A coarse-clock kernel stamps within one tick; step the test clock past it so each rewrite's mtime differs.
     let _t2 = Estate::settle();
@@ -205,7 +205,7 @@ fn a_restart_replays_only_what_moved_and_never_answers_from_the_old_bytes() {
     drop(room);
 
     let again = estate.index();
-    again.warm();
+    again.refresh();
     assert!(hits(&again, "zebrafish", "journals").is_empty(), "a journal rewritten in place answered its old words");
     assert_eq!(hits(&again, "pangolins", "journals").len(), 1);
     assert!(hits(&again, "quokka", "docs").is_empty(), "a doc renamed over answered its old words");
@@ -227,7 +227,7 @@ fn the_keep_is_private_and_no_link_is_read_through() {
     fs::write(&outside, "# Secret\nchinchilla outside\n").unwrap();
     symlink(&outside, estate.root.join("home/seat-a/journal/linked.md")).unwrap();
     let first = estate.index();
-    first.warm();
+    first.refresh();
     drop(first);
     let dir = estate.root.join("state/.state/map");
     assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "the keep dir is the owner's alone");
@@ -237,7 +237,7 @@ fn the_keep_is_private_and_no_link_is_read_through() {
         assert_eq!(fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777, 0o600, "{} is private", p.display());
     }
     let again = estate.index();
-    again.warm();
+    again.refresh();
     assert!(hits(&again, "chinchilla", "journals").is_empty(), "a journal behind a link was read through it");
     drop(again);
     // A keep replaced by a link to a real keep elsewhere is no keep: read_keep answers None (a rebuild), never the link.
@@ -273,7 +273,7 @@ fn a_room_rewritten_in_place_or_a_damaged_keep_is_rebuilt() {
     let estate = Estate::new("rewrite");
     let _settled = Estate::settle();
     let first = estate.index();
-    first.warm();
+    first.refresh();
     drop(first);
     // Step the test clock past the kernel tick so the in-place rewrite's mtime differs.
     let _t2 = Estate::settle();
@@ -282,13 +282,13 @@ fn a_room_rewritten_in_place_or_a_damaged_keep_is_rebuilt() {
     let body = format!("{}{}", Estate::row("m1", "dugongs sighting"), Estate::row("m2", "unchanged tail"));
     fs::write(&room, format!("{}{}", Estate::row("m1", "narwhal sighting"), Estate::row("m2", "unchanged tail"))).unwrap();
     let again = estate.index();
-    again.warm();
+    again.refresh();
     drop(again);
     // Step the test clock past the kernel tick so the second in-place rewrite's mtime differs.
     let _t3 = Estate::settle();
     fs::write(&room, &body).unwrap();
     let third = estate.index();
-    third.warm();
+    third.refresh();
     assert!(hits(&third, "narwhal", "chat").is_empty());
     assert_eq!(hits(&third, "dugongs", "chat").len(), 1, "a room rewritten in place kept its old words");
     drop(third);
@@ -301,7 +301,7 @@ fn a_room_rewritten_in_place_or_a_damaged_keep_is_rebuilt() {
         fs::write(p, b"not a database").unwrap();
     }
     let fourth = estate.index();
-    fourth.warm();
+    fourth.refresh();
     assert_eq!(hits(&fourth, "dugongs", "chat").len(), 1);
     assert_eq!(hits(&fourth, "zebrafish", "journals").len(), 1);
 }
@@ -314,7 +314,7 @@ fn what_the_keep_read_back_is_not_served_before_its_replay() {
     let estate = Estate::new("window");
     let _settled = Estate::settle();
     let first = estate.index();
-    first.warm();
+    first.refresh();
     // An index nobody asked for a while goes whole, and the next ask has it back without reading a source again.
     let reads = first.source_reads();
     first.rest(Duration::from_secs(600));
@@ -340,7 +340,6 @@ fn what_the_keep_read_back_is_not_served_before_its_replay() {
     assert_eq!(rooms(&again).1, Some(2));
 }
 
-/// danger: false-green: MapIndex's rooms fold must use the same room-name rules as fleetd-chat
 /// (allowing underscores and double hyphens, excluding dm-* lanes) so /map and Home agree on room count.
 #[test]
 fn finding_11c_map_rooms_matches_chat_slug_and_excludes_dm() {
@@ -349,7 +348,7 @@ fn finding_11c_map_rooms_matches_chat_slug_and_excludes_dm() {
     fs::write(estate.root.join("chat/a--b.jsonl"), Estate::row("r2", "hello double dash")).unwrap();
     fs::write(estate.root.join("chat/dm-alpha.jsonl"), Estate::row("r3", "private lane")).unwrap();
     let index = estate.index();
-    index.warm();
+    index.refresh();
     let res = index.regions(None);
     let room_names: Vec<&str> = res
         .regions
@@ -360,4 +359,98 @@ fn finding_11c_map_rooms_matches_chat_slug_and_excludes_dm() {
     assert!(room_names.contains(&"team_sync"), "underscore room must be indexed: {room_names:?}");
     assert!(room_names.contains(&"a--b"), "double-hyphen room must be indexed: {room_names:?}");
     assert!(!room_names.contains(&"dm-alpha"), "dm-* file must not be counted as a room: {room_names:?}");
+}
+
+#[test]
+fn commits_cap_truncation_marks_inexact_with_reason_across_restart_and_region() {
+    let estate = Estate::new("commits-cap");
+    if !estate.git {
+        return;
+    }
+    let _settled = Estate::settle();
+    let run_git = |repo: &Path, args: &[&str], ts: Option<i64>| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(t) = ts {
+            let date = format!("{t} +0000");
+            cmd.env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date);
+        }
+        assert!(cmd.status().is_ok_and(|s| s.success()), "git {args:?} failed");
+    };
+
+    let (big_repo, small_repo) = (estate.root.join("proj-big"), estate.root.join("proj-small"));
+    for repo in [&big_repo, &small_repo] {
+        fs::create_dir_all(repo).unwrap();
+        run_git(repo, &["init", "-q", "-b", "main"], None);
+    }
+    let (now, day) = (now_epoch_f64() as i64, 86_400i64);
+    let ts_big = [now - 5 * day, now - 4 * day, now - 3 * day, now - 2 * day, now - day];
+    for (i, &ts) in ts_big.iter().enumerate() {
+        run_git(&big_repo, &["commit", "-q", "--allow-empty", "-m", &format!("feat: capbig{i} marker")], Some(ts));
+    }
+    run_git(&small_repo, &["commit", "-q", "--allow-empty", "-m", "feat: capsmall0 marker"], Some(now - day));
+
+    let reg = serde_json::json!({
+        "version": 1,
+        "projects": {
+            "bigproj": {"name": "bigproj", "path": big_repo, "kind": "git"},
+            "smallproj": {"name": "smallproj", "path": small_repo, "kind": "git"},
+        }
+    });
+    fs::write(estate.root.join("home/_global/registry.json"), reg.to_string()).unwrap();
+
+    let ask = |idx: &Arc<MapIndex>, region: Option<&str>| {
+        idx.query("marker", Some(30), Some(&["commits".to_string()]), None, Some(10.0), region)
+            .sources
+            .into_iter()
+            .find(|r| r.source == "commits")
+            .expect("commits record")
+    };
+
+    // 1. Over cap (5 > 3): bigproj truncated -> count_exact=false with repo, cap, and oldest indexed date.
+    let first = estate.index();
+    first.commits_cap.store(3, Ordering::Relaxed);
+    first.refresh();
+    let oldest_3 = format_ymd_utc(ts_big[2]);
+    let rec_all = ask(&first, None);
+    let reason_all = rec_all.reason.as_deref().unwrap_or("");
+    assert!(!rec_all.count_exact && reason_all.contains("bigproj") && reason_all.contains("3") && reason_all.contains(&oldest_3), "{reason_all:?}");
+    assert!(!reason_all.contains("smallproj"), "uncapped repo listed: {reason_all:?}");
+
+    // Region filter: uncapped smallproj stays exact; capped bigproj stays inexact.
+    let rec_small = ask(&first, Some("project:smallproj"));
+    assert!(rec_small.count_exact && rec_small.reason.is_none(), "{:?}", rec_small.reason);
+    let rec_big = ask(&first, Some("project:bigproj"));
+    assert!(!rec_big.count_exact && rec_big.reason.as_deref().unwrap_or("").contains("bigproj"));
+    drop(first);
+
+    // 2. Restart from keep: zero git reads, truncation reason preserved.
+    let again = estate.index();
+    again.commits_cap.store(3, Ordering::Relaxed);
+    again.refresh();
+    assert_eq!(again.source_reads(), 0, "unchanged restart must replay from keep");
+    let rec_restart = ask(&again, Some("project:bigproj"));
+    let reason_restart = rec_restart.reason.as_deref().unwrap_or("");
+    assert!(!rec_restart.count_exact && reason_restart.contains("bigproj") && reason_restart.contains(&oldest_3), "{reason_restart:?}");
+    drop(again);
+
+    // 3. Exact fit (5 == 5) is exact; incremental grow (+1 -> 6 > 5) flips to truncated.
+    let exact_idx = estate.index();
+    exact_idx.commits_cap.store(5, Ordering::Relaxed);
+    exact_idx.refresh();
+    let rec_fit = ask(&exact_idx, Some("project:bigproj"));
+    assert!(rec_fit.count_exact && rec_fit.reason.is_none(), "exact fit: {:?}", rec_fit.reason);
+    run_git(&big_repo, &["commit", "-q", "--allow-empty", "-m", "feat: capbig5 grow marker"], Some(now - 3600));
+    exact_idx.refresh();
+    let oldest_5 = format_ymd_utc(ts_big[1]);
+    let rec_grown = ask(&exact_idx, Some("project:bigproj"));
+    let reason_grown = rec_grown.reason.as_deref().unwrap_or("");
+    assert!(!rec_grown.count_exact && reason_grown.contains("bigproj") && reason_grown.contains("5") && reason_grown.contains(&oldest_5), "{reason_grown:?}");
 }

@@ -1,6 +1,7 @@
 
 use crate::backing::{read_cached_bounded_bytes, PageData, ReadError};
 use crate::live::LocalOp;
+use crate::pages_b2::sv as s;
 use crate::render::{clip, esc};
 use fleetd_infra::fs::read_no_follow;
 use serde_json::{json, Map, Value};
@@ -83,10 +84,6 @@ fn is_unknown(v: &Value) -> bool {
 
 fn known(v: &Value) -> Option<&Value> {
     (!v.is_null() && !is_unknown(v)).then_some(v)
-}
-
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
-    v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn why_of(v: &Value) -> Option<String> {
@@ -379,7 +376,7 @@ fn job_enabled_setting<'a>(j: &'a Value, name: &str) -> Option<(&'a str, Option<
         "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", Some(true))),
         "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", Some(true))),
         "kernel:tick:sensors" | "kernel:sub:sensor-disagree" => Some(("sensors.enabled", Some(true))),
-        "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", Some(true))),
+        "kernel:sub:unearned" => Some(("heal.enabled", Some(true))),
         "release_follow" => Some((FOLLOW_ENABLED_KEY, Some(true))),
         _ => None,
     }
@@ -1589,7 +1586,7 @@ mod tests {
     use super::*;
 
     /// A value taken off for a reader without a session says so, and is neither a value nobody read nor a verdict.
-    /// danger: false-green: a row nobody read, or one that hides its value, reads as PASS
+    /// danger: reached-people: a row nobody read, or one that hides its value, reads as PASS
     #[test]
     fn a_withheld_value_never_reads_as_a_verdict() {
         let rows = json!([{"label": "kept", "value": 3, "ok": true, "bar": "under 5"}, {"label": "hidden", "value": "main is red, says a seat", "ok": false, "bar": "a green main"},
@@ -1656,7 +1653,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: false-green: a drill that was set up and failed would read "not set up".
     #[test]
     fn a_drill_never_set_up_is_not_red_and_one_that_was_stays_red() {
         let root = std::env::temp_dir().join(format!("ops-readings-drills-{}", std::process::id()));

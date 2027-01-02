@@ -21,6 +21,13 @@ const REPLY_V: i64 = 5;
 /// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
 const OWNERS_PROBE: u64 = 256;
 use fleetd_infra::transcript::{manifest_cut_start, MANIFEST_CUT_BYTES, MAX_ANCHOR_BYTES};
+/// The `family` of a Claude prompt that came while a pane send whose text did not read was under way into the same session: it may be
+/// the owner's or that send's (1-1: an agent's own /goal, typed by `bash -c`, stood as his correction). It is told, never as proven.
+pub(super) const UNPROVEN: &str = "unproven";
+
+/// Whether the word stands in a Claude transcript, whose replies are read.
+fn in_claude(w: &OwnerWord) -> bool { matches!(w.family.as_str(), "claude" | UNPROVEN) }
+
 /// One owner word as a carry holds it (`_owner_item`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerWord {
@@ -359,6 +366,11 @@ impl OwnerReader {
         ledgers.sent_words(self.sent.get_or_init(|| ledgers.sent_digests()), text, at, session)
     }
 
+    /// The family of a Claude prompt heard at `at`.
+    fn claude_or_unproven(&self, at: &str, session: Option<&str>) -> &'static str {
+        if self.ledgers().blind_at(at, session) { UNPROVEN } else { "claude" }
+    }
+
     /// The estate's send ledgers, the one reader the owner-words record is written by (settle's `Ledgers`).
     fn ledgers(&self) -> Ledgers<'_> {
         let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
@@ -398,7 +410,8 @@ impl OwnerReader {
         if self.sent(&text, &at, record.get("sessionId").and_then(Value::as_str)) {
             return None;
         }
-        Some(OwnerRow(id, at, text, "claude"))
+        let family = self.claude_or_unproven(&at, record.get("sessionId").and_then(Value::as_str));
+        Some(OwnerRow(id, at, text, family))
     }
 
     /// `punt._delivered_owner`: a message typed while a turn ran, as its queued_command attachment.
@@ -421,7 +434,8 @@ impl OwnerReader {
         if self.fleet_typed(&checked) != Some(false) || self.sent(&checked, &stamp, Some(session)) {
             return None;
         }
-        (!checked.trim().is_empty()).then_some(OwnerRow(ident, stamp, checked, "claude"))
+        let family = self.claude_or_unproven(&stamp, Some(session));
+        (!checked.trim().is_empty()).then_some(OwnerRow(ident, stamp, checked, family))
     }
 
     /// `owner_row` then `_owner_item` for one transcript line: None when it holds no owner word.
@@ -436,12 +450,12 @@ impl OwnerReader {
         // unanswered prompt from the same batch; only a Claude transcript's replies are read.
         let mid = rec.get("type").and_then(Value::as_str) == Some("attachment")
             || rec.get("promptSource").and_then(Value::as_str) == Some("queued");
-        let reply = if family != "claude" {
+        let reply = if !matches!(family, "claude" | UNPROVEN) {
             Reply::Unread { why: format!("{family} replies are not read") }
         } else {
             Reply::Awaiting { mid }
         };
-        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: family.into(), reply })
+        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: family != UNPROVEN && is_correction(&text), id, ts, text, family: family.into(), reply })
     }
 }
 
@@ -480,7 +494,7 @@ const BACKFILL_FIRST_BYTES: u64 = 16 << 20;
 const RECHECK_NO_REPLY_MAX_BYTES: u64 = 128 << 20;
 
 /// Bring saved rows (oldest first) up to this reader: mark what a program typed, and give each of the newest words with no reply state the one the transcript before `upto` shows.
-fn bring_up(fh: &mut File, upto: u64, rows: &mut [Value], reader: &OwnerReader, saved_reply_v: i64) -> bool {
+fn bring_up(path: &str, file_id: (u64, u64), fh: &mut File, upto: u64, rows: &mut [Value], reader: &OwnerReader, saved_reply_v: i64) -> bool {
     let stale_no_reply = saved_reply_v < REPLY_V;
     let mut changed = stale_no_reply;
     for row in rows.iter_mut() {
@@ -493,13 +507,13 @@ fn bring_up(fh: &mut File, upto: u64, rows: &mut [Value], reader: &OwnerReader, 
     let newest_marked: Vec<&Value> = rows.iter().rev().filter(|r| !typed_by_a_program(r)).take(reader.reply_marks()).collect();
     let stateless: BTreeSet<String> = newest_marked
         .iter()
-        .filter(|r| OwnerWord::of_row(r).is_some_and(|w| w.reply == Reply::Unmarked && w.family == "claude"))
+        .filter(|r| OwnerWord::of_row(r).is_some_and(|w| w.reply == Reply::Unmarked && in_claude(&w)))
         .map(|r| id(r))
         .collect();
     let recheck_none: BTreeSet<String> = if stale_no_reply {
         newest_marked
             .iter()
-            .filter(|r| OwnerWord::of_row(r).is_some_and(|w| w.reply == Reply::NoReply && w.family == "claude"))
+            .filter(|r| OwnerWord::of_row(r).is_some_and(|w| w.reply == Reply::NoReply && in_claude(&w)))
             .map(|r| id(r))
             .collect()
     } else {
@@ -513,11 +527,16 @@ fn bring_up(fh: &mut File, upto: u64, rows: &mut [Value], reader: &OwnerReader, 
     let mut span = BACKFILL_FIRST_BYTES;
     let found = loop {
         let start = upto.saturating_sub(span);
+        // The warm window's bytes for `[start + gap .. upto)` follow the file's own `[start..start+gap)`.
+        let warm = fleetd_infra::transcript::warm_span(Path::new(path), file_id, start, upto);
         if fh.seek(SeekFrom::Start(start)).is_err() {
             return changed;
         }
         let (words, _) = rows_from_with_watch(
-            &mut BufReader::with_capacity(1 << 20, (&mut *fh).take(upto - start)),
+            &mut BufReader::with_capacity(
+                1 << 20,
+                fleetd_infra::transcript::span_read(&mut *fh, upto - start, warm.as_ref()),
+            ),
             reader,
             None,
             Vec::new(),
@@ -932,11 +951,20 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     let (words, used) = if reused_ahead {
         (Vec::new(), 0u64)
     } else {
+        let saved = rows.iter().filter_map(OwnerWord::of_row).collect();
+        let warm = fleetd_infra::transcript::warm_span(Path::new(transcript), (meta.dev(), meta.ino()), offset, cut);
         if fh.seek(SeekFrom::Start(offset)).is_err() {
             return empty(cut);
         }
-        let saved = rows.iter().filter_map(OwnerWord::of_row).collect();
-        let (words, used) = rows_from(&mut BufReader::with_capacity(1 << 20, (&mut fh).take(cut - offset)), reader, None, saved);
+        let (words, used) = rows_from(
+            &mut BufReader::with_capacity(
+                1 << 20,
+                fleetd_infra::transcript::span_read(&mut fh, cut - offset, warm.as_ref()),
+            ),
+            reader,
+            None,
+            saved,
+        );
         offset += used;
         (words, used)
     };
@@ -958,7 +986,7 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     // row up with this reader's generation; a resumed read keeps the file's, so its `NoReply` rows are not re-read
     // until the file says an older generation wrote them.
     let effective_reply_v = if prior_saved_offset.is_none() || (!reused_ahead && start_off == 0) { REPLY_V } else { saved_reply_v };
-    let brought_up = bring_up(&mut fh, offset, &mut rows, reader, effective_reply_v);
+    let brought_up = bring_up(transcript, (meta.dev(), meta.ino()), &mut fh, offset, &mut rows, reader, effective_reply_v);
     let should_save = !reused_ahead
         && (brought_up || ((used > 0 || prior_saved_offset.is_none()) && prior_saved_offset.is_none_or(|prev| offset > prev)));
     if should_save {
@@ -1148,6 +1176,30 @@ mod tests {
         assert_eq!(reader.word(&line(&recipe)), None, "fleet's recipe is no owner word");
         let his = reader.word(&line("never restart a seat by hand, use the relaunch")).expect("his words are");
         assert!(his.is_correction);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // An agent typed a /goal into its own pane by `bash -c`; the send was noted without its text, and the words stood as the owner's
+    // correction in the next carry (fleet-demobd-claude, 1-1).
+    #[test]
+    fn a_prompt_beside_a_send_that_did_not_read_is_told_as_not_proven_his() {
+        let dir = std::env::temp_dir().join(format!("pc-owners-blind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let sent = |to: &str, at: f64| json!({"at": at, "chars": null, "digest": null, "to": to, "via": "hand/orca"}).to_string();
+        fs::write(dir.join(".state/panetyped.jsonl"), [sent("s", 1797042404.0), sent("other", 1797046004.0)].join("\n") + "\n").unwrap();
+        let reader = OwnerReader::new(&dir);
+        let word = |at: &str| reader.word(&json!({"type": "user", "isSidechain": false, "sessionId": "s", "promptId": "p", "uuid": "u",
+            "timestamp": at, "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",
+            "message": {"role": "user", "content": "never restart a seat by hand, use the relaunch"}}).to_string()).expect("told either way");
+        let beside = word("2026-12-12T02:27:24.649Z");
+        assert_eq!((beside.family.as_str(), beside.is_correction), (UNPROVEN, false));
+        let line = super::super::render::CarryIds::of(std::slice::from_ref(&beside)).owner_entry(&beside);
+        assert!(line.contains("NOT PROVEN his") && line.contains("never restart a seat"), "{line}");
+        for (at, why) in [("2026-12-12T02:40:24.649Z", "past the ten minutes"), ("2026-12-12T03:27:24.649Z", "a send into another pane")] {
+            let his = word(at);
+            assert_eq!((his.family.as_str(), his.is_correction), ("claude", true), "{why}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1565,7 +1617,7 @@ mod hardening_w4_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: Devin PreCompact storms re-read multi-MiB ATIF JSON transcripts on every call when uncached,
+    /// danger: revert: Devin PreCompact storms re-read multi-MiB ATIF JSON transcripts on every call when uncached,
     /// stalling hook settlement; parsed user steps must cache by FileStamp and invalidate immediately on rewrite.
     #[test]
     fn capture_devin_caches_unchanged_atif_transcript_and_invalidates_on_rewrite() {
@@ -1624,6 +1676,65 @@ mod hardening_w4_tests {
         }
         let settled_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert!(settled_rchar < 16 * 1024, "5 settled capture_devin calls read {settled_rchar} B (expected < 16 KiB)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_reads_a_warm_forward_span_from_the_cache() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-owners-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
+        let reader = OwnerReader::new(&dir);
+        let agy_line = |step: i64, body: &str| {
+            json!({
+                "step_index": step,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-26T08:00:01Z",
+                "content": format!("<USER_REQUEST>\n{body}\n</USER_REQUEST>"),
+            })
+            .to_string()
+        };
+        let tp = dir.join("agy-warm.jsonl");
+        let tp_str = tp.to_string_lossy().into_owned();
+        {
+            let mut f = fs::File::create(&tp).unwrap();
+            for i in 0..5 {
+                writeln!(f, "{}", agy_line(i, &format!("warm capture word {i}"))).unwrap();
+            }
+        }
+        let m1 = fs::metadata(&tp).unwrap();
+        let s1 = capture(&dir, &tp_str, Some((m1.len(), m1.ino(), m1.dev())), "agy-warm", &reader);
+        assert_eq!(s1.words.len(), 5);
+        // ~1 MiB appended after the saved offset.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            for i in 0..5_000 {
+                writeln!(f, "{}", agy_line(100 + i, &format!("appended word {i} {}", "x".repeat(150)))).unwrap();
+            }
+        }
+        let appended = fs::metadata(&tp).unwrap().len() - m1.len();
+        assert!(appended > 512 * 1024, "the appended span is {appended} B");
+        // Another reader holds the appended tail warm.
+        fleetd_infra::transcript::read_tail_with(
+            &tp,
+            appended + (64 << 10),
+            fleetd_infra::transcript::DEFAULT_HOLD_BYTES,
+            fleetd_infra::transcript::DEFAULT_VERIFY_BYTES,
+            None,
+        )
+        .unwrap();
+        let m2 = fs::metadata(&tp).unwrap();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let s2 = capture(&dir, &tp_str, Some((m2.len(), m2.ino(), m2.dev())), "agy-warm", &reader);
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(s2.words.len(), 5_005, "every appended word is captured");
+        assert!(
+            warm_rchar < appended / 2,
+            "warm capture read {warm_rchar} B for a {appended} B appended span (cold reads all of it)"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

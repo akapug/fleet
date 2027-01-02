@@ -16,7 +16,6 @@ pub const VERBS: &[&str] = &[
     "fab-share-check",
     "twice",
     "project-setup",
-    "project-net",
     "watch",
     "guest",
     "desktop-wake",

@@ -17,6 +17,8 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod hand;
+
 /// Maximum entries retained in `WakeState::scan_progress` across all seats/sessions/rooms.
 /// Past it the seat longest unused goes, one with no wait parked first.
 const MAX_SCAN_PROGRESS: usize = 16_384;
@@ -179,6 +181,7 @@ pub fn caught_up(
     let mut total: BTreeMap<String, usize> = BTreeMap::new();
     let mut addressed = 0usize;
     let mut short: Vec<String> = Vec::new();
+    let mut nomark: Vec<String> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let settings = store.settings();
@@ -206,7 +209,7 @@ pub fn caught_up(
             let end = crate::wake::baseline(store, r, false, None).map_err(|e| e.to_string())?;
             if end.get("dev").is_none_or(Value::is_null) { return Ok(()); }
             let cur = crate::cursor::checked(store, r, seat, session, false).0.and_then(|v| v.as_object().cloned());
-            if later.as_ref().is_some_and(|later| crate::rows::read_checked(store, r).rows.iter().any(|row| later.keeps(row))) {
+            if later.as_ref().is_some_and(|later| crate::rows::read_checked_render(store, r).rows.iter().any(|row| later.keeps(row))) {
                 waits.push(r.clone());
                 return Ok(());
             }
@@ -219,7 +222,11 @@ pub fn caught_up(
             if let Some(sid) = canonical_sid.as_deref() { commit_one(Some(sid))?; }
             for (who, n) in by { *total.entry(who).or_default() += n; }
             addressed += mine;
-            if !whole { short.push(r.clone()); }
+            if cur.is_none() {
+                nomark.push(r.clone());
+            } else if !whole {
+                short.push(r.clone());
+            }
             if lost { gone.push(r.clone()); }
             Ok(())
         })();
@@ -242,6 +249,12 @@ pub fn caught_up(
         lines.push(format!(
             "[fleet chat] counted only the first {CAUGHT_UP_COUNT_BYTES} bytes past your old position in: {}",
             short.join(", ")
+        ));
+    }
+    if !nomark.is_empty() {
+        lines.push(format!(
+            "[fleet chat] no earlier position in: {}; the rows there were passed over uncounted",
+            nomark.join(", ")
         ));
     }
     if !gone.is_empty() {
@@ -389,6 +402,8 @@ struct ParkedWaiter {
     carry_release: Option<String>,
     /// False while it stands behind another wait of the same session and command (`WakeState::taken`).
     front: bool,
+    /// Fleet's own hook holds it ([`crate::look::Bundle::hook`]).
+    hook: bool,
 }
 
 struct StaleCandidate {
@@ -404,7 +419,12 @@ struct StaleCandidate {
 struct PendingRing {
     seat_lower: String,
     session: Option<String>,
+    // The older front advances `positions` even if it cannot find the offer. It must
+    // decline a ring whose offer can be a draft, and scan again instead. Read both.
+    #[serde(rename = "after_bell", alias = "positions")]
     positions: BTreeMap<String, OfferedPos>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
     /// Bodies actually shown, independent of cursor positions (rest can hold a sibling in the same room).
     #[serde(default)]
     whole: BTreeMap<String, Vec<String>>,
@@ -420,6 +440,9 @@ struct PendingRing {
     /// Of a watch that follows: a helper's arm of one is refused (rules/sidechain_beacon.ts), so its confirmation is the seat's.
     #[serde(default)]
     follow: bool,
+    /// Of the wait fleet's hook holds ([`crate::look::Bundle::hook`]).
+    #[serde(default)]
+    hook: bool,
 }
 
 #[derive(Debug)]
@@ -431,9 +454,9 @@ struct NextEvents {
 }
 
 /// One unrung ring per event. `chat.rung` of an event records its rows and moves a room's wake cursor only once that room has
-/// no row left to print, so a watch that ends between two events rings the rest again; the doorbell's bell goes with the last.
+/// no row left to print. An early room commit keeps its rows but only the last event spends the bell.
 fn ring_offers(seat_lower: &str, session: Option<String>, events: Vec<Event>, room_rows: &[(String, Map<String, Value>)],
-               mut positions: BTreeMap<String, OfferedPos>, mut bell: Option<String>)
+               mut positions: BTreeMap<String, OfferedPos>, bell: Option<String>)
                -> std::collections::VecDeque<(String, PendingRing)> {
     let mut left: BTreeMap<&str, usize> = BTreeMap::new();
     for (room, _) in room_rows { *left.entry(room.as_str()).or_default() += 1; }
@@ -447,11 +470,12 @@ fn ring_offers(seat_lower: &str, session: Option<String>, events: Vec<Event>, ro
             (room.clone(), rid)
         }).collect();
         let last = k + 1 == n;
-        let (now, later) = std::mem::take(&mut positions).into_iter()
+        let (now, later): (BTreeMap<_, _>, _) = std::mem::take(&mut positions).into_iter()
             .partition(|(room, _)| last || left.get(room.as_str()) == Some(&0));
         positions = later;
-        let ring = PendingRing { seat_lower: seat_lower.to_string(), session: session.clone(), positions: now, whole: event.whole,
-            seq: 0, at: Some(instant_now()), bell: if last { bell.take() } else { None }, delivered, follow: false };
+        let partial = !last && !now.is_empty();
+        let ring = PendingRing { seat_lower: seat_lower.to_string(), session: session.clone(), positions: now, partial, whole: event.whole,
+            seq: 0, at: Some(instant_now()), bell: if last || partial { bell.clone() } else { None }, delivered, follow: false, hook: false };
         (event.line, ring)
     }).collect()
 }
@@ -493,6 +517,10 @@ struct WakeState {
     retired_gen: BTreeMap<String, (u64, f64)>,
     carried: BTreeMap<String, CarriedEntry>,
     waiters: BTreeMap<u64, ParkedWaiter>,
+    /// The line of Fleet's own on its way to each seat through the wait of its hook ([`hand`]).
+    hands: BTreeMap<String, hand::Hand>,
+    /// When each such wait last left the plane answered or spoke of a ring.
+    hooked: BTreeMap<String, Instant>,
     reaped: BTreeMap<ReapKey, Option<u64>>,
     reaped_order: std::collections::VecDeque<ReapKey>,
     rings: BTreeMap<String, PendingRing>,
@@ -514,9 +542,14 @@ struct WakeState {
     scan_progress: BTreeMap<HeldKey, (u64, Arc<BTreeMap<String, ScanProgress>>)>,
     scan_progress_seq: u64,
     held_rooms: BTreeMap<HeldKey, BTreeSet<String>>,
-    rang: BTreeMap<String, f64>,
+    // Keep the offered room/row pairs after chat.rung removes the pending ring. A different
+    // post inside grace cannot borrow this one's wake. No message bodies are kept here.
+    rang: BTreeMap<String, (f64, Vec<(String, String)>)>,
     /// The rooms each seat's last scans could not read past (`UnreadScan::blind`): a parked wait of that seat is no wake path for rows there, and the beacon census reads it so.
     blind: BTreeMap<String, BTreeSet<String>>,
+    idle_seq: BTreeMap<String, u64>,
+    /// Active parked `wait_idle` waiters per lowercase seat (test synchronization & observability).
+    idle_waiters: BTreeMap<String, usize>,
 }
 
 fn parse_token_gen(instance: &str, token: Option<&str>) -> Option<(u64, bool)> {
@@ -765,8 +798,14 @@ impl WakePlane {
     }
 
     pub fn rang_within(&self, seat: &str, now: f64, grace: f64) -> bool {
+        self.rang_for(seat, now, grace, None)
+    }
+
+    pub(crate) fn rang_for(&self, seat: &str, now: f64, grace: f64, post: Option<(&str, &str)>) -> bool {
         let want = seat.trim().to_lowercase();
-        self.state.lock().map(|g| g.rang.get(&want).is_some_and(|&at| now - at <= grace)).unwrap_or(true)
+        self.state.lock().map(|g| g.rang.get(&want).is_some_and(|(at, rows)| {
+            now - at <= grace && post.is_none_or(|(room, id)| rows.iter().any(|(r, i)| r == room && i == id))
+        })).unwrap_or(true)
     }
 
     /// The rooms the seat's parked waits cannot read past, by its last scan of each; empty when every room it scanned
@@ -784,6 +823,91 @@ impl WakePlane {
             .map(|(_, &at)| at)
             .reduce(f64::max)
             .filter(|at| *at > 0.0)
+    }
+
+    pub fn notify_idle(&self, seat: &str) {
+        let want = seat.trim().to_lowercase();
+        if want.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.idle_seq.len() >= MAX_WAKE_SEAT_MAP && !guard.idle_seq.contains_key(&want) {
+                if let Some(oldest) = guard.idle_seq.keys().next().cloned() {
+                    guard.idle_seq.remove(&oldest);
+                }
+            }
+            let seq = guard.idle_seq.entry(want).or_insert(0);
+            *seq = seq.saturating_add(1);
+            self.cond.notify_all();
+        }
+    }
+
+    /// Park until `seat`'s active turn closes (or return immediately if already idle), bounded by `hold_ms` and `deadline`.
+    pub fn wait_idle(
+        &self,
+        store: &ChatStore,
+        seat: &str,
+        hold_ms: u64,
+        deadline: Instant,
+    ) -> std::result::Result<IdleWaitOutcome, Refusal> {
+        let seat = seat.trim();
+        if seat.is_empty() {
+            return Err(map_err(ChatError::InvalidInput("seat cannot be empty".into())));
+        }
+        let seat_lower = seat.to_lowercase();
+        let seen_seq = {
+            let guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+            guard.idle_seq.get(&seat_lower).copied().unwrap_or(0)
+        };
+        if !crate::beacons::busy_hook(store, seat, crate::readop::now_epoch_f64()) {
+            return Ok(IdleWaitOutcome {
+                idle: true,
+                seat: seat.to_owned(),
+                line: format!("fleet chat wait: {seat} is idle"),
+            });
+        }
+        let until = deadline.min(Instant::now() + Duration::from_millis(hold_ms));
+        let advanced = {
+            let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+            *guard.idle_waiters.entry(seat_lower.clone()).or_insert(0) += 1;
+            self.cond.notify_all();
+            let advanced = loop {
+                if guard.idle_seq.get(&seat_lower).copied().unwrap_or(0) > seen_seq {
+                    break true;
+                }
+                if guard.closing {
+                    break false;
+                }
+                let now = Instant::now();
+                if now >= until {
+                    break false;
+                }
+                match self.cond.wait_timeout(guard, until - now) {
+                    Ok((next, _)) => guard = next,
+                    Err(_) => return Err(map_err(ChatError::UnknownStorage("wake plane lock poisoned".into()))),
+                }
+            };
+            if let Some(n) = guard.idle_waiters.get_mut(&seat_lower) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    guard.idle_waiters.remove(&seat_lower);
+                }
+            }
+            advanced
+        };
+        if advanced || !crate::beacons::busy_hook(store, seat, crate::readop::now_epoch_f64()) {
+            Ok(IdleWaitOutcome {
+                idle: true,
+                seat: seat.to_owned(),
+                line: format!("fleet chat wait: {seat} is idle"),
+            })
+        } else {
+            Ok(IdleWaitOutcome {
+                idle: false,
+                seat: seat.to_owned(),
+                line: String::new(),
+            })
+        }
     }
 
     /// A seat's own act changed what it is owed: its waits look through every room again, everybody else's through none.
@@ -925,19 +1049,30 @@ impl WakePlane {
         // one-shot wait may be the delegate's (delivery::delegate_marked); a follower's is the seat's. The wake cursor still moves: it only says "do not ring this
         // again" and records no delivery, and holding it re-rang the same rows at every wait of the mark. The doorbell's bell
         // is not rung: that would mark the offered rows shown, and the rows stay owed by the read cursor.
-        let marked = !entry.follow && crate::delivery::delegate_marked(&store.settings(), store, entry.session.as_deref());
-        for (room, pos) in &entry.positions {
-            let _held = crate::cursor::moving(store, room, seat, entry.session.as_deref())?;
-            commit_offered_wake(store, room, seat, entry.session.as_deref(), pos)?;
-            if entry.session.is_some() {
-                commit_offered_wake(store, room, seat, None, pos)?;
+        let marked = !entry.follow && !entry.hook && crate::delivery::delegate_marked(&store.settings(), store, entry.session.as_deref());
+        // A keeper pass can copy a wake cursor immediately. Commit the owed list first, never
+        // advance past an offer lost with RAM or a failed disk write. A retry may rescan, not skip.
+        let can_advance = match entry.bell.as_deref() {
+            Some(bell) => {
+                use crate::look::Confirmation;
+                let how = if marked { Confirmation::Delegate } else if entry.partial {
+                    Confirmation::Rooms(entry.positions.keys().map(String::as_str).collect())
+                } else { Confirmation::Last };
+                crate::look::confirm(store, seat, bell, crate::look::epoch_now(), how)?
+            }
+            None => true, // old rings already saved their offer on disk; hand lines have no positions
+        };
+        if can_advance {
+            for (room, pos) in &entry.positions {
+                let _held = crate::cursor::moving(store, room, seat, entry.session.as_deref())?;
+                commit_offered_wake(store, room, seat, entry.session.as_deref(), pos)?;
+                if entry.session.is_some() {
+                    commit_offered_wake(store, room, seat, None, pos)?;
+                }
             }
         }
         // Both the bell and the whole-body receipt count as evidence for the parent.
         if !marked {
-            if let Some(bell) = entry.bell.as_deref() {
-                crate::look::rung(store, seat, bell, crate::look::epoch_now())?;
-            }
             if !entry.delivered.is_empty() {
                 let roster_sid: Option<String> = if entry.session.as_deref().is_none_or(str::is_empty) {
                     let rows = crate::roster::load_roster_shared(store);
@@ -954,8 +1089,12 @@ impl WakePlane {
                     .filter(|s| !s.is_empty())
                     .or(roster_sid.as_deref());
                 crate::delivery::record_room_deliveries(store, seat, sess, &entry.delivered, "wait");
-                if handed {
-                    if let Err(e) = crate::delivery::record_handed(store, seat, &entry.delivered) {
+                // What the hook's line shows whole is in the agent's context; an owner's row, which it only names, comes beside it.
+                let shown: Vec<(String, String)> = if handed { entry.delivered.clone() } else if entry.hook {
+                    entry.whole.iter().flat_map(|(room, ids)| ids.iter().map(move |id| (room.clone(), id.clone()))).collect()
+                } else { Vec::new() };
+                if !shown.is_empty() {
+                    if let Err(e) = crate::delivery::record_handed(store, seat, &shown) {
                         eprintln!("fleetd: chat.rung: degraded: the rows handed to {seat} were not kept ({e}); its boundary says them again");
                     }
                 }
@@ -967,12 +1106,14 @@ impl WakePlane {
         // Remove from memory and disk only after wake cursors, doorbell, and whole-body receipts have committed.
         let removed_mem = {
             let mut guard = self.state.lock().map_err(|_| ChatError::UnknownStorage("wake plane lock poisoned".into()))?;
+            guard.hand_shown(&seat_lower, ring);
             match guard.rings.get(ring) {
                 Some(e) if e.seat_lower == seat_lower => guard.rings.remove(ring).is_some(),
                 _ => false,
             }
         };
         let removed_disk = crate::ringkeep::take(store, &seat_lower, ring).is_some();
+        if entry.hook { crate::boundary::landed(store, seat, entry.session.as_deref().unwrap_or("")); }
         self.cond.notify_all();
         Ok(usize::from(removed_mem || removed_disk))
     }
@@ -1033,6 +1174,7 @@ impl WakePlane {
             guard.waiters.insert(id, ParkedWaiter {
                 seat_lower: seat_lower.clone(), session: req.session.clone(), kind: req.kind.clone(), room: req.primary.clone(),
                 ambient: req.ambient, pid: req.pid, start: req.start, retired: false, carry_release: None, front: false,
+                hook: bundle.is_some_and(|b| b.hook),
             });
             guard.record_arm(seat_lower.clone(), req.kind.clone(), id, crate::readop::now_epoch_f64());
             let mut stood = false;
@@ -1072,9 +1214,11 @@ impl WakePlane {
             if !guard.waiters.values().any(|w| w.seat_lower == seat_lower) {
                 guard.blind.remove(&seat_lower);
             }
-            if result.as_ref().is_ok_and(|o| !o.superseded) {
+            if let Some(out) = result.as_ref().ok().filter(|o| !o.superseded) {
+                if bundle.is_some_and(|b| b.hook) { guard.hook_spoke(&seat_lower); }
                 if guard.rang.len() > 4096 { guard.rang.clear(); }
-                guard.rang.insert(seat_lower, crate::readop::now_epoch_f64());
+                let rows = out.ring.as_ref().and_then(|id| guard.rings.get(id)).map(|r| r.delivered.clone()).unwrap_or_default();
+                guard.rang.insert(seat_lower, (crate::readop::now_epoch_f64(), rows));
             }
         }
         result
@@ -1150,6 +1294,7 @@ impl WakePlane {
             g.held_rooms.get(&held_key).cloned().unwrap_or_default(),
         )).unwrap_or_else(|_| (true, BTreeSet::new()));
         let mut recheck_at: Option<Instant> = None;
+        let mut off = false;
         let mut pending_more: BTreeSet<String> = BTreeSet::new();
 
         loop {
@@ -1183,6 +1328,10 @@ impl WakePlane {
                     return Ok(WaitOutcome::empty(base_token.unwrap_or(tok), self.instance.clone(), false, Some(rel), false));
                 }
                 if guard.closing { return Ok(self.rearm(&guard)); }
+                // Once it read what stood there before it: an answer then says how far, and nothing new is stepped over.
+                if let (Some(b), Some(token), false, true) = (bundle.filter(|b| b.hook && !off), base_token.as_deref(), armed_pass, pending_more.is_empty()) {
+                    if let Some(out) = guard.take_hand(&self.instance, seat_lower, req, b.inbox, token) { return Ok(out); }
+                }
                 guard.scan_progress_seq += 1;
                 let used = guard.scan_progress_seq;
                 let prog = guard.scan_progress.get_mut(&held_key).map(|kept| { kept.0 = used; Arc::clone(&kept.1) }).unwrap_or_default();
@@ -1205,7 +1354,7 @@ impl WakePlane {
 
             let tok = format!("{}:{mine_gen}", self.instance);
             if hint.as_ref().is_none_or(|h| !h.is_empty()) {
-                let is_arm = std::mem::replace(&mut armed_pass, false);
+                let (is_arm, was_off) = (std::mem::replace(&mut armed_pass, false), std::mem::replace(&mut off, false));
                 let scan = scan_unread_for_wait(
                     store, &req.seat, req.session.as_deref(), &req.primary, &my_names,
                     req.ambient, hint.as_ref(), &saved_progress, max_rows, scan_cutoff, is_arm,
@@ -1246,6 +1395,7 @@ impl WakePlane {
                 recheck_at = None;
                 let mut held_now = false;
                 if scan.rows.is_empty() {
+                    if was_off { crate::boundary::landed(store, &req.seat, req.session.as_deref().unwrap_or("")); }
                     if !held_rooms.is_empty() {
                         held_rooms.clear();
                         if let Ok(mut guard) = self.state.lock() { guard.held_rooms.remove(&held_key); }
@@ -1263,17 +1413,27 @@ impl WakePlane {
                     scan.at_once = bundle.map(|_| found.iter()
                         .filter(|f| crate::look::never_bundled(&store.settings(), &req.seat, &f.room, &f.row, &names_vec))
                         .map(crate::look::Found::key).collect());
+                    let tells: BTreeSet<String> = bundle.iter().flat_map(|_| &found)
+                        .filter(|f| crate::look::only_tells(&store.settings(), &f.row, &names_vec)).map(crate::look::Found::key).collect();
                     let look = crate::look::look_bundled(store, &req.seat, req.session.as_deref(), &names_vec, &found, catch_up && !more, !more, now_s,
-                        bundle.zip(scan.at_once.as_ref()))
+                        bundle.zip(scan.at_once.as_ref()).map(|(b, at_once)| (b, at_once, &tells)))
                         .map_err(map_err)?;
                     if !more { catch_up = false; }
                     if look.why.is_some() {
                         scan.set_aside(&look.aside);
                     }
-                    if look.why.is_some() && !scan.rows.is_empty() {
+                    // A ring for the inbox leaves only when no boundary's line is on its way, and after one more look at what is
+                    // unread: a row goes one way.
+                    let clear = !bundle.is_some_and(|b| b.inbox) || was_off || {
+                        off = look.why.is_some() && crate::boundary::takes_off(store, &req.seat, req.session.as_deref().unwrap_or(""));
+                        if off { armed_pass = is_arm; continue; }
+                        false
+                    };
+                    if clear && look.why.is_some() && !scan.rows.is_empty() {
                         let rest_held: BTreeSet<String> = found.iter().filter(|f| look.aside.contains(&f.key())).map(|f| f.room.clone()).collect();
-                        return self.offer_ring(store, req, seat_lower, waiter_id, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
+                        return self.offer_ring(store, req, bundle, seat_lower, waiter_id, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
                     }
+                    if was_off { crate::boundary::landed(store, &req.seat, req.session.as_deref().unwrap_or("")); }
                     held_now = true;
                     // What a wait that ends with its line prints before that, nobody reads yet.
                     if req.follow && scan.digest.is_none() {
@@ -1333,6 +1493,7 @@ impl WakePlane {
             let park_until = recheck_at.map_or(end, |r| r.min(end));
             let _ = self.cond.wait_timeout_while(guard, park_for(park_until.saturating_duration_since(now)), |g| {
                 !g.closing && g.generation == mine_gen
+                    && !(bundle.is_some_and(|b| b.hook) && g.hands.get(seat_lower).is_some_and(hand::Hand::waits))
                     && g.is_current(seat_lower, &req.kind, waiter_id)
                     && !g.is_retired(waiter_id)
                     && !g.is_reaped(seat_lower, &req.kind, req.pid, req.start)
@@ -1348,6 +1509,7 @@ impl WakePlane {
         &self,
         store: &ChatStore,
         req: &WaitRequest,
+        bundle: Option<crate::look::Bundle>,
         seat_lower: &str,
         waiter_id: u64,
         my_names: &BTreeSet<String>,
@@ -1357,9 +1519,9 @@ impl WakePlane {
         bell: Option<String>,
         remaining_held: BTreeSet<String>,
     ) -> std::result::Result<WaitOutcome, Refusal> {
-        let events = format_ring_line(store, &req.seat, my_names, &scan, req.follow);
+        let events = format_ring_line(store, &req.seat, my_names, &scan, req.follow, bundle);
         let mut offers = ring_offers(seat_lower, req.session.clone(), events, &scan.room_rows, scan.positions, bell);
-        offers.iter_mut().for_each(|(_, ring)| ring.follow = req.follow);
+        offers.iter_mut().for_each(|(_, ring)| (ring.follow, ring.hook) = (req.follow, bundle.is_some_and(|b| b.hook)));
         let Some((ring_line, pending)) = offers.pop_front() else { return Err(map_err(ChatError::UnknownStorage("a ring with no event".into()))) };
         let ring_id = crypto::hex_encode(&crypto::random_bytes::<12>().unwrap_or([0u8; 12]));
         // Kept on disk before the answer leaves and outside the plane's lock, so a restart before chat.rung loses no ring.
@@ -1627,7 +1789,7 @@ pub fn no_reader_refusal(seat: &str, why: &str, arm: &str) -> (&'static str, Str
 pub fn duplicate_refusal(seat: &str, live_pid: u64, live_start: u64, kind: Option<&str>, primary: &str, ambient: bool) -> (&'static str, String) {
     let stop = format!("fleet chat wait --down --seat {seat} --waiter {live_pid}:{live_start}");
     let what = format!("{} wait, room {primary}{}", kind.unwrap_or("one-shot"), if ambient { ", ambient" } else { "" });
-    ("duplicate_beacon", format!("fleet chat wait for {seat}: pid {live_pid} is ALREADY watching this seat on this exact command ({what}), so this arm is refused and nothing changed. A live beacon is the beacon: a persistent Monitor re-arms itself and a wake is proof it is working, so re-arming on every wake is the bug that ran one seat to 58 beacons. If pid {live_pid} is not yours, `{stop}` retires it and arms nothing."))
+    ("duplicate_beacon", format!("fleet chat wait for {seat}: pid {live_pid} is ALREADY watching this seat on this exact command ({what}), so this arm is refused and nothing changed. A live beacon is the beacon: a persistent `--follow` wait re-arms itself and a wake is proof it is working, so re-arming on every wake is the bug that ran one seat to 58 beacons. If pid {live_pid} is not yours, `{stop}` retires it and arms nothing."))
 }
 
 fn commit_offered_wake(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, pos: &OfferedPos) -> Result<()> {
@@ -1670,8 +1832,21 @@ fn commit_offered_wake(store: &ChatStore, room: &str, seat: &str, session: Optio
     crate::cursor::commit(store, room, seat, session, None, Some(target))
 }
 
-/// Furthest clean cursor on the live room file across wake and delivery cursors (session and seat-wide),
-/// so rows already delivered by a hook or read count as seen and never re-wake `chat.wait`.
+/// Every seat name whose cursors are this seat's own seen-position: itself, the names renamed into it, and the
+/// name it was renamed to. A beacon armed before a rename keeps writing cursors under the name its start froze,
+/// and reads under the new one move the new name's files, so "how far has it seen" reads the whole lineage —
+/// a former name back on the roster is another seat's again and is in none of these (renamed()'s own rule).
+fn seen_names(store: &ChatStore, seat: &str) -> Vec<String> {
+    let renamed = crate::roster::renamed_here(store);
+    let current = renamed.get(&seat.to_lowercase()).cloned().unwrap_or_else(|| seat.to_owned());
+    let mut names = vec![seat.to_owned(), current.clone()];
+    names.extend(renamed.iter().filter(|(_, now)| now.eq_ignore_ascii_case(&current)).map(|(old, _)| old.clone()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Furthest clean cursor on the live room file across wake and delivery cursors (session and seat-wide), so rows already delivered by a hook or read count as seen and never re-wake `chat.wait`.
 fn furthest_seen_cursor(
     store: &ChatStore,
     room: &str,
@@ -1682,8 +1857,8 @@ fn furthest_seen_cursor(
     use std::os::unix::fs::MetadataExt;
     let (dev, ino, size) = (st.dev(), st.ino(), st.size());
     let mut best: Option<(u64, Value)> = None;
-    let mut consider = |sess: Option<&str>, beacon: bool| {
-        let Some(cur) = crate::cursor::checked(store, room, seat, sess, beacon).0 else { return };
+    let mut consider = |name: &str, sess: Option<&str>, beacon: bool| {
+        let Some(cur) = crate::cursor::checked(store, room, name, sess, beacon).0 else { return };
         if crate::cursor::parked(&cur)
             || crate::cursor::replaced_in_place(st, &cur)
             || cur.get("dev").and_then(Value::as_u64) != Some(dev)
@@ -1696,12 +1871,14 @@ fn furthest_seen_cursor(
             best = Some((off, cur));
         }
     };
-    if session.is_some() {
-        consider(session, true);
-        consider(session, false);
+    for name in seen_names(store, seat) {
+        if session.is_some() {
+            consider(&name, session, true);
+            consider(&name, session, false);
+        }
+        consider(&name, None, true);
+        consider(&name, None, false);
     }
-    consider(None, true);
-    consider(None, false);
     best.map(|(_, v)| v)
 }
 
@@ -1928,9 +2105,16 @@ fn follow_lead_index(room_rows: &[(String, Map<String, Value>)], settings: &crat
 const BUNDLE_CHARS: usize = 480;
 /// Events one ring prints at most: the rows past them are named by a read.
 const RING_EVENTS: usize = 3;
-/// A one-shot wait prints a row of up to this many bytes whole, as long as its answer stays within what a read
-/// prints ([`crate::render::FULL_BYTES`]); any other row keeps its clip and names its read.
-const ONCE_ROW_BYTES: usize = 4000;
+const ONCE_ROW_BYTES: usize = crate::render::FULL_BYTES;
+/// What the wait of fleet's own hook hands over at once, in bytes. 12,000 characters came whole both ways (Claude Code 2.1.358).
+const HOOK_BYTES: usize = 3 * crate::render::FULL_BYTES;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdleWaitOutcome {
+    pub idle: bool,
+    pub seat: String,
+    pub line: String,
+}
 /// Claude Code joins lines a monitor prints within 200 ms into one event, and would cut that again.
 const RING_APART: Duration = Duration::from_secs(1);
 
@@ -1945,8 +2129,10 @@ struct Event {
 /// The one line that hands on the rows a bundling watch held: how many, then each row's whole id and sender while the line
 /// stays under [`BUNDLE_CHARS`], and for the others their number and the command that lists them. What room the ids leave
 /// goes to the rows' first words, up to 80 characters each: whoever reads them knows which row to open.
-fn bundle_event(seat: &str, room_rows: &[(String, Map<String, Value>)], held: Vec<usize>) -> Event {
-    let mut line = format!("[fleet chat \u{2192} {seat}] {} held rows, read with fleet chat read --full --id ID[,ID]:", held.len());
+fn bundle_event(seat: &str, room_rows: &[(String, Map<String, Value>)], held: Vec<usize>, beside: bool) -> Event {
+    // `beside`: the turn this line opens begins with the rows themselves (`boundary::wake_rows`).
+    let how = if beside { "they come whole with this line; only for one that does not" } else { "read with" };
+    let mut line = format!("[fleet chat \u{2192} {seat}] {} held rows, {how} fleet chat read --full --id ID[,ID]:", held.len());
     let more = |n: usize| format!("; +{n} more: fleet chat read --dm");
     let said = |i: usize, key: &str| room_rows[i].1.get(key).and_then(Value::as_str).unwrap_or("");
     let rows: Vec<(String, usize)> = held.iter().filter(|&&i| !said(i, "id").is_empty())
@@ -1969,8 +2155,10 @@ fn bundle_event(seat: &str, room_rows: &[(String, Map<String, Value>)], held: Ve
 /// The words a wait prints for what its scan found. A follower's reader is Claude Code's Monitor, so its ring is up to
 /// [`RING_EVENTS`] events ([`crate::wake::event_ring`]): each row whole, wrapped, and a read named only for rows that did not
 /// fit the last one. An owner's row leads on one line as it was: the prompt hook knows it by its cut and brings it whole.
-fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, scan: &UnreadScan, follow: bool) -> Vec<Event> {
-    let settings = store.settings();
+/// The wait of fleet's own hook is cut nowhere, so its line holds every row whole. An owner's row it only names: Claude Code
+/// calls what it shows there another program's words, and his come from the prompt's own hook (`boundary::his_words`).
+fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, scan: &UnreadScan, follow: bool, bundle: Option<crate::look::Bundle>) -> Vec<Event> {
+    let (settings, hook) = (store.settings(), bundle.is_some_and(|b| b.hook));
     let pull_ids_cap: usize = 24;
     let room_rows = &scan.room_rows;
     let names_vec: Vec<String> = my_names.iter().cloned().collect();
@@ -2000,14 +2188,19 @@ fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, 
         let mut whole = BTreeMap::new();
         let mut in_order = shown.clone();
         in_order.sort_by_key(|&i| !crate::needs_act::bears_owner_name(&room_rows[i].1, &owners));
-        let mut left = if follow { 0 } else { crate::render::FULL_BYTES };
+        let (mut left, each) = if hook { (HOOK_BYTES, HOOK_BYTES) } else { (if follow { 0 } else { crate::render::FULL_BYTES }, ONCE_ROW_BYTES) };
+        let mut cut = scan.omitted > 0 || scan.partial;
         let body = in_order.into_iter().map(|i| {
             let (room, row) = &room_rows[i];
             let at = where_tag(room);
-            let roomy = crate::wake::render_delivery_to(row, &at, seat, &names_vec, &settings, Some(ONCE_ROW_BYTES));
+            if hook && his(i) {
+                let said = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+                return format!("[fleet chat{at} \u{2192} {seat}] {}: wrote to you \u{2014} his words come beside this line; if they do not, fleet chat read --id {}", crate::render::launder(said("from")), said("id"));
+            }
+            let roomy = crate::wake::render_delivery_to(row, &at, seat, &names_vec, &settings, Some(each));
             let (line, complete) = if roomy.1 && roomy.0.len() <= left { roomy } else { crate::wake::render_delivery(row, &at, seat, &names_vec, &settings) };
             left = left.saturating_sub(line.len());
-            if complete { note_whole(&mut whole, i); }
+            if complete { note_whole(&mut whole, i); } else { cut = true; }
             line
         }).collect::<Vec<_>>().join("\n");
         let mut all: Vec<usize> = shown.iter().chain(behind).copied().collect();
@@ -2019,21 +2212,20 @@ fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, 
         } else {
             (format!("+{waiting} waiting"), format!("{total} new"))
         };
-        let line = format!("{body} ({waiting} \u{2014} {} \u{00b7} {total}; all: fleet store get hook:doorbell)", pull(&all));
+        let line = if hook && !cut { body } else { format!("{body} ({waiting} \u{2014} {} \u{00b7} {total}; all: fleet store get hook:doorbell)", pull(&all)) };
         let done = shown.into_iter().chain(behind.iter().copied()).collect();
         Event { line, done, whole }
     };
     let (mut queue, held): (Vec<usize>, Vec<usize>) = (0..room_rows.len())
         .partition(|&i| scan.at_once.as_ref().is_none_or(|keys| keys.contains(&scan.key(i))));
-    let held = (!held.is_empty()).then(|| bundle_event(seat, room_rows, held));
     if !follow {
-        let said = (!queue.is_empty()).then(|| one_line(queue, &[]));
-        return said.into_iter().chain(held).reduce(|mut ring, held| {
-            ring.line = format!("{}\n{}", ring.line, held.line);
-            ring.done.extend(held.done);
-            ring
+        let all: Vec<usize> = queue.into_iter().chain(held).collect();
+        return (!all.is_empty()).then(|| one_line(all, &[])).map(|mut said| {
+            if bundle.is_some_and(|b| b.inbox) { said.line = format!("{}\n{}", crate::wake::inbox_lead(seat), said.line); }
+            said
         }).into_iter().collect();
     }
+    let held = (!held.is_empty()).then(|| bundle_event(seat, room_rows, held, crate::boundary::gets_whole_rows(&settings, seat)));
     let lead = follow_lead_index(room_rows, &settings);
     queue.sort_by_key(|&i| (i != lead, !his(i)));
     let (mut events, mut carry, mut split) = (Vec::<Event>::new(), Vec::new(), None);
@@ -2358,8 +2550,8 @@ mod tests {
         store.ensure_dirs().unwrap();
         fs::write(store.global_dir.join("settings.json"), r#"{"chat.wake_coalesce_s":0}"#).unwrap();
         let said = |seat: &str| {
-            let ask = Ask { seat, session: Some(seat), primary: "ops", sidechain: false, helper_to: None };
-            let pass = boundary::pass(&store, &ask, false);
+            let ask = Ask { seat, session: Some(seat), primary: "ops", sidechain: false, helper_to: None , owner_opened: false};
+            let pass = boundary::pass_on(&store, None, None, &ask, false, None);
             boundary::spend(&store, &pass.moves).unwrap();
             match pass.outcome { Outcome::Said(line) => line, _ => String::new() }
         };
@@ -2392,6 +2584,70 @@ mod tests {
     }
 
     #[test]
+    fn a_row_reaches_the_agent_by_the_hooks_wait_or_by_its_boundary_and_once() {
+        use crate::boundary::{self, Ask, Outcome};
+        for inbox in [false, true] {
+            let dir = std::env::temp_dir().join(format!("fleetd-hookwait-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+            let store = ChatStore::new(dir.join("chat"), &dir);
+            store.ensure_dirs().unwrap();
+            fs::write(store.global_dir.join("settings.json"), json!({"chat.wake_coalesce_s": 0}).to_string()).unwrap();
+            crate::roster::join(&store, "neon", "ops").unwrap();
+            let lane = crate::store::dm_room("neon");
+            let plane = WakePlane::new();
+            let put = |text: &str| {
+                crate::post::machine_row(&store, &lane, "goal-steps", &format!("@neon [ACT] {text}"), None, None).unwrap();
+                plane.notify_room(&lane);
+            };
+            let beside = || {
+                let ask = Ask { seat: "neon", session: Some("s-1"), primary: "ops", sidechain: false, helper_to: None, owner_opened: false };
+                let pass = boundary::pass_on(&store, None, None, &ask, false, None);
+                boundary::spend(&store, &pass.moves).unwrap();
+                match pass.outcome { Outcome::Said(line) => line, _ => String::new() }
+            };
+            let turn = |edges: Value| crate::testkit::write_hook_edges(&store, "s-1", edges);
+            let mut req = test_wait_req("neon", "ops", false, Some("once"));
+            req.session = Some("s-1".into());
+            let mut wait = |hold_ms: u64| {
+                req.hold_ms = hold_ms;
+                let bundle = crate::look::Bundle { every: 600.0, flush: None, hook: true, inbox };
+                let out = plane.wait_with_fence(&store, &req, crate::testwait::deadline(), None, None, Some(bundle)).unwrap();
+                req.token = Some(out.token.clone());
+                (out.line.unwrap_or_default(), out.ring)
+            };
+            let shown = |ring: Option<String>| plane.rung(&store, "neon", &ring.expect("a ring")).unwrap();
+            put("the row before all");
+            assert!(beside().contains("before all"));
+            let now = crate::look::epoch_now();
+            turn(json!({"turn-opened-at": now - 5.0, "call-at": now - 1.0}));
+            put("the one within the turn");
+            let (line, ring) = wait(0);
+            assert_eq!(line.contains("within the turn"), inbox, "only the inbox shows a row within a turn: {line}");
+            if inbox {
+                assert_eq!(beside(), "", "it is on its way into the inbox");
+                shown(ring);
+                assert!(!beside().contains("within the turn"), "and was shown there");
+            } else {
+                assert!(beside().contains("within the turn"));
+            }
+            put("the one beside the call");
+            assert!(beside().contains("beside the call"));
+            turn(json!({"turn-opened-at": now - 5.0, "call-at": now - 1.0, "turn-ended-at": now}));
+            assert_eq!(wait(0).0, "", "the turn is over and the row was seen");
+            put("the one that wakes");
+            let (line, ring) = wait(5000);
+            assert!(line.contains("the one that wakes") && !line.contains("beside the call"), "{line}");
+            shown(ring);
+            assert!(!beside().contains("the one that wakes"), "it is in the agent's context");
+            assert_eq!(wait(0).0, "", "and wakes nobody twice");
+            put("the one whose waiter died");
+            assert!(wait(5000).0.contains("waiter died"));
+            boundary::landed(&store, "neon", "s-1");
+            assert!(beside().contains("waiter died"), "no row is lost with a waiter");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn rename_during_final_follow_scan_times_out_without_skipping_the_row() {
         let dir = std::env::temp_dir().join(format!("fleetd-rename-follow-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let store = ChatStore::new(dir.join("chat"), &dir);
@@ -2419,6 +2675,38 @@ mod tests {
     }
 
     #[test]
+    fn a_position_kept_under_aformer_name_is_the_seats_own() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-seen-rename-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        crate::roster::join(&store, "old", "ops").unwrap();
+        // The lineage the seats half writes at rename: old's actor is now called new.
+        let state = dir.join(".state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("actors.json"), json!({"by_name": {"old": "a1"}, "actors": {"a1": {"canonical_name": "new"}}}).to_string()).unwrap();
+        let cursor_at_end = |room: &str, seat: &str| {
+            fs::write(store.room_path(room), "{\"id\":\"r1\"}\n{\"id\":\"r2\"}\n").unwrap();
+            let st = fs::metadata(store.room_path(room)).unwrap();
+            let cur = crate::cursor::state(st.dev(), st.ino(), st.size(), None, None, false, 0, crate::cursor::Anchor::Unknown);
+            let path = crate::cursor::cursor_path(&store, room, seat, None, false);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{}", Value::Object(cur))).unwrap();
+            st.size()
+        };
+        crate::roster::rename(&store, "old", "new").unwrap();
+        // After the rename the frozen beacon writes under OLD (its armed name), past everything.
+        let end = cursor_at_end("ops", "old");
+        let seen = seen_through(&store, "ops", "new").expect("the lineage's position reads for the new name");
+        assert_eq!(seen.2, end, "the position the frozen beacon kept under the old name is the seat's own: {seen:?}");
+        // And the other way: what a read under the new name wrote is the old-armed wait's own position too.
+        let end = cursor_at_end("alerts", "new");
+        let seen = seen_through(&store, "alerts", "old").expect("the new name's position reads for the old one");
+        assert_eq!(seen.2, end, "a position under the new name is the renamed seat's own either way: {seen:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_bundle_holds_plain_rows_and_never_the_owners_a_dm_or_an_ask() {
         let dir = std::env::temp_dir().join(format!("fleetd-bundle-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let store = ChatStore::new(dir.join("chat"), &dir);
@@ -2443,9 +2731,9 @@ mod tests {
             if let Some(ring) = out.ring.as_deref() { plane.rung(&store, "alice", ring).unwrap(); }
             out.line
         };
-        let hour = crate::look::Bundle { every: 3600.0, flush: None };
+        let hour = crate::look::Bundle { every: 3600.0, flush: None, hook: false, inbox: false };
         let dm = crate::store::dm_room("alice");
-        for (n, (room, from, text)) in [("ops", owner.as_str(), "@alice hm"), (dm.as_str(), "bob", "a word"), ("ops", "bob", "@alice [ASK] is it up?"),
+        for (n, (room, from, text)) in [("ops", owner.as_str(), "@alice hm"), (dm.as_str(), "bob", "a word"), ("ops", "bob", "@alice [ASK] is it up?"), ("ops", "bob", "@alice [ANSWER] it is up [NO REPLY]"),
             (dm.as_str(), "bob", "[FYI] [ACT] look"), ("ops", crate::post::RELAY, "@alice From Mia, in shelf: is the lamp out?")].into_iter().enumerate() {
             let (plain, urgent) = (format!("aaaa0000000{n}"), format!("bbbb0000000{n}"));
             put("ops", &plain, "carol", "@alice the owner wrote, P0, urgent: a report");
@@ -2463,13 +2751,34 @@ mod tests {
         put(dm.as_str(), "eeee00000000", &owner, "[FYI] hm");
         assert!(look(hour, 5000).expect("the owner's rings").contains("hm"));
         assert!(look(hour, 5000).expect("behind it").contains("3 held rows"));
-        for n in 0..40 { put("ops", &format!("cccc000000{n:02}"), "carol", "@alice a report"); }
+        let brief = crate::look::Bundle { every: 1e-9, flush: Some(crate::look::epoch_now()), hook: false, inbox: false };
+        put("ops", "ffff00000000", "carol", "@alice landed, all green");
+        for _ in 0..2 { assert_eq!(look(brief, 0), None, "a row that only tells wakes nobody"); }
+        put("ops", "ffff00000001", "carol", "@alice which of the two is right?");
+        let line = look(brief, 5000).expect("a question rings after its window");
+        assert!(line.contains("ffff00000000") && line.contains("ffff00000001"), "both in one wake: {line}");
+        for n in 0..40 { put("ops", &format!("cccc000000{n:02}"), "carol", "@alice a report, is it right?"); }
         assert_eq!(look(hour, 0), None);
         let ending = crate::look::Bundle { flush: Some(crate::look::epoch_now()), ..hour };
         let line = look(ending, 5000).expect("the watch is about to end");
         assert!(line.contains("40 held rows") && line.contains("cccc00000000 carol, cccc00000001 carol") && line.chars().count() < 500, "{line}");
         assert!(line.contains(" more: fleet chat read --dm"), "{line}");
         assert_eq!(look(ending, 0), None, "each row once");
+        // An idle agent of fleet's own wait hears a question at once, tag or none, also right behind another wake (the question
+        // of scripts/reboot-acceptance waited ten minutes after a power cut); a row that only tells still gathers.
+        let idle = crate::look::Bundle { hook: true, ..hour };
+        put("ops", "abab00000000", "carol", "@alice landed, all green");
+        assert_eq!(look(idle, 0), None, "a row that only tells");
+        // A chore of Fleet's keeper waits for company too, and comes with the next ring; one that tells of a red does not wait.
+        put(dm.as_str(), "acac00000000", "bones", "@alice [ACT] 1 look owed (check in one turn): task/1");
+        for _ in 0..2 { assert_eq!(look(idle, 0), None, "a chore opens no turn of its own"); }
+        put(dm.as_str(), "acac00000001", "bones", "@alice [ACT] main is red, 11:02: a test of yours");
+        let rang: Vec<String> = (0..3).filter_map(|_| look(idle, 500)).collect();
+        assert!(rang[0].contains("main is red") && rang.iter().any(|line| line.contains("1 look owed")), "{rang:?}");
+        for n in 1..3 {
+            put("ops", &format!("abab0000000{n}"), "carol", &format!("@alice [STANDING] [reboot-acceptance {n}] Reply to me in this DM with exactly one line: ACK {n}"));
+            assert!(look(idle, 5000).expect("it stands idle").contains(&format!("abab0000000{n}")));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2583,25 +2892,60 @@ mod tests {
         let his = json!({"from": crate::needs_act::owner_names(&store.settings())[0], "text": "hm"});
         let rows = [scan.room_rows[0].clone(), ("ops".into(), his.as_object().unwrap().clone())];
         assert_eq!(follow_lead_index(&rows, &store.settings()), 1);
+        // Fleet's own hook names the owner's row alone: his words come from the prompt's hook, as his.
+        let mut his = his.as_object().unwrap().clone();
+        his.extend([("id".into(), json!("0000000000dd")), ("text".into(), json!("sell it")), ("origin".into(), json!(crate::needs_act::PHONE_ORIGIN))]);
+        let scanned = UnreadScan { room_rows: vec![scan.room_rows[0].clone(), ("ops".into(), his)], ..Default::default() };
+        let hooked = crate::look::Bundle { every: 600.0, flush: None, hook: true, inbox: true };
+        let ring = format_ring_line(&store, "alice", &names, &scanned, false, Some(hooked)).remove(0);
+        assert!(!ring.line.contains("sell it") && ring.line.contains("chat read --id 0000000000dd") && ring.whole["ops"] == ["000000000000"], "{}", ring.line);
         scan.set_aside(&BTreeSet::from(["ops|1|2|1".into()]));
-        let all = format_ring_line(&store, "alice", &names, &scan, false).remove(0).whole;
-        assert_eq!(all["ops"], ["000000000001", "000000000002"]);
+        let huge = json!({"from":"bob", "text":format!("@alice {}", "x ".repeat(ONCE_ROW_BYTES / 2 + 256)), "id":"0000000000dd"});
+        scan.room_rows.push(("ops".into(), huge.as_object().unwrap().clone()));
+        scan.found.push(([1, 2, 99], 0));
+        let all = format_ring_line(&store, "alice", &names, &scan, false, None).remove(0).whole;
+        scan.room_rows.pop();
+        scan.found.pop();
+        assert_eq!(all["ops"], ["000000000001", "000000000002", "000000000003"]);
         let long = json!({"from": "bob", "text": format!("@alice {}", "x ".repeat(1500)), "id": "0000000000cc"});
         let once = UnreadScan { room_rows: vec![("ops".into(), long.as_object().unwrap().clone())], ..Default::default() };
-        assert_eq!(format_ring_line(&store, "alice", &names, &once, false).remove(0).whole["ops"], ["0000000000cc"]);
+        assert_eq!(format_ring_line(&store, "alice", &names, &once, false, None).remove(0).whole["ops"], ["0000000000cc"]);
         // A follower gets the long row too, over further events. Its room's cursor moves with the last row of the room,
         // so a watch that ends between two events rings the rest again, and each row is said whole only once it is out.
-        let events = format_ring_line(&store, "alice", &names, &scan, true);
+        let events = format_ring_line(&store, "alice", &names, &scan, true, None);
         assert!(events.len() == 3 && events.iter().all(|e| !e.line.contains("waiting")), "{}", events.len());
         assert!(events[0].line.contains("@alice first") && events[0].line.contains("@alice second"), "{}", events[0].line);
         assert!(events[2].line.starts_with("[fleet chat 00000000") && events[2].line.contains("the rest of that row"), "{}", events[2].line);
         let at = OfferedPos { dev: 1, ino: 2, off: 3, ct: None, rid: None, anchor: None, skip: None };
+        // A stop between events in different rooms: only the first room has advanced,
+        // and its owed row must already be in the file a rollback reads.
+        let rows = [("west".to_string(), scan.room_rows[0].1.clone()), ("east".to_string(), scan.room_rows[1].1.clone())];
+        let lines = (0..2).map(|i| Event { line: "line".into(), done: vec![i], whole: BTreeMap::new() }).collect();
+        let positions = rows.iter().map(|(room, _)| (room.clone(), at.clone())).collect();
+        let mut st = crate::doorbell::DoorbellState::default();
+        for (room, row) in &rows {
+            st.unrung.push(json!({"room":room,"key":room,"kind":"addressed","owner":false,"id":row["id"],"at":[1,2,3]}).as_object().unwrap().clone());
+        }
+        let bell = crate::doorbell::offer(&store, &store.settings(), &mut st, "ann", "direct", None).0;
+        crate::doorbell::save_look(&store, "ann", &st, crate::statkey::ABSENT).unwrap();
+        let parts = ring_offers("ann", None, lines, &rows, positions, Some(bell));
+        for (i, (_, part)) in parts.into_iter().enumerate() {
+            assert_eq!(part.partial, i == 0);
+            assert_eq!(part.positions.len(), 1);
+            let rooms = part.partial.then(|| part.positions.keys().map(String::as_str).collect());
+            let how = rooms.map_or(crate::look::Confirmation::Last, crate::look::Confirmation::Rooms);
+            assert!(crate::look::confirm(&store, "ann", part.bell.as_deref().unwrap(), 10.0, how).unwrap());
+            let disk: Value = serde_json::from_slice(&fs::read(crate::doorbell::state_path(&store, "ann")).unwrap()).unwrap();
+            assert_eq!(disk["owed"].as_array().unwrap().len(), i + 1);
+            assert_eq!(disk["owed"][i]["room"], rows[i].0);
+            assert_eq!(disk["unrung"].as_array().unwrap().len(), 1 - i);
+        }
         let offers = ring_offers("alice", None, events, &scan.room_rows, BTreeMap::from([("ops".into(), at)]), Some("bell".into()));
         assert_eq!(offers.iter().map(|(_, r)| (r.positions.len(), r.bell.is_some(), r.delivered.len())).collect::<Vec<_>>(),
             [(0, false, 2), (0, false, 0), (1, true, 1)]);
         assert_eq!(offers.iter().map(|(_, r)| r.whole.get("ops").map_or(0, Vec::len)).collect::<Vec<_>>(), [2, 0, 1]);
         let ring = PendingRing { seat_lower: "alice".into(), session: None, positions: scan.positions, whole: all,
-            seq: 0, at: None, bell: None, delivered: vec![("ops".into(), "000000000001".into())], follow: false };
+            seq: 0, at: None, bell: None, partial: false, delivered: vec![("ops".into(), "000000000001".into())], follow: false, hook: false };
         let mut saved = serde_json::to_value(&ring).unwrap();
         plane.state.lock().unwrap().hold("offer".into(), serde_json::from_value(saved.clone()).unwrap(), 3);
         saved.as_object_mut().unwrap().remove("whole");
@@ -2618,7 +2962,7 @@ mod tests {
         assert_eq!(plane.rung(&store, "alice", "helper").unwrap(), 1);
         assert_eq!(shown(), json!([]), "helper ring must not count as a parent delivery");
         assert_eq!(plane.rung(&store, "alice", "offer").unwrap(), 1);
-        assert_eq!(shown(), json!(["000000000001", "000000000002"]), "each row the ring showed whole, and not the one it left out");
+        assert_eq!(shown(), json!(["000000000001", "000000000002", "000000000003"]), "each row the ring showed whole, and not the cropped one it left out");
         // A follower's wait, as the watch asks it: the row past one event comes by itself, and a watch that ends between the
         // two events leaves both new, so the next watch brings them again and nothing is lost.
         fs::write(dir.join("settings.json"), r#"{"beacon_doorbell.debounce_s": 0}"#).unwrap();
@@ -2701,7 +3045,8 @@ mod tests {
                     whole: BTreeMap::new(),
                     seq: 0, at: None,
                     bell: None,
-                    delivered: Vec::new(), follow: false,
+                    partial: false,
+                    delivered: Vec::new(), follow: false, hook: false,
                 };
                 guard.hold(format!("ring:{n}"), ring, 3);
             }
@@ -2753,8 +3098,13 @@ mod tests {
             first.lines
         );
         assert!(
-            first_line.contains("passed over at least 0 rows"),
-            "an absent cursor counts no rows but is not complete: {:?}",
+            first_line.contains("passed over 0 rows") && !first_line.contains("at least"),
+            "an absent cursor counts no rows and hits no cap, so it claims neither: {:?}",
+            first.lines
+        );
+        assert!(
+            first.lines.iter().any(|l| l.contains("no earlier position in: ops")),
+            "the room with no old position says its rows went uncounted, not the byte cap's line: {:?}",
             first.lines
         );
 
@@ -2818,7 +3168,7 @@ mod tests {
                         pid: Some(pid),
                         start: Some(start),
                         retired: false,
-                        carry_release: None, front: true,
+                        carry_release: None, front: true, hook: false,
                     },
                 );
             }
@@ -2877,7 +3227,7 @@ mod tests {
                     pid: Some(4242),
                     start: Some(100),
                     retired: false,
-                    carry_release: None, front: true,
+                    carry_release: None, front: true, hook: false,
                 },
             );
             g.arm_seq = 1;
@@ -2951,7 +3301,7 @@ mod tests {
                     pid: None,
                     start: None,
                     retired: false,
-                    carry_release: None, front: true,
+                    carry_release: None, front: true, hook: false,
                 },
             );
             g.armed.insert(("parked-long".into(), Some("once".into())), 2);
@@ -3091,7 +3441,7 @@ mod tests {
                 pid: None,
                 start: None,
                 retired: false,
-                carry_release: None, front: true,
+                carry_release: None, front: true, hook: false,
             },
         );
         let mk = |off: u64| Some(ScanProgress { dev: 1, ino: 2, off, ct: None, rid: None, skip: None });
@@ -3105,7 +3455,7 @@ mod tests {
         assert_eq!(st.scan_progress[&live].1.len(), 2);
     }
 
-    /// danger: stuck: scan_unread_for_wait and delivery::owed eagerly read multi-megabyte .ack.jsonl tails even when no new room row is addressed to the waiting seat
+    /// danger: reached-people: scan_unread_for_wait and delivery::owed eagerly read multi-megabyte .ack.jsonl tails even when no new room row is addressed to the waiting seat
     #[test]
     fn wait_and_delivery_skip_ack_tail_read_when_no_row_addresses_seat() {
         let dir = std::env::temp_dir().join(format!("chat-lazy-ack-{}", std::process::id()));
@@ -3153,8 +3503,8 @@ mod tests {
         let cp0 = crate::cursor::cursor_path(&store, room, seat, Some(sess), false);
         let cp1 = crate::cursor::cursor_path(&store, room, seat, Some(sess), true);
         fs::create_dir_all(cp0.parent().unwrap()).unwrap();
-        crate::cursor::write_image(&cp0, &cur).unwrap();
-        crate::cursor::write_image(&cp1, &cur).unwrap();
+        std::fs::write(&cp0, format!("{cur}\n")).unwrap();
+        std::fs::write(&cp1, format!("{cur}\n")).unwrap();
 
         let my_names: BTreeSet<String> = [seat.to_string()].into_iter().collect();
         let hint: BTreeSet<String> = [room.to_string()].into_iter().collect();
@@ -3192,5 +3542,64 @@ mod tests {
             delta < 64 * 1024,
             "wait + delivery over non-addressed room row must skip reading 1.2 MiB .ack.jsonl (< 64 KiB), read {delta} B"
         );
+    }
+
+    #[test]
+    fn one_shot_wait_delivers_long_and_held_rows_whole_without_monitor_bundle_clip() {
+        let dir = std::env::temp_dir().join(format!("fleetd-once-whole-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        crate::roster::join(&store, "neon", "ops").unwrap();
+        let plane = WakePlane::new();
+        let mut req = test_wait_req("neon", "ops", false, Some("once"));
+        let long_body = format!("@neon HEAD_MARK {} TAIL_MARK", "x".repeat(5200));
+        let held_body = format!("@neon HELD_HEAD {} HELD_TAIL", "y".repeat(700));
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(store.room_path("ops")).unwrap();
+        use std::io::Write as _;
+        writeln!(f, "{}", json!({"id": "aaaa00000001", "ts": "2027-01-01T12:00:00Z", "from": "bob", "text": held_body, "addressees": [{"canonical": "neon", "raw": "neon"}]})).unwrap();
+        writeln!(f, "{}", json!({"id": "aaaa00000002", "ts": "2027-01-01T12:00:01Z", "from": "bob", "text": format!("[ACT] {long_body}"), "addressees": [{"canonical": "neon", "raw": "neon"}]})).unwrap();
+        req.hold_ms = 0;
+        let bundle = crate::look::Bundle { every: 3600.0, flush: None, hook: false, inbox: false };
+        let out = plane.wait_with_fence(&store, &req, crate::testwait::deadline(), None, None, Some(bundle)).unwrap();
+        let line = out.line.expect("one-shot wait must ring");
+        assert!(line.contains("HEAD_MARK") && line.contains("TAIL_MARK"), "5.2 KB row must arrive whole: {line}");
+        assert!(line.contains("HELD_HEAD") && line.contains("HELD_TAIL"), "held row on !follow must arrive whole, not 480-char bundle_event: {line}");
+        assert!(!line.contains("held rows, read with"), "one-shot wait must not emit Claude Monitor bundle_event: {line}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_idle_returns_immediately_when_idle_and_wakes_on_notify_idle_when_busy() {
+        let dir = std::env::temp_dir().join(format!("fleetd-wait-idle-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        let now = crate::readop::now_epoch_f64();
+        let sess = "sess-idle-watch";
+        let roster = json!({"worker": {"seat": "worker", "session": sess}});
+        fs::write(store.chat_dir.join(".roster.json"), roster.to_string()).unwrap();
+        let cdir = store.fleet_global().join(".state").join("reflex-state").join(sess);
+        fs::create_dir_all(&cdir).unwrap();
+        // Idle: turn-ended-at is newer than call-at.
+        fs::write(cdir.join("counters.json"), json!({"call-at": now - 40.0, "turn-ended-at": now - 10.0}).to_string()).unwrap();
+        let plane = WakePlane::new();
+        let got = plane.wait_idle(&store, "worker", 5_000, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(got.idle && got.line.contains("worker is idle"), "{got:?}");
+
+        // Busy: call-at is newer than turn-ended-at -> hold_ms 0 returns idle=false.
+        fs::write(cdir.join("counters.json"), json!({"call-at": now - 5.0, "turn-opened-at": now - 20.0, "turn-ended-at": now - 900.0}).to_string()).unwrap();
+        let busy = plane.wait_idle(&store, "worker", 0, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(!busy.idle, "mid-turn seat must not report idle: {busy:?}");
+
+        // Wakes immediately when notify_idle fires from another thread (simulating settle::turn_close).
+        std::thread::scope(|s| {
+            let h = s.spawn(|| plane.wait_idle(&store, "worker", 10_000, Instant::now() + Duration::from_secs(10)).unwrap());
+            crate::testwait::until("idle wait parked", || {
+                plane.state.lock().unwrap().idle_waiters.get("worker").copied().unwrap_or(0) > 0
+            });
+            plane.notify_idle("worker");
+            let woke = h.join().unwrap();
+            assert!(woke.idle && woke.line.contains("worker is idle"), "{woke:?}");
+        });
+        let _ = fs::remove_dir_all(&dir);
     }
 }

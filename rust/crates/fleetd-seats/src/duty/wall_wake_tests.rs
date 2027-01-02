@@ -209,7 +209,7 @@ fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
     let tick = |now: f64| {
         let resume = |seat: &str, line: &str| duty.wall_resume_as_kernel(seat, line);
         let (lanes, tickets, tell) = (|_: &str| (vec![], None), |_: &str| (Some(vec![]), None), |_: &str, _: &str, _: &str| {});
-        let seams = crate::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: None };
+        let seams = crate::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: None, page: None };
         door.tick(&seams, now)
     };
     let early = tick(RESET - 10.0);
@@ -350,7 +350,7 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// RED-FIRST TOOTH (review/api-continue-draft-1214-neon): `DraftState::Missing` on Orca (`reads_composer() == true`) is ambiguous — Orca emits `Missing` for an empty Claude composer AND for `!source_is_screen` (detached/unrendered), modal/permission dialogs, and any vendor CLI whose framed box is absent (`host.rs:3533-3559`).
+/// RED-FIRST TOOTH (review/api-continue-draft-1214-neon): `DraftState::Missing` on Orca (`reads_composer() == true`) is ambiguous — Orca emits `Missing` when a rendered screen names no draft field and frames no known composer box: an idle Claude composer, a modal/permission dialog, a vendor CLI whose framed box is absent (`host.rs:4498-4545` `draft_from_read`; a reply off the output stream, `!source_is_screen`, reads `Unknown`, not `Missing`).
 #[test]
 fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_vendor_missing() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -544,7 +544,7 @@ fn run_freeze_ask_case(entry_frozen: bool, deadman: &str) -> (usize, usize, bool
     let said = RefCell::new(Vec::new());
     let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
     let tell = |_: &str, text: &str, _: &str| said.borrow_mut().push(text.to_owned());
-    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None, page: None };
     let at = home.display().to_string();
     let (seat_home, login, served) = (|_: &str| Some(at.clone()), |_: &str| Err("its process started before its home moved".to_owned()), |_: &str, _: f64| None);
     let sight = Sight { home: &seat_home, login: &login, served: &served };
@@ -555,7 +555,6 @@ fn run_freeze_ask_case(entry_frozen: bool, deadman: &str) -> (usize, usize, bool
     (host.sends.get(), told, record.exists(), world.entry().to_string(), lines)
 }
 
-// danger: stuck: a walled seat whose account moved rests until a hand ends it, or a hand's freeze is undone.
 #[test]
 fn the_door_thaws_its_own_freeze_to_ask_for_the_new_login_and_leaves_a_hands() {
     for (deadman, want_sent, want_told) in [("pid:1:wallfront", 1, 0), ("pid:1:by-hand", 0, 1)] {

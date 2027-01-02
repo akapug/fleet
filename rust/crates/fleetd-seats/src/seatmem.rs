@@ -9,8 +9,9 @@
 //! `seat.memory` event; the record `<fleet global>/.state/seat-memory.json` keeps the asks, the unchanged counts and the
 //! clocks (`busy`) across restarts.
 
-use crate::bodies::{num, on, read_record, words, write_record, Emitted, Pass, Seams, Worker};
-use crate::relaunchwatch::LivePass;
+use crate::bodies::{num, on, words, write_record, Emitted, Pass, Seams, Worker};
+use crate::relaunchwatch::{live_seat_readers, LivePass};
+use crate::seatreaders::SeatReaders;
 use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Mount};
 use fleetd_bones::seat_passes::SeatMemState;
@@ -177,30 +178,9 @@ pub fn sizes(duty: &SeatsDuty, live: &crate::duty::StackSeats, ceilings: &BTreeM
     out
 }
 
-pub trait Readers: Send {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { None }
-    /// Stat-cached seat record read (default delegates directly to `register.get_map`).
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
-        Ok(register.get_map(seat)?.map(Arc::new))
-    }
-    fn family(&self, record: &Map<String, Value>) -> Option<String>;
-    fn mains(&self, seat: &str) -> Vec<i64>;
-    /// Same as `mains`, reusing the already-read seat record instead of re-reading it from disk.
-    fn mains_for(&self, seat: &str, _record: &Map<String, Value>) -> Vec<i64> {
-        self.mains(seat)
-    }
-    /// Share the pass's vendor-comm set and state root so `Live` does not re-read all seat records inside `walk_census`.
-    fn set_pass_context(&self, _vendored: BTreeSet<String>, _state_root: PathBuf) {}
-    /// Stat-cached read of `seat-memory.json`.
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> {
-        read_record(path)
-    }
-    /// Drop stale cache entries for seats no longer in the register and clear pass-local census.
-    fn finish_pass(&self, _active_seats: &BTreeSet<String>) {}
+pub trait Readers: SeatReaders {
     fn memory_kb(&self, pid: i64) -> Option<i64>;
     fn sessions(&self, record: &Map<String, Value>, pids: &[i64]) -> BTreeSet<String>;
-    /// The process's identity: its starttime in clock ticks.
-    fn starttime(&self, pid: i64) -> Option<u64>;
     /// The process's age on the boot clock, from its starttime.
     fn age_s(&self, starttime: Option<u64>) -> Option<f64>;
     /// (IDLE, ERRORED, BUSY ... or None, why): the session's turn for a door that stops the process.
@@ -720,17 +700,9 @@ fn subagents(duty: &SeatsDuty, pid: i64, session: &str) -> Result<u64, String> {
     live(session, &path.to_string_lossy(), budget).map_err(how)
 }
 
-impl Readers for Live {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { self.pass.enter_pass() }
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> { self.pass.seat_record(register, seat) }
-    fn family(&self, record: &Map<String, Value>) -> Option<String> { LivePass::family(record) }
-    fn mains(&self, seat: &str) -> Vec<i64> { self.pass.mains(seat) }
-    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> { self.pass.mains_for(seat, record) }
-    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) { self.pass.set_pass_context(vendored, state_root); }
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> { self.pass.read_state_record(RECORD, path) }
-    fn finish_pass(&self, active_seats: &BTreeSet<String>) { self.pass.finish_pass(active_seats); }
-    fn starttime(&self, pid: i64) -> Option<u64> { self.pass.starttime(pid) }
+live_seat_readers!(RECORD);
 
+impl Readers for Live {
     fn memory_kb(&self, pid: i64) -> Option<i64> {
         crate::health::memory_kb(pid, &self.proc().to_string_lossy())
     }

@@ -160,3 +160,26 @@ func TestJobListNamesTheProjectItLists(t *testing.T) {
 		t.Fatalf("--running --before 41 sent %v", last)
 	}
 }
+
+func TestJobListUnknownFlagNamesItsOptionsAndProject(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	code, _, errOut := captureRun([]string{"job", "list", "--repo", "/some/folder", "--client-root", rootDir})
+	if code != 1 {
+		t.Fatalf("job list --repo: code=%d, want 1", code)
+	}
+	for _, want := range []string{
+		`unknown flag "--repo"`,
+		"--project P", "--running", "--waiting", "--failed",
+		"--since T", "--before T", "--limit N", "--json",
+		"lists the jobs of a project, not of one folder",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("job list --repo stderr %q, want it to contain %q", errOut, want)
+		}
+	}
+	// The other verbs still read the old form: their unknown-flag line is the jobUsage, not list's options.
+	code, _, errOut = captureRun([]string{"job", "get", "job_x", "--nope", "--client-root", rootDir})
+	if code != 1 || !strings.Contains(errOut, "fab job get: unknown flag") {
+		t.Fatalf("job get --nope: code=%d err=%q, want the old form", code, errOut)
+	}
+}

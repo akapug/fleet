@@ -1345,7 +1345,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: a command that is red on the project's own main, or that ran no test, is set as its test without a word
+    /// danger: reached-people: a command that is red on the project's own main, or that ran no test, is set as its test without a word
     #[test]
     fn what_main_does_not_pass_is_never_taken_unless_somebody_says_so() {
         let home = std::env::temp_dir().join(format!("project-setup-{}", std::process::id()));

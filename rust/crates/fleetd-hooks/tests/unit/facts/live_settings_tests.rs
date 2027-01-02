@@ -3,8 +3,7 @@ use serde_json::json;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// A door note's display width, not a policy or access decision.
-const WIDTH: &str = "door.line_bytes";
+const WIDTH: &str = "hooks.first_edit_calls";
 
 struct Scratch(PathBuf);
 

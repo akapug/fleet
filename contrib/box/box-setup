@@ -1,0 +1,216 @@
+#!/usr/bin/env node
+// setup.json, read four ways.
+//   box-setup image     while the image is built: lays our way of working together, and fails when a part is missing
+//   box-setup start     before the server of a box starts: gives it the way of working and the skills
+//   box-setup compare [PROJECT]   on any computer with Fleet: what differs from setup.json. It changes nothing
+//   box-setup computer [undo]     on a person's own computer where Fleet runs (HUB.md): lays the same way of working,
+//                                 a second time too; undo takes it away. What a person put there stays
+const fs = require("fs"), path = require("path"), {spawnSync} = require("child_process");
+const here = fs.existsSync(path.join(__dirname, "setup.json")) ? __dirname : "/opt/box";
+const setup = JSON.parse(fs.readFileSync(path.join(here, "setup.json"), "utf8"));
+const root = path.join(process.env.HOME, ".fleet/_global"), way = path.join("/opt/box/way", setup.way), hub = path.join(root, "skills-hub"), claude = path.join(process.env.HOME, ".claude/skills");
+const list = (d) => { try { return fs.readdirSync(d).sort(); } catch { return []; } };
+const skills = (d) => list(d).filter((n) => fs.existsSync(path.join(d, n, "SKILL.md")));
+const stop = (...why) => { console.error("box-setup: " + why.join("\n")); process.exit(1); };
+
+// The way of working in the folder WAY: what the release holds of it, and from the folder PARTS what the public release leaves out.
+function lay(release, parts, way, settings) {
+  fs.cpSync(path.join(release, "contrib/cultures", setup.way), way, {recursive: true, dereference: true});
+  for (const part of ["culture.json", "agents.json", "hooks.json", "seat-guides"])
+    if (fs.existsSync(path.join(parts, part))) fs.cpSync(path.join(parts, part), path.join(way, part), {recursive: true});
+  if (!fs.existsSync(path.join(way, "culture.json"))) return false;
+  fs.writeFileSync(path.join(way, "settings.json"), JSON.stringify(settings, null, 1) + "\n");
+  const notes = JSON.parse(fs.readFileSync(path.join(release, "guest-culture/rules/notes.json"), "utf8")), store = path.join(way, "store/heuristics");
+  fs.mkdirSync(store, {recursive: true});
+  for (const n of notes) fs.writeFileSync(path.join(store, "heuristic-" + n.id + ".md"), ["---", "name: heuristic-" + n.id, "description: " + JSON.stringify("heuristic: " + n.id),
+    "metadata:", "  node_type: memory", "  type: heuristic", "  id: " + n.id, "  statement: " + n.text, "  confidence: 0.90", "  load_class: jit", "  status: live",
+    "  keywords: " + n.words.join(","), "---", "", n.text, ""].join("\n"));
+  const roles = Object.entries(JSON.parse(fs.readFileSync(path.join(way, "agents.json"), "utf8"))).filter(([name]) => name !== "snippets"), have = skills(path.join(way, "skills"));
+  const lost = roles.flatMap(([name, r]) => (r.skills ?? []).filter((s) => !have.includes(s)).map((s) => "the role " + name + " works by the skill " + s + ", and it is not here"));
+  for (const need of ["rules.md", "seat-guides/default.md"]) if (!fs.existsSync(path.join(way, need))) lost.push(setup.way + " has no " + need);
+  if (lost.length) stop(...lost);
+  return roles.length + " roles, " + have.length + " skills, " + list(path.join(way, "seat-guides")).length + " guides, " + notes.length + " lessons, " + Object.keys(setup.settings).length + " settings";
+}
+
+// What an agent of a box reads in every request, made short: its guide without the lines setup.json names, and the skills in one line
+// each. All of it comes from the texts as they stand, and a line that is not found any more stops the build.
+function shorten(way) {
+  const {snippets} = JSON.parse(fs.readFileSync(path.join(way, "agents.json"), "utf8")), dir = path.join(way, "seat-guides"), found = new Set();
+  for (const name of list(dir)) {
+    let text = fs.readFileSync(path.join(dir, name), "utf8").replace(/\{\{([a-z_]+)\}\}/g, (slot, n) => snippets[n]?.text ?? slot);
+    for (const part of setup.guide.leaves_out) {
+      const [from, to] = part.split("…"), at = text.indexOf(from), own = at === 0 || text[at - 1] === "\n";
+      if (at < 0) continue;
+      if (text.indexOf(from, at + 1) >= 0) stop("the guide " + name + " holds twice what setup.json leaves out: " + part);
+      const line = text.indexOf("\n", at) < 0 ? text.length : text.indexOf("\n", at), end = to === undefined ? line + (own ? 1 : 0) : text.indexOf(to, at + from.length);
+      if (end < 0 || end > line + 1) stop("in the guide " + name + " the end of this part is not found: " + part);
+      text = text.slice(0, at) + text.slice(end);
+      found.add(part);
+    }
+    fs.writeFileSync(path.join(dir, name), text.replace(/\n{3,}/g, "\n\n"));
+  }
+  const gone = setup.guide.leaves_out.filter((part) => !found.has(part));
+  if (gone.length) stop("setup.json leaves out of the guide what no guide holds any more:", ...gone);
+  // OpenCode lists a skill in five lines and writes its name twice. One that says so in its head is not listed there and still loads by
+  // its name; no other program reads that word. A skill that a person adds is listed by OpenCode as ever.
+  const lines = [];
+  for (const name of skills(path.join(way, "skills"))) {
+    const file = path.join(way, "skills", name, "SKILL.md"), text = fs.readFileSync(file, "utf8"), end = text.indexOf("\n---", 4), head = text.slice(0, end);
+    const what = /^description: *([^\s>|].*)$/m.exec(head)?.[1].replace(/^(["'])(.*)\1$/, "$2");
+    if (!what || end < 0) continue;
+    const word = '\n  opencode/autoinvoke: "false"';
+    fs.writeFileSync(file, (/^metadata: *$/m.test(head) ? head.replace(/^metadata: *$/m, (m) => m + word) : head + "\nmetadata:" + word) + text.slice(end));
+    lines.push("- " + name + ": " + what);
+  }
+  fs.appendFileSync(path.join(dir, "opencode.md"), "\n# Skills\n\nWhen a task matches one of these, load it by its name with your `skill` tool first:\n" + lines.join("\n") + "\n");
+}
+
+function image() {
+  // A way of working may not set every key (one that says what it steers is the computer's own), so the settings go in at the start.
+  // 'up' hands the repository's folder in as /way.
+  const has = lay(path.join(process.env.FLEET_ARTIFACT_ROOT, "live"), "/way", way, {});
+  if (has) shorten(way);
+  if (has) return console.log("box-setup: " + setup.way + " is in: " + has);
+  fs.rmSync("/opt/box/way", {recursive: true});
+  console.log("box-setup: a plain box: Fleet, its agents and their tools, with the settings Fleet ships and no further rules or skills");
+}
+
+// Fleet runs here and holds its settings, so they are asked for by its own command, and only where nobody has set one.
+function computer(undo) {
+  const mine = path.join(root, "cultures", setup.way), sign = path.join(mine, "LAID-BY-BOX-SETUP"), live = path.join(root, "artifacts/fleet/runtime/live");
+  // Fleet names no file for Codex's guide, so its agents would start without one. Codex reads this file at every start; Fleet writes
+  // between two marks of its own there, and what a person wrote stays.
+  const guides = "seats.vendor_cli_guide_file", codex = "codex=~/.codex/AGENTS.md", codexFile = path.join(process.env.HOME, ".codex/AGENTS.md");
+  const fleet = (...argv) => { const r = spawnSync("fleet", argv, {encoding: "utf8", timeout: 60000}); if (r.status !== 0) stop("fleet " + argv.join(" ") + ": " + (r.stderr || r.stdout || String(r.error)).trim()); return r.stdout; };
+  const get = (key) => JSON.parse(fleet("settings", "get", key, "--json"));
+  const holds = (value, s) => s.add ? s.add.every((w) => value.includes(w)) : value === s.value, because = "the way of working from box-setup";
+  const ours = (at) => { try { return fs.readlinkSync(at).startsWith(mine + "/"); } catch { return false; } };
+  const drop = (keep) => { for (const d of [hub, claude]) for (const n of list(d)) if (ours(path.join(d, n)) && !keep.includes(n)) fs.unlinkSync(path.join(d, n)); };
+  if (fs.existsSync(mine) && !fs.existsSync(sign)) stop(mine + " is there and is not from here; it stays as it is. Move it away first");
+  if (undo) {
+    const off = Object.keys(setup.settings).filter((key) => { const {value, source} = get(key); return source === "override" && holds(value, setup.settings[key]); });
+    if (get("fleet.culture").value === setup.way) off.unshift("fleet.culture");
+    for (const key of off) fleet("settings", "revert", key, "--default", "--because", "box-setup computer undo");
+    if (get(guides).value.includes(codex)) fleet("settings", "set", guides, "--drop", codex, "--because", "box-setup computer undo");
+    if (fs.existsSync(codexFile)) fs.writeFileSync(codexFile, fs.readFileSync(codexFile, "utf8").replace(/\n?<!-- fleet seat guide: begin[^]*?<!-- fleet seat guide: end -->\n?/, ""));
+    drop([]);
+    if (fs.existsSync(claude) && fs.realpathSync(claude) === fs.realpathSync(hub) && fs.lstatSync(claude).isSymbolicLink() && !list(hub).length) fs.unlinkSync(claude);
+    fs.rmSync(mine, {recursive: true, force: true});
+    return console.log("box-setup: " + mine + " and its links are gone, and the way of working is " + get("fleet.culture").value + ". An agent reads that at its next start");
+  }
+  const chosen = get("fleet.culture"), next = mine + ".next";
+  if (![setup.way, chosen.default].includes(chosen.value)) stop("this Fleet works by " + chosen.value + ", which somebody chose; nothing is changed");
+  fs.rmSync(next, {recursive: true, force: true});
+  const settings = {adds: {}};
+  for (const [key, s] of Object.entries(setup.settings)) if (s.add) settings.adds[key] = s.add; else settings[key] = s.value;
+  const has = lay(live, path.join(here, "way"), next, settings);
+  if (!has) stop("the folder way beside this program holds no culture.json");
+  fs.writeFileSync(path.join(next, path.basename(sign)), "box-setup computer wrote this folder and writes it again when it runs again. Change nothing in it.\n");
+  fs.rmSync(mine, {recursive: true, force: true});
+  fs.renameSync(next, mine);
+  const names = skills(path.join(mine, "skills"));
+  fs.mkdirSync(hub, {recursive: true});
+  drop(names);
+  const link = (to, at) => { if (!fs.lstatSync(at, {throwIfNoEntry: false})) fs.symlinkSync(to, at); };
+  for (const n of names) link(path.join(mine, "skills", n), path.join(hub, n));
+  // Where Claude Code, OpenCode, Devin and Grok look for skills. A folder a person has there keeps what it holds.
+  fs.mkdirSync(path.dirname(claude), {recursive: true});
+  link(hub, claude);
+  if (fs.realpathSync(claude) !== fs.realpathSync(hub)) for (const n of names) link(path.join(mine, "skills", n), path.join(claude, n));
+  if (chosen.value !== setup.way) fleet("settings", "set", "fleet.culture", setup.way, "--because", because);
+  if (!get(guides).value.some((w) => w.startsWith("codex="))) fleet("settings", "set", guides, "--add", codex, "--because", because);
+  // A way of working may not set every key, so the others go in as this computer's own. What a person has set stays, and is said.
+  for (const [key, s] of Object.entries(setup.settings)) {
+    const {value, source} = get(key);
+    if (holds(value, s)) continue;
+    if (source === "default" && !s.add) fleet("settings", "set", key, JSON.stringify(s.value), "--because", because);
+    else console.log("box-setup: " + key + " stays " + JSON.stringify(value) + " (" + source + ")");
+  }
+  console.log("box-setup: " + setup.way + " is in: " + has + ". It is all in " + mine + "; box-setup computer undo takes it away. An agent reads it at its next start");
+}
+
+function start() {
+  if (!fs.existsSync(way)) return;
+  // A link of ours follows the image; what a person put there stays.
+  const link = (to, at) => {
+    const now = fs.lstatSync(at, {throwIfNoEntry: false});
+    if (now?.isSymbolicLink() && fs.readlinkSync(at).startsWith("/opt/box/way/")) fs.unlinkSync(at); else if (now) return;
+    fs.symlinkSync(to, at);
+  };
+  for (const d of [path.join(root, "cultures"), hub, path.join(process.env.HOME, ".claude")]) fs.mkdirSync(d, {recursive: true});
+  link(way, path.join(root, "cultures", setup.way));
+  for (const n of list(hub)) { const at = path.join(hub, n); if (!fs.existsSync(at) && fs.readlinkSync(at).startsWith("/opt/box/way/")) fs.unlinkSync(at); }
+  for (const n of skills(path.join(way, "skills"))) link(path.join(way, "skills", n), path.join(hub, n));
+  // Where OpenCode, Devin and Grok look for skills.
+  link(hub, claude);
+  const file = path.join(root, "settings.json"), doc = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  // What the box holds already stays, a person's choice or an older image's: compare tells it.
+  const ours = {"fleet.culture": setup.way};
+  for (const [key, s] of Object.entries(setup.settings)) ours[key] = s.add ? {add: s.add, drop: []} : s.value;
+  if (Object.keys(ours).some((k) => !(k in doc))) fs.writeFileSync(file, JSON.stringify({...ours, ...doc}, null, 1));
+}
+
+function compare(project) {
+  const run = (...argv) => { const r = spawnSync(argv[0], argv.slice(1), {encoding: "utf8", timeout: 60000}); return r.status === 0 ? r.stdout.trim() : null; };
+  const get = (key) => { try { return JSON.parse(run("fleet", "settings", "get", key, "--json")); } catch { return null; } };
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  let differ = 0;
+  const say = (what, ok, words) => { if (ok === false) differ++; console.log([ok === null ? "UNKNOWN" : ok ? "same" : "DIFFERS", what, words].join(" | ")); };
+  const os = require("os"), gb = (n) => Math.round(n / 2 ** 30);
+
+  const c = get("fleet.culture");
+  say("way of working", c && c.value === setup.way, "here " + (c ? c.value : "not read") + ", in the file " + setup.way);
+  const there = skills(hub), from = [path.join(way, "skills"), path.join(here, "../cultures", setup.way, "skills")].find(fs.existsSync), want = from ? skills(from) : [];
+  const no = want.filter((s) => !there.includes(s)), more = there.filter((s) => !want.includes(s));
+  say("skills", !from ? null : !no.length, there.length + " here" + (no.length ? "; missing: " + no.join(", ") : "") + (more.length ? "; " + more.length + " of its own" : ""));
+  for (const t of list(path.join(here, "tools"))) {
+    const v = run(path.join(here, "tools", t), "--check"), named = t in setup.tools, pin = (setup.tools[t] ?? setup.with_room[t]?.version ?? "").split("/")[0];
+    if (named || v !== null) say("tool " + t, v !== null && v.includes(pin), (v ?? "not here").split("\n")[0] + (pin ? ", in the file " + pin : "") + (named ? "" : " (only where there is room)"));
+  }
+  for (const [key, s] of Object.entries(setup.settings)) {
+    const v = get(key)?.value;
+    say("setting " + key, v === undefined ? null : s.add ? s.add.every((w) => v.includes(w)) : same(v, s.value), v === undefined ? "not read" : s.add ? "the file adds " + s.add.join(", ") : "here " + v + ", in the file " + s.value);
+  }
+  // Names only: a value of somebody's own setting can hold an address, an account or a person.
+  const own = (run("fleet", "settings", "diff") ?? "").split("\n").map((l) => /^([a-z][a-z0-9_.]*) = /.exec(l)?.[1]).filter((k) => k && !(k in setup.settings) && k !== "fleet.culture"), by = {};
+  for (const k of own) (by[k.split(".")[0]] ??= []).push(k);
+  say("settings the file does not name", true, own.length + " here: " + Object.entries(by).map(([k, v]) => k + " " + v.length).join(", "));
+  const team = ["/team.json", path.join(here, setup.team)].find(fs.existsSync);
+  if (project && team) {
+    // A team has no word for an expert: box-team makes one a builder there.
+    const count = (ms) => { const n = {}; for (const m of ms) { const r = m.role === "expert" ? "builder" : m.role; n[r] = (n[r] ?? 0) + 1; } return n; };
+    const file = count(JSON.parse(fs.readFileSync(team, "utf8")).members);
+    let now; try { now = count(JSON.parse(run("fleet", "team", project, "--json")).members); } catch {}
+    const words = (n) => Object.entries(n).map(([r, k]) => k + " " + r).join(", ");
+    say("team of " + project, now ? Object.entries(file).every(([r, k]) => (now[r] ?? 0) >= k) : null, "here " + (now ? words(now) : "not read") + "; in the file " + words(file));
+  }
+  // What a hand put beside Fleet: a fresh box has none of it, and nothing of ours brings it back. Names only, an agent's left out.
+  const front = path.join(root, "fleetd-front"), units = path.join(process.env.HOME, ".config/systemd/user");
+  const links = [root, front].flatMap((d) => list(d).filter((n) => fs.lstatSync(path.join(d, n)).isSymbolicLink()).map((n) => path.relative(root, path.join(d, n))));
+  say("links by hand", !links.length, links.join(", ") || "none");
+  const live = (unit) => unit.endsWith(".slice") || (fs.existsSync(path.join(units, unit)) && fs.realpathSync(path.join(units, unit)) !== "/dev/null");
+  const held = list(units).filter((d) => /^(fleet|fab|agents)\b.*\.d$/.test(d) && live(d.slice(0, -2))).flatMap((d) => list(path.join(units, d)).filter((f) => f.endsWith(".conf") && !["10-agent-weight.conf", "10-reload.conf", "30-front.conf", "40-busy-retry.conf"].includes(f))
+    .map((f) => d.replace(/^agents-(?!tools|lsp|batch|\.).*(?=\.slice)/, "agents-NAME") + "/" + f));
+  say("service settings by hand", !held.length, [...new Set(held)].map((h) => h + (held.filter((x) => x === h).length > 1 ? " x" + held.filter((x) => x === h).length : "")).join(", ") || "none");
+  const chat = path.join(front, "chat"), ram = fs.existsSync(chat) ? fs.statfsSync(chat).type === 0x01021994 : null;
+  say("chat kept in", ram === null ? null : true, ram === null ? "not found" : ram ? "RAM" : "the disk");
+  const code = /^opencode=(\S+)/.exec([get("seats.vendor_cli_bin")?.value].flat().find((l) => /^opencode=/.test(l)) ?? "")?.[1].replace(/^~/, process.env.HOME) ?? "opencode";
+  for (const [what, argv] of [["node", ["node", "--version"]], ["fleet", ["fleet", "--version"]], ["opencode", [code, "--version"]]]) {
+    const v = run(...argv); say(what, v === null ? null : v.includes(setup.from[what]), (v ?? "not here") + ", in the file " + setup.from[what]);
+  }
+  const room = [["cpus", os.cpus().length], ["memory_gb", gb(Number(fs.existsSync("/sys/fs/cgroup/memory.max") && +fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8") || os.totalmem()))],
+    ["disk_gb", gb(fs.statfsSync(process.env.HOME).bavail * fs.statfsSync(process.env.HOME).bsize)]];
+  for (const [k, v] of room) say(k, v >= setup.needs[k], v + " here, the file wants " + setup.needs[k]);
+  // Whoever shares a docker network with a box reaches what listens there on more than loopback.
+  if (fs.existsSync("/opt/box/setup.json")) {
+    const open = ["tcp", "tcp6"].flatMap((f) => fs.readFileSync("/proc/net/" + f, "utf8").trim().split("\n").slice(1).map((l) => l.trim().split(/\s+/)))
+      .filter(([, at, , state]) => state === "0A" && !/^(0{24}01000000|(0{16}FFFF0000)?[0-9A-F]{6}7F)$/.test(at.split(":")[0])).map(([, at]) => parseInt(at.split(":")[1], 16));
+    say("ports open to others", !open.length, open.join(", ") || "none");
+  }
+  say("runs as", process.getuid() !== 0, process.getuid() ? "a user" : "root");
+  console.log(differ ? differ + " differ" : "nothing differs");
+}
+
+const todo = {image, start, compare, computer}[process.argv[2]];
+if (!todo) stop("one of: image, start, compare [PROJECT], computer [undo]");
+todo(process.argv[3]);

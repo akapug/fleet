@@ -865,6 +865,13 @@ pub(crate) fn renamed_here(store: &ChatStore) -> BTreeMap<String, String> {
     renamed(store.fleet_global(), (!failed).then_some(&*rows))
 }
 
+/// What [`renamed_here`] says of one name. Who asks it for each lane reads the roster alone for a name that stands on it.
+pub(crate) fn seat_now(store: &ChatStore, name: &str) -> Option<String> {
+    let (rows, failed) = roster_checked_shared(store);
+    if failed || rows.is_empty() || rows.keys().any(|key| key.eq_ignore_ascii_case(name)) { return None; }
+    fleetd_seats::record::current_names(store.fleet_global()).get(&name.to_lowercase()).cloned()
+}
+
 /// Former names of `seat` that no seat on the roster carries now, by [`renamed_here`].
 pub(crate) fn former_names_here(store: &ChatStore, seat: &str) -> Vec<String> {
     renamed_here(store).into_iter()

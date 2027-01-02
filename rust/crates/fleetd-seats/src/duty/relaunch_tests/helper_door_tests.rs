@@ -290,7 +290,7 @@ fn redo(env: &Env, name: &str, change: impl FnOnce(&mut Value)) {
 
 fn door_open(env: &Env, seat: &str) -> bool { env.root.join(format!("_global/fleetd-front/seats/{seat}.helpers.json")).exists() }
 
-// danger: stuck: a restart asked before the door was built waits for ever, and the seat never leaves its old version
+// danger: reached-people: a restart asked before the door was built waits for ever, and the seat never leaves its old version
 #[test]
 fn a_queued_ask_without_a_door_opens_one_at_the_next_look() {
     let env = lead("door-older", 900.0, 120.0);
@@ -380,7 +380,6 @@ fn aged_ask(tag: &str, age_s: f64, days: Option<f64>) -> (Env, Told) {
     (env, told)
 }
 
-// danger: stuck: a busy lead is never without a helper, so its restart for a newer version never comes
 #[test]
 fn a_version_ask_older_than_its_days_takes_the_ordinary_door_and_the_cut_helper_is_continued() {
     let (env, told) = aged_ask("door-aged", 86_400.0 + 60.0, None);
@@ -403,7 +402,6 @@ fn a_version_ask_older_than_its_days_takes_the_ordinary_door_and_the_cut_helper_
     }
 }
 
-// danger: stuck: a queued version ask dropped for a rest is asked again as a new one, and its days never run out
 #[test]
 fn a_version_ask_made_again_counts_from_the_rules_first_ask_of_the_process() {
     let env = Env::claude("door-since", &quiet_session());
@@ -478,7 +476,6 @@ fn version_boundary_a_late_helper_does_not_inherit_an_expired_cut() {
     assert!(line.contains(EDITS) && line.contains(WAITS), "{line}");
 }
 
-// danger: stuck: a declined first exit leaves a queue whose age begins again on every look.
 #[test]
 fn version_boundary_a_declined_first_exit_keeps_its_age() {
     let env = Env::claude("door-declined-age", &quiet_session());
@@ -497,7 +494,6 @@ fn version_boundary_a_declined_first_exit_keeps_its_age() {
 }
 
 // danger: lost-data: the exit question of a version-only restart is answered Exit over a living helper
-// danger: stuck: a restart whose exit was declined can be neither called off nor asked again
 #[test]
 fn a_version_alone_answers_stay_over_a_helper_and_can_then_be_called_off() {
     let why = version_ask();
@@ -533,7 +529,7 @@ fn a_version_alone_answers_stay_over_a_helper_and_can_then_be_called_off() {
     assert!(rc == 0 && !env.queued(), "{text}");
 }
 
-// danger: stuck: a file nobody was ever briefed in counts as a helper that runs, for days
+// danger: reached-people: a file nobody was ever briefed in counts as a helper that runs, for days
 /// They had no end marker and were written after the process began, so both rules that drop a helper let them
 /// through.
 #[test]
@@ -547,7 +543,6 @@ fn a_transcript_nobody_was_briefed_in_is_no_helper() {
     assert!(rc == 0 && typed(&env), "{text} {:?}", env.events());
 }
 
-// danger: stuck: two leads restart together, or one that never comes back holds every other for ever
 #[test]
 fn leads_and_experts_restart_one_at_a_time_and_a_lost_one_holds_no_other_for_ever() {
     let held = |tag: &str| {
@@ -587,7 +582,7 @@ fn leads_and_experts_restart_one_at_a_time_and_a_lost_one_holds_no_other_for_eve
     }
 }
 
-// danger: stuck: the exit opens a dialog in a pane too narrow to read, and the seat sits at it deaf
+// danger: reached-people: the exit opens a dialog in a pane too narrow to read, and the seat sits at it deaf
 /// The two holds joined: the door's time, or `--force`, ends the wait for helpers, never the check that what the
 /// exit opens can be read. Red with both sides as they stood: the time that was up dropped the narrow pane's hold
 /// with the helpers'.
@@ -731,7 +726,6 @@ fn a_cut_helper_is_told_the_fab_jobs_of_its_lane() {
     assert!(!["job_other", "job_old", "RAW-WORDS"].iter().any(|w| line.contains(w)), "{line}");
 }
 
-// danger: stuck: a second exit lands in the first one's dialog, or in the box of the session that comes after it
 #[test]
 fn a_restart_asked_again_joins_the_exit_already_typed() {
     let env = lead("door-again", 900.0, 120.0);
@@ -803,7 +797,7 @@ fn a_called_off_restart_never_fires() {
     assert!(rc == 0 && text.contains("no relaunch of me is queued"), "{text}");
 }
 
-// danger: stuck: a seat whose process has ended loses the queue that brings it back, and stays down
+// danger: reached-people: a seat whose process has ended loses the queue that brings it back, and stays down
 #[test]
 fn a_call_off_over_a_process_that_does_not_read_keeps_the_queue() {
     let env = lead("calloff-unread", 900.0, 120.0);
@@ -1111,7 +1105,6 @@ fn a_fleet_drain_leaves_the_list_the_next_start_carries() {
     names_each(&env);
 }
 
-// danger: stuck: a whole-fleet drain types /exit into a seat with background work and sits at the exit dialog until exit UNVERIFIED
 #[test]
 fn a_fleet_drain_answers_the_exit_dialog_within_its_bound_with_helpers_listed() {
     let env = lead("door-drain-dialog", 900.0, 120.0);
@@ -1224,7 +1217,7 @@ fn a_nodes_own_relaunch_names_each_helper_and_never_says_none_over_what_does_not
     assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive(), "{text} {:?}", env.events());
 }
 
-// danger: stuck: an ordinary node-local relaunch injects --no-drain and refuses running helpers with no wait
+// danger: refusal: an ordinary node-local relaunch injects --no-drain and refuses running helpers with no wait
 #[test]
 fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
     let wire = |env: &Env, who: &str, extra: &[&str]| {
@@ -1353,7 +1346,7 @@ fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
     }
 }
 
-// danger: stuck: a lead whose own turn ended while helpers run is reported "its turn has not ended" instead of waiting for N helpers
+// danger: reached-people: a lead whose own turn ended while helpers run is reported "its turn has not ended" instead of waiting for N helpers
 #[test]
 fn relaunch_log_and_status_say_waits_for_helpers_when_only_helpers_run_and_turn_not_ended_only_mid_turn() {
     let env = lead("orca-14848", 900.0, 120.0);
@@ -1432,7 +1425,7 @@ fn relaunch_log_and_status_say_waits_for_helpers_when_only_helpers_run_and_turn_
     assert!(typed(&env), "last helper ended and own turn ended -> must type /exit immediately: {said:?} {:?}", env.events());
 }
 
-// danger: stuck: a restart without helpers waits past the first turn end
+// danger: reached-people: a restart without helpers waits past the first turn end
 #[test]
 fn a_restart_without_helpers_goes_at_the_first_turn_end() {
     // 1. Claude Code seat with no running helpers (including one that just finished 2s ago, hot helper-call-at):
@@ -1493,7 +1486,6 @@ fn version_only_mid_turn_hold_does_not_blame_version_or_duplicate_until() {
     assert_eq!(reason.matches("asked for its version alone").count(), 1, "must not duplicate version clause: {reason}");
 }
 
-// danger: stuck: promise_step takes the word back at cut_end + 5s before queued_turn_end can type /exit, aborting the restart and releasing held chat rows
 #[test]
 fn promise_counts_from_later_of_quiet_turn_and_helper_door_end() {
     use crate::relaunchqueue as q;
@@ -1648,7 +1640,7 @@ fn outgrown_devin_checks_the_missing_result_even_when_none_were_cut() {
     assert!(!line.contains("each cut helper") && !line.contains("resume="), "{line}");
 }
 
-// danger: stuck: a busy Devin or agy seat's queued restart never opens the helper door, lets new helpers spawn, and waits without bound
+// danger: reached-people: a busy Devin or agy seat's queued restart never opens the helper door, lets new helpers spawn, and waits without bound
 #[test]
 fn a_busy_devin_seat_restarts_through_the_helper_door_and_counts_helpers() {
     let (mut env, _con, helpers) = devin_fixture(
@@ -1704,7 +1696,7 @@ fn a_busy_devin_seat_restarts_through_the_helper_door_and_counts_helpers() {
     assert!(env.tick().is_empty());
 }
 
-// danger: stuck: a busy agy seat's queued restart never opens the helper door or refuses new invoke_subagent spawns
+// danger: refusal: a busy agy seat's queued restart never opens the helper door or refuses new invoke_subagent spawns
 #[test]
 fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
     for fresh in [false, true] { agy_door_arm(fresh); }

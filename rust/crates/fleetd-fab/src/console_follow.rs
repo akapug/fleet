@@ -26,7 +26,6 @@ pub const RECEIPTS_DIR_KEY: &str = "bones.goal.receipts_dir";
 
 pub const DUE: &str = "due";
 pub const CURRENT: &str = "current";
-pub const WAITING: &str = "waiting";
 pub const BACKOFF: &str = "backoff";
 pub const OFF: &str = "off";
 pub const BUSY: &str = "busy";
@@ -373,16 +372,6 @@ pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
         Some(other) => RestartTs::Malformed(other.to_string()),
     };
     JournalConfirm::Row { commit, ts }
-}
-
-/// The commit and timestamp a `restart-complete` row confirms (`confirmed_journal` reduced to its row), `(None, None)`
-/// when no production row confirmed.
-pub fn confirmed_at(estate: &Path) -> (Option<String>, Option<f64>) {
-    match confirmed_journal(estate) {
-        JournalConfirm::Row { commit, ts: RestartTs::At(t) } => (commit, Some(t)),
-        JournalConfirm::Row { commit, .. } => (commit, None),
-        JournalConfirm::None | JournalConfirm::Corrupt(_) => (None, None),
-    }
 }
 
 fn expand_place(raw: &str, global_dir: Option<&Path>) -> PathBuf {

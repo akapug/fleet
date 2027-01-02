@@ -36,9 +36,12 @@ pub const WALL_CONTINUE_MAX_MISSES: i64 = 5;
 pub const WALL_CONTINUE_SKEW_S: i64 = 30;
 /// Seconds within which two stated resets count as one wall (matches `fleetd_planner::publisher::RESET_TOLERANCE_S`).
 pub const RESET_TOLERANCE_S: i64 = 300;
+
+/// The money readers' probe period, in seconds: the cadence the wall door dates a Devin quota reset by (two missed probes).
+pub const MONEYREAD_INTERVAL_S: f64 = 1800.0;
 /// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall (prior default of seats.wall_ran_past_grace_s).
 pub const RAN_PAST_GRACE_DEFAULT_S: f64 = 120.0;
-pub const LINE_DEFAULT: &str = "[fleet wall-wake] your wall reset at {reset} and nothing ran after it. Please continue the work you were doing, and re-arm your beacon if it is down.";
+pub const LINE_DEFAULT: &str = "[fleet wall-wake] your wall reset at {reset} and nothing ran after it. Please continue the work you were doing.";
 /// `seats.wall_continue_line`: the turn a wall's end types; `{reset}` is the stated reset's clock. Empty is the rollback.
 pub const LINE_KEY: &str = "seats.wall_continue_line";
 /// The waker's answers that END a wall's continue.
@@ -303,6 +306,9 @@ pub const RECORD: &str = "wall-door.json";
 /// Who the rest record names, and the role a derived rest writes.
 pub const BY: &str = "seat-health wall door";
 pub const ROLE: &str = "derived";
+pub const CREDIT_ROW_FIELD: &str = "credit_row_key";
+/// The operation key the wall door's credit page is written under: the rest's own key, so the next pass posts none.
+pub const CREDIT_ROW_KEY_PREFIX: &str = "bones/wall-door/";
 pub const ENABLED_KEY: &str = "bones.seathealth.wall_door";
 /// Shortest wall (seconds ahead) that enters the wall door rather than a short waiting continue.
 pub const WALL_DOOR_MIN_DEFAULT_S: f64 = 1800.0;
@@ -442,10 +448,7 @@ pub struct Wall<'a> {
     pub refused_at: Option<f64>,
 }
 
-/// The doors the wall door goes through. `lanes(seat)` -> (rows, why); `tickets(seat)` -> (ids, why); `stop(seat,
-/// reason)` and `resume(seat, first line)` are the seat domain's verbs (unbound: the seat is not stopped); `quiet(seat,
-/// because)` the shared rest door; `tell(seat, text, key)` pages the seat's rescuer and lead. `hands(seat, now)` reads a hand's
-/// wall rest's seat at its date (unbound: `seats.wall_rest_resume` is off, and a hand's wall rest is left alone).
+/// The doors the wall door goes through.
 #[derive(Clone, Copy)]
 pub struct Seams<'a> {
     pub lanes: &'a LanesFn<'a>,
@@ -456,6 +459,7 @@ pub struct Seams<'a> {
     pub quiet: Option<&'a QuietFn<'a>>,
     pub tell: &'a dyn Fn(&str, &str, &str),
     pub hands: Option<&'a HandFn<'a>>,
+    pub page: Option<&'a dyn Fn(&str, &str, &str) -> Result<(), String>>,
 }
 
 /// The words the door's rest for a prepaid key at EMPTY begins with.
@@ -475,6 +479,8 @@ pub struct CreditRest {
 
 /// Each readable key's wall by seat; None means open, absence means unknown.
 pub type CreditFn = std::sync::Arc<dyn Fn(f64) -> BTreeMap<String, Option<CreditRest>> + Send + Sync>;
+
+pub type HarnessFn = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub fn opens(enabled: bool, min_s: f64, reading: &ApiReading, now: f64) -> Option<f64> {
     if reading.remedy.as_deref() != Some("continue") { return None; }
@@ -496,6 +502,8 @@ pub struct Door {
     freezer: Option<FreezerSeam>,
     meters: Option<(MetersFn, SetterFn)>,
     credit: Option<CreditFn>,
+    /// Whether a seat is a vendor CLI (its record's `harness` == [`crate::recipe::VENDOR_CLI`]).
+    harness: Option<HarnessFn>,
     cover_after_s: Option<f64>,
 }
 
@@ -698,7 +706,7 @@ fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
 
 impl Door {
     pub fn new(global_dir: &Path) -> Door {
-        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None, meters: None, credit: None, cover_after_s: None }
+        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None, meters: None, credit: None, harness: None, cover_after_s: None }
     }
 
     /// Override how long a wall's rest waits before offering work to others (default [`COVER_AFTER_DEFAULT_S`] = 300 s; tests).
@@ -727,8 +735,10 @@ impl Door {
     }
 
     /// Step 3 hold: try cgroup freeze first when bound; fall back to [`Self::stop_step`] on no slice or clean refusal.
-    /// -> `(frozen, stopped, tickets, hold_kind, freeze_why, words)`.
     fn hold_step(&self, seams: &Seams<'_>, seat: &str, until: f64, because: &str, length: f64, now: f64) -> (bool, bool, Vec<String>, &'static str, Option<String>, String) {
+        if self.is_vendor(seat) {
+            return (false, false, Vec::new(), "watch", None, "not stopped: a vendor CLI is never stopped by its wall, only watched".to_owned());
+        }
         let mut freeze_why = None;
         if let Some(f) = &self.freezer {
             match (f.freeze)(seat, until, because, now) {
@@ -769,6 +779,19 @@ impl Door {
     pub fn with_credit(mut self, read: CreditFn) -> Self {
         self.credit = Some(read);
         self
+    }
+
+    /// Bind whether a seat is a vendor CLI ([`HarnessFn`]).
+    pub fn with_harness(mut self, read: HarnessFn) -> Self {
+        self.harness = Some(read);
+        self
+    }
+
+    /// Whether `seat` is a vendor CLI (its record's `harness` == [`crate::recipe::VENDOR_CLI`]), read through the bound
+    /// [`HarnessFn`]. Unbound or unreadable, `false`: the harness is not read, so the seat may be frozen and stopped
+    /// (the door's own behaviour, which the seam only narrows for a proven vendor).
+    fn is_vendor(&self, seat: &str) -> bool {
+        self.harness.as_ref().is_some_and(|read| read(seat))
     }
 
     pub(crate) fn empty_credit(&self, now: f64) -> BTreeMap<String, Option<CreditRest>> {
@@ -1557,7 +1580,17 @@ impl Door {
                 Ok(at) => (at, "its pool's meter", format!("walled until {} by its pool's meter (its error's stated wait said {})", rest::epoch_ts(at), rest::epoch_ts(stated))),
                 Err(why) => (stated, "its error", format!("walled until {} by its error's stated wait (its pool's meter: {why})", rest::epoch_ts(stated))),
             } };
-            let record = match rest::mark(&self.global_dir, seat, &because, BY, ROLE, Some(until), now) {
+            let credit_page = self.is_vendor(seat) && reading.starts_with(CREDIT_USED);
+            let mark_extra = credit_page.then(|| {
+                let mut extra = serde_json::Map::new();
+                extra.insert(CREDIT_ROW_FIELD.into(), json!(key));
+                extra
+            });
+            let record = match mark_extra {
+                Some(extra) => rest::mark_with(&self.global_dir, seat, &because, BY, ROLE, Some(until), now, extra),
+                None => rest::mark(&self.global_dir, seat, &because, BY, ROLE, Some(until), now),
+            };
+            let record = match record {
                 Ok(record) => record,
                 Err(why) => {
                     let said = format!("{seat}'s rest did not write ({why}), so nothing was rerouted or stopped");
@@ -1577,6 +1610,14 @@ impl Door {
             } else {
                 self.hold_step(seams, seat, until, &because, until - since, now)
             };
+            if credit_page {
+                if let Some(page) = seams.page {
+                    let text = format!("[ACT] @{seat} your credit for today is used up until {}: commit, say in one row what is open, end your turn.", rest::epoch_ts(until));
+                    if let Err(why) = page(seat, &text, &key) {
+                        (seams.tell)(seat, &format!("[ACT] @{seat}: its credit is used up and the row telling it so did not post ({why}), so it has not heard."), &format!("{key}/credit-failed"));
+                    }
+                }
+            }
             let mut doc = json!({
                 "until": stated, "since": since, "rest_at": record.at, "reading": reading.chars().take(300).collect::<String>(),
                 "tasks": tasks, "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "frozen": frozen, "hold": hold_kind,
@@ -1866,7 +1907,7 @@ impl Door {
         let end = wall_end(entry);
         // The door's own stop ended them; a seat that kept its process still has them.
         let ended = if ["stopped", "was_stopped"].iter().any(|k| entry.get(*k).and_then(Value::as_bool) == Some(true)) && hand(entry).is_none() {
-            " Your process was stopped for the wall, and its Monitors and background waiter ended with it: arm again what you still need."
+            " Your process was stopped for the wall, and its Monitors and background commands ended with it: start again what you still need."
         } else { "" };
         if let Some(left) = entry.get("refilled").and_then(Value::as_str) {
             return format!("[fleet wall door] You are back before the date your wall rest gave: {}. {what}{ended} Read your room before you continue: work may have moved, and do not resume a lane another seat now carries.", if left == CREDIT_BACK { left.to_owned() } else { format!("your meter reads {left} left") });
@@ -2363,7 +2404,7 @@ mod hardening_w3_tests {
         let lanes = |_: &str| (Vec::new(), None);
         let tickets = |_: &str| (Some(Vec::new()), None);
         let tell = |_: &str, _: &str, _: &str| {};
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
         let _ = door.tick(&seams, f64::INFINITY);
         let after = door.held().unwrap();
         assert!(after["s1"]["released"].is_null(), "Inf clock must not release or resume held seat");
@@ -2428,7 +2469,7 @@ mod resume_tests {
             let stop = |_: &str, _: &str| { self.stops.set(self.stops.get() + 1); self.stop.borrow().clone() };
             let resume = |_: &str, _: &str| { self.resumes.set(self.resumes.get() + 1); Ok(Said { ok: self.back.get(), words: "the fixture's resume".into() }) };
             let tell = |_: &str, text: &str, _: &str| self.told.borrow_mut().push(text.to_owned());
-            act(&Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: Some(&resume), waker: Some(&self.pane), quiet: None, tell: &tell, hands: None })
+            act(&Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: Some(&resume), waker: Some(&self.pane), quiet: None, tell: &tell, hands: None, page: None })
         }
         fn enter(&self, until: f64, now: f64) -> String {
             self.with(|s| self.door.enter(s, SEAT, &Wall { until, reading: "429", since: now, meter: &|| Err("no meter".into()), login: None, refused_at: None }, now))
@@ -2452,47 +2493,6 @@ mod resume_tests {
     /// A seat's rest stands, written by a hand (not the door): the agent rests by a person's word.
     fn rest_by_hand(dir: &Path, seat: &str, until: f64, now: f64) {
         rest::mark(dir, seat, "the owner said rest", "a-teammate", "owner", Some(until), now).unwrap();
-    }
-
-    #[test]
-    fn a_no_key_page_past_its_hour_is_restarted_once_and_nothing_is_typed() {
-        let r = Rig::new("no-key");
-        r.pane.refusing(NO_KEY_REFUSAL);
-        r.watch(AT + 3_600.0, AT);
-        r.tick(AT + 3_600.0 + 60.0);
-        let entry = r.entry();
-        assert_eq!(entry["relaunch_asked"], json!(true), "the restart was asked once: {entry}");
-        assert_eq!(r.pane.relaunches.get(), 1, "one restart: {}", r.pane.relaunches.get());
-        assert!(r.pane.keys.borrow().is_empty(), "no key or letter was typed into the page");
-        assert!(r.told.borrow().iter().all(|t| !t.starts_with("[ACT]")), "its lead is not told, for it came back");
-    }
-
-    #[test]
-    fn a_no_key_page_before_its_hour_is_left_alone() {
-        let r = Rig::new("no-key-early");
-        r.pane.refusing(NO_KEY_REFUSAL);
-        r.watch(AT + 3_600.0, AT);
-        let lines = r.tick(AT + 60.0);
-        let entry = r.entry();
-        assert_eq!(r.pane.relaunches.get(), 0, "nothing was restarted before the hour");
-        assert!(entry["relaunch_asked"].is_null(), "{entry}");
-        assert!(r.pane.keys.borrow().is_empty(), "nothing was typed");
-        assert!(open(r.entry().as_object().unwrap()), "the wall still stands: {entry}");
-        assert!(lines.iter().all(|l| !l.contains("relaunch")), "{lines:?}");
-    }
-
-    #[test]
-    fn a_no_key_page_is_restarted_once_even_when_the_page_stands_again() {
-        let r = Rig::new("no-key-once");
-        r.pane.refusing(NO_KEY_REFUSAL);
-        r.watch(AT + 3_600.0, AT);
-        r.tick(AT + 3_600.0 + 60.0);
-        assert_eq!(r.pane.relaunches.get(), 1, "the first restart: {}", r.pane.relaunches.get());
-        let after = r.entry()["relaunch_asked"].clone();
-        r.tick(AT + 3_600.0 + 120.0);
-        r.tick(AT + 3_600.0 + 180.0);
-        assert_eq!(r.pane.relaunches.get(), 1, "the page standing again asked no second restart: {}", r.pane.relaunches.get());
-        assert_eq!(r.entry()["relaunch_asked"], after, "the asked flag stands: {}", r.entry());
     }
 
     // danger: money: a hand's rest is restarted over and a key typed into agy's limit page buys credits; this test is the one that proves a hand's rest is honoured and nothing is typed.
@@ -2599,8 +2599,9 @@ mod resume_tests {
         let door = Door::new(&dir);
         let lanes = |_: &str| (Vec::new(), None);
         let tickets = |_: &str| (Some(Vec::new()), None);
-        let tell = |_: &str, _: &str, _: &str| {};
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+        let told = std::cell::RefCell::new(Vec::<String>::new());
+        let tell = |_: &str, _: &str, text: &str| told.borrow_mut().push(text.to_owned());
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None, page: None };
         door.enter_watch(SEAT, AT + 3_600.0, "agy quota", AT, AT, Some("told"), SENDER).unwrap();
         // Before the hour: nothing happens, no restart, nothing typed.
         let before = door.tick(&seams, AT + 60.0);
@@ -2615,6 +2616,7 @@ mod resume_tests {
         let entry = door.held().unwrap()[SEAT].clone();
         assert_eq!(entry["relaunch_asked"], json!(true), "the asked flag stands: {entry}");
         assert!(after.iter().any(|l| l.contains("relaunch")), "{after:?}");
+        assert!(told.borrow().iter().all(|t| !t.contains("[ACT]")), "its lead is not told, for it came back: {told:?}");
         // A later tick asks no second restart while the page stands again.
         door.tick(&seams, AT + 3_600.0 + 120.0);
         assert_eq!(waker.asked(), 1, "the page standing again asked no second restart");
@@ -2675,7 +2677,7 @@ mod resume_tests {
 
     /// The seat's turn after its wall is refused at a NEW wall (weekly after hourly): the entry is still open, waiting for an
     /// answer, and its rest is over. That wall is watched to its own date, or nothing would bring the seat back at it.
-    // danger: stuck: a vendor seat walled again right after its wake never wakes at the new reset.
+    // danger: reached-people: a vendor seat walled again right after its wake never wakes at the new reset.
     #[test]
     fn a_new_wall_met_by_the_resumed_turn_is_watched_to_its_own_date() {
         let r = Rig::new("wall-again");
@@ -2692,7 +2694,7 @@ mod resume_tests {
 
     /// The same standing wall read again with a later reset carries its rest on; the id fleet printed, short too, releases it,
     /// another one does not.
-    // danger: stuck: a wall drawn longer on a second look wakes its seat into the wall, or its printed id releases nothing.
+    // danger: reached-people: a wall drawn longer on a second look wakes its seat into the wall, or its printed id releases nothing.
     #[test]
     fn a_longer_reset_carries_a_watched_wall_on_and_its_short_id_releases_it() {
         let r = Rig::new("longer");
@@ -2854,7 +2856,7 @@ mod row_tests {
         });
         let seams = Seams {
             lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
-            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None,
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None,
         };
         let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()), login: None, refused_at: None };
         door.with_rows(rows, room).enter(&seams, "builder", &wall, 101.0);
@@ -2887,7 +2889,7 @@ mod row_tests {
         });
         let seams = Seams {
             lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
-            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None,
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None,
         };
         let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()), login: None, refused_at: None };
         let door = base_door.with_rows(rows.clone(), room.clone());
@@ -2959,7 +2961,7 @@ mod row_tests {
         });
         let seams = Seams {
             lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
-            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None,
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None,
         };
         let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()), login: None, refused_at: None };
         // The binding reads a hold as the task door does: one whose end lies ahead holds its row.
@@ -3071,7 +3073,6 @@ mod wall_state_tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// danger: stuck: stack-fab tokens and comms read wall-door.json repeatedly; unchanged settled wall-door.json must read ~0 bytes and still invalidate on edit or symlink swap.
     #[cfg(target_os = "linux")]
     #[test]
     fn door_held_caches_unchanged_settled_file_and_invalidates_on_edit() {
@@ -3120,7 +3121,6 @@ mod wall_state_tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// danger: stuck: enrich_roster checks open_wall_at for every seat; cloning the whole wall-door.json Map per seat wastes ~2.7 MiB per /seats build.
     #[test]
     fn open_wall_at_reads_shared_without_cloning_wall_door_map() {
         let global = state_home("open-wall-no-clone");

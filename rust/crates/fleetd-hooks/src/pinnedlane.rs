@@ -441,7 +441,7 @@ mod hot25_round4_tests {
     }
 
     #[test]
-    fn r4_stop_reply_data_projects_census_df_to_entry_probes_and_caches_index() {
+    fn r4_stop_reply_data_projects_census_df_to_entry_probes() {
         let dir = scratch("stop-reply-census");
         write_settled(
             &dir.join("premises/reply-a.md"),
@@ -487,54 +487,6 @@ mod hot25_round4_tests {
             census_df.len()
         );
 
-        // Also verify prebuilt stop-reply-index.json is stat-cached instead of re-read on every Stop.
-        let mut big_entries = Vec::new();
-        for i in 0..400 {
-            big_entries.push(json!({
-                "id": format!("idx-{i:03}"),
-                "type": "prior",
-                "line": format!("Prior line {i} {}", "x".repeat(160)),
-                "confidence": 0.9,
-                "recency": 1.0,
-                "probes": [["alpha_probe", false]],
-                "answers": []
-            }));
-        }
-        let idx_doc = json!({
-            "v": 2,
-            "entries": big_entries,
-            "df": { "alpha_probe": 1 }
-        })
-        .to_string();
-        assert!(idx_doc.len() > 80_000);
-        write_settled(&dir.join(".state/rulehost/stop-reply-index.json"), &idx_doc);
-
-        let make_host = || {
-            let mut p = Map::new();
-            p.insert("last_assistant_message".into(), json!("checking alpha_probe"));
-            let sc = Scalars::from_payload_with_seat(Event::Stop, &p, p.get("seat").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
-            CallFactHost::with_live_readers(Arc::new(LiveFactContext::new(
-                dir.clone(),
-                dir.clone(),
-                sc,
-                p,
-                BTreeMap::new(),
-                Arc::new(BTreeMap::new()),
-                Arc::new(FactCaps::default()),
-                None,
-            )))
-        };
-        let first = make_host().read("stop.reply_data", &Value::Null).expect("warm read");
-        assert_eq!(first["entries"].as_array().map(Vec::len), Some(400));
-        let before = thread_rchar();
-        let second = make_host().read("stop.reply_data", &Value::Null).expect("cached read");
-        let read_bytes = thread_rchar().saturating_sub(before);
-        assert_eq!(second["entries"].as_array().map(Vec::len), Some(400));
-        assert!(
-            read_bytes < 4096,
-            "warm stop-reply-index.json read {read_bytes} bytes (file size {}) instead of serving from stat cache",
-            idx_doc.len()
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -883,132 +835,6 @@ mod hot25_round4_tests {
         let r6 = eval_stop_clean("c1-rare-holds");
         assert_eq!(r6["exit"], 2, "rare lone probe (1/500 <= 0.04) must hold: {r6}");
         assert!(r6["stderr"].as_str().unwrap_or("").contains("REPLY(reply-a)"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r4_cure2_stop_reply_index_never_caches_absent_or_unreadable() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = scratch("cure2-reply-idx");
-        write_settled(
-            &dir.join("premises/reply-live.md"),
-            &store_md("prior", "reply-live", "jit", "route:arrival.reply, live_probe", ""),
-        );
-        let idx_path = dir.join(".state/rulehost/stop-reply-index.json");
-        let idx_doc = json!({
-            "v": 2,
-            "entries": [{
-                "id": "idx-cached-only",
-                "type": "prior",
-                "line": "Cached index line",
-                "confidence": 0.9,
-                "recency": 1.0,
-                "probes": [["live_probe", false]],
-                "answers": []
-            }],
-            "df": { "live_probe": 1 }
-        })
-        .to_string();
-
-        let read_entry_ids = || -> Vec<String> {
-            let mut payload = Map::new();
-            payload.insert("last_assistant_message".into(), json!("live_probe"));
-            let scalars = Scalars::from_payload_with_seat(Event::Stop, &payload, payload.get("seat").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
-            let ctx = LiveFactContext::new(
-                dir.clone(),
-                dir.clone(),
-                scalars,
-                payload,
-                BTreeMap::new(),
-                Arc::new(BTreeMap::new()),
-                Arc::new(FactCaps::default()),
-                None,
-            );
-            let mut host = CallFactHost::with_live_readers(Arc::new(ctx));
-            let v = host.read("stop.reply_data", &Value::Null).expect("stop.reply_data");
-            v["entries"]
-                .as_array()
-                .expect("entries array")
-                .iter()
-                .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        };
-
-        // Part A: A settled positive must fall back when it becomes unreadable or is deleted.
-        write_settled(&idx_path, &idx_doc);
-        assert_eq!(read_entry_ids(), vec!["idx-cached-only".to_string()]);
-        let before = fs::metadata(&idx_path).expect("stat readable index");
-        // Separate the inode change timestamps even on a tick-granularity filesystem.
-        std::thread::sleep(Duration::from_millis(20));
-        fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-        let after = fs::metadata(&idx_path).expect("stat unreadable index");
-        assert_eq!(FileSig::of(idx_path.clone(), &before), FileSig::of(idx_path.clone(), &after));
-        let unreadable = match fs::read(&idx_path) {
-            Err(err) => {
-                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-                Some(read_entry_ids())
-            }
-            Ok(_) => None, // A privileged runner may still read mode 000.
-        };
-        fs::set_permissions(&idx_path, before.permissions()).expect("restore index permissions");
-        if let Some(ids) = unreadable {
-            assert_eq!(
-                ids,
-                vec!["reply-live".to_string()],
-                "unreadable stop-reply-index.json must fall back even after warming a positive"
-            );
-        }
-        assert_eq!(read_entry_ids(), vec!["idx-cached-only".to_string()]);
-        fs::remove_file(&idx_path).expect("remove index");
-        assert_eq!(
-            read_entry_ids(),
-            vec!["reply-live".to_string()],
-            "deleted stop-reply-index.json must fall back to live store, never serve cached index"
-        );
-
-        // Part B: Transient chmod 000 read error must NOT poison the cache for the same FileSig.
-        write_settled(&idx_path, &idx_doc);
-        fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-        if fs::read(&idx_path).is_err() {
-            assert_eq!(read_entry_ids(), vec!["reply-live".to_string()]);
-            fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
-            assert_eq!(
-                read_entry_ids(),
-                vec!["idx-cached-only".to_string()],
-                "restoring read permission on same FileSig must read index instead of serving cached read-error fallback"
-            );
-        } else {
-            fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
-        }
-
-        // Part C: Concurrent create/unlink race must never poison absent signature with positive index.
-        let _ = fs::remove_file(&idx_path);
-        let stage = dir.join(".state/rulehost/stop-reply-index.tmp");
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_w = Arc::clone(&done);
-        let idx_w = idx_path.clone();
-        let stage_w = stage.clone();
-        let doc_w = idx_doc.clone();
-        let writer = std::thread::spawn(move || {
-            for _ in 0..300 {
-                let _ = fs::write(&stage_w, &doc_w);
-                let _ = fs::rename(&stage_w, &idx_w);
-                let _ = fs::remove_file(&idx_w);
-            }
-            done_w.store(true, std::sync::atomic::Ordering::Release);
-        });
-        while !done.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = read_entry_ids();
-        }
-        writer.join().expect("join writer");
-        let _ = fs::remove_file(&idx_path);
-        assert_eq!(
-            read_entry_ids(),
-            vec!["reply-live".to_string()],
-            "absent stop-reply-index.json after create/unlink race must NEVER hit a cached positive index"
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }

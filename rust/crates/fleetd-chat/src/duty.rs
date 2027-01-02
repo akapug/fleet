@@ -191,6 +191,12 @@ impl ChatDuty {
         }));
     }
 
+    /// Bind the road of Fleet's own lines through an agent's inbox wait (`wait/hand.rs`).
+    pub fn bind_wait_door(&self, seats: &fleetd_seats::SeatsDuty) {
+        let (store, wake) = (self.store.clone(), Arc::clone(&self.wake));
+        seats.bind_wait_door(Arc::new(move |seat, line| wake.hand_line(&store, seat, line)));
+    }
+
     pub fn bind_expert_chat(&self, seats: &fleetd_seats::SeatsDuty) {
         let (post_store, post_wake) = (self.store.clone(), Arc::clone(&self.wake));
         let poster: fleetd_seats::experts::ExpertAskPoster = Arc::new(move |target, asker, ask_id, text| {
@@ -229,7 +235,7 @@ impl ChatDuty {
                 }
             }
             for lane in &lanes {
-                if let Some(hit) = crate::rows::read_checked(&store, lane).rows.iter().rev().find(|r| {
+                if let Some(hit) = crate::rows::read_checked_render(&store, lane).rows.iter().rev().find(|r| {
                     r.get("id").and_then(Value::as_str) != Some(q.row_id) && readop::is_dm_sender(&target_aliases, r)
                         && (r.get("reply_to").and_then(Value::as_str) == Some(q.row_id)
                             || r.get("text").and_then(Value::as_str).is_some_and(|t| (!q.ask_id.is_empty() && t.contains(q.ask_id)) || (!q.row_id.is_empty() && t.contains(q.row_id))))
@@ -663,7 +669,7 @@ impl ChatDuty {
             use crate::fleets::ReadHome;
             here.projects().iter().any(|project| here.keeps(project, room))
         });
-        if let Some(read) = self.joined().and_then(|joined| crate::joined_read::read(joined, &self.settings, store.fleet_global(), &me, call.request, local, call.deadline)) {
+        if let Some(read) = self.joined().and_then(|joined| crate::joined_read::read(joined, &self.settings, &store, &me, call.request, local, call.deadline)) {
             return Ok(Value::Object(read));
         }
         readop::read_op(&Reader { store: &store, ..self.reader(call, &me) }, call.request, any).map(Value::Object)
@@ -750,12 +756,26 @@ impl ChatDuty {
         let opt_s = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(None), Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())), _ => Err(bad()) };
         let opt_b = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(false), Some(Value::Bool(b)) => Ok(*b), _ => Err(bad()) };
         let (room, seat, since, until, count, full, literal) = (opt_s("room")?, opt_s("seat")?, opt_s("since")?, opt_s("until")?, opt_s("count")?, opt_b("full")?, opt_b("literal")?);
+        let meaning = opt_b("meaning")?;
+        if meaning && (!room.is_some_and(|r| r.contains(':')) || !req.contains_key("pattern")) {
+            return Ok(Value::Object(readop::answer(vec![], vec!["fleet chat search: --meaning needs words and --room LINE:ROOM".into()], 2)));
+        }
         // Only an omitted field means dot. Empty, null and missing literal operands are not wildcards.
         let pattern = match req.get("pattern") {
             Some(Value::String(s)) => s.as_str(),
             None if !literal => ".",
             _ => return Err(bad()),
         };
+        // Only a qualified room opts into sending words outside. Bare names (including moved
+        // rooms), local filters, and searches across local rooms never broadcast a query.
+        if let Some((line, name)) = room.and_then(|room| room.split_once(':')) {
+            if seat.is_some() || count.is_some() || literal || pattern.starts_with('-') {
+                return Ok(Value::Object(readop::answer(vec![], vec!["fleet chat search: joined rooms take words, not --seat, --count or literal searches".into()], 2)));
+            }
+            let deadline = call.deadline.min(std::time::Instant::now() + crate::fleets::JOINED_SEARCH_LIMIT);
+            return Ok(Value::Object(crate::joined_read::search(self.joined(), &self.settings, self.store.fleet_global(), &me,
+                line, name, pattern, meaning, since, until, full, deadline)));
+        }
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         let pinned: Vec<(String, PathBuf)> = readop::authorize_search_rooms(&self.reader(call, &me), room, seat, any)?
             .into_iter()
@@ -822,8 +842,9 @@ impl ChatDuty {
             format!("fleet chat: note: this join took {spent_ms} ms, past chat.join_budget_ms ({budget_ms})")
         }).into_iter().collect::<Vec<_>>();
         let banner = format!(
-            "[fleet chat] seat '{}' in room {} \u{2014} mentions, DMs and @all wake you between tool calls. First action: arm your beacon with `fleet chat wait`.",
-            entry.seat, banner_room
+            "[fleet chat] seat '{}' in room {} \u{2014} mentions, DMs and @all wake you between tool calls. {}",
+            entry.seat, banner_room,
+            if self.own_arm(&entry.seat).by_hook { fleetd_seats::seatwords::HOOK_WAITS } else { "First action: arm your beacon with `fleet chat wait`." }
         );
         let mut out = to_json(&entry)?;
         if let Some(obj) = out.as_object_mut() {
@@ -1229,6 +1250,33 @@ mod tests {
     }
 
     #[test]
+    fn joined_search_keeps_the_callers_deadline_even_when_it_exceeds_a_room_scan() {
+        use crate::fleets::{Lent, ReadHome, RoomSearch, Shared};
+        struct Probe(Instant);
+        impl ReadHome for Probe {
+            fn projects(&self) -> Vec<String> { vec![] }
+            fn keeps(&self, _: &str, _: &str) -> bool { false }
+            fn change(&self) -> u64 { 0 }
+            fn ask(&self, _: &str, _: &fleetd_room::Caller, _: fleetd_room::Op) -> Result<fleetd_room::Reply, String> { unreachable!() }
+            fn search_room(&self, query: RoomSearch<'_>) -> Result<Option<Lent>, String> {
+                assert_eq!(query.until, self.0);
+                Err("probe reached".into())
+            }
+        }
+        let scratch = Scratch::new("joined-search");
+        let caller = json!({"name":"alice"});
+        for (meaning, ms) in [(false, 10_000), (true, 200)] {
+            let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+            let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+            let shared = Shared::new(crate::SharedRooms::for_store(&duty.store), &scratch.0).with_joined(Arc::new(Probe(deadline)));
+            let req = json!({"room":"lantern:mine", "pattern":"fruit", "meaning":meaning});
+            let got = duty.with_shared(Some(Arc::new(shared))).call(&Call { op: "chat.search", request: req.as_object().unwrap(),
+                caller: Some(&caller), roster: &Nobody, deadline }).unwrap();
+            assert!(got.to_string().contains("probe reached"), "{got}");
+        }
+    }
+
+    #[test]
     fn a_counted_search_counts_every_match_up_to_a_date() {
         let scratch = Scratch::new("search-count");
         let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
@@ -1324,9 +1372,9 @@ mod tests {
         let (seats, chat) = (fleetd_seats::SeatsDuty::new(&global, &state_root, Some(chat_dir.clone())), ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global));
         chat.bind_expert_chat(&seats);
         let sid = "c0de1234-0000-4000-8000-000000000009";
-        std::fs::write(state_root.join("seats/fleet-demobc-codex.json"), json!({"seat": "fleet-demobc-codex", "harness": "vendor-cli", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
+        std::fs::write(state_root.join("seats/fleet-democc-codex.json"), json!({"seat": "fleet-democc-codex", "harness": "vendor-cli", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
         std::fs::write(global.join("settings.json"), json!({"chat.owner_names": ["owner-chief"]}).to_string()).unwrap();
-        std::fs::write(global.join(fleetd_seats::experts::FILE), json!({(sid): {"domain": "codex-ops", "topic": "codex-ops", "state": "warm", "harness": "codex", "seat": "fleet-demobc-codex"}}).to_string()).unwrap();
+        std::fs::write(global.join(fleetd_seats::experts::FILE), json!({(sid): {"domain": "codex-ops", "topic": "codex-ops", "state": "warm", "harness": "codex", "seat": "fleet-democc-codex"}}).to_string()).unwrap();
 
         let call_seats = |words: &[&str], caller: &Value| {
             let req = json!({"op": WORDS_OP, "words": words});
@@ -1336,15 +1384,15 @@ mod tests {
             let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
             serde_json::from_str(&lines.join("\n")).unwrap()
         };
-        let asker = json!({"principal_id": "p-neon", "name": "fleet-demonc", "seat_id": "fleet-demonc"});
+        let asker = json!({"principal_id": "p-neon", "name": "fleet-demopc", "seat_id": "fleet-demopc"});
         let asked = call_seats(&["expert", "ask", "codex-ops", "why is lane 4 stuck?", "--json"], &asker);
         assert_eq!(asked["rc"], json!(0), "{asked}");
         let doc = parse_json(&asked);
         let (ask_id, row_id) = (doc["ask_id"].as_str().unwrap().to_owned(), doc["row_id"].as_str().unwrap().to_owned());
-        let target_dm = chat.store().resolve_dm_target(&dm_room("fleet-demobc-codex")).unwrap();
+        let target_dm = chat.store().resolve_dm_target(&dm_room("fleet-democc-codex")).unwrap();
         let dm_rows = crate::read::read_room_all(chat.store(), &target_dm).unwrap();
         assert_eq!((&doc["room"], dm_rows.len(), dm_rows[0].id.as_deref()), (&json!(target_dm), 1, Some(row_id.as_str())));
-        assert!(dm_rows[0].text.as_deref().unwrap_or("").starts_with("[ACT] @fleet-demobc-codex ") && dm_rows[0].text.as_deref().unwrap_or("").contains(&ask_id));
+        assert!(dm_rows[0].text.as_deref().unwrap_or("").starts_with("[ACT] @fleet-democc-codex ") && dm_rows[0].text.as_deref().unwrap_or("").contains(&ask_id));
 
         // Third-party and unnamed callers are refused (ask, open --goal, and --status while running), posting no row.
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &json!({"principal_id": "p-other", "name": "other-seat"}) )["rc"], json!(1));
@@ -1357,7 +1405,7 @@ mod tests {
         assert_eq!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().len(), 1);
 
         // Target replies via DM; asker and signed-in owner both read it, and signed-in owner can ask/open as itself.
-        crate::post::dm(chat.store(), "fleet-demonc", "fleet-demobc-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
+        crate::post::dm(chat.store(), "fleet-demopc", "fleet-democc-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
         let status = call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &asker);
         assert_eq!(status["rc"], json!(0), "{status}");
         let status_doc = parse_json(&status);
@@ -1367,8 +1415,8 @@ mod tests {
         // Reply posted in the pair's standing room (where `fleet chat dm` routes between paired seats) is read too, with the same caller guard.
         let asked2 = call_seats(&["expert", "ask", "codex-ops", "what about standing room?", "--json"], &asker);
         let ask_id2 = parse_json(&asked2)["ask_id"].as_str().unwrap().to_owned();
-        let standing = crate::meld::standing::room_for("fleet-demonc", "fleet-demobc-codex");
-        crate::post::post(chat.store(), &standing, "fleet-demobc-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
+        let standing = crate::meld::standing::room_for("fleet-demopc", "fleet-democc-codex");
+        crate::post::post(chat.store(), &standing, "fleet-democc-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id2], &json!({"principal_id": "p-other", "name": "other-seat"}))["rc"], json!(1));
         let st2 = parse_json(&call_seats(&["expert", "ask", "--status", &ask_id2, "--json"], &asker));
         assert!(st2["status"] == json!("done") && st2["answer"].as_str().unwrap_or("").contains("standing room answer"), "{st2}");

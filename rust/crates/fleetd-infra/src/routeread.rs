@@ -1,12 +1,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::filecache::{hold_newest, touch, FileStamp};
-use crate::fs::{open_no_follow, read_regular};
+use crate::fs::{open_no_follow, read_regular, realpath_lossy};
 use serde_json::Value;
 
 const ORIGIN_URL_CACHE_CAP: usize = 256;
@@ -33,8 +33,6 @@ pub struct ProjectMatch {
     pub key: String,
     pub record: Value,
 }
-
-fn realpath_lossy(p: &Path) -> PathBuf { fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
 
 pub fn common_gitdir(dir: &Path) -> Option<PathBuf> {
     let real = realpath_lossy(dir);
@@ -279,6 +277,7 @@ pub fn project_of(root: &Path, registry: &Path) -> Result<Option<String>, String
 mod hardening_w3_tests {
     use super::*;
     use crate::crypto::{hex_encode, random_bytes};
+    use std::fs;
 
     struct Scratch(PathBuf);
 
@@ -346,7 +345,7 @@ mod hardening_w3_tests {
         assert_eq!(found(&checkout("two", &(remote("a", gt) + &remote("b", other)))), None);
     }
 
-    /// danger: stuck: routeread::origin_url reads the entire ~862 KiB .git/config uncached on every call
+    /// danger: revert: routeread::origin_url reads the entire ~862 KiB .git/config uncached on every call
     /// across /landed, /signing, hooks, and landmeter instead of streaming to [remote "origin"] and caching settled stamps.
     #[cfg(target_os = "linux")]
     #[test]

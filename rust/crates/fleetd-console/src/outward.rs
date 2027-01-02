@@ -2,7 +2,7 @@
 use crate::decisions::DecisionStore;
 use crate::owner_reads::read_json_opt;
 use crate::owner_writes::{e400, e409, e503, set_setting, settings_product, WriteRes};
-use crate::guards_page::{presses, seen};
+use crate::guards_page::{presses, question, seen};
 use crate::render::esc;
 use fleetd_infra::time::{UtcTimestamp, Zone};
 use fleetd_store::settings::products_write::{SetOpts, WordEdit};
@@ -110,7 +110,7 @@ pub(crate) fn draw(facts: &Value, press: bool) -> String {
     for row in rows {
         let (project, open) = (row["project"].as_str().unwrap_or(""), row["open"] == true);
         let mode = if open { "self" } else { "each" };
-        let _ = write!(out, r#"<article class="gd" data-project="{p}" data-mode="{mode}"><h3>{p}</h3>"#, p = esc(project));
+        let _ = write!(out, r#"<article {ask} class="gd" data-project="{p}" data-mode="{mode}"><h3>{p}</h3>"#, ask = question(&format!("outward:{project}"), &format!("A public push of {project}"), "what goes public release by itself"), p = esc(project));
         for word in row["words"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let _ = write!(out, r#"<p class="gd-eg">{}</p>"#, esc(&said(word)));
         }

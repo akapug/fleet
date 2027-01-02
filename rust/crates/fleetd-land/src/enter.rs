@@ -37,6 +37,7 @@ use crate::engine::{is_own_word, FALL_WORD};
 use crate::joined::RedFlows;
 use crate::enter_merge::{only_blind, Before, Call, Keeps, Merge, Merged, Merger, Pass, Passing, Repo, Take, Went};
 use crate::kinds::*;
+use crate::kinds::held;
 use crate::log::{Event, Log};
 use crate::readers::{self, counts, enough, is_other, is_unknown, Reader, PERSON};
 use crate::reds::Reds;
@@ -52,8 +53,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use together::{Checking, Line, Rank};
+
+const DROP_MERGES: usize = 20;
+/// At most so many files are named on one line, then "and N more".
+const DROP_SHOWN: usize = 5;
 
 /// A main that stays unread is written down again after this long, so that whoever watches sees it last.
 const UNREAD_AGAIN_MS: u64 = 60_000;
@@ -175,6 +180,8 @@ pub struct Door<'a> {
     /// What we know of a commit that is on its way to main, for its row.
     judged: Mutex<HashMap<Oid, Arc<OnceLock<judge::Said>>>>,
     made: Mutex<HashMap<Oid, Made>>,
+    /// The tips whose picked tests were already written to the log ([Way::name_picks]), once a tip.
+    tests_named: Mutex<BTreeSet<Oid>>,
     /// Cached project parts per commit, deduplicated by raw output so identical part graphs share one `Arc<Parts>`.
     parts: Mutex<PartsCache>,
     /// The files each commit's change touches, for the commits that a no was compared with.
@@ -274,6 +281,9 @@ struct Record {
     /// True when `fleet land undo NAME --read-first WHY` asked the door to hold this lane read-first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_first: bool,
+    /// Survives a restart between the swap and the author's notification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_heads: bool,
 }
 /// How often a change that waits for main to build again looks.
 const MENDED: std::time::Duration = std::time::Duration::from_millis(50);
@@ -387,10 +397,6 @@ struct At {
     superseded: bool,
 }
 
-fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl<'a> Door<'a> {
     /// Opens the door of one repository over its store. Landings of main that the log does not name are written first; an
     /// empty log starts at the head.
@@ -423,7 +429,7 @@ impl<'a> Door<'a> {
         let head = git.head().map_err(Fault)?;
         let known = book.last.clone();
         let main = Mutex::new(known.clone().unwrap_or_else(|| head.clone()));
-        let door = Self { project, limits, git, others, forge: None, main, book: RwLock::new(book), judged: Mutex::default(), made: Mutex::default(), parts: Mutex::default(), changes: Mutex::default(), line: Line::default(), ready: Mutex::default(), stand: Mutex::default(), late: Mutex::default(), unread_ms: AtomicU64::new(0), blind: Mutex::default(), cannot_tell_lock: Mutex::new(()), entered: Mutex::default(), entered_seq: AtomicU64::new(0), batch: Mutex::default() };
+        let door = Self { project, limits, git, others, forge: None, main, book: RwLock::new(book), judged: Mutex::default(), made: Mutex::default(), tests_named: Mutex::default(), parts: Mutex::default(), changes: Mutex::default(), line: Line::default(), ready: Mutex::default(), stand: Mutex::default(), late: Mutex::default(), unread_ms: AtomicU64::new(0), blind: Mutex::default(), cannot_tell_lock: Mutex::new(()), entered: Mutex::default(), entered_seq: AtomicU64::new(0), batch: Mutex::default() };
         if known.is_none() {
             door.write_down(&history::commit(&door.git, &head).map_err(Fault)?)?;
         }
@@ -822,7 +828,7 @@ impl<'a> Door<'a> {
     /// The rows by which the authors hear that their changes are out: those that were in only through this one, then its own.
     fn tell_out(&self, c: &history::Commit) -> Result<(), Fault> {
         match Record::read(c) {
-            Some(Record { undoes: Some(change), because: Some(because), reds, read_first, .. }) => {
+            Some(Record { undoes: Some(change), because: Some(because), reds, read_first, by_heads, .. }) => {
                 let with = self.book().went_with(&change, &c.place.commit);
                 for other in with {
                     let why = format!("it was in only through {}, which went out {because}; enter it again as it is, and it lands by itself", change.0);
@@ -868,6 +874,10 @@ impl<'a> Door<'a> {
                             let rf = words::ReadFirstAsked { branch, tip, author, family, undo: Some(c.place.commit.clone()) };
                             self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_read_first_asked(&rf), ended: None })?;
                         }
+                    }
+                    if by_heads {
+                        let did = crate::take_out::heads_marker(&c.place.commit);
+                        self.append(Event::Beat { tally: None, part: crate::watch::TAKE_OUT.into(), round: 0, did, ended: None })?;
                     }
                     self.append(Event::TakenOut { change, commit: c.place.commit.clone(), because, reds })
                 } else {
@@ -1271,7 +1281,7 @@ impl<'a> Door<'a> {
         }
         let parts = self.parts_at(&merged.place.commit)?;
         let touched = self.by_paths(merged.paths.clone(), &parts, &merged.place);
-        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: take.over.clone(), family: None, yes: None, read_first: false };
+        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: take.over.clone(), family: None, yes: None, read_first: false, by_heads: false };
         Ok(Some((take, merged, touched, record)))
     }
 
@@ -1501,6 +1511,56 @@ impl<'a> Door<'a> {
         }
         Ok(lost)
     }
+
+    /// What the push door REFUSES, this only names: the files are not taken back here, and no exit code changes. A file
+    /// the lane's tip holds as main holds it is not named: a later commit of the lane may have taken main's version back,
+    /// and then nothing is lost by the time this change enters. A take-out (revert) of a landing is no merge and says
+    /// nothing. The half-reland case of fleet-demonc is a row of its own, not here.
+    fn merge_drop(&self, c: &Change) -> Result<Option<Vec<(String, Oid)>>, Fault> {
+        let main = held(&self.main).clone();
+        // The merges of the lane that are not on main, oldest first.
+        let merges = history::commits(&self.git, &["--first-parent", "--merges", &format!("{}..{}", main.as_str(), c.tip.as_str())]).map_err(Fault)?;
+        // The files each merge set back, with the side that held them to name them by. Only the first DROP_SHOWN are named.
+        let mut files: Vec<(String, Oid)> = Vec::new();
+        for m in merges.iter().take(DROP_MERGES) {
+            let parents = match self.git.parents(&m.place.commit) { Ok(p) if p.len() == 2 => p, _ => continue };
+            // Which parent is main is read, never taken from its place. Exactly one on main is a merge of main; with neither
+            // or with both, each side in turn is asked, as push_land_losses does.
+            let (on1, on2) = (history::holds(&self.git, &main, &parents[0]), history::holds(&self.git, &main, &parents[1]));
+            let sides: &[(&Oid, &Oid)] = match (on1, on2) {
+                (Ok(true), Ok(false)) => &[(&parents[0], &parents[1])],
+                (Ok(false), Ok(true)) => &[(&parents[1], &parents[0])],
+                _ => &[(&parents[0], &parents[1]), (&parents[1], &parents[0])],
+            };
+            let base = match history::fork(&self.git, &parents[0], &parents[1]) { Ok(b) => b, Err(_) => continue };
+            for (side, other) in sides {
+                // The paths main changed since the fork, and the paths the lane changed since it. A path the lane itself
+                // touched is the lane's own work, not main's.
+                let (side_t, other_t) = match (self.git.between(&base, side), self.git.between(&base, other)) {
+                    (Ok(s), Ok(o)) => (s, o),
+                    _ => continue,
+                };
+                // What M holds against the side, as raw oids: where the two oids differ the merge did not keep the side's.
+                let merged = match self.git.raw_diff_trees(side, &m.place.commit) { Ok(d) => d, Err(_) => continue };
+                for path in side_t.iter().filter(|path| !other_t.contains(*path)) {
+                    let Some(entry) = merged.get(path.as_bytes()) else { continue };
+                    if entry[2] == entry[3] || files.iter().any(|(f, _)| f == path) {
+                        continue;
+                    }
+                    files.push((path.clone(), (*side).clone()));
+                }
+            }
+        }
+        // A file the lane's TIP holds as main holds it is not lost: a later commit of the lane may have taken main's
+        // version back, and then nothing was dropped by the time this change enters.
+        let tip_t = self.git.between(&main, &c.tip).map_err(Fault)?;
+        files.retain(|(file, _)| tip_t.contains(file));
+        if files.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(files))
+    }
+
 }
 
 impl Door<'_> {
@@ -2015,6 +2075,7 @@ impl Way<'_> {
             if let Some(no) = self.check(merged, &merged.place, owed)? {
                 return Ok(Some(no));
             }
+            self.name_picks(self.would_run(merged, &touched))?;
             return Ok(Some(Refusal::ReadFirst(blocking)));
         }
         let Choice { tests: picked, none_owed, .. } = self.door.choice(&merged.place, &touched);
@@ -2078,6 +2139,7 @@ impl Way<'_> {
             unread = self.unread(&touched, &sticky);
             let blocking = self.blocking_unread(&unread, &touched, &sticky);
             if !blocking.is_empty() {
+                self.name_picks(chosen)?;
                 return Ok(Some(Refusal::ReadFirst(blocking)));
             }
         }
@@ -2122,6 +2184,25 @@ impl Way<'_> {
         held(&self.door.made).insert(merged.place.commit.clone(), made.clone());
         at.at_ms = self.door.now();
         at.passed = Some((merged.clone(), made));
+    }
+
+    /// The tests the chooser picks for this merged tree, a take-out's red first, as the pass below would run them.
+    fn would_run(&self, merged: &Merged, touched: &Touched) -> Vec<TestId> {
+        let Choice { tests: picked, .. } = self.door.choice(&merged.place, touched);
+        let mut chosen: Vec<TestId> = picked.into_iter().map(|p| p.test).collect();
+        if let Some(Because::Test(red)) = &self.record.because {
+            chosen.retain(|t| t != red);
+            chosen.insert(0, red.clone());
+        }
+        chosen
+    }
+
+    fn name_picks(&self, tests: Vec<TestId>) -> Result<(), Fault> {
+        let Some(c) = self.change else { return Ok(()) };
+        if tests.is_empty() || !held(&self.door.tests_named).insert(c.tip.clone()) {
+            return Ok(());
+        }
+        self.door.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_tests_asked(&c.tip, &tests, &self.door.project), ended: None })
     }
 }
 
@@ -2228,6 +2309,9 @@ impl Before for Way<'_> {
 
     fn wait_out(&self) {
         let Some(c) = self.change else { return };
+        if let Some((_, made)) = &held(&self.at).passed {
+            let _ = self.name_picks(made.chosen.clone());
+        }
         let (door, id) = (self.door, &self.record.change);
         let (from, ms) = (door.now(), door.project.reader_ms(&c.author).unwrap_or(0));
         held(&door.ready).remove(id);
@@ -2424,7 +2508,7 @@ impl Door<'_> {
     fn undo_landed(&self, landed: Landed, because: &Because, read_first: bool, cure: Option<&Cure>) -> Result<Option<Entered>, Fault> {
         let reds = self.reds_with(&landed, because)?;
         let id = ChangeId(format!("{TAKES_OUT}{} of {}", landed.place.commit, landed.change.0));
-        let record = Record { change: id, author: landed.author, asked_at_ms: self.now(), undoes: Some(landed.change), because: Some(because.clone()), reds, over: None, family: None, yes: None, read_first };
+        let record = Record { change: id, author: landed.author, asked_at_ms: self.now(), undoes: Some(landed.change), because: Some(because.clone()), reds, over: None, family: None, yes: None, read_first, by_heads: cure.is_some_and(|c| c.by_heads) };
         let words = if self.git.squash {
             let why = match because {
                 Because::Test(test) => format!("{test} is red."),
@@ -2497,6 +2581,7 @@ impl Door<'_> {
         let (c, merged_by) = self.worded_change(c)?;
         let c = &c;
         let family = self.git.squash.then(|| c.author_family.clone());
+        let drop = self.merge_drop(c).ok().flatten();
         let (over, first, reverts) = match self.over(c).map_err(Fault)? {
             Over::Ready { base, first, reverts } => (base, first, reverts),
             Over::Clash(paths) => {
@@ -2505,10 +2590,27 @@ impl Door<'_> {
                 return Ok(AskEnd::Done(Entered::Refused(why)));
             }
         };
-        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: first, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false };
+        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: first, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false, by_heads: false };
         let words = c.message.as_deref().filter(|_| self.git.squash);
         let take = Take { tip: c.tip.clone(), over, joins_history: true, message: record.message(&reverts, words)? };
-        self.enter_take(&record, &take, c, merged_by.as_ref(), reenter)
+        let end = self.enter_take(&record, &take, c, merged_by.as_ref(), reenter)?;
+        if let (AskEnd::Done(Entered::Landed(_)), Some(files)) = (&end, drop.as_ref()) {
+            let named: Vec<String> = files.iter().take(DROP_SHOWN).map(|(file, side)| { let (lane, sha) = self.drop_lane(file, side); format!("{file} landed by {lane} {sha}") }).collect();
+            let more = files.len().saturating_sub(DROP_SHOWN);
+            // A row that is not written changes nothing: the change is already in, and a warning that
+            // faults the answer would say a landed change failed.
+            let _ = self.append(Event::Beat { tally: None, part: "enter".into(), round: 0, did: words::say_drops(&c.id, &c.tip, &named, more), ended: None });
+        }
+        Ok(end)
+    }
+
+    fn drop_lane(&self, file: &str, side: &Oid) -> (String, String) {
+        let at = history::commits(&self.git, &["--first-parent", "-1", side.as_str(), "--", file]).ok().and_then(|cs| cs.first().map(|c| c.place.commit.clone()));
+        let Some(commit) = at else { return (file.to_owned(), side.as_str()[..12].to_owned()) };
+        match self.book().at(&commit) {
+            Some(stay) => (branch_of(&stay.landed.change).to_owned(), commit.as_str()[..12].to_owned()),
+            None => (file.to_owned(), commit.as_str()[..12].to_owned()),
+        }
     }
 
     fn enter_take(&self, record: &Record, take: &Take, c: &Change, merged_by: Option<&Oid>, reenter: Option<&ReenterGuard>) -> Result<AskEnd, Fault> {
@@ -2658,6 +2760,7 @@ impl Door<'_> {
             family: self.git.squash.then_some(author_family),
             yes: orig_rec.and_then(|r| r.yes),
             read_first: false,
+            by_heads: false,
         };
         let message = record.message(std::slice::from_ref(&out.place.commit), words.as_deref())?;
         let take = Take { tip: out.place.parent.clone(), over: Some(out.place.commit.clone()), joins_history: false, message };
@@ -3151,7 +3254,7 @@ mod tests {
         let (dir, door, c0, store) = open_door("way-going-made", vec![]);
         let (merged1, merged2) = merged_pair(&store, &c0);
         let (c1, c2) = (&merged1.place.commit, &merged2.place.commit);
-        let record = Record { change: ChangeId("c".into()), author: "ann".into(), asked_at_ms: 1, undoes: None, because: None, reds: vec![], over: None, family: None, yes: None, read_first: false };
+        let record = Record { change: ChangeId("c".into()), author: "ann".into(), asked_at_ms: 1, undoes: None, because: None, reds: vec![], over: None, family: None, yes: None, read_first: false, by_heads: false };
         let take = Take { tip: c1.clone(), over: None, joins_history: true, message: String::new() };
         let way = Way { door: &door, record: &record, change: None, take: &take, merged_by: None, reenter: None, cure: None, place: Mutex::default(), way: Mutex::default(), at: Mutex::default(), own_ms: AtomicU64::default(), read_as: Mutex::default(), read_as_beat: AtomicBool::default(), back: OnceLock::new(), proof_asked: AtomicBool::default() };
 
@@ -3203,7 +3306,7 @@ mod tests {
             Merged { place: Place { commit: c.clone(), tree: c, parent: on.clone() }, paths: BTreeSet::from(["app/new".into()]), stale: BTreeSet::new(), chosen: vec![] }
         };
         let (on_base, on_head1, on_head2) = (mk(&c0, 4), mk(&head1, 5), mk(&head2, 6));
-        let record = Record { change: ChangeId("c".into()), author: "ann".into(), asked_at_ms: 1, undoes: None, because: None, reds: vec![], over: None, family: None, yes: None, read_first: false };
+        let record = Record { change: ChangeId("c".into()), author: "ann".into(), asked_at_ms: 1, undoes: None, because: None, reds: vec![], over: None, family: None, yes: None, read_first: false, by_heads: false };
         let take = Take { tip: on_base.place.commit.clone(), over: None, joins_history: true, message: String::new() };
         let way = door.way(&record, None, &take, None, None);
         // It passed on `on_base`; main moved once, then moved again.

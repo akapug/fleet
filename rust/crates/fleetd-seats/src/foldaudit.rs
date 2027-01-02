@@ -1213,9 +1213,7 @@ fn finish(
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Whitespace collapsed to single spaces, trimmed.
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use crate::pytext::one_line;
 
 /// `s` clipped to `max` bytes on a char boundary, ellipsis when cut.
 fn clip(s: &str, max: usize) -> String {

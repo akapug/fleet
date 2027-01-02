@@ -24,7 +24,7 @@ const STATE_DIR_TEMPLATE: &str = "{global}/.state/calibrate";
 pub(crate) const DEFAULT_DAYS: f64 = 7.0;
 /// Maximum proposals rehearsed per calibration run to bound hub CPU time.
 pub(crate) const MAX_REHEARSALS_PER_RUN: usize = 45;
-/// Maximum store/door tweaks applied per calibration run.
+/// Maximum store tweaks applied per calibration run.
 pub(crate) const MAX_TWEAKS_PER_RUN: usize = 15;
 /// Default morning report path template (`%s` expands to local `YYYY-MM-DD`).
 const MORNING_FILE_TEMPLATE: &str = "{fleet}/arc/plans/rule-calibration-%s.md";
@@ -112,17 +112,13 @@ pub(crate) fn counts(rows: &[Value]) -> BTreeMap<&'static str, (usize, usize)> {
 }
 
 pub(crate) fn said(r: &Value) -> String {
-    let mut parts = Vec::new();
     if let Some(tw) = r.get("tweak").and_then(Value::as_array) {
         if tw.len() > 2 {
             let tail: Vec<&str> = tw[2..].iter().filter_map(Value::as_str).collect();
-            parts.push(format!("`{}`", tail.join(" ")));
+            return format!("`{}`", tail.join(" "));
         }
     }
-    if let Some(door) = r.get("door").and_then(Value::as_object) {
-        parts.push(format!("door.rules {}", door.get("action").and_then(Value::as_str).unwrap_or("?")));
-    }
-    if parts.is_empty() { "(drafted)".to_string() } else { parts.join(" + ") }
+    "(drafted)".to_string()
 }
 
 fn fmt_days(days: f64) -> String {
@@ -198,7 +194,7 @@ pub(crate) fn morning(rows: &[Value], proposals: &[Value], receipts: &[Value], d
         let lab = p.get("labels").and_then(Value::as_object);
         let n_of = |k: &str| -> usize { lab.and_then(|m| m.get(k)).and_then(Value::as_object).map(|v| v.values().filter_map(Value::as_u64).map(|x| x as usize).sum()).unwrap_or(0) };
         let (rule, kind) = (jstr(p, "rule"), jstr(p, "kind"));
-        let tweak = if has_val(p, "tweak") || has_val(p, "door") { format!("{kind} {}", said(p)) } else { format!("{kind} (code: drafted)") };
+        let tweak = if has_val(p, "tweak") { format!("{kind} {}", said(p)) } else { format!("{kind} (code: drafted)") };
         let first_s = |k: &str| p.get(k).and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).filter(|s| !s.is_empty());
         let case_cell = first_s("quiet").map(|q| ("--quiet", q)).or_else(|| first_s("fires").map(|f| ("--fires", f)))
             .map_or_else(String::new, |(flag, s)| format!("`{flag} {}`", s.chars().take(60).collect::<String>().replace('|', "/")));
@@ -307,11 +303,11 @@ where
     if cli.verb == "scan" { return 0; }
 
     let (snap, doors) = (propose::StoreSnap::load(&cfg, now), propose::door_rules(&cfg));
-    let proposals = propose::propose(&cfg, &rows, snap.as_ref(), Some(&doors.1));
+    let proposals = propose::propose(&cfg, &rows, snap.as_ref(), Some(&doors));
     let mut receipts = Vec::new();
     if cli.verb == "run" && !cli.dry && cfg.bool("calibrate.apply", false) {
         if let Some(snap_ref) = snap.as_ref() {
-            receipts = propose::apply(&cfg, &proposals, snap_ref, now, None, Some(&doors), |rec| {
+            receipts = propose::apply(&cfg, &proposals, snap_ref, now, None, |rec| {
                 if room.is_empty() { return; }
                 let text = if jstr(rec, "status") == "reverted" {
                     let cut: String = jstr(rec, "replay").chars().take(120).collect();
@@ -325,20 +321,20 @@ where
         }
     } else if let Some(snap_ref) = snap.as_ref() {
         let (cb, mut budget) = (read_json_or(&cfg.state_path("casebook.json"), json!({})), MAX_REHEARSALS_PER_RUN);
-        for p in proposals.iter().filter(|p| jbool(p, "applies") && (has_val(p, "tweak") || has_val(p, "door"))) {
+        for p in proposals.iter().filter(|p| jbool(p, "applies") && has_val(p, "tweak")) {
             if budget == 0 { break; }
             let (mut last_cand, mut ok, mut detail) = (p.clone(), false, String::new());
             for cand in propose::candidates(p) {
                 if budget == 0 { break; }
                 budget -= 1;
-                let (h, d) = propose::rehearse(&cand, snap_ref, &cb, &doors);
+                let (h, d) = propose::rehearse(&cand, snap_ref, &cb);
                 (last_cand, ok, detail) = (cand, h, d);
                 if ok { break; }
             }
             receipts.push(json!({
                 "rule": last_cand.get("rule").cloned().unwrap_or(Value::Null), "status": if ok { "rehearsed" } else { "refused" },
                 "rehearsal": detail, "kind": last_cand.get("kind").cloned().unwrap_or(Value::Null),
-                "tweak": last_cand.get("tweak").cloned().unwrap_or(Value::Null), "door": last_cand.get("door").cloned().unwrap_or(Value::Null),
+                "tweak": last_cand.get("tweak").cloned().unwrap_or(Value::Null),
                 "why": last_cand.get("why").cloned().unwrap_or(Value::Null),
                 "protection": last_cand.get("protection").cloned().unwrap_or(Value::Bool(false)), "id": "-"
             }));

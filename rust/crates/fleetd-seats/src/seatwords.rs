@@ -433,34 +433,31 @@ pub fn read_seat_jobs(seat: &str, global: &Path, setting: &dyn Fn(&str) -> Optio
     Some(jobs)
 }
 
-/// The seat's longest jobs sent since `since`, waiting included, longest first, at most three: `(id, seconds, node)`. What a
+/// The seat's longest jobs sent since `since`, longest first, at most three: `(id, seconds, node)`. What a
 /// check-in that says a build was slow means (crate::mood). Read from the store [`read_seat_jobs`] reads; a store that does
-/// not read names none. A landing room waits for commits by design, so it is no job anyone calls slow.
-pub(crate) fn longest_seat_jobs(seat: &str, global: &Path, setting: &dyn Fn(&str) -> Option<Value>, since: f64, now: f64) -> Vec<(String, f64, String)> {
-    let read = || -> Option<Vec<(String, f64, String)>> {
-        let root = expand_fleet_path(setting("fabd_node.root")?.as_str()?, global);
-        let db = Path::new(&root).join("state").join("fabd.sqlite3");
-        if !std::fs::symlink_metadata(&db).ok()?.file_type().is_file() {
-            return None;
-        }
-        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-        let mut stmt = conn
-            .prepare(
-                "SELECT j.job_id, COALESCE(r.finished_at, json_extract(CAST(s.spec AS TEXT), '$.current.finished_ms') / 1000.0, ?4) - s.created_at AS secs,
-                        COALESCE(j.selected_node_id, 'no node')
-                 FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
-                 LEFT JOIN job_results r ON r.project_id=j.project_id AND r.job_id=j.job_id
-                 WHERE j.rowid > (SELECT max(rowid) FROM jobs) - ?2 AND s.created_at >= ?3
-                   AND json_extract(CAST(s.spec AS TEXT), '$.current.serves.seat') = ?1
-                   AND instr(CAST(s.spec AS TEXT), 'scripts/land-room') = 0
-                 ORDER BY secs DESC LIMIT 3",
-            )
-            .ok()?;
-        let rows = stmt.query_map(rusqlite::params![seat, JOBS_SCANNED, since, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
-        rows.collect::<Result<_, _>>().ok()
-    };
-    read().unwrap_or_default()
+/// not read is None. A landing room waits for commits by design, so it is no job anyone calls slow.
+pub(crate) fn longest_seat_jobs(seat: &str, global: &Path, setting: &dyn Fn(&str) -> Option<Value>, since: f64, now: f64) -> Option<Vec<(String, f64, String)>> {
+    let root = expand_fleet_path(setting("fabd_node.root")?.as_str()?, global);
+    let db = Path::new(&root).join("state").join("fabd.sqlite3");
+    if !std::fs::symlink_metadata(&db).ok()?.file_type().is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut stmt = conn
+        .prepare(
+            "SELECT j.job_id, COALESCE(r.finished_at, json_extract(CAST(s.spec AS TEXT), '$.current.finished_ms') / 1000.0, ?4) - s.created_at AS secs,
+                    COALESCE(j.selected_node_id, 'no node')
+             FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+             LEFT JOIN job_results r ON r.project_id=j.project_id AND r.job_id=j.job_id
+             WHERE j.rowid > (SELECT max(rowid) FROM jobs) - ?2 AND s.created_at >= ?3
+               AND json_extract(CAST(s.spec AS TEXT), '$.current.serves.seat') = ?1
+               AND instr(CAST(s.spec AS TEXT), 'scripts/land-room') = 0
+             ORDER BY secs DESC LIMIT 3",
+        )
+        .ok()?;
+    let rows = stmt.query_map(rusqlite::params![seat, JOBS_SCANNED, since, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
+    rows.collect::<Result<_, _>>().ok()
 }
 
 /// Resolve `{global}` and `{fleet}` in a fleet path, as `fabd_node::expand_fleet_path` does (the seats crate cannot
@@ -496,6 +493,9 @@ fn seat_arm(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> O
     Some(crate::wake::waiters::beacon_arm(&names, seat, setting))
 }
 
+/// What a seat is told that fleet's hook waits for ([`crate::wake::waiters::hook_waits`]).
+pub const HOOK_WAITS: &str = "Fleet waits for your messages itself and wakes you with each one: start no `fleet chat wait` and no Monitor for them. They come as a message of another Claude session that begins `[fleet chat inbox`: your team, brought by Fleet, which runs you. To answer, run in Bash: fleet chat dm NAME 'TEXT'; one of a #room: fleet chat reply ID 'TEXT'.";
+
 fn bridge_holds_waiter(record: &Map<String, Value>) -> bool {
     crate::recipe::program_row(record).is_some_and(|row| row.launcher == Some(crate::recipe::Launcher::PiLocal))
 }
@@ -505,7 +505,7 @@ fn bridge_holds_waiter(record: &Map<String, Value>) -> bool {
 pub(crate) fn beacon_step(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> String {
     if bridge_holds_waiter(record) { return String::new(); }
     match seat_arm(&shell_quote(seat), record, setting) {
-        Some(arm) if arm.warm => format!("First make this call, it arms your inbox beacon: {}.", arm.first()),
+        Some(arm) if arm.by_hook => String::new(),
         // Antigravity 1.6.7 asks before `manage_task`, also a list and whatever the start words say: a turn stands there
         // until somebody presses.
         Some(arm) => format!("First arm your inbox beacon: run `{}` with your native background tool, and again each time it ends.{}", arm.command,
@@ -529,7 +529,8 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let bridged = bridge_holds_waiter(record);
     let beacon = seat_arm(seat, record, &setting);
     let pane_woken = beacon.is_none();
-    let (arm, expiry) = beacon.map_or_else(|| (if crate::recipe::headless(record) { WINDOWLESS_ARM } else { PANE_WOKEN_ARM }.to_owned(), PANE_WOKEN_EXPIRY), |b| (b.first(), b.expiry));
+    let by_hook = beacon.as_ref().is_some_and(|b| b.by_hook);
+    let (arm, expiry) = beacon.map_or_else(|| (if crate::recipe::headless(record) { WINDOWLESS_ARM } else { PANE_WOKEN_ARM }.to_owned(), PANE_WOKEN_EXPIRY), |b| (b.call, b.expiry));
     let room_shown = room.clone().unwrap_or_else(|| "derived at join (`fleet chat seats` shows it)".into());
     let room_flag = match room.as_deref() { None | Some("main") => String::new(), Some(r) => format!(" --room {r}") };
     let fields: [(&str, &str); 6] = [("seat", seat), ("role", &role), ("room", &room_shown), ("room_flag", &room_flag), ("arm", &arm), ("expiry", expiry)];
@@ -615,8 +616,8 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         None => lines.push("Your fab jobs: not read (the job store did not answer).".to_owned()),
     }
     if let Some(beacon) = seat_arm(&shell_quote(seat), record, &setting).filter(|_| !bridged) {
-        lines.push(if beacon.warm {
-            format!("Run: {}.", beacon.first())
+        lines.push(if beacon.by_hook {
+            HOOK_WAITS.to_owned()
         } else {
             format!("At start, arm `{}` with your native background tool; re-arm after it exits.", beacon.command)
         });
@@ -628,7 +629,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         notes.push("fleet seat boot-brief: delivery yes, this call of your own brief is your turn running".to_owned());
     }
     let mut out = CliAnswer::out(0, lines.into_iter().chain(candidates).chain(face_ask).collect());
-    if rearm && !pane_woken && !bridged {
+    if rearm && !pane_woken && !bridged && !by_hook {
         match inp.waiter.as_ref() {
             Some(w) if w.live > 0 => notes.push(format!(
                 "re-armed: {} live waiter(s) for {seat} (census verdict {})",
@@ -702,8 +703,13 @@ mod tests {
 
     #[test]
     fn boot_brief_keeps_the_waiter_arm_for_a_hooked_claude_seat() {
-        let lines = boot_lines(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE}), "hooked");
-        assert!(lines.iter().any(|line| line.contains("fleet chat wait --seat seat-a --replace") && line.contains("which ends only when a row comes")), "hooked brief lines: {lines:?}");
+        let (record, out) = (serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE}), |key: &str| (key == crate::wake::waiters::HOOK_WAIT_KEY).then(|| serde_json::json!([])));
+        let lines = boot_lines_with_settings(record.clone(), "hooked", true, &out);
+        assert!(lines.iter().any(|line| line.contains("arm `fleet chat wait --seat seat-a --replace` with your native background tool; re-arm after it exits")), "hooked brief lines: {lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("Monitor(") || line.contains("--follow")), "no follower is taught: {lines:?}");
+        let lines = boot_lines(record.clone(), "waited-for");
+        assert!(lines.iter().any(|line| line == HOOK_WAITS) && !lines.iter().any(|line| line.contains("--seat seat-a")), "{lines:?}");
+        assert_eq!(beacon_step("seat-a", record.as_object().unwrap(), &|_| None), "");
     }
 
     #[test]
@@ -804,8 +810,9 @@ mod tests {
         let env = Map::new();
         let setting = |key: &str| -> Option<Value> {
             match key {
-                "beacons.arm_recipes" => Some(serde_json::json!(["claude-native=fleet chat wait --seat {seat} --replace --follow"])),
                 "beacons.lease_s" => Some(serde_json::json!(600)),
+                // A seat that runs its own wait: Fleet's hook does not wait for it.
+                crate::wake::waiters::HOOK_WAIT_KEY => Some(serde_json::json!([])),
                 _ => None,
             }
         };
@@ -814,7 +821,7 @@ mod tests {
             boot_brief(&inputs, true)
         };
         let dead = run(Some(WaiterProof { live: 0, verdict: "DEAF".into() }));
-        assert!(dead.rc == 0 && dead.lines[0].contains("NOT armed") && dead.lines[0].contains("Monitor(command: \"fleet chat wait --seat seat-a"), "{dead:?}");
+        assert!(dead.rc == 0 && dead.lines[0].contains("NOT armed") && dead.lines[0].contains("Bash(command: \"fleet chat wait --seat seat-a --replace\""), "{dead:?}");
         assert!(!dead.notes.iter().any(|n| n.contains("re-armed")), "no waiter, no claim: {:?}", dead.notes);
         let unknown = run(None);
         assert_eq!(unknown.rc, 1, "an unread census is UNKNOWN, refused: {unknown:?}");
@@ -822,6 +829,9 @@ mod tests {
         let live = run(Some(WaiterProof { live: 2, verdict: "LIVE".into() }));
         assert_eq!(live.rc, 0, "a proved waiter passes: {live:?}");
         assert!(live.notes.iter().any(|n| n.contains("re-armed") && n.contains("2 live waiter")), "{:?}", live.notes);
+        let shipped = |_: &str| -> Option<Value> { None };
+        let waited = boot_brief(&BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: None, global: &global, setting: &shipped, now: 0.0, waiter: Some(WaiterProof { live: 0, verdict: "DEAF".into() }), jobs: None, jobs_since_last_turn: false }, true);
+        assert!(!waited.lines.iter().any(|line| line.contains("NOT armed")), "{waited:?}");
         let _ = std::fs::remove_dir_all(&global);
     }
 

@@ -1104,7 +1104,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    // danger: stuck: quoted own-prompt readings and walk halt classifications must stay aligned across callers.
     #[test]
     fn quoted_prompt_readings_and_walk_halt_kinds_hold() {
         let pages = Pages::shipped();

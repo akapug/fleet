@@ -331,9 +331,7 @@ impl Pattern {
     }
 }
 
-fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use crate::pytext::one_line as squash;
 
 pub fn snippet_faults(
     prompts: &BTreeMap<String, String>,

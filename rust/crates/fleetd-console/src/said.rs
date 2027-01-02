@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::projects::Standing;
-use crate::voice::projects::spoken_project_name;
 
 pub const SAID_MAX_WORDS: usize = 25;
 
@@ -34,22 +33,18 @@ pub fn led(reg: &PyJson, auth: &PyJson, state_root: &Path, global: &Path) -> Res
     Ok(rows.collect())
 }
 
-/// The two layers of the fleet's global folder, merged; a projects' authored layer that does not read counts as
-/// empty only where `names_only` asks for the registry's names.
-fn layers(global: &Path, names_only: bool) -> Result<(PyJson, PyJson), String> {
+/// The two layers of the fleet's global folder, merged, for the names: a projects' authored layer that does not read counts as empty.
+fn layers(global: &Path) -> Result<(PyJson, PyJson), String> {
     use fleetd_store::registry_read::{merge, read_layer};
-    let auth = match read_layer(&fleetd_seats::team::authored_path(global)) {
-        Err(_) if names_only => PyJson::Object(Vec::new()),
-        read => read.map_err(|e| e.to_string())?,
-    };
+    let auth = read_layer(&fleetd_seats::team::authored_path(global)).unwrap_or(PyJson::Object(Vec::new()));
     let projection = read_layer(&global.join("registry.json")).map_err(|e| e.to_string())?;
     Ok((merge(&projection, &auth)?, auth))
 }
 
-/// Every project as the voice's look-ups know it; none where the registry does not read.
+/// Every project as the voice knows it; none where the registry does not read.
 pub(crate) fn population(store: &ChatStore) -> Vec<Led> {
     let global = store.fleet_global();
-    let read = layers(global, true).and_then(|(reg, auth)| led(&reg, &auth, &store.global_dir, global));
+    let read = layers(global).and_then(|(reg, auth)| led(&reg, &auth, &store.global_dir, global));
     read.map_err(|why| eprintln!("fleetd-console: the projects do not read: {why}")).unwrap_or_default()
 }
 
@@ -89,16 +84,6 @@ pub fn list(reg: &PyJson, auth: &PyJson, state_root: &Path, global: &Path, fresh
     Ok(said)
 }
 
-/// Hours a project lead's status line stays fresh before reading old.
-const PROJECTS_SAID_FRESH_H: f64 = 24.0;
-
-/// The list as the voice reads it, from the layers of the fleet's own global folder; None: they do not read.
-pub(crate) fn read(store: &ChatStore) -> Option<Said> {
-    let global = store.fleet_global();
-    let read = layers(global, false).and_then(|(reg, auth)| list(&reg, &auth, &store.global_dir, global, PROJECTS_SAID_FRESH_H));
-    read.map_err(|why| eprintln!("fleetd-console: what the leads say of their projects does not read: {why}")).ok()
-}
-
 /// What the lead of `project` ended a quiet turn with, as its away headline says it changed: (the lead's seat, the words, the
 /// second they were said).
 pub fn lead_headline(project: &str, global: &Path, state_root: &Path) -> Option<(String, String, i64)> {
@@ -108,44 +93,4 @@ pub fn lead_headline(project: &str, global: &Path, state_root: &Path) -> Option<
     let read = crate::sensors::statuses(&[(&lead, "its program", "")], state_root, global, &limits);
     let said = read.first()?;
     Some((lead, said["status"].as_str()?.to_owned(), said["at"].as_f64()? as i64))
-}
-
-/// The briefing's lines on the projects: the same sentences he would hear.
-pub(crate) fn headlines(store: &ChatStore) -> Vec<String> {
-    read(store).map(|said| said.rows.iter().map(spoken).collect()).unwrap_or_default()
-}
-
-/// The sentences as the voice reads them: one for each lead that said something, and one for all that did not.
-pub(crate) fn told(rows: &[Value]) -> Vec<String> {
-    let (said, silent): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| !r["old"].is_null());
-    let names: Vec<String> = silent.iter().map(|r| spoken_project_name(r["project"].as_str().unwrap_or(""))).collect();
-    let closing = match names.as_slice() {
-        [] => None,
-        [one] => Some(format!("{one}: no word from its lead yet.")),
-        [first @ .., last] if first.len() < 3 => Some(format!("No word yet from the leads of {} and {last}.", first.join(", "))),
-        many => Some(format!("No word yet from the leads of {} {}projects.", in_words(many.len() as u64), if said.is_empty() { "" } else { "other " })),
-    };
-    said.into_iter().map(spoken).chain(closing).collect()
-}
-
-pub(crate) fn in_words(n: u64) -> String {
-    const WORDS: [&str; 12] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
-    WORDS.get(n.saturating_sub(1) as usize).map_or_else(|| n.to_string(), |w| (*w).to_owned())
-}
-
-/// One project's sentence as he hears it: what its lead wrote, or how long ago the last word was.
-pub(crate) fn spoken(row: &Value) -> String {
-    let name = spoken_project_name(row["project"].as_str().unwrap_or(""));
-    // A sentence whose record holds no time is no word at all: nothing says it is today's.
-    let Some(text) = row["text"].as_str().filter(|_| !row["old"].is_null()) else { return format!("{name}: no word from its lead yet.") };
-    let secs = (fleetd_infra::time::now_epoch() - row["ts"].as_f64().unwrap_or(0.0)).max(0.0) as u64;
-    let (n, unit) = if secs >= 86_400 { (secs / 86_400, "day") } else { ((secs / 3600).max(1), "hour") };
-    let ago = format!("{} {unit}{} ago", in_words(n), if n == 1 { "" } else { "s" });
-    if row["old"] == true {
-        return format!("{name}: last word from its lead {ago}.");
-    }
-    // The words stand as they were written; an hour later he hears how old they are too.
-    let when = if secs < 3600 { String::new() } else { format!(", {ago}") };
-    let stop = if text.ends_with(['.', '!', '?']) { "" } else { "." };
-    format!("{name}{when}: {text}{stop}")
 }

@@ -106,12 +106,12 @@ pub(crate) fn command<'a>(
             let view = readback::view(&title, &answers, &context, &options);
             let file = move |q: &mut Queues, read: Read| {
                 match read {
-                    Read::Remark(what) => say.err(&format!("fleet decide: {what}")),
+                    Read::Remark(what) => return refused(say, &format!("SENT BACK, nothing is filed: {what}")),
                     Read::Unread(why) => {
                         say.err(&format!("fleet decide: the card was not read back ({why}); it is filed all the same, marked {NOT_READ_BACK_KEY}"));
                         answers.insert(NOT_READ_BACK_KEY.to_owned(), serde_json::Value::from(why));
                     }
-                    Read::Off | Read::Said => {}
+                    Read::Off | Read::Said(_) => {}
                 }
                 match q.cards.file_decision(&title, &context, options, &asker, refs, source, &answers) {
                     Err(why) => refused(say, &why),

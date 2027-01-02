@@ -1,0 +1,31 @@
+#!/bin/bash
+# box-look   how a person looks into the box, by the program that holds its windows.
+#   box-look              tmux or herdr: the command to type; Orca: a link for one browser, dead after 5 minutes if nobody opened it
+#   box-look --text NAME  the words in an agent's window now
+set -euo pipefail
+windows=${BOX_WINDOWS:-tmux}; port=${BOX_LOOK_PORT:-6768}; box=${BOX:-$HOSTNAME}
+json() { node -e 'const d=JSON.parse(require("fs").readFileSync(0));'"$1" "${@:2}"; }
+case $windows:${1:-} in
+  tmux:--text) tmux capture-pane -pt "=seat-$2:" ;;
+  tmux:*) echo "  Watch one work:  docker exec -it $box tmux attach -t seat-${2:-NAME}   (leave with Ctrl-b, then d)" ;;
+  herdr:--text)
+    id=$(herdr pane list | json 'const w=process.argv[1],p=(d.result.panes??[]).find((p)=>[p.label,p.name,p.title].includes(w));if(p)console.log(p.pane_id)' "$2")
+    [ -z "$id" ] || herdr pane read "$id" --source visible ;;
+  herdr:--how) echo "  Watch one work:  docker exec -it $box herdr session attach default   (workspace ${2:-NAME} is that agent's; leave with Ctrl-b, then q)" ;;
+  herdr:) echo "  Watch the agents:  docker exec -it $box herdr session attach default   (leave with Ctrl-b, then q)" ;;
+  orca:--text)
+    # Orca may put a sign before the name an agent's window has.
+    id=$(orca-ide terminal list --json | json 'const w=process.argv[1],t=d.result.terminals.find((t)=>(t.title??"").split(/\s+/).includes(w));if(t)console.log(t.handle??t.id)' "$2")
+    [ -z "$id" ] || orca-ide terminal read --terminal "$id" --screen --json | json 'console.log((d.result.terminal.tail??[]).join("\n"))' ;;
+  orca:--how) echo "  Drop in with a browser:  docker exec $box box-look   (it prints a link; the box needs -p 127.0.0.1:$port:$port)" ;;
+  orca:--expire)
+    sleep 300
+    unused=$(orca-ide pair devices --json | json 'const l=d.result.devices??d.result,x=l.find((e)=>e.deviceId===process.argv[1]);if(x&&!(x.lastSeenAt>0))console.log("y")' "$2")
+    [ -z "$unused" ] || orca-ide pair revoke "$2" ;;
+  orca:)
+    link=$(orca-ide pair --address localhost --rotate --json)
+    setsid "$0" --expire "$(json 'console.log(d.result.deviceId)' <<<"$link")" >/dev/null 2>&1 </dev/null &
+    echo "Open this once, on the computer that runs docker. Whoever opens it can do everything in this box:"
+    json 'console.log(d.result.webClientUrl)' <<<"$link" ;;
+  *) sed -n '2,5s/^# *//p' "$0"; exit 2 ;;
+esac

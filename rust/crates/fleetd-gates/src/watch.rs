@@ -65,10 +65,20 @@ pub struct Binds {
     pub release_root: Option<PathBuf>,
 }
 
-/// One `fab` call from a checkout: (checkout, words) -> its stdout when it exited 0, else None. The watch's and the
-/// front's one bounded call into fabd (a job's log, a job list).
-pub fn fab_cli(repo: &Path, words: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("fab");
+/// The `fab` an ask runs: the estate's settings name it (`forge.fab_cli`, the key `fleet utilization` reads), else the client on the PATH.
+pub fn fab_cli_name(global: &Path) -> String {
+    // fail-open-allow: a home with no settings reads the client on the PATH, as every call here read it before.
+    std::fs::read(global.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|doc| doc.get("forge.fab_cli").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "fab".to_owned())
+}
+
+/// One `fab` call from a checkout: (the `fab` [fab_cli_name], checkout, words) -> its stdout when it exited 0, else None.
+/// The watch's and the front's one bounded call into fabd (a job's log, a job list).
+pub fn fab_cli(name: &str, repo: &Path, words: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(name);
     cmd.args(words).current_dir(repo);
     let bound = std::time::Duration::from_secs(90);
     let got = fleetd_infra::child::capped(&mut cmd, None, bound, 64 << 20).ok()?;

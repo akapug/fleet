@@ -318,14 +318,12 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         ));
     }
     let why = call.why.clone().unwrap_or_default();
-    // The seat a hold waits for is one the project's word names, as a placement's seat is.
+    let check_seat = |seat: &str| {
+        if allowed.iter().any(|a| a == seat) { return Ok(()); }
+        Err(no("seat-not-allowed", format!("places.projects does not name {seat} for project {}", project.unwrap_or(""))))
+    };
     let waits = call.wait_for.as_deref().unwrap_or("");
-    if !waits.is_empty() && !allowed.iter().any(|a| a == waits) {
-        return Err(no(
-            "seat-not-allowed",
-            format!("places.projects does not name {waits} for project {}", project.unwrap_or("")),
-        ));
-    }
+    if !waits.is_empty() { check_seat(waits)?; }
     // The same hold is the same why for the same seat: a hold that names another seat, or none, is a new hold.
     if call.act == "hold"
         && holder.is_none()
@@ -388,12 +386,9 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
             format!("{rid} is on no seat, so there is nothing to move; place it"),
         ));
     }
-    let key = placed
-        .map(|p| s(p, "key"))
-        .filter(|k| !k.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("role-{role}-{rid}"));
     if call.act == "hold" {
+        let key = placed.map(|p| s(p, "key")).filter(|k| !k.is_empty()).map(str::to_owned)
+            .unwrap_or_else(|| format!("role-{role}-{rid}"));
         let placed = json!({"key": key, "role": role, "seat": call.wait_for, "by": by, "at": at, "state": "held",
                             "brief": revision, "why": why, "lapsed": lapsed_on});
         return Ok(Plan {
@@ -402,15 +397,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         });
     }
     let seat = call.seat.as_deref().unwrap_or("");
-    if !allowed.iter().any(|a| a == seat) {
-        return Err(no(
-            "seat-not-allowed",
-            format!(
-                "places.projects does not name {seat} for project {}",
-                project.unwrap_or("")
-            ),
-        ));
-    }
+    check_seat(seat)?;
     let asked: Vec<String> = refs.iter().map(|r| (*r).to_owned()).collect();
     if let Some(why) = crate::resident::offer::shape_refusal_of(seat, rid, &asked, &st.strong_families) {
         return Err(no("seat-not-allowed", why));

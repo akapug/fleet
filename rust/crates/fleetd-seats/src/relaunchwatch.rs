@@ -111,6 +111,23 @@ impl LivePass {
     }
 }
 
+macro_rules! live_seat_readers {
+    ($record:expr) => {
+        impl SeatReaders for Live {
+            fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { self.pass.enter_pass() }
+            fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> { self.pass.seat_record(register, seat) }
+            fn family(&self, record: &Map<String, Value>) -> Option<String> { LivePass::family(record) }
+            fn mains(&self, seat: &str) -> Vec<i64> { self.pass.mains(seat) }
+            fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> { self.pass.mains_for(seat, record) }
+            fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) { self.pass.set_pass_context(vendored, state_root); }
+            fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> { self.pass.read_state_record($record, path) }
+            fn finish_pass(&self, active_seats: &BTreeSet<String>) { self.pass.finish_pass(active_seats); }
+            fn starttime(&self, pid: i64) -> Option<u64> { self.pass.starttime(pid) }
+        }
+    };
+}
+pub(crate) use live_seat_readers;
+
 /// Result of one register pass scan shared by `seatmem` and `harnessver`.
 pub(crate) struct ScannedSeats<T> {
     pub active_seats: BTreeSet<String>,

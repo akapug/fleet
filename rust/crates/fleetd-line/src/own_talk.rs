@@ -14,7 +14,7 @@ use fleetd_chat::render::{ack_ids, truthy, Row};
 use fleetd_chat::settings::Settings as ChatSettings;
 use fleetd_chat::store::{dm_room, ChatStore, DM_PREFIX};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{create_private_dirs, read_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::mask::{mask_prompt, mask_text};
 use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::time::parse_ts_epoch;
@@ -397,29 +397,9 @@ fn strip_seat_key_hash(slug: &str) -> &str {
     }
 }
 
-/// Short host label for the `fleet` field, matching `fleetd-console` `machine_short_hostname`.
 fn fleet_label() -> String {
-    let raw = {
-        #[cfg(target_os = "linux")]
-        {
-            ["/proc/sys/kernel/hostname", "/etc/hostname"]
-                .into_iter()
-                .find_map(|p| String::from_utf8(read_regular(Path::new(p)).ok()?).ok())
-                .or_else(|| std::env::var("HOSTNAME").ok())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            std::env::var("HOSTNAME").ok()
-        }
-    };
-    let first = raw.as_deref().unwrap_or("").trim().split('.').next().unwrap_or("");
-    let label: String = first
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-        .collect();
-    let trimmed = label.trim_matches('-');
-    if trimmed.is_empty() { "fleet".to_owned() } else { clean_line(trimmed, MAX_LINE_CHARS) }
+    let trimmed = fleetd_infra::hostname::machine_short_hostname();
+    if trimmed.is_empty() { "fleet".to_owned() } else { clean_line(&trimmed, MAX_LINE_CHARS) }
 }
 
 /// Map `dm-<seat>` (lowercase) -> `(canonical_seat_name, project_name)` from the local seat register.

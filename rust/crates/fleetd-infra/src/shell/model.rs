@@ -953,6 +953,7 @@ pub struct Read {
     pub commands: Vec<Command>,
     pub unread: Option<String>,
     pub unread_line: Option<usize>,
+    pub unread_col: Option<usize>,
     pub scripts: Vec<(String, String)>,
     pub bound: BTreeMap<String, String>,
     pub assigned: Vec<Word>,
@@ -985,13 +986,6 @@ pub struct Read {
 impl Read {
     pub fn cwd_control(&self) -> bool {
         self.cwd_control
-    }
-
-    pub fn to_json(&self) -> Value {
-        match self.to_json_within(usize::MAX) {
-            Ok(value) => value,
-            Err(_) => unreachable!("no answer passes usize::MAX bytes"),
-        }
     }
 
     pub fn to_json_within(&self, max_bytes: usize) -> Result<Value, OverCap> {
@@ -1255,6 +1249,9 @@ impl Read {
             map.insert("loop_bodies".into(), Value::Array(bodies));
             if let Some(line) = self.unread_line {
                 map.insert("unread_line".into(), Value::Number(line.into()));
+            }
+            if let Some(col) = self.unread_col {
+                map.insert("unread_col".into(), Value::Number(col.into()));
             }
         }
         Ok(())

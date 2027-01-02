@@ -148,19 +148,27 @@ impl Launch {
     pub(super) fn release(mut self) -> std::io::Result<()> { self.write.write_all(&self.bytes) }
 }
 
+fn scope_dir(unit: &str) -> Option<PathBuf> {
+    let dir = crate::probe::detect_self_cgroup_path(&crate::probe::SensorPaths::default())?;
+    let manager = dir.ancestors().find(|d| d.file_name().is_some_and(|n| n.as_bytes().starts_with(b"user@")))?;
+    Some(manager.join(SLICE).join(unit))
+}
+
+pub(super) fn cpu_dir(key: &str) -> Option<PathBuf> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return None; }
+    scope_dir(&format!("fab-local-{key}.scope"))
+}
+
 // A process group can lose its leader, and a descendant can leave that group.
 // A stop request proves neither empty. Check the kernel, including descendants;
 // if the manager root isn't visible ask the manager for positive proof of absence.
 #[cfg(target_os = "linux")]
 fn empty(unit: &str, grace: Duration) -> bool {
-    if let Some(dir) = crate::probe::detect_self_cgroup_path(&crate::probe::SensorPaths::default()) {
-        if let Some(manager) = dir.ancestors().find(|d| d.file_name().is_some_and(|n| n.as_bytes().starts_with(b"user@"))) {
-            let path = manager.join(SLICE).join(unit);
-            return match files::read_regular(&path.join("cgroup.events")) {
-                Ok(raw) => raw.split(|b| *b == b'\n').any(|line| line == b"populated 0"),
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound && matches!(path.try_exists(), Ok(false)),
-            };
-        }
+    if let Some(path) = scope_dir(unit) {
+        return match files::read_regular(&path.join("cgroup.events")) {
+            Ok(raw) => raw.split(|b| *b == b'\n').any(|line| line == b"populated 0"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && matches!(path.try_exists(), Ok(false)),
+        };
     }
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "show", "-p", "LoadState", "-p", "ActiveState", unit]);

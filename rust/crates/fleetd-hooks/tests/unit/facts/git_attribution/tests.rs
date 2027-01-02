@@ -580,7 +580,6 @@ fn push_ctx(cwd: &Path, command: &str) -> LiveFactContext {
     let mut settings = std::collections::BTreeMap::new();
     settings.insert("judge.attribution_marks".to_string(), json!(["anthropic"]));
     settings.insert("judge.attribution_models".to_string(), json!(["claude"]));
-    settings.insert("judge.attribution_max_commits".to_string(), json!(200));
     LiveFactContext::new(cwd.join("g"), cwd.join("s"), scalars, payload, Default::default(), settings,
         super::super::FactCaps::default(), None)
 }
@@ -1141,8 +1140,18 @@ fn a_push_waits_for_the_destination_only_when_the_held_answer_would_refuse_it() 
     git(&repo, &["push", "-q", bare.to_str().unwrap(), "main"]);
     commit(&repo, "clean.txt", "1\n", "clean work");
     let done = tmp.path().join("done");
+    let gate = tmp.path().join("gate");
     let transport = tmp.path().join("ssh.sh");
-    fs::write(&transport, format!("#!/bin/sh\nsleep 2\necho >'{}'\nexec git-upload-pack '{}'\n", done.display(), bare.display())).unwrap();
+    fs::write(
+        &transport,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done\necho >'{}'\nexec git-upload-pack '{}'\n",
+            gate.display(),
+            done.display(),
+            bare.display()
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&transport, fs::Permissions::from_mode(0o755)).unwrap();
     let url = "ssh://wait.test/repo.git";
     git(&repo, &["remote", "add", "origin", url]);
@@ -1159,6 +1168,7 @@ fn a_push_waits_for_the_destination_only_when_the_held_answer_would_refuse_it() 
     let cold = read_git_published_tips(Some(&ctx), &ask).unwrap();
     assert!(!done.exists(), "the tracking refs clear this push, so it never waits: {cold}");
     assert_eq!((&cold["ok"], &cold["commits"]), (&json!(false), &json!([legacy])), "{cold}");
+    fs::write(&gate, b"").unwrap();
     wait_for_ls_remote_refresh(&key, seen, Duration::from_secs(30));
 
     // Another checkout publishes a credited commit this one then builds on; the held answer is older than it.

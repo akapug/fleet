@@ -41,7 +41,6 @@ pub fn orca_used(state_root: &Path) -> bool {
 mod tests {
     use super::orca_used;
 
-    // danger: stuck: Orca's passes rest for good, and say nothing, while a seat stands in Orca.
     #[test]
     fn a_seat_in_orca_is_found_in_the_folder_the_setting_names() {
         let root = std::env::temp_dir().join(format!("bones-panehost-{}", std::process::id()));

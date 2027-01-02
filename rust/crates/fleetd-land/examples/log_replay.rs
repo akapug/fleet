@@ -35,16 +35,32 @@ struct Out {
     behind: String,
     unread: usize,
     read: std::time::Duration,
-    /// sha256 over each probe's whole answer, lifecycle/landings as JSON, behind/unread as Debug:
+    /// sha256 over each probe's whole answer, lifecycle/landings/answers as JSON, behind/unread as Debug:
     /// equal sums across the unfolded, p25 and digest logs are the parity the counts only suggest.
-    sums: [String; 4],
+    sums: [String; 5],
     /// The answers themselves, kept so a digest run can show where its folded probe first differs.
-    texts: [String; 4],
+    texts: [String; 5],
+}
+
+/// What the three answers that read the landing record say of `path` at `now_ms`, as one text: the stand of main's head (`fleet q main`), the late and silent lines beside it, and the open reds (`heads::open_reds_of`, the red search).
+fn answers(path: &Path, now_ms: u64) -> Result<String, String> {
+    let mut state = heads::WatchShown::default();
+    let shown = heads::show_watch(path, &mut state, now_ms, true, now_ms, None).map_err(|e| format!("{e:?}"))?;
+    let (late, silent) = shown.unwrap_or_default();
+    let reds = heads::open_reds_of(path).map_err(|e| format!("{e:?}"))?;
+    Ok(format!(
+        "head_commit {:?}\nhead_stand {:?}\nlate {:?}\nsilent {:?}\nreds {:?}",
+        state.head_commit,
+        state.head_stand,
+        late,
+        silent,
+        reds,
+    ))
 }
 
 impl Probe<'_> {
     /// `label` names the dump files (`unfolded`, `digest`, `p25`) written beside the probed log.
-    fn run(&self, path: &Path, label: &str) -> Out {
+    fn run(&self, path: &Path, label: &str, now_ms: u64) -> Out {
         let t = Instant::now();
         let entries = read(path).expect("the copy reads");
         let read_t = t.elapsed();
@@ -52,11 +68,13 @@ impl Probe<'_> {
         let land = heads::landings(path).expect("landings");
         let behind = heads::behind(path, self.commits).expect("behind");
         let flagged = unread::flagged_in_log(path, self.ancestors, self.family_of, self.project).expect("flagged unread");
+        let answers = answers(path, now_ms).expect("the three answers read");
         let texts = [
             serde_json::to_string(&life).unwrap(),
             serde_json::to_string(&land).unwrap(),
             format!("{behind:?}"),
             format!("{flagged:?}"),
+            answers,
         ];
         let sums = texts.each_ref().map(|t| fleetd_infra::crypto::sha256_hex(t.as_bytes()));
         // One entry per line so `diff` names the rows that part, not just the byte they start at.
@@ -71,6 +89,7 @@ impl Probe<'_> {
             }
             std::fs::write(dir.join(format!("probe-behind-{label}.txt")), &texts[2]).unwrap();
             std::fs::write(dir.join(format!("probe-unread-{label}.txt")), &texts[3]).unwrap();
+            std::fs::write(dir.join(format!("probe-answers-{label}.txt")), &texts[4]).unwrap();
         }
         Out {
             entries: entries.len(),
@@ -126,7 +145,7 @@ fn main() {
         None
     } else {
         let t = Instant::now();
-        Some((probe.run(&src, "unfolded"), ms(t)))
+        Some((probe.run(&src, "unfolded", now_ms), ms(t)))
     };
 
     // ---- folded copy under this run's writer form ----
@@ -136,7 +155,7 @@ fn main() {
     let folded_bytes = std::fs::metadata(&folded).unwrap().len();
 
     let t = Instant::now();
-    let f = probe.run(&folded, &tag);
+    let f = probe.run(&folded, &tag, now_ms);
     let t_all_f = ms(t);
 
     // Decoded-entry dump: the parity check is `cmp entries-digest.jsonl entries-p25.jsonl`.
@@ -159,7 +178,7 @@ fn main() {
     println!("[{tag}] {}", sums_line(&f));
     // Where the folded probe first parts from the unfolded one, when it does.
     if let Some((o, _)) = &full {
-        for (name, i) in [("lifecycle", 0), ("landings", 1), ("behind", 2), ("unread", 3)] {
+        for (name, i) in [("lifecycle", 0), ("landings", 1), ("behind", 2), ("unread", 3), ("answers", 4)] {
             if o.texts[i] != f.texts[i] {
                 let (a, b) = (&o.texts[i], &f.texts[i]);
                 let at = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
@@ -196,7 +215,7 @@ fn main() {
 /// Accumulate `path` for every leaf where two JSON values part; objects recurse, everything else counts whole.
 fn field_diffs(a: &serde_json::Value, b: &serde_json::Value, path: &str, out: &mut std::collections::BTreeMap<String, usize>) {
     if let (serde_json::Value::Object(x), serde_json::Value::Object(y)) = (a, b) {
-        for k in x.keys().chain(y.keys()) {
+        for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
             let p = format!("{path}.{k}");
             match (x.get(k), y.get(k)) {
                 (Some(u), Some(v)) => field_diffs(u, v, &p, out),

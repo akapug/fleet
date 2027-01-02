@@ -495,17 +495,6 @@ pub fn owner_stats(state_root: &Path) -> serde_json::Value {
     })
 }
 
-/// Clear all cached JIT lenses, parsed-file cache, and telemetry (useful for tests or explicit cache invalidation).
-pub fn clear_cache() {
-    let mut guard = held();
-    guard.clear();
-    guard.shrink_to_fit();
-    sync_held_snapshot(&guard);
-    drop(guard);
-    parsed_files().roots.clear();
-    stats_map().roots.clear();
-}
-
 /// Discover sibling project store directories under `<fleet_home>/<project>/` when `state_root`
 /// is `<fleet_home>/_global`. Uses only directory metadata (zero file reads), so a large
 /// `registry.json` is never read during startup warm-up.

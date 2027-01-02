@@ -37,6 +37,11 @@ func TestCmdInputDropCallsInputDropOp(t *testing.T) {
 	if gotReq == nil || gotReq["op"] != "input.drop" || gotReq["sha256"] != sha || gotReq["project"] != "demo" {
 		t.Fatalf("unexpected input.drop request: %#v", gotReq)
 	}
+	gotReq = nil
+	code, _, stderr := captureRun([]string{"input", "drop", sha, "--repo", "/home/op/demo", "--client-root", rootDir})
+	if code != 1 || gotReq != nil || !strings.Contains(stderr, "--repo takes a repository's id, not the folder /home/op/demo") {
+		t.Fatalf("a folder is no repository id: exit %d, sent %#v, said %q", code, gotReq, stderr)
+	}
 	if rc := run([]string{"input", "drop", "not-a-sha", "--client-root", rootDir}); rc == 0 {
 		t.Fatalf("malformed sha must fail")
 	}

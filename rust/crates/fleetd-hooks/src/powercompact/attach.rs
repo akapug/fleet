@@ -40,7 +40,7 @@ fn map_u64(m: &Map<String, Value>, k: &str) -> Option<u64> { m.get(k).filter(|v|
 fn map_f64(m: &Map<String, Value>, k: &str) -> Option<f64> { m.get(k).filter(|v| !v.is_boolean()).and_then(Value::as_f64) }
 fn parse_epoch_str(ts: &str) -> Option<f64> { UtcTimestamp::parse_rfc3339(ts).or_else(|| UtcTimestamp::parse_iso_utc(ts)).map(UtcTimestamp::as_unix_f64) }
 fn write_pyjson_line(path: &Path, val: &Value, indent: Option<usize>) { write_text(path, &(fleetd_infra::pyjson::dumps_value(val, indent, true) + "\n")); }
-fn join_blocks<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n") }
+pub(super) fn join_blocks<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n") }
 
 const RESUMETURN_CACHE_CAP: usize = 16;
 
@@ -135,7 +135,7 @@ fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
 /// unreadable line opens nothing). Bounded by `carry.commitment_chars`, `carry.commitments_max`, and `carry.window_s`.
 #[cfg(test)]
 fn open_obligations(transcript: &str, scan: u64) -> Vec<Value> {
-    open_obligations_bounded(transcript, scan, 420, 8, 21_600, now())
+    open_obligations_bounded(transcript, scan, OBLIGATION_CHARS, OBLIGATION_LIMIT, 21_600, now())
 }
 
 fn open_obligations_bounded(
@@ -215,6 +215,13 @@ fn open_obligations_bounded(
     open.into_iter().take(commitments_max).map(|(_, v)| v).collect()
 }
 
+const OBLIGATION_LIMIT: usize = 8;
+const OBLIGATION_CHARS: usize = 420;
+
+fn pending_root(knobs: &Knobs<'_>) -> PathBuf {
+    knobs.state_root.map(Path::to_path_buf).unwrap_or_else(|| fleetd_chat::store::resolve_store_paths(knobs.global_dir, None).1)
+}
+
 #[derive(Default)]
 struct PendingRead {
     known: bool,
@@ -227,12 +234,16 @@ fn append_pending(
     knobs: &Knobs<'_>, environ: &BTreeMap<String, String>, seat: &str,
     open: &mut Vec<Value>, max_n: usize, chars: usize,
 ) -> PendingRead {
-    use fleetd_chat::{pending::Pending, settings::Settings, store};
     let global = knobs.global_dir;
-    let root = knobs.state_root.map(Path::to_path_buf).unwrap_or_else(|| store::resolve_store_paths(global, None).1);
-    let wired = root.join(store::chat_dir_setting(global));
+    let root = pending_root(knobs);
+    let wired = root.join(fleetd_chat::store::chat_dir_setting(global));
     let chat = crate::facts::call_chat_dir(environ, Some(&wired), knobs.settings, global);
-    let store = store::resolve_chat_store(global, Some((&chat, &root)));
+    pending_at(global, &root, &chat, seat, open, max_n, chars)
+}
+
+fn pending_at(global: &Path, root: &Path, chat: &Path, seat: &str, open: &mut Vec<Value>, max_n: usize, chars: usize) -> PendingRead {
+    use fleetd_chat::{pending::Pending, settings::Settings, store};
+    let store = store::resolve_chat_store(global, Some((chat, root)));
     if !chat.is_dir() || fleetd_chat::roster::on_roster(&store, seat) != Some(true) {
         return PendingRead::default();
     }
@@ -268,14 +279,22 @@ fn append_pending(
     PendingRead { known, unjudged }
 }
 
-/// `collect_live_workers`: the session's live background worker records (`<session dir>/live-workers.json`).
-fn live_workers(global_dir: &Path, session: &str) -> Vec<Value> {
-    if session.is_empty() { return Vec::new(); }
-    let Ok(bytes) = read_regular(&crate::settle::session_dir(global_dir, session).join("live-workers.json")) else { return Vec::new() };
-    match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(Value::Array(items)) => items.into_iter().filter(|w| w.get("pid").is_some_and(|p| p.is_i64() || p.is_u64())).collect(),
-        _ => Vec::new(),
+/// Reconcile chat after the seat and witness checks, not at precomputation time.
+/// A failed read is not an empty inbox: leave the captured receipts as leads only.
+fn refresh_pending(knobs: &Knobs<'_>, chat: &Path, seat: &str, manifest: &mut Map<String, Value>) -> bool {
+    let Some(rows) = manifest.get("open_obligations").and_then(Value::as_array) else { return false };
+    if seat.trim().is_empty() { return false; }
+    let mut open: Vec<_> = rows.iter().filter(|r| r.get("revision").and_then(Value::as_str) != Some("chat")).cloned().collect();
+    for row in open.iter_mut().filter_map(Value::as_object_mut) {
+        row.remove("pending_chat");
     }
+    let global = knobs.global_dir;
+    let root = pending_root(knobs);
+    let inbox = pending_at(global, &root, chat, seat, &mut open, OBLIGATION_LIMIT, OBLIGATION_CHARS);
+    if !inbox.known { return false; }
+    manifest.insert("open_obligations".into(), Value::Array(open));
+    manifest.insert("pending_unjudged".into(), json!(inbox.unjudged));
+    true
 }
 
 /// PreCompact (and a plugin-served PostCompact, which fires no PreCompact): the steering hint for a power-compact
@@ -326,20 +345,18 @@ pub fn precompact_in(
     let power = agent.is_none() && (knobs.enabled(environ, seat) || (is_devin && knobs.enabled_for_devin(environ, seat)));
     let mut inbox = PendingRead::default();
     let (obligations, workers, cuts) = if power {
-        let chars: usize = 420;
-        let max_n: usize = 8;
         let win_s: i64 = 21_600;
         let mut open = Vec::new();
         if !is_devin {
-            open = open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at);
+            open = open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), OBLIGATION_CHARS, OBLIGATION_LIMIT, win_s, at);
         }
         if let Some(seat) = seat.filter(|s| !s.trim().is_empty()) {
-            inbox = append_pending(&knobs, environ, seat, &mut open, max_n, chars);
+            inbox = append_pending(&knobs, environ, seat, &mut open, OBLIGATION_LIMIT, OBLIGATION_CHARS);
         }
         open = condense::substitute_withdrawn_tail(&open, &condense::active_withdrawals(global_dir, settings));
         (
             open,
-            live_workers(global_dir, session),
+            Vec::new(),
             crate::aftlog::cuts_for(global_dir, session, crate::aftlog::CARRY_CUTS),
         )
     } else {
@@ -357,7 +374,7 @@ pub fn precompact_in(
         let witness = witness_sha(session, &epoch, &attempt, position.map_or(0, |p| p.0));
         // Ahead of the shared text, whose end is what a full hint cuts.
         let mut instructions = knobs.summary_instructions(seat, session);
-        if let Some(memory) = seat.and_then(|s| fleetd_seats::expert_demotb::in_summary(state_root, global_dir, s, session)) { instructions = format!("{memory}\n{instructions}"); }
+        if let Some(memory) = seat.and_then(|s| fleetd_seats::expert_demovb::in_summary(state_root, global_dir, s, session)) { instructions = format!("{memory}\n{instructions}"); }
         let carry = Carry {
             session_id: session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
             owner_words: &words, relayed: &[], obligations: &obligations, workers: &workers,
@@ -1285,10 +1302,6 @@ pub fn fold_carry(
         .filter(|f| matches!(f.as_str(), "claude" | "codex" | "pi" | "devin"))
         .unwrap_or_else(|| "claude".to_string());
     let asked_at = asked_at.filter(|at| at.is_finite() && *at > 0.0).unwrap_or_else(now);
-    let fold = |epoch: &str, witness: &str, manifest: Option<&Map<String, Value>>, delivered: &str, overflow: Option<&Path>, status: &str, reason: &str| {
-        let fold = score::Fold { session, seat: seat.unwrap_or(""), family: &family, epoch, witness, transcript, asked_at, global_dir, settings };
-        score::effect(&fold, manifest, delivered, overflow, status, reason)
-    };
     let recovery = recovery_line(session);
     // The answer's room is the seat's inline cap less what its other notes take (0: uncapped, everything inline).
     let room = match knobs.inline_max_bytes(seat) {
@@ -1310,18 +1323,26 @@ pub fn fold_carry(
         super::CallerSeat::Seat(Some(s)) => Some(s.as_str()),
         _ => None,
     };
-    let has_rows = rows_seat.is_some_and(|s| fleetd_seats::openrows::has_p0_p1(open_rows, s));
-    let render_rows = |cap: usize| -> String {
-        match rows_seat {
-            Some(s) if has_rows => fleetd_seats::openrows::p0_p1_block_within(open_rows, s, cap),
-            _ => String::new(),
-        }
+    let (lanes, names) = rows_seat.map_or_else(Default::default, |s| super::lanes::snapshot(global_dir, s));
+    let fold = |epoch: &str, witness: &str, manifest: Option<&Map<String, Value>>, delivered: &str, overflow: Option<&Path>, status: &str, reason: &str| {
+        let fold = score::Fold { session, seat: seat.unwrap_or(""), family: &family, epoch, witness, transcript, asked_at, global_dir, settings };
+        let mut effect = score::effect(&fold, manifest, delivered, overflow, status, reason)?;
+        let row = effect.args.get_mut("row")?;
+        row["alignment"]["pre_lanes"] = json!(names);
+        row["alignment"]["receipt"] = json!(fleetd_seats::carry::fold_receipt(delivered));
+        row["alignment"]["open_tasks"] = json!(open_rows.iter().filter(|r| rows_seat.is_some_and(|s| {
+            fleetd_seats::openrows::has_p0_p1(std::slice::from_ref(*r), s)
+        })).filter_map(|r| r["id"].as_str()).collect::<Vec<_>>());
+        Some(effect)
     };
+    let rows_cap = ROWS_CARRY_MAX_BYTES + part(&lanes);
+    let has_rows = !lanes.is_empty() || rows_seat.is_some_and(|s| fleetd_seats::openrows::has_p0_p1(open_rows, s));
+    let render_rows = |cap: usize| rows_seat.map_or_else(String::new, |s| super::lanes::beside_rows(&lanes, open_rows, s, cap));
     let rows_reserve = if room == 0 || !has_rows {
         0
     } else {
-        let sample_len = render_rows(ROWS_CARRY_MAX_BYTES).len();
-        if sample_len == 0 { 0 } else { (sample_len + 2).min((room / 4).min(1024)) }
+        let sample_len = render_rows(rows_cap).len();
+        if sample_len == 0 { 0 } else { (sample_len + 2).min((room / 4).min(1024 + part(&lanes))) }
     };
     let skills_reserve = if room == 0 || part(&skills).saturating_mul(4) <= room { part(&skills) } else { 0 };
     let (grants_head, rules_head) = split_head(head);
@@ -1340,7 +1361,7 @@ pub fn fold_carry(
             render_rows(0)
         } else {
             let left = (room as i64 - body.len() as i64 - 2 - reserve_tail as i64).max(0) as usize;
-            if left == 0 { String::new() } else { render_rows(left.min(ROWS_CARRY_MAX_BYTES)) }
+            if left == 0 { String::new() } else { render_rows(left.min(rows_cap)) }
         };
         if !block.is_empty() {
             if body.is_empty() {
@@ -1394,7 +1415,7 @@ pub fn fold_carry(
     // The response that holds the generation: this one answer, never its logical call (two answers to one attempt are
     // two holders, and the one that fails to send releases only its own hold).
     let holder = random_hex16();
-    Ok(match prepare_attach(&knobs, session, &epoch, &attempt, &witness, seat.unwrap_or(""), carry_cap, avail_for_carry_and_rules, transcript, &holder) {
+    Ok(match prepare_attach(&knobs, &resolved_chat, session, &epoch, &attempt, &witness, seat.unwrap_or(""), carry_cap, avail_for_carry_and_rules, transcript, &holder) {
         Attach::Carried { block, consume, manifest, reason, overflow } => {
             let status = if reason == "verified" { "ok" } else { "stale" };
             let score = fold(&epoch, &witness, Some(&manifest), &block, Some(&overflow), status, reason);
@@ -1441,7 +1462,7 @@ pub fn fold_carry(
                 render_rows(0)
             } else {
                 let left = (available - del_reserve - 2).max(0) as usize;
-                let capped = left.min(ROWS_CARRY_MAX_BYTES);
+                let capped = left.min(rows_cap);
                 if capped == 0 {
                     String::new()
                 } else {
@@ -1671,7 +1692,7 @@ enum Attach {
 /// earlier generation vouched by its own witness, or overtaken by its age or a later compaction) is carried under its
 /// age banner, never dropped; another session's, another seat's or one failing its own witness is not carried.
 #[allow(clippy::too_many_arguments)]
-fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, witness: &str, seat: &str, inline: usize, max_inline: usize, transcript: &str, holder: &str) -> Attach {
+fn prepare_attach(knobs: &Knobs<'_>, chat: &Path, session: &str, epoch: &str, attempt: &str, witness: &str, seat: &str, inline: usize, max_inline: usize, transcript: &str, holder: &str) -> Attach {
     let global_dir = knobs.global_dir;
     let incomplete = |r: &str| Attach::Incomplete(r.to_string());
     let bytes = match read_regular(&manifest_path(global_dir, session)) {
@@ -1744,6 +1765,11 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
         }
         manifest.insert("recent_tail".into(), Value::Array(tail));
     }
+    // Do not trust the capture's known bit. Only the current seat can refresh its
+    // own asks, and the fresh text must still pass through withdrawal handling.
+    let captured_known = manifest.get("open_obligations_known") == Some(&Value::Bool(true));
+    let refreshed = same_generation && refresh_pending(knobs, chat, seat, &mut manifest);
+    manifest.insert("open_obligations_known".into(), json!(refreshed));
     // Live withdrawal substitution: any statement withdrawn before or after PreCompact is replaced with [WITHDRAWN].
     let withdrawn = condense::active_withdrawals(global_dir, knobs.settings);
     let words = condense::substitute_withdrawn_owner_words(&words, &withdrawn);
@@ -1758,7 +1784,11 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
         manifest.insert("relayed_directives".into(), Value::Array(updated_relayed));
     }
     manifest.insert("owner_words".into(), Value::Array(words.iter().map(OwnerWord::to_json).collect()));
-    let banner = (reason != "verified").then(|| render::stale_banner(manifest.get("captured_at").and_then(Value::as_f64), reason, now));
+    let banner = if reason != "verified" {
+        Some(render::stale_banner(manifest.get("captured_at").and_then(Value::as_f64), reason, now, refreshed))
+    } else if captured_known && !refreshed {
+        Some("[Pending chat could not be refreshed. Check fleet chat pending before using the captured list.]".to_string())
+    } else { None };
     let mut cap = inline;
     if let Some(b) = banner.as_ref().filter(|_| cap > 0) {
         cap = cap.saturating_sub(b.len() + 1).max(1);
@@ -1884,21 +1914,7 @@ pub fn render_manifest(
     frame: Option<&str>,
     carried: Option<&render::InlineCarry>,
 ) -> (String, usize) {
-    let arr = |k: &str| manifest.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
-    let (relayed, obligations, workers, tail) = (arr("relayed_directives"), arr("open_obligations"), arr("live_workers"), arr("recent_tail"));
-    let cuts = arr("aftlog_cuts");
-    let field = |k: &str| py_str(manifest.get(k), "None");
-    let (session, epoch, attempt, witness) = (field("session_id"), field("compact_epoch"), py_str(manifest.get("carry_attempt"), ""), py_str(manifest.get("witness_sha"), ""));
-    let carry = Carry {
-        session_id: &session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
-        owner_words: words, relayed: &relayed, obligations: &obligations, workers: &workers, recent_tail: &tail,
-        tail_window_s: manifest.get("tail_window_s").and_then(Value::as_i64).unwrap_or(0),
-        transcript_path: manifest.get("transcript_path").and_then(Value::as_str).unwrap_or(""),
-        recent_tail_fault: manifest.get("recent_tail_fault").and_then(Value::as_str).unwrap_or(""),
-        cuts: &cuts,
-    };
-    let unjudged = manifest.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0);
-    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, true, frame, carried, unjudged)
+    render_manifest_with(manifest, words, (max_bytes, tail_max_bytes, inline), overflow, frame, carried, true)
 }
 
 /// Like [`render_manifest`], referencing `overflow` in inline overflow pointers without rewriting `overflow` on disk
@@ -1910,6 +1926,16 @@ pub(super) fn render_manifest_ref(
     overflow: Option<&Path>,
     frame: Option<&str>,
     carried: Option<&render::InlineCarry>,
+) -> (String, usize) {
+    render_manifest_with(manifest, words, (max_bytes, tail_max_bytes, inline), overflow, frame, carried, false)
+}
+
+/// The one body behind [`render_manifest`] (`rewrite_overflow`: `true`, the overflow file is rewritten on disk) and
+/// [`render_manifest_ref`] (`false`, inline overflow pointers only name it).
+fn render_manifest_with(
+    manifest: &Map<String, Value>, words: &[OwnerWord],
+    (max_bytes, tail_max_bytes, inline): (usize, Option<usize>, Option<usize>),
+    overflow: Option<&Path>, frame: Option<&str>, carried: Option<&render::InlineCarry>, rewrite_overflow: bool,
 ) -> (String, usize) {
     let arr = |k: &str| manifest.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     let (relayed, obligations, workers, tail) = (arr("relayed_directives"), arr("open_obligations"), arr("live_workers"), arr("recent_tail"));
@@ -1925,7 +1951,7 @@ pub(super) fn render_manifest_ref(
         cuts: &cuts,
     };
     let unjudged = manifest.get("pending_unjudged").and_then(Value::as_i64).unwrap_or(0);
-    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, false, frame, carried, unjudged)
+    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, rewrite_overflow, frame, carried, unjudged)
 }
 
 /// `_mark_consumed`, once the carried fold's answer has left: its generation key joins the session's consumed record
@@ -2106,18 +2132,19 @@ pub(crate) fn devin_compact_carry(
     if let Some(root) = state_root {
         knobs = knobs.with_state_root(root);
     }
-    let cap = knobs.inline_max_bytes(effective_seat);
+    let (lanes, cap) = super::lanes::reserved(global_dir, effective_seat, knobs.inline_max_bytes(effective_seat));
     let overflow = overflow_path(global_dir, session, epoch, attempt);
     let witness = witness_sha(session, epoch, attempt, words.len() as u64);
     let seat_str = effective_seat.unwrap_or("");
     // Devin can deliver from its boundary marker alone. Read the inbox here too, not
     // the transcript or an earlier fold's manifest, before replacing that manifest.
     let mut open = Vec::new();
-    let inbox = effective_seat.map_or_else(PendingRead::default, |s| append_pending(&knobs, &BTreeMap::new(), s, &mut open, 8, 420));
+    let inbox = effective_seat.map_or_else(PendingRead::default, |s| append_pending(&knobs, &BTreeMap::new(), s, &mut open, OBLIGATION_LIMIT, OBLIGATION_CHARS));
     let open = condense::substitute_withdrawn_tail(&open, &withdrawn);
     let owed = render::obligation_lines(&open, inbox.unjudged).join("\n");
     let manifest = json!({
         "v": 1,
+        "check": {"state":"unknown", "line":"Devin session not read: no post-delivery receipt in the compact hook"},
         "family": "devin",
         "session_id": session,
         "seat": seat_str,
@@ -2203,6 +2230,7 @@ pub(crate) fn devin_compact_carry(
         let fitted_rules = fit_standing_rules(rules_head, rules_avail, &rules_path);
         join_blocks([grants_head, body.as_str(), fitted_rules.as_str()])
     };
+    let block = join_blocks([block.as_str(), lanes.as_str()]);
     let consume = ValidatedEffect::from_value(&json!({
         "op": CONSUME,
         "args": { "session": session, "key": key, "holder": holder },
@@ -2222,15 +2250,7 @@ fn collect_relayed_directives(
     withdrawn: &BTreeMap<String, super::condense::Withdrawal>,
 ) -> Vec<Value> {
     let relayed: Vec<Value> = seat.filter(|s| !s.is_empty()).map_or_else(Vec::new, |recipient| {
-        let mut relayed = crate::facts::ownerwords::relayed_directives(global_dir, settings, captured_at, recipient);
-        let p = store_dir(global_dir).join(format!("relays.{}.json", super::safe_name(recipient)));
-        let Ok(bytes) = read_regular(&p) else { return relayed };
-        let Ok(Value::Array(items)) = fleetd_infra::json::decode::<Value>(&bytes) else { return relayed };
-        relayed.extend(items.into_iter().filter(|it| {
-            it.get("kind").and_then(Value::as_str) == Some("relayed_reminder")
-                && it.get("recipient").and_then(Value::as_str) == Some(recipient)
-        }));
-        relayed
+        crate::facts::ownerwords::relayed_directives(global_dir, settings, captured_at, recipient)
     });
     condense::substitute_withdrawn_relayed(&relayed, withdrawn)
 }
@@ -2474,6 +2494,7 @@ pub(crate) fn agy_checkpoint_carry(
     let seat_str = seat.map(str::trim).unwrap_or("");
     let manifest = json!({
         "v": 1,
+        "check": {"state":"unknown", "line":"Antigravity session not read: no post-delivery receipt at the checkpoint"},
         "family": "agy",
         "session_id": session,
         "seat": seat_str,
@@ -2497,6 +2518,7 @@ pub(crate) fn agy_checkpoint_carry(
     } else {
         inline_max
     };
+    let (lanes, cap) = super::lanes::reserved(global_dir, seat, cap);
     let overflow = overflow_path(global_dir, session, &epoch, &attempt);
     let mut shown = words;
     replies::newest_only(&mut shown, knobs.reply_marks());
@@ -2543,7 +2565,7 @@ pub(crate) fn agy_checkpoint_carry(
     seen.push(json!(key));
     let keep = seen.len().saturating_sub(32);
     write_pyjson_line(&cpath, &json!({"seen": &seen[keep..], "last_at": captured_at}), None);
-    Some(block)
+    Some(join_blocks([block.as_str(), lanes.as_str()]))
 }
 
 #[cfg(test)]

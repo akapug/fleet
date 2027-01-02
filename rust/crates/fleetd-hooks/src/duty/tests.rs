@@ -48,7 +48,7 @@
             crate::settle::friction::Tally::default(),
             Carried::default(),
         );
-        assert!(token.is_none(), "expired call stages no settlement");
+        assert!(token.unwrap().is_none(), "expired call stages no settlement");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "expired call must not invoke observer");
 
         // Also check end-to-end call with an already-expired deadline returns hook_deadline and does not observe.
@@ -78,7 +78,7 @@
             crate::settle::friction::Tally::default(),
             Carried::default(),
         );
-        assert!(token.is_some(), "live call stages settlement");
+        assert!(token.unwrap().is_some(), "live call stages settlement");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "live call invokes observer once");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -433,12 +433,16 @@ export function judge(_facts: any, _host: any) {
             canonical: None,
             held_notes: Vec::new(),
         };
-        assert!(crate::settle::afterfx::journal(
+        assert!(crate::settle::afterfx::journal_queued_indexed(
             &duty.journal_root(),
             "k_external_pending",
             "tok_ext",
-            &ext_settlement
-        ));
+            &ext_settlement,
+            &crate::settle::afterfx::Syncer::new(),
+            &std::sync::Mutex::new(()),
+            |_| {}
+        )
+        .is_some());
         // Still inside backoff if we re-check at +14s -> tick at +16s? Let's ensure next_retry_at is
         // still in the future (+10s from now) so ONLY external_growth can fire the drain!
         let drain_t = base_t + Duration::from_secs(14);

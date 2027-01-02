@@ -23,7 +23,9 @@ launchctl bootout "gui/$(id -u)/fleet-fabd" 2>/dev/null
 rm -f "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
 ```
 
-**Agents or projects in use?** Then Fleet has also written outside its own folders. `fleet claude-changes` lists these places, says which are there now (`not looked for` where the place holds a `*` or a name of yours), and also lists what Fleet changed in your Claude Code folders. Run it while the server still runs. "That program" is agy for `~/.gemini`, Codex for `~/.codex`, Grok for `~/.grok`, and Devin, Cursor, OpenCode or Grok for `~/.claude`. While such an agent runs, Fleet looks every 15 minutes and puts a missing one back. A `skills` link that points nowhere counts as none. A name after "to stop it" is a setting: turn it off with `fleet settings set NAME false --because "WHY"`:
+**Agents or projects in use?** Then Fleet has also written outside its own folders. `fleet claude-changes` lists these places, says which are there now (`not looked for` where the place holds a `*` or a name of yours), and also lists what Fleet changed in your Claude Code folders. Run it while the server still runs. "That program" is agy for `~/.gemini`, Codex for `~/.codex`, Grok for `~/.grok`, and Devin, Cursor, OpenCode or Grok for `~/.claude`. While such an agent runs, Fleet looks every two minutes and puts a missing one back. A `skills` link that points nowhere counts as none. A name after "to stop it" is a setting: turn it off with `fleet settings set NAME false --because "WHY"`:
+
+Four things are narrower or wider than a row says. An upgrade by the installer writes nothing here, also where a row says upgrade: the `tool guide` blocks are written only by `fleet seat supervise --render-guides --apply`, once you set `culture.tool_guide_frame`. In an Orca account that one of your agents uses, the flag is written also while `precompute.force_all_homes` is off. `.fleet-trash` on a mount is made on Linux only. `fleet seat rerender` needs the seat's name or `--all`.
 
 | Place | When Fleet writes it | How to remove it |
 |---|---|---|
@@ -43,17 +45,24 @@ rm -f "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
 | `~/.devin/AGENTS.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
 | `<project>/.git/config` | `fleet projects add --apply`, and each lane an agent claims | `fleet projects forget NAME --apply` before you remove Fleet: it takes its lines `fab.trunkRef` and `fab.trunkRemote` out, or puts back what stood there before; `git branch -D lane/NAME` takes a lane's lines out with its branch |
 | `~/.config/orca/claude-profiles/*` | only once you turn `precompute.force_all_homes` on, then every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json` | nothing: it is Claude Code's own cache, and Claude Code fetches it again (to stop it: `precompute.force_all_homes`) |
-| `~/.trash` | cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest | look through `gcloop`, `work-gc` and `fleet-disk` in it, then `rm -rf ~/.trash/gcloop ~/.trash/work-gc ~/.trash/fleet-disk` and, once it is empty, `rmdir ~/.trash`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
+| `~/.trash` | cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest | look through `gcloop`, `work-gc`, `fleet-disk` and `fleet-cache` in it, then `rm -rf ~/.trash/gcloop ~/.trash/work-gc ~/.trash/fleet-disk ~/.trash/fleet-cache` and, once it is empty, `rmdir ~/.trash`; `fleet-cache` appears only once you declare `disk.trash_path`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
 | `<mount>/.fleet-trash` | the same cleanup, for a file on another disk or mount: the folder is at the top of that mount | look through it, then delete it (to stop it: `gcloop.enabled`) |
 | `~/corpus-archive` | only when you run `fleet corpus backup`: copies of your agents' transcripts and your own | delete it if you do not want the copies |
 | `~/.cache/fleet/config-backups` | Fleet changes a settings file of an agent program: copies of the file as it was before | delete it if you do not want the copies |
 | `~/.agent-browser` | an agent starts and the program `agent-browser` is on this computer: a folder for that agent's web pages, with a link to the logins you saved | Check `~/.agent-browser/namespaces` first. If any name like Fleet's (`a` and 16 hexadecimal digits) is yours, skip this step. Otherwise `find ~/.agent-browser -mindepth 4 -maxdepth 4 -path '*/namespaces/a????????????????/state/sessions' ! -path '*/namespaces/*[!0-9a-f]*/state/sessions' -lname ../../../sessions -delete` removes the links, not the saved logins. To remove all empty folders there too: `find ~/.agent-browser -mindepth 1 -type d -empty -delete` and `rmdir ~/.agent-browser` |
 | `~/.local/bin/agent` | only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again | nothing: it is Grok's link (to stop it: `incidents.effects_enabled`) |
+| `~/.gemini/antigravity-cli/expert-packs` | an `fleet expert build` or `fleet expert rebuild` for an agy seat: the whole pack it keeps beside the ported conversation | `rm -rf ~/.gemini/antigravity-cli/expert-packs` |
+| `~/.gemini/antigravity-cli/conversations/*.db` | an `fleet expert build` or `fleet expert rebuild` for an agy seat: the `.db` conversation it ports into agy's own store; the folder and agy's own conversations stay | delete the `.db` files the agy experts' records name (`transcript` in `fleet expert list --json`) |
+| `<devin config home>/mcp_config.json` | a Devin seat starts or its hooks are rendered (`fleet seat rerender --hooks --apply`) while `seats.devin_mcp_servers` names servers | under `mcpServers`, delete the entries whose `args` end `--header-file <name>.headers`; `rm <devin config home>/mcp_config.json` only when the file holds nothing else |
+| `<devin config home>/<name>.headers` | a Devin seat starts or its hooks are rendered, one per server `seats.devin_mcp_servers` names | delete each `<name>.headers` file beside `mcp_config.json` |
+| `~/.config/systemd/user/morph-proxy@<seat>.service.d/http1.conf` | a proxy seat's start or `fleet seat rerender`, for a family `proxy.http1_families` names | `rm ~/.config/systemd/user/morph-proxy@<seat>.service.d/http1.conf`; taking the family out of `proxy.http1_families` removes it at the next rerender |
 
 **Did you connect other computers?** Undo that before you remove Fleet, while its server still runs:
 
 - An agent of another computer that you let in: `fleet seat guest leave SEAT` takes its line out of your `~/.ssh/authorized_keys`. On that computer `~/.local/share/fleet-seat/bin/fleet seat-off` takes its setup off, if it made one.
 - A computer that runs your tests: `fab node remove NAME` takes Fab's folder and its line in `authorized_keys` off that computer.
+
+A proxy agent's own proxy runs as the transient user unit `fleet-proxy-<seat>.service` on Linux (`<seat>` the seat's name). It ends with the computer's next restart, or now with `systemctl --user stop fleet-proxy-<seat>.service`.
 
 On Linux the chat rooms can lie in memory, in a folder `/dev/shm/fleet-chat-…`; `readlink ~/.fleet/_global/fleetd-front/chat` prints its name while Fleet is still there. Delete that folder with `rm -rf`, or restart the computer: it is gone then. So are the notes about sent messages in `$XDG_RUNTIME_DIR/fleet-chat-intents`.
 
@@ -75,7 +84,7 @@ for cache in "$HOME/.cache/fleet" "$HOME/Library/Caches/fleet" "${XDG_CACHE_HOME
 done
 ```
 
-**Did you arm the guard with `fab work install-guard`?** Its hooks stay in the project, and without Fleet they refuse every commit and push. Run these lines in each project's main folder. They move Fleet's hooks into the folder they print and put your original hooks back. If you wrote another hook of the same name, it stays and the original keeps its `.fab-user` name. A `.replaced` file is your own edited copy of a guard hook; these lines leave it alone.
+**Did you arm the guard with `fab work install-guard`?** Its hooks stay in the project, and without Fleet they refuse every commit and push. Run these lines in each project's main folder. They move Fleet's hooks into the folder they print and put your original hooks back. If you wrote another hook of the same name, it stays and the original keeps its `.fab-user` name. A `.replaced` file is the last copy Fleet kept when a guard hook differed from what that release would write, for example after an edit or a settings change. These lines leave it alone.
 
 ```sh
 ( CDPATH='' cd .git/hooks || exit 1

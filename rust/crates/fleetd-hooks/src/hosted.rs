@@ -66,10 +66,7 @@ pub struct ComposeOptions {
     pub capacity_rungs: Vec<String>,
     /// Resolved `friction.bypass_prefix` used in unsettled/capacity notes.
     pub bypass_prefix: String,
-    /// When false, an allow verdict requires whole-hook coverage proof (`Coverage::WholeHook`).
-    pub whole_hook_coverage: bool,
-    pub apply_capacity_mutating_exceptions: bool,
-    /// What a rule's deferral means for the call ([`crate::deferral`]).
+    /// A rule's deferral is answered per rule by [`Self::deferral`].
     pub deferral: crate::deferral::DeferralPolicy,
     /// Resolved `classbrief.prior_art_sweep`: the command a refusal missing a PRIOR-ART line names; empty names none.
     pub prior_art_sweep: String,
@@ -90,8 +87,6 @@ impl Default for ComposeOptions {
             refusal_max_chars: DEFAULT_REFUSAL_MAX_CHARS,
             capacity_rungs: vec!["subagent-cap".into()],
             bypass_prefix: DEFAULT_BYPASS_PREFIX.into(),
-            whole_hook_coverage: true,
-            apply_capacity_mutating_exceptions: true,
             deferral: crate::deferral::DeferralPolicy::from_settings(&Default::default()),
             prior_art_sweep: DEFAULT_PRIOR_ART_SWEEP.into(),
             brief_lines_hold: false,
@@ -456,9 +451,6 @@ impl Composition {
                 }
             }
             RuleVerdict::CannotDecide { why, fault } => {
-                if !options.apply_capacity_mutating_exceptions {
-                    return Err(unresolved(&answer.id, fault.name(), why));
-                }
                 if is_not_moved(&answer.verdict) {
                     let refuses = self.event.is_some_and(|ev| options.deferral.refuses(&answer.id, ev, tool));
                     self.deferred.push(crate::deferral::Deferral {
@@ -493,7 +485,7 @@ impl Composition {
                     }
                     Fault::Rule => {
                         if self.event.is_some_and(|ev| options.deferral.refuses_undecided(id, ev, tool)) {
-                            self.undecided.push(crate::deferral::undecided_refusal(id, why));
+                            unique(&mut self.undecided, crate::deferral::undecided_refusal(id, why));
                         } else if is_mutating {
                             self.notes.push(unsettled_note("cannot-decide"));
                         }
@@ -561,10 +553,6 @@ impl Composition {
             Verdict::Missing { reason, checks }
         } else if let Some(reason) = deferral_refusal {
             Verdict::Refuse { reason }
-        } else if !options.whole_hook_coverage {
-            return Err(EvaluationError::Uncertain(
-                "hosted batch does not prove the whole hook".into(),
-            ));
         } else {
             // A heavy `git grep` a hub-cost rule admitted runs as the assistant grep inside the same trap (crate::pa_hint),
             // unless a rule already rewrote the command itself.

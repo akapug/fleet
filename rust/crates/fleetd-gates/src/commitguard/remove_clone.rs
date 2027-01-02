@@ -216,16 +216,17 @@ fn digest(lines: &[String]) -> String {
 
 /// Look at the folder standing at `at`, which the registry and the guard record know as `known`. Changes nothing, and
 /// refuses whatever no `--losing` can accept.
-fn look(at: &Path, known: &Path, ctx: &Context<'_>) -> Result<Look, Refused> {
+fn look(at: &Path, known: &Path, ctx: &Context<'_>, staging: bool) -> Result<Look, Refused> {
     let remnant = whole_clone(at, known, ctx).map_err(Refused::not_a_clone)?;
     not_in_use(at).map_err(Refused::in_use)?;
     let (bytes, files) = walk_whole(at).map_err(Refused::unreadable)?;
     lends_to_nobody(known, ctx).map_err(Refused::lends_objects)?;
-    let (mut losses, mut proof) = (own_hooks(at).map_err(Refused::unreadable)?, Vec::new());
+    let (mut losses, mut proof) = (own_hooks(at, staging).map_err(Refused::unreadable)?, Vec::new());
     if !remnant {
-        let refs = clean_refs(at).map_err(Refused::dirty_worktree)?;
+        let mut sources = BTreeSet::new();
+        let refs = clean_refs(at, staging, &mut sources).map_err(Refused::dirty_worktree)?;
         proof = commits_elsewhere(at, known, &refs, &mut losses)?;
-        losses.extend(ignored_files(at).map_err(Refused::unreadable)?);
+        losses.extend(ignored_files(at, &sources).map_err(Refused::unreadable)?);
     }
     Ok(Look { bytes, files, losses, proof })
 }
@@ -277,7 +278,7 @@ fn execute(ctx: &Context<'_>, args: &Args) -> Result<(i32, Vec<String>), Refused
     };
     // Manual removal can clean up left-over hooks. A timer needs positive remote proof on both sides of the move.
     let inspect = |at: &Path| {
-        let seen = look(at, &real, ctx)?;
+        let seen = look(at, &real, ctx, args.stage_safe)?;
         if args.stage_safe && seen.proof.is_empty() {
             return Err(Refused::no_remote_proof("no remote answered for this clone".to_owned()));
         }
@@ -725,19 +726,73 @@ fn git(repo: &Repo, args: &[&str], stdin: Option<&str>, what: &str) -> Result<St
     Ok(out.text())
 }
 
+/// Porcelain v2 supplies HEAD and index object IDs alongside the path. Only ordinary, unstaged modifications
+/// may be restoration noise. Compare the disk bytes directly, without clean filters, in one batch per clone.
+fn restored_only(repo: &Repo, real: &Path, status: &str) -> Result<(), String> {
+    use super::git::{batch_step, BatchStep};
+    let mut files = Vec::new();
+    let mut ask = String::new();
+    for row in status.split_terminator('\0') {
+        let fields: Vec<_> = row.splitn(9, ' ').collect();
+        let ["1", ".M", "N...", mode @ ("100644" | "100755"), index, "100644" | "100755", head, staged, path] = fields.as_slice() else {
+            return Err("uncommitted or untracked work".into());
+        };
+        if mode != index || head != staged || !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("index differs from HEAD".into());
+        }
+        files.push((*head, real.join(path)));
+        ask.push_str(head);
+        ask.push('\n');
+    }
+    if files.is_empty() { return Ok(()); }
+    let out = git_raw(repo, &["cat-file", "--batch"], Some(&ask));
+    if !out.ok() { return Err("cannot read HEAD blobs".into()); }
+    let mut at = 0;
+    for (head, path) in files {
+        let Ok(BatchStep::Record { oid, kind: b"blob", body, next }) = batch_step(&out.out, at) else {
+            return Err("missing HEAD blob".into());
+        };
+        let (disk, cut) = fleetd_infra::fs::read_no_follow(&path, 2 * body.len() as u64 + 1, false).map_err(|e| e.to_string())?;
+        if cut || oid != head.as_bytes() || !same_restored_bytes(body, &disk) {
+            return Err(format!("{} differs from HEAD", path.display()));
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+fn same_restored_bytes(head: &[u8], disk: &[u8]) -> bool {
+    if head == disk { return true; }
+    if head.contains(&0) || disk.contains(&0) { return false; }
+    let (Ok(a), Ok(b)) = (std::str::from_utf8(head), std::str::from_utf8(disk)) else { return false };
+    a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
+}
+
 /// Refuse what git shows as unsaved, what it was told to hide, a stash, an operation not ended and a ref that does not read.
 /// Returns every ref: `(object, its kind, name)`.
-fn clean_refs(real: &Path) -> Result<Vec<(String, String, String)>, String> {
-    let repo = Repo::at(real);
+fn clean_refs(real: &Path, staging: bool, sources: &mut BTreeSet<PathBuf>) -> Result<Vec<(String, String, String)>, String> {
+    let mut repo = Repo::at(real).no_replace();
+    repo.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
     // A status refresh would write the index, invalidating the timer's no-writes-since-scan check.
-    let status = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"];
-    let status = git(&repo, &status, None, "check working tree status")?;
-    if let Some(first) = status.lines().next() {
+    let status = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.fileMode=true", "status", if staging { "--porcelain=v2" } else { "--porcelain=v1" }, "--untracked-files=all", "--ignore-submodules=none"];
+    let status = if staging {
+        let out = git_raw(&repo, &[&status[..], &["-z"]].concat(), None);
+        if !out.ok() { return Err("cannot read staging status".into()); }
+        String::from_utf8(out.out).map_err(|_| "cannot read staging paths")?
+    } else {
+        git(&repo, &status, None, "check working tree status")?
+    };
+    if staging {
+        restored_only(&repo, real, &status)?;
+    } else if let Some(first) = status.lines().next() {
         return Err(format!("{} has {} uncommitted/untracked change(s) (first: {})", real.display(), status.lines().count(), first.trim()));
     }
     // Assume-unchanged and skip-worktree hide an edit from the status above.
     for row in git(&repo, &["ls-files", "-v", "-z"], None, "list the index")?.split('\0') {
         let path = row.get(2..).unwrap_or("");
+        if staging && row.starts_with("H ") && path.ends_with(".py") && !path.contains(char::REPLACEMENT_CHARACTER) {
+            sources.insert(real.join(path));
+        }
         if row.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase()) && stat(&real.join(path))?.is_some() {
             return Err(format!("{}: git is told not to look at {path} (assume-unchanged or skip-worktree)", real.display()));
         }
@@ -868,8 +923,21 @@ fn bare_url(url: &str) -> String {
     format!("{scheme}://{}/{path}", host.rsplit('@').next().unwrap_or(host))
 }
 
+/// Only the empty, reproducible installer records. A populated preimage may be the only copy of an earlier hook.
+/// The old Fab birth hook is pinned to the complete shipped script, not its first line or its executable name.
+fn generated_hook(name: &str, raw: &[u8]) -> bool {
+    match name {
+        "retired_word.local_binding.json" => raw == b"{\"baseline\":null,\"enabled\":false,\"ratchet_file\":null,\"schema\":1,\"words\":[]}\n",
+        ".native-guard-preimage.json" => matches!(raw,
+            b"{\"binding\":null,\"created\":[],\"declaration\":null,\"hooks_mode\":493,\"v\":2}\n" |
+            b"{\"binding\":null,\"created\":[],\"declaration\":null,\"hooks_mode\":509,\"v\":2}\n"),
+        "post-checkout" => fleetd_infra::crypto::sha256_hex(raw) == "937367fcebd41192f4640908e841b473261bbcfaadb0542f0a4bb426985e526f",
+        _ => false,
+    }
+}
+
 /// Hooks in the guard's folders that neither git's samples nor the guard put there.
-fn own_hooks(real: &Path) -> Result<Vec<String>, String> {
+fn own_hooks(real: &Path, staging: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for path in VENUES.iter().map(|v| entries(&real.join(".git").join(v))).collect::<Result<Vec<_>, _>>()?.concat() {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -879,8 +947,12 @@ fn own_hooks(real: &Path) -> Result<Vec<String>, String> {
         }
         // fail-open-allow: a hook that does not read as a plain file is nobody's known one, so it is named
         let raw = read_regular(&path).ok();
+        if staging && raw.as_deref().is_some_and(|b| generated_hook(&name, b)) {
+            continue;
+        }
         let text = raw.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-        if !hooks::sealed(&text) && !hooks::managed(&text) {
+        // A marker alone survives a hand edit. Only the manual path retains its legacy managed-hook rule.
+        if !hooks::sealed(&text) && (staging || !hooks::managed(&text)) {
             let what = raw.map_or("unreadable".to_owned(), |raw| fleetd_infra::crypto::sha256_hex(&raw)[..12].to_owned());
             out.push(format!("{} ({what}): a hook of its own", path.strip_prefix(real).unwrap_or(&path).display()));
         }
@@ -888,14 +960,40 @@ fn own_hooks(real: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Ignore only plain CPython timestamp caches of tracked source files. Never a whole ignored parent (like
+/// .venv), orphaned bytecode, links, nested folders or unrelated files under a directory with the right name.
+fn python_cache(dir: &Path, sources: &BTreeSet<PathBuf>) -> Result<bool, String> {
+    if sources.is_empty() || dir.file_name().is_none_or(|n| n != "__pycache__") { return Ok(false); }
+    let Some(parent) = dir.parent() else { return Ok(false) };
+    for file in entries(dir)? {
+        let Some((module, tag)) = file.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".pyc"))
+            .and_then(|n| n.rsplit_once(".cpython-")) else { return Ok(false) };
+        let src = parent.join(format!("{module}.py"));
+        if tag.is_empty() || !tag.bytes().all(|c| c.is_ascii_digit()) || !sources.contains(&src) { return Ok(false); }
+        let Some(meta) = stat(&src)?.filter(|m| m.is_file()) else { return Ok(false) };
+        use std::io::Read;
+        let mut pyc = open_no_follow(&file, OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
+        let info = pyc.metadata().map_err(|e| e.to_string())?;
+        let mut header = [0; 17];
+        if !info.is_file() || info.len() <= header.len() as u64 { return Ok(false); }
+        pyc.read_exact(&mut header).map_err(|e| e.to_string())?;
+        if header[2..8] != *b"\r\n\0\0\0\0" || header[16] & 0x7f != b'c'
+            || header[8..12] != (meta.mtime() as u32).to_le_bytes() || header[12..16] != (meta.len() as u32).to_le_bytes() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Every ignored file, a folder that is ignored whole as one line. `git status` never shows any of these.
-fn ignored_files(real: &Path) -> Result<Vec<String>, String> {
+fn ignored_files(real: &Path, sources: &BTreeSet<PathBuf>) -> Result<Vec<String>, String> {
     let list = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"];
     let list = git(&Repo::at(real), &list, None, "list ignored files")?;
     let mut out = Vec::new();
     for rel in list.split('\0').filter(|r| !r.is_empty()) {
         let path = real.join(rel.trim_end_matches('/'));
         let meta = stat(&path)?.ok_or_else(|| format!("{} went while it was looked at", path.display()))?;
+        if meta.is_dir() && python_cache(&path, sources)? { continue; }
         out.push(format!("{rel} (ignored by git, {})", held_in(&path, &meta, real)?));
     }
     out.sort();

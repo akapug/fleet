@@ -531,26 +531,34 @@ func notExecutable(repoDir, tip string, command []string, readyCall string) stri
 			return ""
 		}
 	}
-	out, err := fabd.Git(repoDir, "ls-tree", "--full-tree", tip, "--", rel)
+	key := strings.TrimRight(rel, "/")
+	if key == "" || key == "." {
+		return folderRefusal(repoDir, tip, rel)
+	}
+	out, err := fabd.Git(repoDir, "ls-tree", "--full-tree", tip, "--", key)
 	if err != nil {
 		return ""
 	}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[3] != rel {
+		if len(fields) < 4 || fields[3] != key {
 			continue
 		}
 		mode, kind := fields[0], fields[1]
-		// Only a blob git holds as not executable: a folder (040000) is a place a command may stand in, and a link
-		// is run through what it names.
+		if kind == "tree" {
+			return folderRefusal(repoDir, tip, rel)
+		}
+		// Only a blob git holds as not executable.
 		if kind != "blob" || mode != "100644" {
 			return ""
 		}
-		runner := runnerFor(rel)
+		runner := runnerFor(key)
 		if runner != "" {
 			runner = "; name what runs it, for example: " + runner
 		} else {
-			runner = "; name the program that runs this file"
+			runner = "; name the program that runs this file, or say how one test file of the kind is run for this" +
+				" project: the setting test.by_name, each word \"ENDING=COMMAND\", {files} the files of that ending" +
+				" asked and {sha} the commit this job ships, read before the built-in guess"
 		}
 		tail := ""
 		if readyCall != "" {
@@ -560,6 +568,78 @@ func notExecutable(repoDir, tip string, command []string, readyCall string) stri
 			"as mode %s), so the node could only run it under bwrap and answer Permission denied%s%s", rel, mode, runner, tail)
 	}
 	return ""
+}
+
+func folderRefusal(repoDir, tip, rel string) string {
+	// What the caller typed may carry a trailing slash, and git holds the folder without one: the read is under
+	// rel+"/", so a word spelled `apps/web/` reads what `apps/web` does.
+	how := ""
+	goFiles := false
+	folder := strings.TrimRight(rel, "/")
+	for _, name := range treeFiles(repoDir, tip, folder) {
+		switch path.Base(name) {
+		case "vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs",
+			"vitest.config.cjs", "vitest.config.cts", "vitest.workspace.ts", "vitest.workspace.js",
+			"package.json":
+			if folder == "" || folder == "." {
+				how = "npx vitest run"
+			} else {
+				how = "npx vitest run --root " + folder
+			}
+		case "go.mod":
+			if folder == "" || folder == "." {
+				how = "go test ./..."
+			} else {
+				how = "go -C " + folder + " test ./..."
+			}
+		case "Cargo.toml":
+			if text, err := fabd.Git(repoDir, "show", tip+":"+name); err == nil {
+				if crate, _, _, _ := readManifest(text); cargoName.MatchString(crate) {
+					how = "cargo test -p " + crate
+				}
+			}
+		}
+		if path.Ext(name) == ".go" {
+			goFiles = true
+		}
+		if how != "" {
+			break
+		}
+	}
+	if how == "" && goFiles {
+		if folder == "" || folder == "." {
+			how = "go test ./..."
+		} else {
+			how = "go test ./" + folder + "/..."
+		}
+	}
+	if how == "" {
+		how = "; name what runs its tests"
+	} else {
+		how = "; name what runs its tests, for example: " + how
+	}
+	return fmt.Sprintf("fab: REFUSED, nothing sent: %s is a folder of the repository and not a program, so the node "+
+		"could only run it under bwrap and answer Permission denied%s", rel, how)
+}
+
+// treeFiles names the direct children git holds in folder (never nested subdirectories' manifests), and nothing when
+// git does not answer or the folder holds none.
+func treeFiles(repoDir, tip, folder string) []string {
+	args := []string{"ls-tree", "--full-tree", "--name-only", tip}
+	if folder != "" && folder != "." {
+		args = append(args, "--", folder+"/")
+	}
+	out, err := fabd.Git(repoDir, args...)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			files = append(files, name)
+		}
+	}
+	return files
 }
 
 // runnerFor names the program that runs a file of this kind, or "" for one this does not know.
@@ -623,8 +703,14 @@ func scriptMakes(words []shellWord) []string {
 				return w.text == "-t" || w.text == "--target-directory" || strings.HasPrefix(w.text, "--target-directory=")
 			})
 			var last string
-			for _, next := range words[i+1:] {
-				if !strings.HasPrefix(next.text, "-") {
+			for j := i + 1; j < len(words); j++ {
+				switch next := words[j]; {
+				case next.redirect:
+					// A redirect is no operand, and neither is the file a bare `>` or `<` names after it.
+					if strings.HasSuffix(next.text, ">") || strings.HasSuffix(next.text, "<") {
+						j++
+					}
+				case !strings.HasPrefix(next.text, "-"):
 					last = next.text
 				}
 			}

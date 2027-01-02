@@ -42,7 +42,7 @@ pub struct Tail {
     pub sizes: Vec<usize>,
     /// Byte offset of each line in `rows` within the ledger file.
     pub offsets: Vec<u64>,
-    /// Each empty line read, as the count of rows read before it: a strict reader's line numbers and refusals.
+    /// Each blank line read, as the count of rows read before it: a strict reader's line numbers and refusals.
     pub blanks: Vec<usize>,
     pub file_bytes: u64,
 }
@@ -123,7 +123,7 @@ impl Whole {
 }
 
 /// The text of the code a [`Stand`] rests on, as a digest: a release that changes none of it goes on from the last one's.
-fn code() -> &'static str {
+pub(crate) fn code() -> &'static str {
     static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         crate::crypto::digest_of_each([include_str!("ledger.rs"), include_str!("fs/chain.rs"), include_str!("crypto.rs"), include_str!("json.rs")])
     });
@@ -165,15 +165,10 @@ impl Ledger {
     }
 
     pub fn open(path: PathBuf, bounds: Bounds) -> Result<Ledger, Fault> {
-        Self::open_bounded(path, bounds, None)
-    }
-
-    /// Open with a ceiling on the whole ledger, checked on the descriptor that cold verification uses.
-    pub fn open_bounded(path: PathBuf, bounds: Bounds, max_bytes: Option<usize>) -> Result<Ledger, Fault> {
         let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
-        if let Some(file) = ledger.mounted(max_bytes)? {
-            let (seal, bytes) = chain::verify_collect_bounded(&file, &ledger.path, &ledger.chain, max_bytes)
+        if let Some(file) = ledger.mounted()? {
+            let (seal, bytes) = chain::verify_collect(&file, &ledger.path, &ledger.chain)
                 .map_err(Fault::Read)?;
             ledger.verified = bytes.len() as u64;
             ledger.primed = Some(Primed { dev: seal.dev, ino: seal.ino, start: 0, len: seal.end, bytes });
@@ -252,7 +247,7 @@ impl Ledger {
         while lines.read_until(b'\n', &mut raw).map_err(said)? > 0 {
             run.update(&raw);
             let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
-            if !line.is_empty() { take(crate::json::decode::<Row>(line).ok(), at, line.len()); }
+            if !blank(line) { take(crate::json::decode::<Row>(line).ok(), at, line.len()); }
             at += raw.len() as u64;
             raw.clear();
         }
@@ -284,11 +279,11 @@ impl Ledger {
     ) -> Result<(Ledger, bool), Fault> {
         let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
-        let Some(file) = ledger.mounted(None)? else {
+        let Some(file) = ledger.mounted()? else {
             return Ok((ledger, false));
         };
         let mut tap = chain::PrefixTap::new(dev, ino, offset);
-        let seal = chain::verify_tap_bounded(&file, &ledger.path, &ledger.chain, &mut tap, None)
+        let seal = chain::verify_tap(&file, &ledger.path, &ledger.chain, &mut tap)
             .map_err(Fault::Read)?;
         ledger.verified = seal.end;
         let resumed = tap.matched_identity && tap.prefix_hasher.hexdigest() == prefix_sha256;
@@ -326,8 +321,8 @@ impl Ledger {
     }
 
     /// [`Self::file`] for a cold open: whoever has the writer lock first renumbers a chain whose disk has a new number.
-    fn mounted(&self, max_bytes: Option<usize>) -> Result<Option<File>, Fault> {
-        if chain::renumbered(&self.path).is_some() { drop(self.lock_bounded(max_bytes)?); }
+    fn mounted(&self) -> Result<Option<File>, Fault> {
+        if chain::renumbered(&self.path).is_some() { drop(self.lock()?); }
         self.file()
     }
 
@@ -354,24 +349,24 @@ impl Ledger {
     /// is the verified one — same device and inode, not shorter — so the first read after `open` takes only what was
     /// appended since, never a second pass over the prefix the verify already read.
     pub fn read(&mut self) -> Result<Tail, Fault> {
-        self.read_inner(None)
+        self.read_inner(false)
     }
 
-    /// A bounded JSONL read: malformed complete lines fail without advancing the cursor. Blank lines, valid
-    /// non-objects and an incomplete tail do not become rows.
-    pub fn read_bounded_jsonl(&mut self, max_bytes: usize) -> Result<Tail, Fault> {
-        self.read_inner(Some(max_bytes))
+    /// [`Self::read`] for a reader that must not guess: a complete line that is no JSON fails without advancing the cursor.
+    /// Blank lines, valid non-objects and an incomplete tail do not become rows.
+    pub fn read_strict(&mut self) -> Result<Tail, Fault> {
+        self.read_inner(true)
     }
 
-    fn read_inner(&mut self, max_bytes: Option<usize>) -> Result<Tail, Fault> {
+    fn read_inner(&mut self, strict: bool) -> Result<Tail, Fault> {
         let (began, first) = (Instant::now(), self.key.is_none());
-        let got = self.read_tail(max_bytes)?;
+        let got = self.read_tail(strict)?;
         // The first read of a cold open parses every row: a part of what a whole read takes.
         if let Some(whole) = self.whole.as_mut().filter(|_| first) { whole.took_s += began.elapsed().as_secs_f64(); }
         Ok(got)
     }
 
-    fn read_tail(&mut self, max_bytes: Option<usize>) -> Result<Tail, Fault> {
+    fn read_tail(&mut self, strict: bool) -> Result<Tail, Fault> {
         let moved = || Fault::Read("ledger changed before checkpoint refold; reopen it".into());
         let Some(file) = self.file()? else {
             if self.refold { return Err(moved()); }
@@ -390,7 +385,6 @@ impl Ledger {
         let meta = file
             .metadata()
             .map_err(|e| Fault::Read(format!("ledger stat: {e}")))?;
-        chain::check_size(meta.len(), max_bytes).map_err(Fault::Read)?;
         let key = (meta.dev(), meta.ino());
         let reset = self.key != Some(key) || meta.len() < self.offset;
         let offset = if reset { 0 } else { self.offset };
@@ -405,7 +399,7 @@ impl Ledger {
         // caller at byte zero; the union discards the member and reopens on its next read.
         let mut bytes = if self.refold {
             let original = self.seal.as_ref().filter(|s| s.holds(&meta)).ok_or_else(moved)?;
-            let (current, bytes) = chain::verify_collect_bounded(&file, &self.path, &self.chain, max_bytes)
+            let (current, bytes) = chain::verify_collect(&file, &self.path, &self.chain)
                 .map_err(Fault::Read)?;
             if !current.holds(&meta) || current.mark != original.mark {
                 return Err(moved());
@@ -453,10 +447,10 @@ impl Ledger {
         let mut line_at = offset;
         for raw in bytes[..complete].split_inclusive(|b| *b == b'\n') {
             let line = &raw[..raw.len() - 1];
-            if line.is_empty() || max_bytes.is_some() && line.iter().all(u8::is_ascii_whitespace) {
+            if blank(line) {
                 blanks.push(rows.len());
             } else {
-                let row = if max_bytes.is_some() {
+                let row = if strict {
                     match crate::json::decode::<Value>(line) {
                         Ok(Value::Object(row)) => Some(row),
                         Ok(_) => None,
@@ -484,7 +478,7 @@ impl Ledger {
     }
 
     /// Drop the cold verification's bytes once the fold stands at or past their end (or the file moved): they answer
-    /// only the first read. Every return of `read_inner` and `resume` comes through here so an idle resumed ledger
+    /// only the first read. Every return of `read_inner` comes through here so an idle resumed ledger
     /// never keeps its whole file in memory until its next append.
     fn release_primed(&mut self, matched: bool) {
         if !matched || self.primed.as_ref().is_some_and(|p| self.offset >= p.len) {
@@ -498,28 +492,6 @@ impl Ledger {
         };
         let size = file.metadata().map_err(|e| Fault::Read(format!("ledger stat: {e}")))?.len();
         chain::extend(seal, &file, &self.chain, size).map_err(Fault::Read)
-    }
-
-    pub fn resume(&mut self, offset: u64, prefix_sha256: &str, dev: u64, ino: u64) -> bool {
-        if self.offset != 0 || self.key.is_some() {
-            return false;
-        }
-        let Some(p) = self.primed.as_ref() else {
-            return false;
-        };
-        if p.dev != dev || p.ino != ino || p.start != 0 || offset > p.len {
-            return false;
-        }
-        let mut running = crate::crypto::Sha256Running::new();
-        running.update(&p.bytes[..offset as usize]);
-        if running.hexdigest() != prefix_sha256 {
-            return false;
-        }
-        self.digest = running;
-        self.offset = offset;
-        self.key = Some((dev, ino));
-        self.release_primed(true);
-        true
     }
 
     /// The last seal for this exact file. A later device change must still prove every segment.
@@ -546,16 +518,10 @@ impl Ledger {
     /// The writer lock every writer of this ledger takes, held until the guard drops. [`Fault::Busy`] is another writer;
     /// a lock file no wait can get is [`Fault::Open`], in words.
     pub fn lock(&self) -> Result<LockGuard, Fault> {
-        self.lock_bounded(None)
-    }
-
-    fn lock_bounded(&self, max_bytes: Option<usize>) -> Result<LockGuard, Fault> {
         let deadline = Instant::now() + self.bounds.lock_wait;
-        chain::lock_bounded(&self.path, deadline, self.bounds.lock_poll, max_bytes).map_err(|e| {
+        chain::lock(&self.path, deadline, self.bounds.lock_poll).map_err(|e| {
             let why = chain::lock_error(&self.path, &e, "");
-            if why.is_empty() { Fault::Busy }
-            else if max_bytes.is_some() && e.kind() == std::io::ErrorKind::InvalidData { Fault::Read(why) }
-            else { Fault::Open(why) }
+            if why.is_empty() { Fault::Busy } else { Fault::Open(why) }
         })
     }
 
@@ -596,6 +562,9 @@ fn append_fault(fault: AppendFault) -> Fault {
         AppendFault::Write(e) => Fault::Write(e.to_string()),
     }
 }
+
+/// A line with nothing on it, or white space alone: no row, and none that does not read, whoever reads it.
+fn blank(line: &[u8]) -> bool { line.iter().all(u8::is_ascii_whitespace) }
 
 /// Read the lines at `(offset, len)` from `path` (no symlink follow), verifying each ends with `\n`, decodes as a JSON
 /// object, and names `id`. Any short, missing, rewritten or wrong-id slot is an error: never a short or wrong history.
@@ -733,14 +702,9 @@ mod hardening_tests {
         let tail = stable.read().unwrap();
         assert_eq!((tail.rows.len(), tail.file_bytes), (1, meta.len()));
         assert_eq!(stable.read().unwrap().file_bytes, 0);
-        // Legacy open + resume folds its verified snapshot. A streaming fallback can instead
-        // refuse a changed generation, but must never publish its replacement as the original.
-        let mut legacy = Ledger::open(path.clone(), Bounds::default()).unwrap();
-        assert!(!legacy.resume(meta.len(), "stale", meta.dev(), meta.ino()));
         let (mut rewritten, accepted) = open();
         assert!(!accepted);
         std::fs::write(&path, b"{\"id\":\"other\"}\n").unwrap();
-        assert_eq!(legacy.read().unwrap().rows[0].as_ref().unwrap()["id"], "first");
         match rewritten.read() {
             Ok(t) => assert_eq!(t.rows[0].as_ref().unwrap()["id"], "first"),
             Err(Fault::Read(_)) => assert_eq!(rewritten.offset(), 0),
@@ -788,20 +752,8 @@ mod hardening_tests {
         for record in old[chain::MAGIC.len()..].as_chunks_mut::<{ chain::RECORD }>().0 {
             record[..8].copy_from_slice(&(dev ^ 1).to_le_bytes());
         }
-        // A bounded cold read must refuse before either sidecar moves, even when the web fold locks first.
-        let cap = Some(rows.len() - 1);
-        for locked in [false, true] {
-            put(&chain, &old);
-            put(&note, &was);
-            if locked {
-                assert!(matches!(chain::lock_bounded(&path, Instant::now(), bounds.lock_poll, cap),
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains("byte limit")));
-            } else {
-                assert!(matches!(Ledger::open_bounded(path.clone(), bounds, cap), Err(Fault::Read(why)) if why.contains("byte limit")));
-            }
-            assert_eq!(std::fs::read(&chain).unwrap(), old);
-            assert_eq!(std::fs::read(&note).unwrap(), was);
-        }
+        put(&chain, &old);
+        put(&note, &was);
         assert_eq!(Ledger::open(path.clone(), bounds).unwrap().read().unwrap().rows.len(), 3);
         // Six open it at once, half of them under the lock, as the cards and the dispatch record do.
         for _ in 0..20 {

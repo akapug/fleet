@@ -809,7 +809,7 @@ fn fail(ports: &mut dyn Ports, x: &mut Member, node: &str, gen: &str, epoch: &st
 mod tests {
     use super::*;
 
-    /// danger: false-green: uncached node-drain reads re-read latest + epoch manifests on every /health draw
+    /// danger: revert: uncached node-drain reads re-read latest + epoch manifests on every /health draw
     #[test]
     fn read_latest_serves_settled_manifests_from_cache_and_refuses_symlinks() {
         let root = std::env::temp_dir().join(format!(

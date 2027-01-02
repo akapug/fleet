@@ -256,12 +256,6 @@ impl FleetEffectSink {
         self
     }
 
-    pub fn state_root(&self) -> &Path {
-        &self.state_root
-    }
-
-
-
     fn receipts_path(&self) -> PathBuf {
         self.state_root.join(".state").join("effect-receipts.jsonl")
     }

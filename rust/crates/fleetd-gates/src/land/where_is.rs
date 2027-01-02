@@ -215,16 +215,17 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
                 },
                 None => false,
             };
+            let waiting = || format!("waiting: in no version yet (to hear when it is, no loop: `fab task update ROW --after live:{}`)", &run_commit[..12]);
             let said = match held {
                 Some((_, to, at)) => match under(run_commit, &to) {
                     // `to` is read from a record on disk, so a short one is said as it stands, never sliced past its end.
                     Ok(true) => format!("on trial since {} in {}", clock(at), to.get(..12).unwrap_or(&to)),
-                    Ok(false) => "waiting: in no version yet".into(),
+                    Ok(false) => waiting(),
                     // The trial is not a newer version than one that runs: two releases hold it, and which says so is not read here.
                     _ => "on trial: UNKNOWN".into(),
                 },
                 None if unread => "on trial: UNKNOWN".into(),
-                _ => "waiting: in no version yet".into(),
+                _ => waiting(),
             };
             Some((false, said))
         }
@@ -289,12 +290,8 @@ const ENGINE_PATHS: [&str; 2] = ["rust/crates/fleetd-land/", "rust/crates/fleetd
 
 /// Whether the landing engine of its own sha runs a landed change that lies under the engine's own code.
 ///
-/// `None` when the change touches none of the engine's paths, or when there is no program folder here (another computer, a
-/// fresh install): no clause. Otherwise one clause after the live or waiting words, by `under(commit, sha)` — whether the
-/// landing commit is an ancestor of the engine's sha, so the engine was built from code that already holds the change:
-/// - true: "the landing engine runs it";
-/// - false: "the landing engine does not run it yet (it runs <12 of engine_sha>)";
-/// - an ancestry git will not answer, or a sha that is not 40 hex: "the landing engine: UNKNOWN".
+/// `None` when the change touches none of the engine's paths, or when there is no program folder here (another
+/// computer, a fresh install): no clause.
 ///
 /// The engine is a program of its own (`land-engine@NAME`, `_global/land/program/current/fleet-land`), built by hand from a
 /// commit that stands in the file `sha` beside it. A release that holds the change is not the engine holding it. No process
@@ -318,7 +315,7 @@ fn engine_holds(global: &Path, store: &Path, paths: &fleetd_land::kinds::Names, 
     // that already holds it. A sha older than the change, or on another line of descent, does not run it yet.
     match super::git::ancestor(store, commit, &sha, bound, &[]) {
         Ok(true) => Some("the landing engine runs it".into()),
-        Ok(false) => Some(format!("the landing engine does not run it yet (it runs {})", &sha[..12])),
+        Ok(false) => Some(format!("the landing engine does not run it yet (it runs {}): its next program brings it, and who leads the engines starts that; nothing for you to start", &sha[..12])),
         Err(_) => Some("the landing engine: UNKNOWN".into()),
     }
 }

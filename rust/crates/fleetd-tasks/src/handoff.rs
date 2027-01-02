@@ -7,7 +7,7 @@ pub use rename::{plan_seat_rename, SeatRenamePlan, SeatRenameUndo};
 use crate::custody::Store;
 use crate::legacy::{self, Home};
 use crate::record::{closed, owner_of, s, state_word, Expect, Row};
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::text;
 use crate::verbs::{self, Say, CLAIM_REF};
 use crate::Caller;
@@ -143,6 +143,41 @@ pub(crate) fn start_note(t: &Tasks, to: &str, by: &str, state: Option<&str>) -> 
         None => String::new(),
     };
     Some(format!("NOTE: {to} {why}{until}{others}"))
+}
+
+/// When `seat`'s holds end: the LATER of its open wall and its standing rest, the time it can take work again.
+fn held_end(root: &Path, seat: &str, now: f64) -> Option<f64> {
+    use fleetd_seats::{lifecycle::{read_rest, RestReading}, walldoor::Door, wake::rest};
+    let wall = Door::new(root).held_shared().and_then(|held| Door::open_wall_in(&held, seat, now)).map(|(end, ..)| end);
+    let resting = match read_rest(root, seat) {
+        RestReading::Read(Some(rec)) if !rest::over(&rec, now) => Some(rec.until),
+        RestReading::Unreadable(_) => return None,
+        _ => None,
+    };
+    match (wall, resting) {
+        (None, None) => None,
+        (_, Some(None)) => None,
+        (wall, rest) => [wall, rest.flatten()].into_iter().flatten().reduce(f64::max),
+    }
+}
+
+fn owner_back_note(t: &Tasks, id: &str, owner: &str) -> Option<String> {
+    let now = crate::clock::now();
+    let end = held_end(t.root(), owner, now).filter(|end| *end - now <= 86_400.0)?;
+    let clock = fleetd_chat::ownerclock::OwnerClock::of(&fleetd_chat::settings::Settings::new(t.root()));
+    let when = clock.when_epoch(end as i64);
+    Some(format!(
+        "its owner {owner} is back at {when}; if nobody waits for this row, give it back after {when}: fab task handoff {id} {owner}"
+    ))
+}
+
+/// The owner a native row had before this hand-off, off `handoff`'s pre-move `native_snapshot`.
+fn owner_before<'a>(snapshot: &'a [(String, Option<Row>)], rid: &str) -> Option<&'a str> {
+    snapshot
+        .iter()
+        .find(|(i, _)| i.as_str() == rid)
+        .and_then(|(_, r)| r.as_ref())
+        .map(|r| s(r, "owner"))
 }
 
 /// Up to two seats that could take `to`'s row now: a worker of its project and brief tier (`tasks.tier_briefs`), Listening
@@ -304,7 +339,7 @@ pub(crate) fn unstarted_note(root: &Path, state_root: &Path, row: &Row, to: &str
     if policy_for_family(family.as_deref(), &words) != Policy::Brief || crate::finished::trunk_commit(row).is_some() {
         return None;
     }
-    let (check, verdict) = crate::brief::gate_row(root, row, family.as_deref(), &words, crate::brief::grace_hours(&values), crate::clock::now());
+    let (check, verdict) = crate::brief::gate_row(root, row, family.as_deref(), &words, crate::brief::DEFAULT_GRACE_H, crate::clock::now());
     let id = s(row, "id");
     let (mut missing, mut calls) = (Vec::new(), Vec::new());
     if !crate::resident::offer::has_done_criterion(row) {
@@ -337,9 +372,11 @@ fn headless_seat(values: &Map<String, Value>, seat: &str) -> bool {
     words_seat_on(values.get("lanefill.headless_seats"), seat)
 }
 
-/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as
-/// the front's `words_seat_on` reads it. A setting that does not read names nobody.
-fn words_seat_on(value: Option<&Value>, seat: &str) -> bool {
+/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case).
+/// The one reading of `lanefill.headless_seats`: hooks' start line (fleetd-hooks `sessionstart.rs`), the front's
+/// lane-fill `names`/`lane_fill_read` and second-try mount (fleetd-front `lib.rs`), and lane-fill's own `headless_seat`.
+/// A setting that does not read names nobody.
+pub fn words_seat_on(value: Option<&Value>, seat: &str) -> bool {
     let Some(words) = value.and_then(Value::as_array) else { return false };
     let mut on = false;
     for word in words.iter().filter_map(Value::as_str) {
@@ -386,7 +423,7 @@ fn is_lender_seat(values: &Map<String, Value>, seat: &str) -> bool {
 /// by `capacity.private_projects` naming its project (fleetd-planner/src/plan/lend.rs `row_is_private`). The project
 /// is read from the row's `project` then `about` and canonicalised through the registry, and each private name is
 /// canonicalised too, so a private row whose project is named by an alias or an older spelling still reads private
-/// (fleet-demoxc-claude's (4)).
+/// (fleet-demobd-claude's (4)).
 fn row_is_private(root: &Path, values: &Map<String, Value>, row: &Row) -> bool {
     if row.get("private").and_then(Value::as_bool) == Some(true) {
         return true;
@@ -449,7 +486,7 @@ fn family_word(values: &Map<String, Value>, word: &str) -> String {
 /// The family word of `word` as `capacity.provider_families` reads it: the last `word=FAMILY` whose key is `word`,
 /// else `word` itself (fleetd-planner/src/modes/table.rs `family_word`). The pairs come from `st`, whose `get` answers
 /// the shipped default when the key is absent from settings.json — the flat `resident::values` applies no default, so a
-/// missing key would name no provider and drop the loan the planner admits (fleet-demoxc-claude's (3)).
+/// missing key would name no provider and drop the loan the planner admits (fleet-demobd-claude's (3)).
 fn provider_family_word(st: &Settings, word: &str) -> String {
     st.capacity_provider_families
         .iter()
@@ -520,7 +557,7 @@ fn lend_label_by_hand(t: &Tasks, st: &Settings, rec: &Row, by: &str, to: &str) -
         return false;
     }
     // The seat's `chats_to_training` mark is the one thing that keeps a lent row out (fleetd-planner/src/plan/lend.rs
-    // `not_lent_why`), so a hand-off to such a seat sets no label (fleet-demoxc-claude's (2)).
+    // `not_lent_why`), so a hand-off to such a seat sets no label (fleet-demobd-claude's (2)).
     if seat_trains(t, to).is_some() {
         return false;
     }
@@ -551,16 +588,13 @@ fn lend_note(t: &Tasks, st: &Settings, row: &Row, to: &str, set_by_hand: bool) -
     }
     let (project, key, _) = abroad(t, row, to)?;
     let id = s(row, "id");
-    if row_is_private(root, &values, row) {
-        return Some(format!("{id}: {project} is private, so it is never lent; {to} cannot begin it here"));
-    }
     let family = fleetd_seats::keycheck::recorded_family(root, &t.seat_domain().state_root, to)
         .ok()
         .flatten()
         .unwrap_or_else(|| "UNKNOWN".to_owned());
     // The seat's `chats_to_training` mark keeps a lent row out whatever the loan says (fleetd-planner/src/plan/lend.rs
     // `not_lent_why`), so the row never starts here: the hand-off says so instead of naming a loan the seat cannot use
-    // (fleet-demoxc-claude's (2)).
+    // (fleet-demobd-claude's (2)).
     if let Some(why) = seat_trains(t, to) {
         return Some(format!("{id}: {to} cannot begin it: {why}"));
     }
@@ -813,6 +847,9 @@ pub fn handoff(
                 if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                     say.out(&note);
                 }
+                if let Some(note) = rows.get(rid).and_then(|r| owner_back_note(t, rid, s(r, "owner"))) {
+                    say.out(&note);
+                }
                 say_lend(t, &st, &mut say, &to, rows.get(rid), set_by_hand);
                 say_unstarted(t, &mut say, &to, rows.get(rid));
                 say
@@ -827,6 +864,7 @@ pub fn handoff(
             let Some(rec) = rec else {
                 return Ok(say.fail(2, &format!("fab task handoff: no follow-through record {rid}")));
             };
+            let falling = claims_falling(rec, &to, t.root());
             match move_native(t, &st, rec, &to, by, Authority::Caller, notice.of(rid, &to), crate::clock::now()) {
                 Ok(Some(row)) => {
                     let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
@@ -852,7 +890,16 @@ pub fn handoff(
                     if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
                         say.out(&note);
                     }
+                    if let Some(note) = owner_back_note(t, rid, s(rec, "owner")) {
+                        say.out(&note);
+                    }
                     say_lend(t, &st, &mut say, &to, [&row], lend_label_by_hand(t, &st, rec, by, &to));
+                    if !falling.is_empty() {
+                        for line in claim_answer_lines(&[(rid.clone(), falling.clone())]) {
+                            say.out(&line);
+                        }
+                        say_claim_falls(&mut say, t, &[(rid.clone(), falling)], &to);
+                    }
                     say_unstarted(t, &mut say, &to, [&row]);
                 }
                 Ok(None) => say.out(&verbs::said(&format!("fab task handoff {rid}"), &format!("{to}'s"))),
@@ -871,6 +918,12 @@ pub fn handoff(
         }
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
             say.out(&note);
+        }
+        for row in &moved {
+            let rid = s(row, "id");
+            if let Some(note) = owner_before(&native_snapshot, rid).and_then(|owner| owner_back_note(t, rid, owner)) {
+                say.out(&note);
+            }
         }
         for (row, set) in moved.iter().zip(&set_by_hand) {
             if let Some(note) = lend_note(t, &st, row, &to, *set) {
@@ -945,6 +998,16 @@ pub fn handoff(
             say.out(&note);
         }
         if let Some(note) = start_note(t, &to, by, seat_word.as_deref()) {
+            say.out(&note);
+        }
+        let back = moved_legacy
+            .iter()
+            .filter_map(|(id, _, _)| rows.get(id).and_then(|r| owner_back_note(t, id, s(r, "owner"))))
+            .chain(moved_native.iter().filter_map(|row| {
+                let rid = s(row, "id");
+                owner_before(&native_snapshot, rid).and_then(|owner| owner_back_note(t, rid, owner))
+            }));
+        for note in back {
             say.out(&note);
         }
         let lend_rows = moved_legacy.iter().filter_map(|(id, _, set)| rows.get(id).map(|r| (r, *set)));
@@ -1024,6 +1087,9 @@ fn legacy_handoff(
             return Err(format!(
                 "only the row owner ({shown_old}), project lead or integrator may hand {rid} off"
             ));
+        }
+        if let Some(why) = private_abroad_refusal(t, prev, to) {
+            return Err(why);
         }
         let text = format!(
             "handed from {} to {to}{}",
@@ -1280,6 +1346,17 @@ fn abroad<'r>(t: &Tasks, row: &'r Row, to: &str) -> Option<(&'r str, String, Str
     Some((project, key, theirs))
 }
 
+fn private_abroad_refusal(t: &Tasks, row: &Row, to: &str) -> Option<String> {
+    let (project, ..) = abroad(t, row, to)?;
+    if !row_is_private(t.root(), &crate::resident::values(t.root()), row) {
+        return None;
+    }
+    let id = s(row, "id");
+    Some(format!(
+        "{id}: {project} is private, so it is never lent; {to} cannot begin it here. Hand it to an agent of {project}, or its lead takes it"
+    ))
+}
+
 /// One line to the lead of the row's project when its row goes to an agent of another one by somebody else's hand.
 fn tell_lead(t: &Tasks, row: &Row, by: &str, to: &str) {
     let Some((project, ..)) = abroad(t, row, to) else { return };
@@ -1324,6 +1401,9 @@ fn move_native_with_lander(
     if closed(rec) {
         return Err(format!("{rid} is {} — add it again to reopen", s(rec, "state")));
     }
+    if let Some(why) = private_abroad_refusal(t, rec, to) {
+        return Err(why);
+    }
     if let Some(why) = (authority == Authority::Caller).then(|| grant_refusal(t.root(), st, rec, by, to)).flatten() {
         return Err(why);
     }
@@ -1361,6 +1441,12 @@ fn move_native_with_lander(
                     return Err(format!("{rid} changed under this write; read it again"));
                 }
                 Ok((None, false))
+            });
+        }
+        if let Some(refs) = new.get_mut("refs").and_then(Value::as_array_mut) {
+            refs.retain(|r| {
+                r.as_str().and_then(|r| r.strip_prefix(CLAIM_REF))
+                    .is_none_or(|holder| seat_matches(holder, to, t.root()))
             });
         }
         revise_owner(&mut new, to, by, note, now)?;
@@ -1404,6 +1490,61 @@ fn move_native_with_lander(
         tell_lead(t, row, by, to);
     }
     Ok(moved)
+}
+
+fn claims_falling(row: &Row, to: &str, root: &Path) -> Vec<String> {
+    row.get("refs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|r| r.strip_prefix(CLAIM_REF))
+        .map(str::trim)
+        .filter(|holder| !holder.is_empty() && !seat_matches(holder, to, root))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn claim_tell_text(ids: &[&str], to: &str) -> String {
+    format!("{} went to {to}, stop there", ids.join(", "))
+}
+
+fn claim_answer_lines(falls: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut by_seat: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rid, holders) in falls {
+        for holder in holders {
+            by_seat.entry(holder.clone()).or_default().push(rid.clone());
+        }
+    }
+    by_seat
+        .into_iter()
+        .map(|(seat, rids)| {
+            let many = rids.len() > 1;
+            format!("  {} {} claimed by {seat}, told", rids.join(", "), if many { "were" } else { "was" })
+        })
+        .collect()
+}
+
+fn tell_claim_falls(t: &Tasks, claims: &[(String, Vec<String>)], to: &str) -> Vec<String> {
+    let mut by_seat: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rid, holders) in claims {
+        for holder in holders {
+            by_seat.entry(holder.clone()).or_default().push(rid.clone());
+        }
+    }
+    by_seat
+        .into_iter()
+        .map(|(seat, rids)| {
+            let ids: Vec<&str> = rids.iter().map(String::as_str).collect();
+            format!("  {}", post_with(t, &seat, &claim_tell_text(&ids, to)))
+        })
+        .collect()
+}
+
+fn say_claim_falls(say: &mut Say, t: &Tasks, claims: &[(String, Vec<String>)], to: &str) {
+    for line in tell_claim_falls(t, claims, to) {
+        say.out(&line);
+    }
 }
 
 /// Shared owner revision: the state stays put, `rev` rises, `touched` moves.
@@ -1453,6 +1594,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
     let mut set_by_hand: Vec<bool> = Vec::new();
     let mut prev: Vec<(String, Vec<Row>)> = Vec::new();
     let mut carried: Vec<(String, String)> = Vec::new();
+    let mut claims: Vec<(String, Vec<String>)> = Vec::new();
     let read_rows: Vec<Option<Row>> = rows.clone();
     for (rid, rec) in rids.iter().zip(rows) {
         let Some(rec) = rec else {
@@ -1460,6 +1602,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
             continue;
         };
         let this_set_by_hand = (authority == Authority::Caller).then(|| lend_label_by_hand(t, st, &rec, by, to)).unwrap_or(false);
+        let falling = claims_falling(&rec, to, t.root());
         match move_native(t, st, &rec, to, by, authority, notice.of(rid, to), now) {
             Ok(None) => errs.push((rid.clone(), format!("{to}'s already"))),
             Ok(Some(row)) => {
@@ -1471,6 +1614,9 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
                         Some((_, rows)) => rows.push(row.clone()),
                         None => prev.push((old, vec![row.clone()])),
                     }
+                }
+                if !falling.is_empty() {
+                    claims.push((s(&row, "id").to_owned(), falling));
                 }
                 set_by_hand.push(this_set_by_hand);
                 moved.push(row);
@@ -1511,6 +1657,12 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
             text.push_str(&carried_notes.join(" "));
         }
         say.out(&format!("  {}", post_with(t, to, &text)));
+    }
+    if !claims.is_empty() {
+        for line in claim_answer_lines(&claims) {
+            say.out(&line);
+        }
+        say_claim_falls(&mut say, t, &claims, to);
     }
     // ONE notice per previous holder, naming every row it gave up.
     for (owner, rows) in &prev {
@@ -1782,12 +1934,16 @@ pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &V
         return Err("it changed since the tick read it".to_owned());
     }
     let note = format!("{} to {to}: {because}", if from.is_empty() { "nobody" } else { from });
+    let falling = claims_falling(&rec, &to, t.root());
     let row = move_native_with_lander(t, &st, &rec, &to, SWEEP_BY, Authority::Sweep, note, lander.as_deref(), reader.as_deref(), crate::clock::now())?.ok_or("it is that seat's already")?;
     let _ = crate::automeld::after_native(t, &st, rid, "handoff", SWEEP_BY);
     tell(t, &row, SWEEP_BY, Some(because));
     // A row nobody held has nobody to tell.
     if !from.is_empty() {
         post_with(t, from, &fyi_text(&[rid], &to, Some(because), &listing(std::slice::from_ref(&row))));
+    }
+    if !falling.is_empty() {
+        tell_claim_falls(t, &[(rid.to_owned(), falling)], &to);
     }
     Ok(())
 }
@@ -1918,11 +2074,11 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
                             continue;
                         }
                     }
-                    // A seat added less than tasks.new_seat_rows_h ago that never ran is new, not dead: it keeps its rows
+                    // A seat added less than NEW_SEAT_ROWS_H ago that never ran is new, not dead: it keeps its rows
                     // and the report says why (`not_started_past`).
                     if state.eq_ignore_ascii_case(fleetd_seats::state::GONE) {
                         if let Some(phrase) = not_started_past(t, owner, now) {
-                            report.stayed.push((id.to_owned(), phrase));
+                            report.stayed.push((id.to_owned(), format!("its owner {owner} {phrase}")));
                             continue;
                         }
                     }
@@ -2099,19 +2255,16 @@ fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> 
     ))
 }
 
-/// Whether `seat` was added less than `tasks.new_seat_rows_h` ago and has never run: its record file stands under the
-/// state root (`fleetd_seats::record::record_path`), is younger than the setting, the record carries no STARTED field
+/// Whether `seat` was added less than [`settings::NEW_SEAT_ROWS_H`] hours ago and has never run: its record file stands
+/// under the state root (`fleetd_seats::record::record_path`), is younger than that bound, the record carries no STARTED field
 /// (`fleetd_seats::record::never_started`), and no slots memo is there (`custodyserve::slots_memo` answers "missing").
 /// A seat of the estate is "not started yet"; its rows stay with it (`dead_seat_sweep`) and `fab task add`'s note says
-/// so rather than "has ended". None: the setting is 0 (off), no record stands, the file's time is a time in the future
-/// or does not read, the record carries a STARTED field (the seat ran — an absent memo is its normal state for every
+/// so rather than "has ended". None: no record stands, the file's time is a time in the future or does not read, the
+/// record carries a STARTED field (the seat ran — an absent memo is its normal state for every
 /// OpenCode seat, `lane_census::seat_writes_slots_memo`), or a memo is there but damaged or names another seat
 /// (`named_slots_memo`'s "other", which counts as "has run").
 fn not_started_past(t: &Tasks, seat: &str, now: f64) -> Option<String> {
-    let hours = Settings::load(t.root()).ok()?.new_seat_rows_h;
-    if hours <= 0.0 {
-        return None;
-    }
+    let hours = settings::NEW_SEAT_ROWS_H;
     let path = fleetd_seats::record::record_path(&t.seat_domain().state_root, seat);
     let stamp = fleetd_infra::filecache::FileStamp::of_file(&path)?;
     let born = stamp.mtime_ns() as f64 * 1e-9;
@@ -2127,7 +2280,7 @@ fn not_started_past(t: &Tasks, seat: &str, now: f64) -> Option<String> {
         let started = record.as_ref().is_some_and(|r| !fleetd_seats::record::never_started(r));
         let (_, _, state_word) = crate::custodyserve::slots_memo(t.root(), seat, now, 300.0);
         if !started && state_word == "missing" {
-            return Some(format!("has not started yet (added {}, new_seat_rows_h {})", fleetd_bones::seat_passes::format_span(now - born), hours));
+            return Some(format!("has not started yet (added {})", fleetd_bones::seat_passes::format_span(now - born)));
         }
     }
     None
@@ -2797,6 +2950,41 @@ mod legacy_handoff_tests {
         assert!(refused.contains("sage is an expert"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_native_handover_takes_the_other_claim_and_tells_it_once() {
+        let dir = std::env::temp_dir().join(format!("g5-handoff-claim-fall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let now = crate::clock::now();
+        let row = json!({"id": "task/1", "kind": "task", "state": "open", "title": "t", "owner": "walled-seat",
+            "refs": ["claimed:claude-seat", "keep:x"], "next": "do it", "due": now + 3600.0, "created": now - 60.0,
+            "rev": 1, "ev": "add", "by": "walled-seat", "at": now - 30.0});
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let t = Tasks::open(&dir).with_custody_domain(&dir, &dir.join("chat"));
+        let caller = Caller { principal_id: "p-w", name: Some("walled-seat"), project_id: None, session_id: None };
+        let args: Vec<String> = ["task/1", "other-seat"].iter().map(|s| s.to_string()).collect();
+        let say = handoff(&t, &args, &caller, &TestRoster).unwrap();
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+
+        // The row moved, the other claim went with it, the other ref stayed.
+        let after = t.with_record(|r| { r.refresh()?; Ok(r.get("task/1").unwrap().clone()) }).unwrap();
+        assert_eq!(owner_of(&after), "other-seat", "the owner moved");
+        assert_eq!(after["refs"], json!(["keep:x"]), "the claim went with the row, the other ref stayed");
+
+        // The claimant was told once, in the same inbox message kind the new owner's notice uses.
+        let store = t.chat_store();
+        let told = std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room("claude-seat"))).unwrap_or_default();
+        let lines: Vec<&str> = told.lines().filter(|l| l.contains("stop there")).collect();
+        assert_eq!(lines.len(), 1, "claude-seat is told once, and only there: {told}");
+        assert!(lines[0].contains("task/1 went to other-seat, stop there"), "{lines:?}");
+
+        // The answer to the hander says the row was claimed by NAME and NAME was told.
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("task/1 was claimed by claude-seat, told"), "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -2946,6 +3134,89 @@ mod start_note_tests {
         assert!(last(&handed).starts_with("task/1: not started until it has a criterion, "), "{handed}");
         let (_, strong) = said("add", &["five", "--act", "x", "--due", "1d", "--owner", "seat-c"]);
         assert_eq!(last(&strong), "filed: task/8", "{strong}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_taken_from_a_rested_or_walled_owner_says_when_they_are_back() {
+        let dir = std::env::temp_dir().join(format!("owner-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seats")).unwrap();
+        std::fs::create_dir_all(dir.join(".state/seat-rest")).unwrap();
+        for seat in ["lead-a", "seat-b", "seat-c"] {
+            let record = json!({"v": 2, "seat": seat, "harness": "claude-native", "family": "devin", "project": "proj"});
+            std::fs::write(dir.join("seats").join(format!("{seat}.json")), record.to_string()).unwrap();
+        }
+        let now = crate::clock::now();
+        let row = |id: &str| json!({"id": id, "kind": "task", "state": "open", "title": id, "owner": "lead-a", "refs": [],
+            "next": "do it", "due": now + 86_400.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": "lead-a", "at": now - 30.0});
+        let body: String = (1..=8).map(|n| format!("{}\n", row(&format!("task/{n}")))).collect();
+        std::fs::write(dir.join("follow.jsonl"), body).unwrap();
+        let states = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+        let held = std::sync::Arc::clone(&states);
+        let t = Tasks::open(&dir).with_seat_state(std::sync::Arc::new(move |seat: &str| held.lock().unwrap().get(seat).cloned()));
+        let caller = Caller { principal_id: "p", name: Some("seat-c"), project_id: None, session_id: None };
+        let said = |verb: &str, words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let say = crate::verbs::task(&t, verb, &args, &caller, &Three, None).expect("the verb answers");
+            (say.code, format!("{}\n{}", say.lines().join("\n"), say.notes().join("\n")))
+        };
+        let clock = |end: f64| fleetd_chat::ownerclock::OwnerClock::of(&fleetd_chat::settings::Settings::new(&dir)).when_epoch(end as i64);
+        let rest = |until: Value| {
+            std::fs::write(dir.join(".state/seat-rest/lead-a.json"),
+                json!({"v": 1, "seat": "lead-a", "by": "owner", "because": "out of credit", "at": now - 60.0, "until": until}).to_string()).unwrap();
+        };
+        let back = |id: &str, end: f64| {
+            let when = clock(end);
+            format!("its owner lead-a is back at {when}; if nobody waits for this row, give it back after {when}: fab task handoff {id} lead-a")
+        };
+
+        // Resting with an end inside a day: the line names the owner and the time, and the move still lands.
+        let end = now + 1800.0;
+        rest(Value::from(end));
+        let (code, rested) = said("handoff", &["task/1", "seat-b"]);
+        assert_eq!(code, 0, "the move is never refused: {rested}");
+        assert!(rested.contains(&back("task/1", end)), "a rested owner is said to be back: {rested}");
+
+        // Walled with an end inside a day: the same line.
+        std::fs::remove_file(dir.join(".state/seat-rest/lead-a.json")).unwrap();
+        std::fs::write(dir.join(".state/wall-door.json"), json!({"lead-a": {"since": now - 600.0, "until": end - 30.0,
+            "resume_at": end, "resumed": null, "released": null}}).to_string()).unwrap();
+        let (code, walled) = said("handoff", &["task/2", "seat-b"]);
+        assert_eq!(code, 0, "the move is never refused: {walled}");
+        assert!(walled.contains(&back("task/2", end)), "a walled owner is said to be back: {walled}");
+
+        // A wall whose end comes first while a longer rest still stands: the line names the rest's end.
+        rest(Value::from(now + 7200.0));
+        let (code, both) = said("handoff", &["task/8", "seat-b"]);
+        assert_eq!(code, 0, "{both}");
+        assert!(both.contains(&back("task/8", now + 7200.0)), "the later hold's end is the back time: {both}");
+        std::fs::remove_file(dir.join(".state/wall-door.json")).unwrap();
+        std::fs::remove_file(dir.join(".state/seat-rest/lead-a.json")).unwrap();
+
+        // Not held at all: no line.
+        let (code, free) = said("handoff", &["task/3", "seat-b"]);
+        assert_eq!(code, 0, "{free}");
+        assert!(!free.contains("is back at"), "an owner who is not held says nothing: {free}");
+
+        // An end more than a day away: no line.
+        rest(Value::from(now + 90_000.0));
+        let (code, far) = said("handoff", &["task/4", "seat-b"]);
+        assert_eq!(code, 0, "{far}");
+        assert!(!far.contains("is back at"), "a rest past a day says nothing: {far}");
+
+        // An end nobody knows: no line.
+        rest(Value::Null);
+        let (code, open) = said("handoff", &["task/5", "seat-b"]);
+        assert_eq!(code, 0, "{open}");
+        assert!(!open.contains("is back at"), "a rest with no end says nothing: {open}");
+
+        // A batch: one line per moved row, each naming its own give-back.
+        rest(Value::from(end));
+        let (code, batch) = said("handoff", &["task/6", "task/7", "seat-b"]);
+        assert_eq!(code, 0, "the batch still moves: {batch}");
+        assert!(batch.contains(&back("task/6", end)) && batch.contains(&back("task/7", end)),
+            "each moved row's owner-back line: {batch}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -3146,10 +3417,9 @@ mod lend_label_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A private project (named in `capacity.private_projects`) is never lent: the answer says it is private and the
-    /// label is NOT set, whatever the hander's standing.
+    /// A private project (named in `capacity.private_projects`) row handed to a seat of ANOTHER project is refused BEFORE the move: nothing is written, nobody is told, and the way on is named.
     #[test]
-    fn a_private_project_is_said_and_gets_no_label() {
+    fn a_private_project_is_refused_before_the_move_and_nobody_is_told() {
         let (dir, t) = estate(
             "private",
             json!({"lanefill.headless_seats": ["helper-seat=on"], "runnext.lend_projects": [], "runnext.move_seats": [], "capacity.private_projects": ["sibling-proj"]}),
@@ -3158,11 +3428,31 @@ mod lend_label_tests {
             "walled-seat",
         );
         let say = hand(&t, "lead-seat", "helper-seat");
-        assert_eq!(say.code, 0, "{:?}", say.notes());
-        let answer = say.lines().join("\n");
-        assert!(answer.contains("is private, so it is never lent"), "the answer says the project is private: {answer}");
-        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "a private project gets no lend label: {:?}", labels_of_row(&t));
+        // The refusal refuses: a non-zero code (the hand-over did not happen), the line says why, and the way on is named.
+        assert!(say.code != 0, "the hand-over is refused: {:?}", say.lines());
+        let said = say.notes().join("\n");
+        assert!(said.contains("sibling-proj is private, so it is never lent"), "the refusal says the project is private: {said}");
+        assert!(said.contains("Hand it to an agent of sibling-proj, or its lead takes it"), "the refusal names the way on: {said}");
+        // The owner is UNCHANGED: nothing was written.
+        assert_eq!(owner_of_row(&t), "walled-seat", "the owner did not move");
+        // Nobody was told: no DM to the new owner, and no lend label was set.
+        assert!(dm_of(&t, "helper-seat").is_empty(), "the new owner was not told: {:?}", dm_of(&t, "helper-seat"));
+        assert!(!labels_of_row(&t).iter().any(|l| l == "lend"), "a refused hand-off sets no lend label: {:?}", labels_of_row(&t));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn owner_of_row(t: &Tasks) -> String {
+        t.with_record(|r| {
+            r.refresh()?;
+            Ok(owner_of(r.get("task/1").unwrap()).to_owned())
+        })
+        .unwrap()
+    }
+
+    /// The DM room of `seat`, as the chat store holds it ("" when nothing was ever posted there).
+    fn dm_of(t: &Tasks, seat: &str) -> String {
+        let store = t.chat_store();
+        std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room(seat))).unwrap_or_default()
     }
 
     /// The row's own owner (neither the lead nor the integrator) hands it to the headless seat: the handoff sets the
@@ -3187,7 +3477,7 @@ mod lend_label_tests {
 
     /// The loan's family matches the seat's only through `capacity.provider_families` (seat `anthropic` -> `claude`):
     /// the hand-off finds the loan. Handed by the owner, not the lead — a lead's hand writes the `lent` mark, which
-    /// short-circuits the loan check (fleet-demoxc-claude's (1)).
+    /// short-circuits the loan check (fleet-demobd-claude's (1)).
     #[test]
     fn a_loan_family_matching_only_through_provider_families_is_found() {
         let (dir, t) = estate(
@@ -3207,7 +3497,7 @@ mod lend_label_tests {
 
     /// A later `PROJECT=FAMILY:0` word disables an earlier one (the last word per (project, family) wins), so the
     /// hand-off says the loan is missing. Handed by the owner, not the lead: a lead's hand writes the `lent` mark, which
-    /// short-circuits the loan check (fleet-demoxc-claude's (1)).
+    /// short-circuits the loan check (fleet-demobd-claude's (1)).
     #[test]
     fn a_zero_word_disables_the_loan_and_the_answer_says_so() {
         let (dir, t) = estate(
@@ -3227,7 +3517,7 @@ mod lend_label_tests {
 
     /// The seat's record marks `chats_to_training`: the one mark that keeps a lent row out of its hands
     /// (fleetd-planner/src/plan/lend.rs `not_lent_why`). The hand-off says the seat cannot begin it instead of naming a
-    /// loan the seat cannot use, and sets no label (fleet-demoxc-claude's (2)).
+    /// loan the seat cannot use, and sets no label (fleet-demobd-claude's (2)).
     #[test]
     fn a_seat_marked_chats_to_training_is_said_cannot_begin_it_and_gets_no_label() {
         let (dir, t) = estate(
@@ -3248,7 +3538,7 @@ mod lend_label_tests {
 
     /// A holder from ANOTHER project (home `elsewhere`, not the row's project) hands the row to a headless seat: the
     /// owner arm counts the holder only when at home in the row's project, so no label is set and the answer says what
-    /// is missing (fleet-demoxc-claude's owner-arm no).
+    /// is missing (fleet-demobd-claude's owner-arm no).
     #[test]
     fn a_holder_from_another_project_sets_no_label() {
         let (dir, t) = estate(

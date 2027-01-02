@@ -234,7 +234,7 @@ impl Redactor<'_> {
                 return Ok((
                     vec![],
                     vec![format!(
-                        "fleet chat: no message matches id {}",
+                        "fleet chat: no message matches id {} (fleet chat read)",
                         crate::locate::py_quote(&target)
                     )],
                     1,

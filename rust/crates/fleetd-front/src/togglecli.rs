@@ -12,25 +12,18 @@ const USAGE: &str = "usage: fleet seat toggle [NAME [on|off]] [--json] [--becaus
 struct Spec {
     name: &'static str,
     key: &'static str,
-    /// `away.ending_mode`'s "on" word; None means a bool switch.
-    on_str: Option<&'static str>,
     producers: &'static [&'static str],
 }
 
-const REGISTRY: [Spec; 13] = [
-    Spec { name: "headline", key: "away.ending_mode", on_str: Some("headline"), producers: &["hooks:away"] },
-    Spec { name: "stop_ending", key: "away.ending_enforced", on_str: None, producers: &["hooks:away"] },
-    Spec { name: "notifications", key: "alive.notifications", on_str: None, producers: &["owner-notify"] },
-    Spec { name: "mood", key: "alive.mood", on_str: None, producers: &["seats:verbs", "bones:mood"] },
-    Spec { name: "teammates", key: "alive.teammates", on_str: None, producers: &["bones:feedback"] },
-    Spec { name: "statusline", key: "alive.statusline", on_str: None, producers: &["seat-hooks"] },
-    Spec { name: "feedback", key: "alive.feedback", on_str: None, producers: &["queue-pull"] },
-    Spec { name: "culture_store", key: "inject.enabled", on_str: None, producers: &["hooks:whisper"] },
-    Spec { name: "actuators", key: "actuators.enabled", on_str: None, producers: &["actuators:learn"] },
-    Spec { name: "actuators.learn", key: "actuators.learn.enabled", on_str: None, producers: &["actuators:learn"] },
-    Spec { name: "actuators.repeat_ask", key: "actuators.repeat_ask.enabled", on_str: None, producers: &["actuators:learn"] },
-    Spec { name: "actuators.friction", key: "actuators.friction.enabled", on_str: None, producers: &["actuators:learn"] },
-    Spec { name: "actuators.compaction", key: "actuators.compaction.enabled", on_str: None, producers: &["hooks:compaction"] },
+const REGISTRY: [Spec; 8] = [
+    Spec { name: "notifications", key: "alive.notifications", producers: &["owner-notify"] },
+    Spec { name: "mood", key: "alive.mood", producers: &["seats:verbs", "bones:mood"] },
+    Spec { name: "teammates", key: "alive.teammates", producers: &["bones:feedback"] },
+    Spec { name: "statusline", key: "alive.statusline", producers: &["seat-hooks"] },
+    Spec { name: "feedback", key: "alive.feedback", producers: &["queue-pull"] },
+    Spec { name: "culture_store", key: "inject.enabled", producers: &["hooks:whisper"] },
+    Spec { name: "actuators", key: "actuators.enabled", producers: &["actuators:learn"] },
+    Spec { name: "actuators.compaction", key: "actuators.compaction.enabled", producers: &["hooks:compaction"] },
 ];
 
 fn spec(name: &str) -> Option<&'static Spec> { REGISTRY.iter().find(|s| s.name == name) }
@@ -43,7 +36,7 @@ fn enabled(product: &Product, name: &str) -> Result<bool, String> {
     }
     let s = spec(name).ok_or("unknown toggle")?;
     let value = read(product, s.key)?;
-    let own = match s.on_str { Some(on) => value.as_str() == Some(on), None => value.as_bool() == Some(true) };
+    let own = value.as_bool() == Some(true);
     if !own { return Ok(false); }
     if name.starts_with("actuators.") { return Ok(read(product, "actuators.enabled")?.as_bool() == Some(true)); }
     Ok(true)
@@ -183,7 +176,7 @@ fn serve(product: &Product, caps: Option<&BTreeSet<String>>, who: &str, name: Op
     };
     let (key, value) = match (s, member) {
         (Some(s), _) => {
-            let v = match s.on_str { Some(on) => json!(if action == "on" { on } else { "off" }), None => json!(action == "on") };
+            let v = json!(action == "on");
             (s.key, v)
         }
         (None, Some(member)) => {

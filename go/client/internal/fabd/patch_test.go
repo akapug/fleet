@@ -224,6 +224,52 @@ func TestPatchedRefusalNamesTheHeaderAPathRefusedPatchNeeds(t *testing.T) {
 	}
 }
 
+func TestPatchedRefusalOnAHunklessPatchStillNamesItsFiles(t *testing.T) {
+	repo, base, _ := patchRepo(t)
+	nested := filepath.Join(repo, "sub")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchGit(t, repo, "add", "sub/c.txt")
+	patchGit(t, repo, "commit", "-qm", "nested")
+	base = patchGit(t, repo, "rev-parse", "HEAD")
+
+	for name, p := range map[string][]byte{
+		"a rename of a file the tree lacks":      []byte("diff --git a/ghost.txt b/new.txt\nsimilarity index 100%\nrename from ghost.txt\nrename to new.txt\n"),
+		"a copy of a file the tree lacks":        []byte("diff --git a/ghost.txt b/copy.txt\nsimilarity index 100%\ncopy from ghost.txt\ncopy to copy.txt\n"),
+		"a mode change of a file the tree lacks": []byte("diff --git a/ghost.sh b/ghost.sh\nold mode 100644\nnew mode 100755\n"),
+	} {
+		if _, _, _, err := Patched(repo, base, p); err == nil ||
+			!strings.Contains(err.Error(), "from the top of the repository") {
+			t.Errorf("%s: the refusal names nothing a patch needs: %v", name, err)
+		}
+	}
+	// The renamed file under another folder: the one file ending with the name is told.
+	rename := []byte("diff --git a/c.txt b/x.txt\nsimilarity index 100%\nrename from c.txt\nrename to x.txt\n")
+	if _, _, _, err := Patched(repo, base, rename); err == nil ||
+		!strings.Contains(err.Error(), "did you mean sub/c.txt?") {
+		t.Errorf("a rename whose source the tree holds nested: %v", err)
+	}
+	// A rename that applies still makes its commit, old name gone.
+	good := []byte("diff --git a/b.txt b/renamed.txt\nsimilarity index 100%\nrename from b.txt\nrename to renamed.txt\n")
+	_, tree, _, err := Patched(repo, base, good)
+	if err != nil {
+		t.Fatalf("a rename that applies: %v", err)
+	}
+	if got := patchGit(t, repo, "ls-tree", "-r", "--name-only", tree); !strings.Contains(got, "renamed.txt") {
+		t.Fatalf("the rename's tree lost the new name: %q", got)
+	} else {
+		for _, name := range strings.Split(got, "\n") {
+			if name == "b.txt" {
+				t.Fatalf("the rename's tree kept the old name: %q", got)
+			}
+		}
+	}
+}
+
 // A content mismatch is git already naming the path, so the "paths from the top" line is noise there — whether the file
 // whose name carries a space (a `diff --git` split on the first space would garble it) or a new file sits beside the
 // mismatch in the same patch.

@@ -276,6 +276,8 @@ pub(crate) struct ResolveDisplay {
     pub replaced_by: String,
     pub xrev_by: String,
     pub xrev_ts: String,
+    pub retired_ts: String,
+    pub retired_by: String,
     pub retired_why: String,
     pub pending_revision_statement: String,
     pub pending_revision_ts: String,
@@ -284,6 +286,8 @@ pub(crate) struct ResolveDisplay {
     pub previous_ts: String,
     pub previous_by: String,
     pub seen_on: String,
+    pub about: String,
+    pub proof: String,
 }
 
 fn cap_sum<const N: usize>(fields: [&String; N]) -> usize {
@@ -303,6 +307,8 @@ impl ResolveDisplay {
             &self.replaced_by,
             &self.xrev_by,
             &self.xrev_ts,
+            &self.retired_ts,
+            &self.retired_by,
             &self.retired_why,
             &self.pending_revision_statement,
             &self.pending_revision_ts,
@@ -311,6 +317,8 @@ impl ResolveDisplay {
             &self.previous_ts,
             &self.previous_by,
             &self.seen_on,
+            &self.about,
+            &self.proof,
         ])
     }
 }
@@ -399,6 +407,16 @@ impl StoreEntry {
     /// Foreign program version(s) this rule was seen on (`<program>@<version>`, comma-separated).
     pub fn seen_on(&self) -> &str {
         &self.display.seen_on
+    }
+
+    /// Subject or scope label this entry is about.
+    pub fn about(&self) -> &str {
+        &self.display.about
+    }
+
+    /// Runnable check or command that verifies this entry (stored only, never executed by store verbs).
+    pub fn proof(&self) -> &str {
+        &self.display.proof
     }
 
     /// Parsed `(program, version)` pairs from `seen_on`.
@@ -1433,6 +1451,8 @@ fn parse_display(fm: &HashMap<String, String>, lexicon_kind: String) -> ResolveD
         replaced_by: fm_any(fm, &["replaced_by", "superseded_by"]),
         xrev_by: fm_str(fm, "xrev_by"),
         xrev_ts: fm_str(fm, "xrev_ts"),
+        retired_ts: fm_str(fm, "retired_ts"),
+        retired_by: fm_str(fm, "retired_by"),
         retired_why: fm_str(fm, "retired_why"),
         pending_revision_statement: p_stmt,
         pending_revision_ts: p_ts,
@@ -1441,6 +1461,8 @@ fn parse_display(fm: &HashMap<String, String>, lexicon_kind: String) -> ResolveD
         previous_ts: fm_str(fm, "previous_ts"),
         previous_by: fm_str(fm, "previous_by"),
         seen_on: fm_str(fm, "seen_on"),
+        about: fm_str(fm, "about"),
+        proof: fm_str(fm, "proof"),
     }
 }
 
@@ -1509,6 +1531,16 @@ pub(crate) fn merge_seen_on(held: &str, new: &str) -> Result<String, String> {
         }
     }
     Ok(pairs.into_iter().map(|(p, v)| format!("{p}@{v}")).collect::<Vec<_>>().join(", "))
+}
+
+/// Validate and trim a single-line frontmatter metadata value (`--about`, `--proof`), rejecting control chars and line separators.
+pub(crate) fn normalize_single_line(flag: &str, raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err(format!(
+            "invalid {flag}: must be a single line without control characters"
+        ));
+    }
+    Ok(raw.trim().to_string())
 }
 
 fn push_yaml(out: &mut String, key: &str, val: &str) {
@@ -1595,12 +1627,18 @@ fn render_display_fields(out: &mut String, entry: &StoreEntry) {
         ("replaced_by", &d.replaced_by),
         ("xrev_by", &d.xrev_by),
         ("xrev_ts", &d.xrev_ts),
+        ("retired_ts", &d.retired_ts),
+        ("retired_by", &d.retired_by),
         ("retired_why", &d.retired_why),
         ("retracted_ts", &d.retracted_ts),
         ("retracted_by", &d.retracted_by),
         ("seen_on", &d.seen_on),
+        ("about", &d.about),
     ] {
         push_yaml(out, k, v);
+    }
+    if !d.proof.is_empty() {
+        let _ = writeln!(out, "  proof: {}", yaml_command(&d.proof));
     }
     if !d.pending_revision_statement.is_empty() {
         push_yaml(out, "pending_revision_statement", &d.pending_revision_statement);
@@ -1629,6 +1667,17 @@ fn yaml_escape(s: &str) -> String {
     } else {
         clean
     }
+}
+
+/// A command is kept as written: `yaml_escape` turns `"` into `'`, which changes what it runs. The reader takes one outer
+/// pair of quotes off and nothing else.
+fn yaml_command(s: &str) -> String {
+    let escaped = yaml_escape(s);
+    if escaped == s || !s.contains('"') {
+        return escaped;
+    }
+    let quote = if s.contains('\'') { '"' } else { '\'' };
+    format!("{quote}{s}{quote}")
 }
 
 fn scope_rank(scope: &str) -> u8 {

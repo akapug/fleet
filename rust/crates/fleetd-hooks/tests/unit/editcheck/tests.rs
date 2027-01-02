@@ -68,7 +68,7 @@
         }
     }
 
-    // danger: false-green: a wrong pick here is a fresh install checking nothing, or the wrong tool, silently.
+    // danger: reached-people: a wrong pick here is a fresh install checking nothing, or the wrong tool, silently.
     #[test]
     fn auto_command_asks_the_toolchain_the_project_has() {
         let root = std::env::temp_dir().join(format!("g5-ec-auto-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
@@ -143,7 +143,7 @@
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: false-green: tsc's `file(line,col):` unread means every TypeScript finding drops before the agent sees it.
+    // danger: reached-people: tsc's `file(line,col):` unread means every TypeScript finding drops before the agent sees it.
     #[test]
     fn parse_output_reads_tsc_parens_where_colon_finds_nothing() {
         let (errors, hints) = parse_output(
@@ -189,7 +189,6 @@
         assert_eq!(crate::facts::catalog_default(COMMAND_KEY), Some(&serde_json::json!("auto")));
     }
 
-    /// danger: false-green: without this guard, plain `hint:` lines (including unknown future kinds) could be misread as
     /// real errors or silently dropped instead of split into the hint carrier.
     #[test]
     fn parse_output_splits_plain_hints_and_errors_without_misclassifying_unknown_hints() {
@@ -273,7 +272,6 @@ not an anchor line
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: a finding told beside the edit that repairs it reads as an error still standing.
     #[test]
     fn a_finding_of_the_file_about_to_be_edited_is_held_until_its_bytes_decide() {
         let dir = std::env::temp_dir().join(format!("g5-ec-held-unit-{}", std::process::id()));
@@ -314,7 +312,6 @@ not an anchor line
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: without this guard, deliver_findings surfaces stale findings after the edited file was
     /// modified or deleted, repeats unchanged findings, or breaks delivery of legacy rows lacking a content sha256.
     #[test]
     fn deliver_findings_drops_stale_sha_keeps_matching_once_and_delivers_legacy_rows() {
@@ -602,10 +599,7 @@ not an anchor line
         }
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn deliver_findings_judges_a_seen_file_by_its_own_answer_when_the_head_cache_is_full() {
         let dir = std::env::temp_dir().join(format!("g5-ec-cap-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         let repo = dir.join("repo");
@@ -674,6 +668,7 @@ not an anchor line
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn dropped_stale_finding_forgets_its_verdict_once_per_text_and_file_state() {
@@ -908,7 +903,6 @@ not an anchor line
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: a check thread panic that leaks its slot wedges the seat's gate and leaves later edits unchecked.
     #[test]
     fn freed_slot_returns_when_check_thread_panics() {
         let (tx, rx) = channel::<Msg>();
@@ -993,7 +987,6 @@ not an anchor line
         }
     }
 
-    /// danger: stuck: a sweep's many files held an agent's own edits from their check for a quarter of an hour
     #[test]
     fn an_edited_file_takes_a_free_slot_before_swept_files() {
         let (tx, _rx) = channel::<Msg>();
@@ -1012,7 +1005,6 @@ not an anchor line
         assert_eq!(turn, ["edited.rs", "swept-early.rs", "swept-late.rs"]);
     }
 
-    /// danger: false-green: one question about many files calls a file clean whose text changed after it was put
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_changed_after_a_question_about_many_is_asked_again_and_never_clean() {
@@ -1197,7 +1189,7 @@ not an anchor line
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: waited editcheck retries re-read and re-hash the edited file on every busy-gate or cooldown tick
+    /// danger: revert: waited editcheck retries re-read and re-hash the edited file on every busy-gate or cooldown tick
     #[cfg(target_os = "linux")]
     #[test]
     fn editcheck_wait_retries_reuse_sha256_without_rereading_file() {
@@ -1280,7 +1272,7 @@ not an anchor line
         }
     }
 
-    /// danger: false-green: a `new_only` shell sweep gated `from..head` committed files on `lately()`, dropping
+    /// danger: reached-people: a `new_only` shell sweep gated `from..head` committed files on `lately()`, dropping
     /// files whose ctime preceded the prior sweep before overwriting `head`, so turn-end `Stop` never saw them.
     #[test]
     fn new_only_sweep_keeps_committed_files_even_when_ctime_precedes_last_sweep() {
@@ -1404,7 +1396,6 @@ not an anchor line
         assert!(ran, "the post-write sweep must schedule the new file; log={seen:?}");
     }
 
-    /// danger: false-green: a helper's cwd is its seat dir rather than its claimed checkout; if a shell sweep is
     /// skipped by the 20s interval or a full line, turn-end `sweep(..., true)` must still sweep `EDITED` checkouts.
     #[test]
     fn turn_end_sweep_also_sweeps_edited_checkouts_outside_cwd() {
@@ -1475,7 +1466,7 @@ not an anchor line
         assert!(ran, "turn-end sweep must also sweep EDITED checkouts outside cwd/PWD; log={seen:?}");
     }
 
-    /// danger: stuck: a single panic or dead worker in `sweep_edited` previously left its `OnceLock` sender
+    /// danger: reached-people: a single panic or dead worker in `sweep_edited` previously left its `OnceLock` sender
     /// permanently disconnected, killing host-wide shell sweeps until daemon restart.
     #[test]
     fn sweep_line_survives_worker_panic_and_respawns_after_disconnect() {

@@ -222,26 +222,6 @@ mod tests {
     }
 
     #[test]
-    fn own_work_shells_are_listed_beside_running_never_counted_in_it() {
-        let rows = vec![
-            row(&[("running", Value::Bool(true))]),
-            row(&[("running", Value::Bool(true))]),
-        ];
-        let shells = SessionShells {
-            own: vec![shell("bwork001", true), shell("bwait001", false)],
-            own_work: 1,
-            ..SessionShells::default()
-        };
-        // N running counts the two rows only, never + own_work.
-        assert_eq!(running_total(&rows, Some(&shells)), 2);
-        let head = counts(&rows, Some(&shells));
-        assert!(head.contains("2 running"), "{head}");
-        assert!(!head.contains("3 running"), "an own shell counted as a lane: {head}");
-        assert!(head.contains("2 background shells, not lanes (1 working)"), "{head}");
-        assert!(!head.contains("the session itself holds"), "{head}");
-    }
-
-    #[test]
     fn an_unread_source_reads_unknown_naming_why_never_a_confident_zero() {
         let rows = vec![row(&[("running", Value::Null)])];
         let shells = SessionShells::unread("the process table did not read (proc gone)");

@@ -50,6 +50,8 @@ use crate::{Call, EvaluationError, Event, Judgment, RuleHost, Verdict};
 
 /// Default maximum shell command length in characters before `max-command-chars` refuses.
 pub const DEFAULT_MAX_COMMAND_CHARS: usize = 32_768;
+/// The maximum shell command length in characters.
+pub const MAX_COMMAND_CHARS: usize = 400_000;
 /// Default summary character cap for rewritten shell commands.
 pub const DEFAULT_SUMMARY_CHARS: usize = 200;
 /// Engine identity pinned into `SnapshotId`.
@@ -230,7 +232,7 @@ impl ChainConfig {
         if self.max_command_chars != DEFAULT_MAX_COMMAND_CHARS {
             self.max_command_chars
         } else {
-            self.setting_usize("judge.max_command_chars", self.max_command_chars)
+            MAX_COMMAND_CHARS
         }
     }
 
@@ -239,7 +241,7 @@ impl ChainConfig {
     }
 
     pub fn effective_refusal_max_chars(&self) -> usize {
-        self.setting_usize("judge.refusal_max_chars", DEFAULT_REFUSAL_MAX_CHARS)
+        DEFAULT_REFUSAL_MAX_CHARS
     }
 
     pub fn effective_capacity_rungs(&self) -> Vec<String> {
@@ -352,7 +354,6 @@ pub struct ProductionRuleHost {
     apart_tracker: Option<Arc<ApartTracker>>,
     expected_engine: String,
     executor: EffectExecutor,
-    door_store: Arc<DoorStoreWarmService>,
     config: ChainConfig,
     live_settings: Arc<crate::facts::LiveSettings>,
     call_seq: AtomicU64,
@@ -408,7 +409,7 @@ impl ProductionRuleHost {
             let loaded = load_rules_dir(
                 rules_dir,
                 &config,
-                Arc::clone(&door_store),
+                door_store,
                 &live_settings,
                 &lane,
             )?;
@@ -435,7 +436,6 @@ impl ProductionRuleHost {
             apart_tracker,
             expected_engine: QUICKJS_ENGINE_ID.to_string(),
             executor,
-            door_store,
             config,
             live_settings,
             call_seq: AtomicU64::new(1),
@@ -461,17 +461,11 @@ impl ProductionRuleHost {
         manifest: Option<PinnedManifest>,
         expected_engine: impl Into<String>,
     ) -> Result<Self, String> {
-        let door_store = Arc::new(
-            DoorStoreWarmService::start(config.door_store_config)
-                .map_err(|e| format!("door_store start: {e}"))?,
-        );
         let live_settings = Arc::new(crate::facts::LiveSettings::new(
             config.global_dir.clone(),
             config.release_root.clone(),
             config.settings.clone(),
         ));
-        // The global scope is warm before the front listens; a project's own scope fills at its first call.
-        door_store.warm_scope(&crate::door_index::scope_dir(&config.global_dir, &live_settings.current(), None));
         let sink = Arc::new(
             FleetEffectSink::new(&config.state_root, config.effects_config.clone())
                 .with_notes_root(&config.global_dir)
@@ -498,7 +492,6 @@ impl ProductionRuleHost {
             apart_tracker: None,
             expected_engine: expected_engine.into(),
             executor,
-            door_store,
             config,
             live_settings,
             call_seq: AtomicU64::new(1),
@@ -561,10 +554,6 @@ impl ProductionRuleHost {
         let cfg = self.config.inject_config.clone().with_settings(&|key| live.get(key).cloned());
         let cadence = crate::settle::prompt::Cadence { turns: cfg.pinned_redeliver_every_turns, notices: cfg.pinned_redeliver_every_notices };
         (cfg.pinned_once_per_context, cadence)
-    }
-
-    pub fn door_store(&self) -> &DoorStoreWarmService {
-        &self.door_store
     }
 
     /// Loaded rung metadata table, each rung's skipped-deferral spots marked `advisory` ([`crate::deferral`]).

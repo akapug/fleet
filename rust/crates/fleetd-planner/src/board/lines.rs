@@ -187,9 +187,6 @@ pub(super) fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<Stri
     }
     out.extend(strs(&got["declared"]));
     out.extend(strs(&got["api_credit"]["lines"]));
-    if let Ok(sum) = serde_json::from_value::<fleetd_tasks::brief::DailySummary>(got["tier_briefs"].clone()) {
-        out.push(fleetd_tasks::brief::daily_line(&sum));
-    }
     out.extend(crate::familyboard::lines(got["family_lanes"].as_array().map(Vec::as_slice).unwrap_or_default()));
     let go_limits = &got["go_limits"];
     if !go_limits.is_null() {

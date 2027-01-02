@@ -115,3 +115,54 @@ fn rail_commands_handle_help_and_incomplete_invocations_without_git() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_cut_staged_read_is_not_a_clean_pass_in_any_rail() {
+    use std::os::unix::fs::PermissionsExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("rail-cut-read-{}-{nanos}", std::process::id()));
+    let (bin, root, log) = (
+        base.join("bin"),
+        base.join("repo"),
+        base.join("git-calls.log"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let fake = bin.join("git");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_GIT_LOG\"\n/usr/bin/head -c 8388608 /dev/zero\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut repo = Repo::at(&root);
+    repo.env = vec![
+        ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+        ("FAKE_GIT_LOG".into(), log.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+    ];
+    for verb in [
+        "runner-manifest",
+        "seam-declare",
+        "change-note",
+        "help-companion",
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let rc = invoke(&repo, verb, &["--staged".into()], &mut out, &mut err);
+        assert_eq!(rc, 0, "{verb}: a cut read must warn, not refuse or pass");
+        assert!(out.is_empty(), "{verb}: {out:?}");
+        let warning = String::from_utf8(err).unwrap();
+        assert!(
+            warning.contains("WARNING:") && warning.contains("NOT taken"),
+            "{verb}: a cut read was taken as an answer: {warning}"
+        );
+    }
+    // The fake git really answered: the stand-down above read a cut stream,
+    // not a spawn failure.
+    assert!(std::fs::metadata(&log).is_ok_and(|m| m.len() > 0));
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -15,7 +15,6 @@ pub const NOW_EXIT_DEFAULT_S: f64 = 60.0;
 /// Shipped poll interval while waiting for the old process to exit on `relaunch --now` (2 s).
 pub const NOW_LOOK_DEFAULT_S: f64 = 2.0;
 pub const ESCAPE: &str = "\u{1b}";
-pub const ENTER: &str = "\r";
 
 /// How the old process is ended.
 pub enum Stop<'a> {
@@ -1198,7 +1197,7 @@ mod stop_escalation_tests {
         stop_first(host, "demo", &Map::new(), census, Path::new("/proc"), how, &|| Ok(()), &bounds, "fleet seat stop", &mut clock)
     }
 
-    // danger: stuck: "stopped" is said and what the agent started works on.
+    // danger: reached-people: "stopped" is said and what the agent started works on.
     #[test]
     fn a_stop_leaves_nothing_the_agent_started_running_unnamed() {
         let child = |trap: &str| format!("setsid sh -c '{trap} echo $$; exec sleep 60' &");

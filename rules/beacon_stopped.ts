@@ -1,13 +1,3 @@
-// THE REGISTRY IS THE HOST'S READ. The rule asks three facts and reads no file: beacon.stopped(seat) the seat's
-// stopped record inside its TTL, as `registry.stopped` answers it, or null beacon.wake_state(seat, session)
-// `{state, standing}`: `registry.wake_state(seat, session)`'s word ("waking", "registered", "none" or "unread")
-// and `registry.registered_waits(seat)` as [pid, start time] pairs. A registry that will not list answers "unread"
-// with nothing standing, as Python's `except` does, and is never an error. fleetd adds `arm`, the seat's own
-// beacon in words (its `beacons.arm_recipes` recipe: a Monitor only where the recipe follows, else the one-shot):
-// Python told every seat to run a one-shot, "or Monitor --follow for a burst", which leaves an agy or pi seat deaf
-// (row 6d973f). seat.chat_session the session whose chat cursors belong to the caller, or null
-// (`_seat.chat_session`: RULES.md lists it built, host.d.ts's table and the Rust host do not carry it yet)
-//
 // THE LATCH. Python keeps `_SAID`, one table for the process: a line is said once per (seat, chat session, the record's
 // `at`), 64 marks, the oldest dropped first. A rule's world is dropped after each call, so the latch is the host's
 // per-session state (`state.session` + `set_state`, as angle-wait keeps its `_SESSIONS`), the marks travelling in it as
@@ -103,7 +93,7 @@ function warning(seat: string, row: Stopped, arm: string | null): string {
   const text = cause(row.how);
   const detail = typeof why === "string" && NOT_BLANK.test(why) && why !== text ? " (" + why + ")" : "";
   return "[fleet beacon] STOPPED without waking you: " + text + detail + ". Re-arm: " + (arm !== null ? arm
-    : "`fleet chat wait --seat " + seat + "` in background (Bash run_in_background, or Monitor --follow for a burst)") + ".";
+    : "`fleet chat wait --seat " + seat + "` in background (it stays up through working turns and exits only to wake the seat idle, so it is armed once per wake)") + ".";
 }
 
 /** The pairs a record's `waiters` names (`tuple(w) for w in row.get("waiters") or () if isinstance(w, (list, tuple)) and len(w) == 2`). */

@@ -104,7 +104,7 @@ fn newest_own_call(bytes: &[u8]) -> Option<OwnCall> {
                         && !b.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("repl_"))
                 })?;
                 let name = call.get("name").and_then(Value::as_str)?;
-                name == "Poll" || transcript::REPL_TOOLS.contains(&name)
+                name == "Poll" || name == "GetTask" || transcript::REPL_TOOLS.contains(&name)
             }
             _ => return None,
         };
@@ -1790,11 +1790,19 @@ fn pi_ledger_state(path: &Path) -> Option<PiLedgerKept> {
     if found.is_some() {
         row = found;
     } else if row.is_none() && !had_off && len > PI_LEDGER_FIRST_BYTES {
-        let start = len - PI_LEDGER_TAIL_BYTES.min(len);
-        bytes = read_span(path, start, len)?;
-        read += PI_LEDGER_TAIL_BYTES.min(len);
-        off = line_end(&bytes, start);
-        row = newest_start_row(&bytes);
+        // A seat that has worked long since its start writes its start row far from the end: one window back at a
+        // time until it is found. The result is kept, so this is read once.
+        let mut end = len;
+        while row.is_none() && end > 0 {
+            let start = end.saturating_sub(PI_LEDGER_TAIL_BYTES);
+            bytes = read_span(path, start, end)?;
+            read += end - start;
+            if end == len { off = line_end(&bytes, start); }
+            row = newest_start_row(&bytes);
+            // The window's first line may be cut: the next one ends after it, and reads it whole.
+            let cut = bytes.iter().position(|&b| b == b'\n').map(|i| start + i as u64 + 1).filter(|&n| n < end);
+            end = if start == 0 { 0 } else { cut.unwrap_or(start) };
+        }
     }
     let kept = PiLedgerKept { off, read, row };
     cache.insert(path.to_path_buf(), kept.clone());

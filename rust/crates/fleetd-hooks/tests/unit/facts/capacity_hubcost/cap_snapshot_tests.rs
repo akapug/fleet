@@ -183,7 +183,7 @@ fn merge_cap_snapshot_waits_on_the_publish_write_lock() {
         "merge_cap_snapshot wrote while the publish lock was held"
     );
     drop(held);
-    crate::testwait::until("merge_cap_snapshot to finish once the lock is free", || rx.recv().ok());
+    crate::testwait::until("merge_cap_snapshot to finish once the lock is free", || rx.try_recv().ok());
     worker.join().unwrap();
     let _ = std::fs::remove_dir_all(&global);
 }
@@ -281,7 +281,7 @@ fn clock_appends_only_the_change_and_replays_it_before_the_next_checkpoint() {
     assert!(fs::read(&path).unwrap() == initial, "the fresh checkpoint must not move");
     tick(now + 150.0);
     assert!(fs::read(&path).unwrap() == initial, "half-TTL checkpoint appends to delta sidecar without rewriting base");
-    let sig_150 = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+    let sig_150 = fleetd_infra::filecache::stat_key(&path).unwrap().unwrap();
     let disk = cached_foreign_book(&path, sig_150).unwrap().unwrap();
     assert_eq!(disk["rows"]["delta run"], live["rows"]["delta run"]);
     fs::write(&path, "{}").unwrap();
@@ -361,7 +361,7 @@ fn clock_half_ttl_checkpoints_append_delta_instead_of_rewriting_full_book() {
 
     // Cold/foreign disk-only reader (bypassing in-process published::BOOKS) past base TTL (now + 350s)
     // must replay the delta sidecar and see fresh published_at plus both appended delta shapes.
-    let sig = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+    let sig = fleetd_infra::filecache::stat_key(&path).unwrap().unwrap();
     let disk_doc = cached_foreign_book(&path, sig).expect("foreign read").expect("book present");
     let disk_pub_at = disk_doc["published_at"].as_f64().unwrap();
     assert!(
@@ -409,7 +409,7 @@ fn clock_half_ttl_checkpoints_append_delta_instead_of_rewriting_full_book() {
     let dropped = shared.compact_batched(&trim_conf, now + 3610.0).expect("trim compact");
     assert!(dropped.dropped_shapes > 0);
     tick(now + 3750.0);
-    let sig2 = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+    let sig2 = fleetd_infra::filecache::stat_key(&path).unwrap().unwrap();
     let after_trim = cached_foreign_book(&path, sig2).expect("foreign read after trim").expect("book present");
     assert!(after_trim["rows"].as_object().unwrap().len() <= 100, "trimmed shapes must be dropped via delta tombstones or compaction");
     assert!(after_trim["rows"].get("delta-2 run").is_some(), "most recently seen delta shape stays");

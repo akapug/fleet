@@ -655,7 +655,7 @@ impl Watch {
         let mut seat_memo: BTreeMap<String, String> = BTreeMap::new();
         for room in rooms {
             self.due.remove(&room);
-            let checked = read_checked(store, &room);
+            let checked = read_checked_render(store, &room);
             if checked.fault.as_deref() == Some("unreadable") {
                 continue;
             }
@@ -756,7 +756,7 @@ mod tests {
     }
 
     fn room_rows(store: &ChatStore, room: &str) -> Vec<Row> {
-        crate::rows::read_checked(store, room).rows.clone()
+        crate::rows::read_checked_render(store, room).rows.clone()
     }
 
     #[test]
@@ -1324,7 +1324,6 @@ mod tests {
             .collect()
     }
 
-    // danger: stuck: a misread or unbounded hour would silence a stalled meeting for good.
     /// `--until` reads one hour or instant ahead, and no hour holds a meeting past a day from the row naming it.
     #[test]
     fn an_until_hour_reads_on_the_owners_clock_and_holds_at_most_a_day() {
@@ -1384,7 +1383,6 @@ mod tests {
         }
     }
 
-    // danger: stuck: live slots memos carry `"project": null`, which short-circuited the roster fallback and skipped valid seats.
     #[test]
     fn a_later_stall_falls_back_to_roster_when_slots_memo_project_is_null_or_empty() {
         for raw_proj in [Value::Null, Value::String(String::new())] {
@@ -1480,7 +1478,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: without these guards, auto-close would prematurely kill meetings still waiting on an awake seat,
+    // danger: reached-people: without these guards, auto-close would prematurely kill meetings still waiting on an awake seat,
     // meetings whose lead never posted an outcome, or solo code-review MELD SUBMITs waiting for their first reviewer.
     #[test]
     fn resting_autoclose_guards_awake_no_outcome_desired_down_and_review_submit() {
@@ -1544,7 +1542,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a silence read as consent over an open objection, a missing review countersign or a said hour
     // would end a meeting that still waits for its answer.
     #[test]
     fn a_meeting_its_convener_closed_ends_at_the_stall_when_nobody_objects() {

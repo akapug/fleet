@@ -47,8 +47,9 @@ pub(crate) type Later<'a> = (Card, Box<dyn FnOnce(&mut super::Queues, Read) -> c
 pub(crate) enum Read {
     /// No card to read, or the check is off.
     Off,
-    Said,
-    /// Filed, and its author is told these words.
+    /// A newcomer said it back, in these words.
+    Said(String),
+    /// Sent back to its author with these words, and not filed.
     Remark(String),
     /// Filed unread, for this reason.
     Unread(String),
@@ -147,13 +148,13 @@ fn said_back(ask: &dyn Fn(&str, &str) -> Result<String, String>, card: &Card) ->
             None => return Err(unreadable()),
         }
     }
-    Ok(Read::Said)
+    Ok(Read::Said(said))
 }
 
 fn remark(what: &str, said: &str) -> Read {
     Read::Remark(format!(
-        "a newcomer did not understand: {what}. Our own model read the card and said:\n{said}\nThe card is filed all the same. \
-A first line that names the thing and what he is to do, why only he can do it and what happens if he does nothing, in words \
-a newcomer knows, reads better."
+        "a newcomer did not understand: {what}. Our own model read the card and said:\n{said}\n\
+To fix it: a first line that names the thing and what he is to do, then why only he can do it and what happens if he does \
+nothing, in words a newcomer knows."
     ))
 }

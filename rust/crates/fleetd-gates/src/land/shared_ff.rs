@@ -508,7 +508,6 @@ mod tests {
         }
     }
 
-    /// danger: stuck: live fleetd-front spawns 8-30 git/min in shared_ff.rs:184; checking an already-current
     /// shared checkout must resolve HEAD/branch/gitdir in-process and only spawn git status (1 spawn, not 4).
     #[test]
     fn fast_forward_already_current_only_spawns_status() {

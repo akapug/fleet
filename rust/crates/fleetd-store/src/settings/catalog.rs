@@ -271,6 +271,13 @@ impl Catalog {
         self.retired.get(key).map(String::as_str)
     }
 
+    /// Whether the first word of `key` begins a setting of this catalog, live or retired: `hub_cost` does, a typed `no` does not.
+    pub(super) fn family_known(&self, key: &str) -> bool {
+        key.split_once('.').is_some_and(|(family, _)| {
+            self.keys.keys().chain(self.retired.keys()).any(|k| k.split_once('.').is_some_and(|(f, _)| f == family))
+        })
+    }
+
     /// Why this door has no value of `key`: the place that does, else what retired it.
     pub fn absent_why(&self, key: &str) -> Option<String> {
         match self.read_elsewhere.get(key) {

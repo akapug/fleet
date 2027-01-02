@@ -7,16 +7,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod mount;
-mod pytop;
 mod sources;
 pub use mount::{mount, Door, Lead};
-pub use pytop::PyTop;
-pub use sources::{Look, OwnerAnswer, Presence};
+pub use sources::{Look, Presence};
 
 const HOUR: f64 = 3600.0;
 const DAY: f64 = 86_400.0;
 pub const PREFIX: &str = "unearned-check/";
-pub const BAR: &str = "drift-bar/";
 pub const UNMEASURED_FILE: &str = "heal-unmeasured.json";
 
 /// The projection the labels and inject tails fold and `fleet q heal` reads.
@@ -50,23 +47,6 @@ fn head(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// A check's red episode still open, since it first went red.
-#[derive(Clone, Debug)]
-struct Open {
-    since: f64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct Check {
-    fires: Bucket,
-    drift: Bucket,
-    real: Bucket,
-    none: Bucket,
-    drift_episodes: Bucket,
-    fixes: Vec<Map<String, Value>>,
-    open: Option<Open>,
-}
-
 /// `lfires` are calibrate-labelled fires, `fires` the pinned lane's; `legit` the MEASURED unchanged labels, `unmeasured`
 /// the INFERRED ones; `cells` the words that fired it.
 #[derive(Clone, Debug, Default)]
@@ -81,14 +61,6 @@ struct Rule {
     forces: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug)]
-struct Land {
-    at: f64,
-    sha: String,
-    by: Value,
-    cost: Value,
-}
-
 /// One heal source's read as the readout names it: its fault and the rows it skipped.
 #[derive(Clone, Debug, Default)]
 pub struct SourceRead {
@@ -100,9 +72,7 @@ pub struct SourceRead {
 
 #[derive(Clone, Debug, Default)]
 pub struct HealState {
-    checks: BTreeMap<String, Check>,
     rules: BTreeMap<String, Rule>,
-    lands: Vec<Land>,
     seen: BTreeMap<i64, HashSet<String>>,
     pinned_turns: Bucket,
     pinned_overflow: Bucket,
@@ -115,29 +85,19 @@ pub struct HealState {
 #[derive(Clone, Debug)]
 pub struct HealSettings {
     pub window_days: f64,
-    pub check_drift_fires: i64,
-    pub check_real_max: i64,
     pub rule_min_fires: i64,
     pub rule_legit_share: f64,
     pub refusal_min_fires: i64,
     pub refusal_legit_share: f64,
     pub pinned_overflow_share: f64,
-    pub drift_bar_fires: i64,
-    pub drift_bar_window_days: f64,
-    pub stake_lands: i64,
     pub max_open: usize,
     pub answer_hours: f64,
     pub answer_text: String,
     pub lead_seat: String,
-    pub page_retry_s: f64,
     /// The git pathspecs a refusal's opening words are searched in at the running commit.
     pub guard_source_paths: Vec<String>,
 }
 
-/// Minimum drift fires on a check before heal judges it unearned.
-const CHECK_DRIFT_FIRES: i64 = 3;
-/// Maximum real fires allowed on a check before heal stops calling it noise.
-const CHECK_REAL_MAX: i64 = 0;
 /// Minimum fires on a rule before heal judges its legitimate share.
 const RULE_MIN_FIRES: i64 = 5;
 /// Minimum fires on a refusal before heal judges its legitimate share.
@@ -162,20 +122,13 @@ impl HealSettings {
     }
 
     pub fn from_values(values: &Map<String, Value>) -> HealSettings {
-        /// Minimum landings before heal stakes a drift claim.
-        const HEAL_STAKE_LANDS: i64 = 20;
         HealSettings {
             window_days: 7.0,
-            check_drift_fires: CHECK_DRIFT_FIRES,
-            check_real_max: CHECK_REAL_MAX,
             rule_min_fires: RULE_MIN_FIRES,
             rule_legit_share: 1.0,
             refusal_min_fires: REFUSAL_MIN_FIRES,
             refusal_legit_share: REFUSAL_LEGIT_SHARE,
             pinned_overflow_share: PINNED_OVERFLOW_SHARE,
-            drift_bar_fires: 2,
-            drift_bar_window_days: 7.0,
-            stake_lands: HEAL_STAKE_LANDS,
             max_open: 10,
             answer_hours: 24.0,
             answer_text: "24".to_owned(),
@@ -183,7 +136,6 @@ impl HealSettings {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            page_retry_s: 300.0,
             guard_source_paths: GUARD_SOURCE_PATHS.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -202,12 +154,6 @@ impl HealState {
         let cut = hour.saturating_sub((window_days * 24.0).trunc() as i64).saturating_sub(1);
         self.seen = self.seen.split_off(&cut);
         let since = cut as f64 * HOUR;
-        self.checks.retain(|_, c| {
-            for b in [&mut c.fires, &mut c.drift, &mut c.drift_episodes, &mut c.real, &mut c.none] {
-                prune(b, since);
-            }
-            [&c.fires, &c.drift, &c.drift_episodes, &c.real, &c.none].iter().any(|b| !b.is_empty()) || c.open.is_some()
-        });
         self.rules.retain(|_, r| {
             for b in [&mut r.fires, &mut r.lfires, &mut r.legit, &mut r.unmeasured, &mut r.helped, &mut r.harm] {
                 prune(b, since);
@@ -221,7 +167,6 @@ impl HealState {
         for b in [&mut self.pinned_turns, &mut self.pinned_overflow, &mut self.pinned_held] {
             prune(b, since);
         }
-        self.lands.retain(|l| l.at >= since);
     }
 
     pub fn apply(&mut self, etype: &str, at: f64, key: &str, data: &Value, window_days: f64) {
@@ -235,37 +180,6 @@ impl HealState {
         }
         let text = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         match etype {
-            "check.outcome" => {
-                for item in data.get("red").and_then(Value::as_object).into_iter().flat_map(Map::keys) {
-                    let c = self.checks.entry(item.clone()).or_default();
-                    add(&mut c.fires, at, 1);
-                    let since = c.open.as_ref().map_or(at, |o| o.since);
-                    c.open = Some(Open { since });
-                }
-            }
-            "check.fixed" => {
-                let c = self.checks.entry(text("item")).or_default();
-                c.open = None;
-                let verdict = text("verdict");
-                let n = if verdict == "REAL" { 1 } else { int(data.get("fires")) };
-                add(
-                    match verdict.as_str() {
-                        "DRIFT" => &mut c.drift,
-                        "REAL" => &mut c.real,
-                        _ => &mut c.none,
-                    },
-                    at,
-                    n,
-                );
-                if verdict == "DRIFT" {
-                    add(&mut c.drift_episodes, at, 1);
-                }
-                let mut fix = data.as_object().cloned().unwrap_or_default();
-                fix.insert("at".into(), at.into());
-                c.fixes.push(fix);
-                let over = c.fixes.len().saturating_sub(5);
-                c.fixes.drain(..over);
-            }
             "rule.label" => {
                 let r = self.rules.entry(text("rule")).or_default();
                 let force = text("force");
@@ -305,17 +219,6 @@ impl HealState {
                     add(&mut r.fires, at, 1);
                 }
             }
-            "land.cost" => {
-                let sha = text("sha");
-                let from = self.lands.len().saturating_sub(200);
-                if self.lands[from..].iter().any(|x| x.sha == sha) {
-                    return;
-                }
-                let get = |k: &str| data.get(k).cloned().unwrap_or(Value::Null);
-                self.lands.push(Land { at, sha, by: get("by"), cost: get("cost") });
-                let over = self.lands.len().saturating_sub(2000);
-                self.lands.drain(..over);
-            }
             _ => {}
         }
     }
@@ -326,17 +229,12 @@ struct Row {
     item: String,
     kind: &'static str,
     fires: i64,
-    drift: i64,
-    real: i64,
-    none: i64,
     legit: i64,
     unmeasured: i64,
     helped: i64,
     harm: i64,
     forces: Vec<String>,
     pinned: bool,
-    open: Option<f64>,
-    fixes: Vec<Map<String, Value>>,
     turns: i64,
     held: i64,
     rules: Vec<Row>,
@@ -349,23 +247,8 @@ struct Row {
 
 fn rank(kind: &str) -> u8 {
     match kind {
-        "check" => 0,
-        "refusal" => 1,
-        _ => 2,
-    }
-}
-
-fn check_row(item: &str, c: &Check, since: f64) -> Row {
-    Row {
-        item: item.into(),
-        kind: "check",
-        fires: sum(&c.fires, since),
-        drift: sum(&c.drift, since),
-        real: sum(&c.real, since),
-        none: sum(&c.none, since),
-        open: c.open.as_ref().map(|o| o.since),
-        fixes: c.fixes.clone(),
-        ..Row::default()
+        "refusal" => 0,
+        _ => 1,
     }
 }
 
@@ -412,15 +295,6 @@ fn judge(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, Vec<Row>, 
     let presence = state.presence.as_deref();
     let look = |item: &str, last: Option<f64>| presence.map_or(sources::Look::Present, |p| p.look(item, last));
     let (mut out, mut blind, mut harmful, mut pinned) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (item, c) in &state.checks {
-        let row = check_row(item, c, since);
-        if row.drift >= s.check_drift_fires && row.real <= s.check_real_max {
-            // PENDING and `gone` hold the row back; present and `since` (a refusal's shape changed) still convict.
-            if matches!(look(item, None), sources::Look::Present | sources::Look::Since { .. }) {
-                out.push(row);
-            }
-        }
-    }
     for (rule, r) in &state.rules {
         let row = rule_row(rule, r, since);
         if row.fires == 0 {
@@ -481,82 +355,12 @@ fn judge(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, Vec<Row>, 
     out.sort_by(|a, b| {
         rank(a.kind)
             .cmp(&rank(b.kind))
-            .then_with(|| b.drift.saturating_add(b.fires).cmp(&a.drift.saturating_add(a.fires)))
+            .then_with(|| b.fires.cmp(&a.fires))
             .then_with(|| a.item.cmp(&b.item))
     });
     blind.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| b.fires.cmp(&a.fires)).then_with(|| a.item.cmp(&b.item)));
     harmful.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| b.harm.cmp(&a.harm)).then_with(|| a.item.cmp(&b.item)));
     (out, blind, harmful)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BarOwner {
-    Pending,
-    Seat { seat: String, why: Option<String> },
-    /// No declaration and no episode: the caller falls back to the lead.
-    None,
-}
-
-pub fn bar_owner(item: &str, presence: Option<&sources::Presence>) -> BarOwner {
-    let Some(presence) = presence else { return BarOwner::None };
-    match presence.owner(item) {
-        sources::OwnerAnswer::Pending => BarOwner::Pending,
-        sources::OwnerAnswer::Seat(seat) => BarOwner::Seat { seat, why: Some("declared in the test's own source".into()) },
-        sources::OwnerAnswer::NoSeat => BarOwner::None,
-    }
-}
-
-pub fn bar_window(now: f64, window_days: f64) -> (f64, f64) {
-    let width = window_days * DAY;
-    let start = (now / width).floor() * width;
-    (start, start + width)
-}
-
-fn over_bar(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, f64) {
-    let (start, end) = bar_window(now, s.drift_bar_window_days);
-    let mut out = Vec::new();
-    for (item, c) in &state.checks {
-        let n = sum(&c.drift_episodes, start);
-        if n >= s.drift_bar_fires {
-            out.push(Row { drift: n, ..check_row(item, c, start) });
-        }
-    }
-    out.sort_by(|a, b| b.drift.cmp(&a.drift).then_with(|| a.item.cmp(&b.item)));
-    (out, end)
-}
-
-/// The mean measured cost of a run of lands: test seconds, modules, hub cpu seconds and how many lands.
-struct Mean {
-    test_s: Option<f64>,
-    modules: Option<f64>,
-    cpu_s: Option<f64>,
-    lands: usize,
-}
-
-fn stakes(state: &HealState, n: i64) -> (Option<Mean>, Option<Mean>) {
-    let measured: Vec<&Land> = state.lands.iter().filter(|x| truthy(Some(&x.cost))).collect();
-    let mean = |rows: &[&Land]| {
-        if rows.is_empty() {
-            return None;
-        }
-        let avg = |k: &str| {
-            let vals: Vec<f64> = rows
-                .iter()
-                .filter_map(|r| match r.cost.get(k) {
-                    Some(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
-                    Some(v) => v.as_f64(),
-                    None => None,
-                })
-                .collect();
-            (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
-        };
-        Some(Mean { test_s: avg("test_s"), modules: avg("modules"), cpu_s: avg("cpu_s"), lands: rows.len() })
-    };
-    let take = usize::try_from(n).unwrap_or(0);
-    let len = measured.len();
-    let r0 = len.saturating_sub(take);
-    let b0 = r0.saturating_sub(take);
-    (mean(&measured[r0..]), mean(&measured[b0..r0]))
 }
 
 fn hm(at: Option<f64>) -> String {
@@ -594,32 +398,6 @@ fn describe(row: &Row) -> String {
             "pinned-lane: the pinned set does not fit the inject cap on {} of {} measured turns ({} more turns held the rules in context, which is the dedup and not the cap); {} pinned rules whose help is UNMEASURED, not zero (calibrate labels no pinned fire): {}",
             row.fires, row.turns, row.held, row.rules.len(), rules.join(", ")
         );
-    }
-    if row.kind == "check" {
-        let is_drift = |f: &&Map<String, Value>| f.get("verdict").and_then(Value::as_str) == Some("DRIFT");
-        let fix = row.fixes.iter().rfind(is_drift).or(row.fixes.last());
-        let tail = fix.map_or(String::new(), |fix| {
-            let s = |k: &str| fix.get(k).map(py_str).unwrap_or_default();
-            let commits: Vec<&Value> = fix.get("commits").and_then(Value::as_array).into_iter().flatten().collect();
-            let shas: Vec<String> = commits.iter().take(3).map(|c| head(&c.get("sha").map(py_str).unwrap_or_default(), 10)).collect();
-            let subject = commits.first().map(|c| head(&c.get("subject").map(py_str).unwrap_or_default(), 60)).unwrap_or_default();
-            let words = |k: &str| {
-                let w: Vec<String> = fix.get(k).and_then(Value::as_array).into_iter().flatten().map(py_str).collect();
-                if w.is_empty() { "?".into() } else { w.join(" ") }
-            };
-            format!(
-                "; {} fix of {} fires: {} ({}), red from {}, lanes that made it {}, fixed it {}",
-                s("verdict"),
-                int(fix.get("fires")),
-                if shas.is_empty() { "-".into() } else { shas.join(",") },
-                if subject.is_empty() { "no commit".into() } else { subject },
-                head(&s("first_tip"), 10),
-                words("made_by"),
-                words("fixed_by")
-            )
-        });
-        let red = row.open.map_or(String::new(), |since| format!(", red now since {}", hm(Some(since))));
-        return format!("{}: {} red fires, {} of them drift, {} real catches{red}{tail}", row.item, row.fires, row.drift, row.real);
     }
     let changed = row.changed.map_or(String::new(), |at| format!(" since its source changed {}", hm(Some(at))));
     if row.kind == "refusal" {
@@ -703,29 +481,17 @@ pub fn query(state: &HealState, args: &[String], now: f64, s: &HealSettings, aro
         }
     };
     let take = |n: usize| if top >= 0 { (top as usize).min(n) } else { n.saturating_sub(top.unsigned_abs() as usize) };
-    let (recent, before) = stakes(state, s.stake_lands);
-    let cost = |m: &Option<Mean>| match m {
-        None => "UNKNOWN (no land row carries a cost yet)".to_string(),
-        Some(m) => {
-            let f = |v: Option<f64>, p: usize| v.map_or("?".into(), |v| format!("{v:.p$}"));
-            format!("test {} s, {} modules, hub cpu {} s ({} lands)", f(m.test_s, 0), f(m.modules, 0), f(m.cpu_s, 1), m.lands)
-        }
-    };
     let count = |k: &str| rows.iter().filter(|r| r.kind == k).count();
-    let mut out = vec![
-        format!(
-            "self-healing over {}d: {} unearned (checks {}, rules {}, refusals {}); {} not measurable; {} harmful; {} open obligation(s)",
-            g(s.window_days),
-            rows.len(),
-            count("check"),
-            count("rule"),
-            count("refusal"),
-            blind.len(),
-            bad.len(),
-            around.obligations.len()
-        ),
-        format!("land cost, last {0} lands: {1}; the {0} before: {2}", s.stake_lands, cost(&recent), cost(&before)),
-    ];
+    let mut out = vec![format!(
+        "self-healing over {}d: {} unearned (rules {}, refusals {}); {} not measurable; {} harmful; {} open obligation(s)",
+        g(s.window_days),
+        rows.len(),
+        count("rule"),
+        count("refusal"),
+        blind.len(),
+        bad.len(),
+        around.obligations.len()
+    )];
     let census: Vec<Row> =
         state.rules.iter().filter(|(_, r)| sum(&r.harm, since) > 0).map(|(rule, r)| rule_row(rule, r, since)).collect();
     let heal_read = |name: &str| ["labels", "inject", "inject.1"].contains(&name);
@@ -761,39 +527,11 @@ pub fn query(state: &HealState, args: &[String], now: f64, s: &HealSettings, aro
     if let Some(said) = unmeasured_record_summary(around.record.as_deref(), &faults) {
         out.push(format!("  {said}"));
     }
-    let (bar, bar_end) = over_bar(state, now, s);
-    out.push(format!(
-        "drift bar over {}d to {} (fires >= {}): {} test(s) past it",
-        g(s.drift_bar_window_days),
-        hm(Some(bar_end)),
-        s.drift_bar_fires,
-        bar.len()
-    ));
-    out.extend(bar[..take(bar.len())].iter().map(|r| format!("  {}: drift {}", r.item, r.drift)));
-    if args.iter().any(|a| a == "--all") {
-        out.push("checks that went red in the window:".into());
-        for (item, c) in &state.checks {
-            let r = check_row(item, c, since);
-            if r.fires > 0 {
-                let red = if r.open.is_some() { ", red now" } else { "" };
-                out.push(format!("  {item}: {} fires, drift {}, real {}, no fix {}{red}", r.fires, r.drift, r.real, r.none));
-            }
-        }
-    }
     if around.obligations.is_empty() {
         out.push("open obligations: none".into());
     } else {
         out.push("open obligations:".into());
         out.extend(around.obligations.iter().map(|l| format!("  {l}")));
-    }
-    let lands: Vec<&Land> = state.lands.iter().filter(|x| truthy(Some(&x.cost))).collect();
-    if !lands.is_empty() {
-        out.push("stakes (newest lands):".into());
-        for x in &lands[lands.len().saturating_sub(8)..] {
-            let by = if truthy(Some(&x.by)) { py_str(&x.by) } else { "-".into() };
-            let cost = fleetd_infra::pyjson::dumps_value(&x.cost, None, true);
-            out.push(format!("  {} {} @{by} {cost}", hm(Some(x.at)), head(&x.sha, 10)));
-        }
     }
     out.extend(around.loops.unwrap_or_default());
     Ok(out)
@@ -805,7 +543,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn expire_prunes_old_lands_and_rule_cells() {
+    fn expire_prunes_old_rule_cells() {
         let mut state = HealState::default();
         let t0 = 1_764_500_000.0;
         let window_days = 7.0;
@@ -816,13 +554,6 @@ mod tests {
             &json!({"rule": "store:r", "force": "whisper", "label": "ignored", "how": "MEASURED", "cell": ["old", "cell"]}),
             window_days,
         );
-        state.apply(
-            "land.cost",
-            t0,
-            "l1",
-            &json!({"sha": "1111111111111111111111111111111111111111", "by": "seat-a", "cost": {"test_s": 10}}),
-            window_days,
-        );
         let t1 = t0 + 10.0 * DAY;
         state.apply(
             "rule.label",
@@ -831,15 +562,6 @@ mod tests {
             &json!({"rule": "store:r", "force": "whisper", "label": "ignored", "how": "MEASURED", "cell": ["new", "cell"]}),
             window_days,
         );
-        state.apply(
-            "land.cost",
-            t1,
-            "l2",
-            &json!({"sha": "2222222222222222222222222222222222222222", "by": "seat-b", "cost": {"test_s": 20}}),
-            window_days,
-        );
-        assert_eq!(state.lands.len(), 1, "expired land was not pruned: {:?}", state.lands);
-        assert_eq!(state.lands[0].sha, "2222222222222222222222222222222222222222");
         let r = &state.rules["store:r"];
         assert!(!r.cells.contains_key("old cell"), "expired cell remained in Rule::cells: {:?}", r.cells);
         assert!(r.cells.contains_key("new cell"));
@@ -854,46 +576,36 @@ mod hardening_w2_tests {
     #[test]
     fn heal_apply_handles_extreme_negative_timestamp_without_overflow() {
         let mut state = HealState::default();
-        state.apply("check.outcome", 1_764_500_000.0, "k1", &json!({"red": {"c1": 1}}), 7.0);
-        state.apply("check.outcome", -1e20, "k2", &json!({"red": {"c1": 1}}), 7.0);
-        assert!(state.checks.contains_key("c1"));
+        state.apply(
+            "rule.label",
+            1_764_500_000.0,
+            "k1",
+            &json!({"rule": "store:r1", "force": "whisper", "label": "ignored", "how": "MEASURED"}),
+            7.0,
+        );
+        state.apply(
+            "rule.label",
+            -1e20,
+            "k2",
+            &json!({"rule": "store:r1", "force": "whisper", "label": "ignored", "how": "MEASURED"}),
+            7.0,
+        );
+        assert!(state.rules.contains_key("store:r1"));
     }
 
     #[test]
-    fn heal_query_handles_i64_min_stake_lands_and_extreme_fires() {
+    fn heal_query_handles_i64_min_rule_min_fires() {
         let mut state = HealState::default();
         let t0 = 1_764_500_000.0;
         state.apply(
-            "check.fixed",
+            "rule.label",
             t0,
             "k1",
-            &json!({"item": "chk.a", "verdict": "DRIFT", "fires": i64::MAX}),
-            7.0,
-        );
-        state.apply(
-            "check.fixed",
-            t0 + 1.0,
-            "k2",
-            &json!({"item": "chk.a", "verdict": "DRIFT", "fires": 10}),
-            7.0,
-        );
-        state.apply(
-            "check.fixed",
-            t0 + 2.0,
-            "k3",
-            &json!({"item": "chk.b", "verdict": "DRIFT", "fires": i64::MIN}),
-            7.0,
-        );
-        state.apply(
-            "land.cost",
-            t0,
-            "l1",
-            &json!({"sha": "1111111111111111111111111111111111111111", "by": "seat-a", "cost": {"test_s": 5}}),
+            &json!({"rule": "store:r1", "force": "whisper", "label": "ignored", "how": "MEASURED"}),
             7.0,
         );
         let mut s = HealSettings::from_values(&Map::new());
-        s.stake_lands = i64::MIN;
-        s.check_drift_fires = i64::MIN;
+        s.rule_min_fires = i64::MIN;
         let out = query(&state, &[], t0 + 10.0, &s, Around::default()).unwrap();
         assert!(!out.is_empty());
     }

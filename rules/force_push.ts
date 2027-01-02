@@ -191,7 +191,9 @@ function isNonPushingHeredocText(shell: ShellRead): boolean {
 
 function unreadDetail(shell: ShellRead): string {
   const why = shell.unread ?? "";
-  return typeof shell.unread_line === "number" ? why + ", line " + shell.unread_line : why;
+  const line = typeof shell.unread_line === "number" ? ", line " + shell.unread_line : "";
+  const col = (why === "quote" || why === "backtick") && typeof shell.unread_col === "number" ? ", column " + shell.unread_col : "";
+  return why + line + col;
 }
 
 export function judge(facts: Facts, host: Host): Verdict {

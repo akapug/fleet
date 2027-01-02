@@ -1,5 +1,6 @@
 
 mod offers;
+mod transport;
 
 use super::account::key_of;
 use super::*;
@@ -9,11 +10,12 @@ use fleetd_chat::store::slug;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::duty::{Call, CliAnswer};
 use fleetd_infra::fs::LockGuard;
-use fleetd_infra::roommark::{spoken, Known};
+use fleetd_infra::roommark::{spoken, Held, Known, FORGOTTEN};
 use fleetd_room::wire::{machine_key, HomeView, MachineView};
 use fleetd_line::{Callers, Curl, Disk, Home, Join, SELF};
 use fleetd_store::settings::products_write::{SetOpts, WordEdit, WordOp, WriteResult};
 use fleetd_store::settings::{catalog::Catalog, products::Product};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use super::votes;
 
@@ -40,32 +42,23 @@ const LEAST: Duration = Duration::from_secs(5);
 /// How long a line that ends is waited for: at most its last question to its home.
 const LET_GO: Duration = Duration::from_secs(45);
 
+/// The owner names a single route, not a set of sites the caller can choose between.
+fn move_route<'a>(setting: &'a str, project: &str, to: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (source, old, site, target) = fleetd_console::room_move_route(setting)?;
+    (source == project && site == to).then_some((old, site, target))
+}
+
 /// `args` begin with the room subcommand.
-pub(crate) fn serve(state_root: &Path, global: &Path, call: &Call<'_>, args: &[String]) -> CliAnswer {
-    // Only an injected fixture can exercise the writer. Never construct a live adapter here.
-    serve_with_move(state_root, global, call, args, None)
-}
-
-struct OfflineMove<'a> {
-    home: &'a fleetd_chat::shared_rooms::SharedRooms,
-    old: &'a str,
-    seed: &'a [u8; 32],
-    site: &'a mut dyn fleetd_chat::shared_rooms::MoveSite,
-}
-
-fn serve_with_move(state_root: &Path, global: &Path, call: &Call<'_>, args: &[String], offline: Option<OfflineMove<'_>>) -> CliAnswer {
+pub(crate) fn serve(store: &fleetd_chat::ChatStore, call: &Call<'_>, args: &[String]) -> CliAnswer {
+    let state_root = store.global_dir.as_path();
+    let global = store.settings_root();
     let usage = || USAGE.lines().map(str::to_owned).collect::<Vec<_>>();
     if asks_help(args) {
         return CliAnswer::out(0, usage());
     }
     let (verb, rest) = args.split_first().map_or(("", args), |(verb, rest)| (verb.as_str(), rest));
     if verb == "move" {
-        return move_command(rest, |project, to, action| {
-            let OfflineMove { home, old, seed, site } = offline.ok_or("offline stand-in only; no destination adapter is configured; nothing was changed")?;
-            let name = call.caller.filter(|caller| fleetd_infra::duty::is_owner_press(caller)).and_then(|caller| caller["name"].as_str())
-                .filter(|name| !name.is_empty()).ok_or("only an owner press on this console can move a room")?;
-            home.move_room(project, old, to, action, &fleets::owner(name.to_owned()), state_root, seed, site).map_err(|why| why.to_string())
-        });
+        return keeper_move(store, call.caller, rest);
     }
     let (projection, authored) = fleetd_store::registry_bindings::registry_paths(state_root, global);
     let here = Here { layers: &Layers { projection, authored }, state_root, global, call };
@@ -89,6 +82,42 @@ fn serve_with_move(state_root: &Path, global: &Path, call: &Call<'_>, args: &[St
     done.map_or_else(|why| CliAnswer::refuse(1, format!("fleet room {verb}: {why}")), |lines| CliAnswer::out(0, lines))
 }
 
+/// The signed-in page supplies three data fields, never caller evidence or arbitrary CLI words.
+pub(crate) fn page_move(store: fleetd_chat::ChatStore, owner: String) -> fleetd_console::LocalOp {
+    std::sync::Arc::new(move |action, fields| {
+        let field = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let mut args = vec![field("project"), "--to".to_owned(), field("to")];
+        match action {
+            "look" => (),
+            "apply" | "give-up" | "back" => args.push(format!("--{action}")),
+            _ => return Err("unknown room move action".to_owned()),
+        }
+        let caller = fleetd_infra::duty::owner_press(&owner, &[]);
+        let answer = keeper_move(&store, Some(&caller), &args);
+        if answer.rc != 0 { return Err(answer.notes.join("\n")); }
+        // Only `said` enters the door receipt. Keep the site's approval link on the owner's page.
+        Ok(json!({"ok":true, "said":format!("Room move: {action}."), "detail":answer.lines.join("\n")}))
+    })
+}
+
+fn keeper_move(store: &fleetd_chat::ChatStore, caller: Option<&Value>, args: &[String]) -> CliAnswer {
+    let state_root = store.global_dir.as_path();
+    let global = store.settings_root();
+    move_command(args, |project, to, action| {
+        const NO_ROUTE: &str = "offline stand-in only; no destination adapter is configured; nothing was changed";
+        let setting = Product::fleet(global, None, Catalog::shipped_fleet_arc())
+            .lookup_strict("chat.room_move", None).map_err(|_| NO_ROUTE)?;
+        let (old, configured, target) = setting.as_str().and_then(|s| move_route(s, project, to)).ok_or(NO_ROUTE)?;
+        let name = caller.filter(|caller| fleetd_infra::duty::is_owner_press(caller)).and_then(|caller| caller["name"].as_str())
+            .filter(|name| !name.is_empty()).ok_or("only an owner press on this console can move a room")?;
+        let mut site = transport::HttpsMoveSite::new(Some(configured), target).map_err(|_| NO_ROUTE)?;
+        let seed = fleetd_chat::agreement::load_machine_seed(store).map_err(|_| "the machine key did not read")?
+            .ok_or("no machine key for this keeper")?;
+        let home = fleetd_chat::SharedRooms::for_store(store);
+        home.move_room(project, old, to, action, &fleets::owner(name.to_owned()), state_root, &seed, &mut site).map_err(|why| why.to_string())
+    })
+}
+
 fn move_command(args: &[String], run: impl FnOnce(&str, &str, fleetd_chat::shared_rooms::MoveAction) -> Result<fleetd_chat::shared_rooms::MoveOutcome, String>) -> CliAnswer {
     use fleetd_chat::shared_rooms::{MoveAction, MoveOutcome};
     let usage = || CliAnswer::refuse(2, "usage: fleet room move PROJECT --to URL [--apply | --give-up | --back]".into());
@@ -103,10 +132,23 @@ fn move_command(args: &[String], run: impl FnOnce(&str, &str, fleetd_chat::share
     };
     match run(project, url, action) {
         Err(why) => CliAnswer::refuse(1, format!("fleet room move: {why}")),
-        Ok(MoveOutcome::Look { project, blockers }) if blockers.is_empty() => CliAnswer::out(0, vec![format!("site project {project}: no reported blockers; nothing was changed")]),
-        Ok(MoveOutcome::Look { blockers, .. }) => CliAnswer { lines: vec![], notes: blockers, rc: 1 },
-        Ok(MoveOutcome::PressRequired(link)) => CliAnswer::out(0, vec![format!("the site's owner must approve this computer: {link}; the room is not frozen")]),
-        Ok(MoveOutcome::Moved(id)) => CliAnswer::out(0, vec![format!("move {id} confirmed; the old home stays closed")]),
+        Ok(MoveOutcome::Look { project, mut blockers, notices }) => {
+            if !blockers.is_empty() {
+                blockers.extend(notices);
+                return CliAnswer { lines: vec![], notes: blockers, rc: 1 };
+            }
+            let mut lines = vec![format!("site project {project}: no reported blockers; nothing was changed")];
+            lines.extend(notices);
+            CliAnswer::out(0, lines)
+        }
+        Ok(MoveOutcome::PressRequired { link, mut notices }) => {
+            notices.push(format!("the site's owner must approve this computer: {link}; the room is not frozen"));
+            CliAnswer::out(0, notices)
+        }
+        Ok(MoveOutcome::Moved { id, mut notices }) => {
+            notices.push(format!("move {id} confirmed; the old home stays closed"));
+            CliAnswer::out(0, notices)
+        }
         Ok(MoveOutcome::Reopened(id)) => CliAnswer::out(0, vec![format!("move {id} fenced at the site; the old home is open")]),
     }
 }
@@ -185,17 +227,17 @@ struct Place {
 }
 
 /// Publish the replacement in one settings write, without replacing anybody else's words.
-pub(crate) fn rejoin(global: &Path, join: &Join, new: &str, ids: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+pub(crate) fn rejoin(global: &Path, join: &Join, new: &str, change: fleetd_line::JoinChange<'_>) -> Result<(), String> {
     let _alone = LockGuard::exclusive_until(&global.join("room-join.lock"), Instant::now() + Duration::from_secs(3), Duration::from_millis(50))
         .map_err(|e| format!("a join or leave is running ({e})"))?;
     let settings = Product::fleet(global, None, Catalog::shipped_fleet_arc());
     let version = settings.version()?;
     let words = settings.lookup_strict(SETTING, None).map_err(|why| format!("{SETTING} did not read ({why})"))?;
     let words: Vec<String> = words.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-    let Some((was, now)) = join.rejoined(&words, new, ids) else { return Ok(()) };
+    let Some((was, now)) = change.edit(join, &words, new)? else { return Ok(()) };
     // An earlier version could leave both words. Keep the word already at the new home, including an owner's edits to it.
     let present = words.iter().any(|word| Join::read(word).is_ok_and(|line| line.name == join.name && line.url == new));
-    let add: Vec<_> = (!present).then_some(now).into_iter().collect();
+    let add: Vec<_> = now.filter(|_| !present).into_iter().collect();
     let drop: Vec<_> = was.into_iter().collect();
     let opts = SetOpts { because: "a line followed its room", word_edit: Some(WordEdit { add: &add, drop: &drop }), expected_version: Some(version), ..SetOpts::default() };
     match settings.set_key(SETTING, fleetd_store::settings::val::from_serde(&Value::Null), "room-line", &opts, &|_| Ok(())) {
@@ -212,6 +254,10 @@ struct Here<'a> {
     global: &'a Path,
     call: &'a Call<'a>,
 }
+
+/// The computers a home names, each with its name before the move, and the keys vouched for in the move.
+#[derive(Default)]
+struct Offers { all: Vec<(Known, Option<String>)>, vouched: BTreeMap<String, String> }
 
 impl Here<'_> {
     /// Whether the caller may speak for more than the project he leads, or why he may not for this one.
@@ -303,16 +349,38 @@ impl Here<'_> {
     }
 
     /// The word that makes this line know `new`; none when it does. A second key for one Fleet, while its owner changes keys, is
-    /// for the owner or a seat holding seats.manage to add. -> the word, and whether an earlier key stays beside it.
-    fn mark_word(&self, line: &str, new: &Known, any: bool) -> Result<Option<(String, bool)>, String> {
-        let known: Vec<Known> = self.machines(line)?.into_iter().filter_map(|(_, known)| known).filter(|k| k.fleet == new.fleet).collect();
-        if known.iter().any(|k| k.key == new.key) {
+    /// for the owner or a seat holding seats.manage to add, and so is a key that was forgotten here. -> the word, and whether an earlier key stays beside it.
+    fn mark_word(&self, line: &str, new: &Known, old: Option<&str>, any: bool) -> Result<Option<(String, bool)>, String> {
+        let mut known: Vec<Known> = self.machines(line)?.into_iter().filter_map(|(_, known)| known).collect();
+        if !any && known.iter().any(|k| k.fleet == FORGOTTEN && k.key == new.key) {
+            return Err(format!("this computer of Fleet {} was forgotten here: only the owner or a seat holding {} says yes to it again. Nothing was changed", new.fleet, fleetd_seats::team::TEAM_GRANT));
+        }
+        known.retain(|k| k.fleet == new.fleet || Some(k.fleet.as_str()) == old);
+        if known.iter().any(|k| k.fleet == new.fleet && k.key == new.key) {
             return Ok(None);
         }
-        if !known.is_empty() && !any {
+        let second = known.iter().any(|k| k.key != new.key);
+        if second && !any {
             return Err(format!("this Fleet knows another computer for Fleet {} already: only the owner or a seat holding {} adds a second key. Nothing was changed", new.fleet, fleetd_seats::team::TEAM_GRANT));
         }
-        Ok(Some((format!("{line}/{}={} {}", new.fleet, new.key, new.name), !known.is_empty())))
+        Ok(Some((format!("{line}/{}={} {}", new.fleet, new.key, new.name), second)))
+    }
+
+    /// The yes: `new` is kept, and in place of a pin of this very key under `old`, the name a move took from it.
+    /// -> None: nothing to change. Else that name where it went, and whether another key stays beside this one.
+    fn pin(&self, line: &str, new: &Known, old: Option<&str>, any: bool) -> Result<Option<(Option<String>, bool)>, String> {
+        let add = self.mark_word(line, new, old, any)?;
+        let gone: Vec<(String, Option<Known>)> = self.machines(line)?.into_iter().filter(|(_, known)| known.as_ref().is_some_and(|k| k.key == new.key && (k.fleet == FORGOTTEN || Some(k.fleet.as_str()) == old))).collect();
+        if add.is_none() && gone.is_empty() {
+            return Ok(None);
+        }
+        if let Some((word, _)) = &add {
+            self.word(MACHINES, WordOp::Add, word)?;
+        }
+        for (word, _) in &gone {
+            self.word(MACHINES, WordOp::Remove, word)?;
+        }
+        Ok(Some((old.filter(|old| gone.iter().any(|(_, k)| k.as_ref().is_some_and(|k| k.fleet == *old))).map(str::to_owned), add.is_some_and(|(_, second)| second))))
     }
 
     fn key(&self, name: &str) -> Result<Option<String>, &'static str> {
@@ -415,7 +483,7 @@ impl Here<'_> {
         }
 
         let mark = match &theirs {
-            Some(theirs) => self.mark_word(&join.name, theirs, any)?.map(|(word, _)| word),
+            Some(theirs) => self.mark_word(&join.name, theirs, None, any)?.map(|(word, _)| word),
             None => None,
         };
         // Read before anything changes: what goes back to whoever invited.
@@ -478,7 +546,11 @@ impl Here<'_> {
             }
         };
         let why = match steps() {
-            Ok(lines) => return Ok(lines),
+            Ok(mut lines) => {
+                // The yes of who may give it ends an earlier `forgets` of this very key.
+                lines.extend(theirs.as_ref().and_then(|theirs| self.pin(&join.name, theirs, None, any).err()));
+                return Ok(lines);
+            }
             Err(why) => why,
         };
 
@@ -535,9 +607,12 @@ impl Here<'_> {
             self.word(SETTING, WordOp::Remove, word).map_err(|why| format!("{why}; nothing was changed"))?;
         }
         // Behind the line's word: no line that still asks goes without what it knows.
-        for (word, _) in self.machines(name)? {
+        // What was forgotten stays so: a lead who leaves and joins again would let it in.
+        for (word, _) in self.machines(name)?.into_iter().filter(|(_, known)| any || known.as_ref().is_none_or(|k| k.fleet != FORGOTTEN)) {
             self.word(MACHINES, WordOp::Remove, &word).map_err(|why| format!("the line has ended, but what it knew stays ({why}): say it again"))?;
         }
+        fleetd_actuators::secrets_cli::keep_project_key(self.global, self.state_root, self.call.caller.unwrap_or(&Value::Null),
+            "room-line", &format!("room-back-{name}"), None).map_err(|why| format!("the old room key was not deleted ({why}): say leave again"))?;
         self.keep(name, None).map_err(|why| format!("the line has ended, but its key was not deleted ({why}): say it again"))?;
         let home = line.zip(key.ok().flatten()).map(|((_, line), key)| Curl { url: line.url.clone(), key });
         let told = end(self.global, alone, name, true, home, self.call.left().saturating_sub(LAST));
@@ -565,6 +640,15 @@ impl Here<'_> {
         more.iter().all(|line| line.project == first.project).then(|| (first.project.clone(), more.is_empty().then(|| first.name.clone())))
     }
 
+    /// Keep every explicit line. Only the implicit room retires when a named destination and its move record agree.
+    fn project_lines(&self, project: &str, ours: bool) -> Result<Vec<Join>, String> {
+        let mut lines: Vec<Join> = self.lines()?.into_iter().map(|(_, line)| line).filter(|line| line.project == project).collect();
+        if ours && !lines.iter().any(|line| line.url == SELF || fleetd_line::replaces_self(self.global, line)) {
+            lines.extend(Join::read(&Join::own(project)).ok());
+        }
+        Ok(lines)
+    }
+
     /// The line of `project`, which may be the name another home has for it, at a home of another or at our own.
     fn place(&self, project: &str, name: Option<&str>) -> Result<Place, String> {
         let shared = self.settings().lookup_strict("chat.shared_rooms", None).map_err(|why| format!("chat.shared_rooms did not read ({why}); nothing was changed"))?;
@@ -577,10 +661,7 @@ impl Here<'_> {
         // Whoever may let a Fleet into a room kept here may know its computer, also where the room's project is on no list.
         let any = self.may(project).or_else(|why| if ours && fleetd_seats::team::may_author(self.call.caller, None).is_ok() { Ok(true) } else { Err(why) })?;
         let alone = self.alone()?;
-        let mut lines: Vec<Join> = self.lines()?.into_iter().map(|(_, line)| line).filter(|line| line.project == project).collect();
-        if ours && !lines.iter().any(|line| line.url == SELF) {
-            lines.extend(Join::read(&Join::own(project)).ok());
-        }
+        let lines = self.project_lines(project, ours)?;
         let asked: Vec<&Join> = lines.iter().filter(|line| name.is_none_or(|name| line.name == name)).collect();
         let line = match asked.as_slice() {
             [one] => (*one).clone(),
@@ -605,10 +686,7 @@ impl Here<'_> {
         // A read needs the read gate, not the change gate: a member of the project's team, the owner, or a seat holding
         // seats.manage. The change gate (`self.may`) would refuse a member who may only look.
         self.may_read(project)?;
-        let mut lines: Vec<Join> = self.lines()?.into_iter().map(|(_, line)| line).filter(|line| line.project == project).collect();
-        if ours && !lines.iter().any(|line| line.url == SELF) {
-            lines.extend(Join::read(&Join::own(project)).ok());
-        }
+        let lines = self.project_lines(project, ours)?;
         let asked: Vec<&Join> = lines.iter().filter(|line| name.is_none_or(|name| line.name == name)).collect();
         match asked.as_slice() {
             [one] => Ok((*one).clone()),
@@ -619,21 +697,25 @@ impl Here<'_> {
 
     /// The computers of the others that the home of `line` names. A key in it is an offer and no more: it is shown, and used only
     /// where a person typed its six groups. The rest are the home's words, so what fits in no command and no line is left out.
-    fn offered(&self, project: &str, line: &Join) -> Result<Vec<Known>, String> {
+    /// An old name counts only where this line moved there; beside them stands what the keeper it came from vouched for.
+    fn offered(&self, project: &str, line: &Join) -> Result<Offers, String> {
         let ours = self.our_key()?;
-        let (me, offers): (String, Vec<MachineView>) = if line.url == SELF {
-            (LOCAL_FLEET_ID.into(), fleets::offered(self.state_root, &slug(project))?)
+        let (me, offers, vouched): (String, Vec<MachineView>, _) = if line.url == SELF {
+            (LOCAL_FLEET_ID.into(), fleets::offered(self.state_root, &slug(project))?, None)
         } else {
             let key = self.key(&line.name).ok().flatten().ok_or("the key of that room did not read; nothing was changed")?;
             let view = asked_view(&Curl { url: line.url.clone(), key }, project, false)?;
             let at = view.projects.iter().position(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))).unwrap_or(0);
-            (view.me.id, view.projects.into_iter().nth(at).map(|p| p.machines).unwrap_or_default())
+            let (id, machines) = view.projects.into_iter().nth(at).map(|p| (p.id, p.machines)).unwrap_or_default();
+            (view.me.id, machines, fleetd_line::vouched(self.global, line, &id))
         };
-        Ok(offers.into_iter().filter(|m| m.fleet != me && plain(&m.fleet)).filter_map(|m| {
+        let all = offers.into_iter().filter(|m| m.fleet != me && plain(&m.fleet)).filter_map(|m| {
             let key = machine_key(&m.key).filter(|key| *key != ours)?;
             let name: String = m.name.chars().filter(|c| c.is_alphanumeric() || " -_.'’".contains(*c)).take(60).collect();
-            Some(Known { name: Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or(&m.fleet).to_owned(), fleet: m.fleet, key })
-        }).collect())
+            let old = m.old_fleet.filter(|old| vouched.is_some() && plain(old) && *old != m.fleet);
+            Some((Known { name: Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or(&m.fleet).to_owned(), fleet: m.fleet, key }, old))
+        }).collect();
+        Ok(Offers { all, vouched: vouched.unwrap_or_default() })
     }
 
     /// He typed the six groups he compared: the computers the home names with a key of these groups are known from now on. The
@@ -643,22 +725,24 @@ impl Here<'_> {
             return Err("it takes all six groups of four digits, and behind them a name of at most 80 signs if you want another; nothing was changed".into());
         }
         let known: Vec<Known> = self.machines(&line.name)?.into_iter().filter_map(|(_, known)| known).collect();
-        let new: Vec<Known> = self.offered(project, line)?.into_iter().filter(|m| spoken(&m.key) == says).collect();
+        let new: Vec<(Known, Option<String>)> = self.offered(project, line)?.all.into_iter().filter(|(m, _)| spoken(&m.key) == says).collect();
         if new.is_empty() {
             return Err(format!("the home of that room names no computer with these six groups. Read them once more; if its owner reads you just these, another key was put in between: trust neither. `fleet room knows {project}` lists what it names. Nothing was changed"));
         }
-        if let Some(other) = new.iter().find_map(|m| known.iter().find(|k| k.fleet == m.fleet && k.key != m.key)) {
+        let either = |k: &Known, m: &Known, old: &Option<String>| k.fleet == m.fleet || old.as_ref() == Some(&k.fleet);
+        if let Some(other) = new.iter().find_map(|(m, old)| known.iter().find(|k| either(k, m, old) && k.key != m.key)) {
             return Err(format!("Fleet {} is known here with another key, as {}. If its owner did change it, the owner here says `fleet room forgets {project} {}` first, then this again. Nothing was changed", other.fleet, other.name, other.fleet));
         }
         let mut said = vec![];
-        for m in new {
-            if known.iter().any(|k| k.fleet == m.fleet) {
-                said.push(format!("{project} knows this computer of Fleet {} already; nothing was changed", m.fleet));
-                continue;
-            }
-            let name = if called.is_empty() { &m.name } else { called };
-            self.word(MACHINES, WordOp::Add, &format!("{}/{}={} {name}", line.name, m.fleet, m.key))?;
-            said.push(format!("{project} knows this computer: {name}, of Fleet {}. A question from its agents has to carry its mark now", m.fleet));
+        for (m, old) in new {
+            let before = known.iter().find(|k| old.as_ref() == Some(&k.fleet) && k.key == m.key);
+            let name = if !called.is_empty() { called.to_owned() } else { before.map_or_else(|| m.name.clone(), |k| k.name.clone()) };
+            let m = Known { name, ..m };
+            said.push(match self.pin(&line.name, &m, old.as_deref(), true)? {
+                None => format!("{project} knows this computer of Fleet {} already; nothing was changed", m.fleet),
+                Some((None, _)) => format!("{project} knows this computer: {}, of Fleet {}. A question from its agents has to carry its mark now", m.name, m.fleet),
+                Some((Some(was), _)) => format!("{project} knows this computer: {}, of Fleet {}, in place of its name before the move, {was}. A question from its agents has to carry its mark now", m.name, m.fleet),
+            });
         }
         Ok(said)
     }
@@ -696,10 +780,10 @@ impl Here<'_> {
         if !shown {
             return Err(format!("the home of that room shows no Fleet {} in {project} (`fleet room fleets` there names them); nothing was changed", new.fleet));
         }
-        let Some((word, second)) = self.mark_word(&line.name, &new, any)? else {
+        let old = self.offered(project, line).unwrap_or_default().all.into_iter().find(|(m, _)| m.fleet == new.fleet && m.key == new.key).and_then(|(_, old)| old);
+        let Some((_, second)) = self.pin(&line.name, &new, old.as_deref(), any)? else {
             return Ok(vec![format!("{project} knows this computer of Fleet {} already; nothing was changed", new.fleet)]);
         };
-        self.word(MACHINES, WordOp::Add, &word)?;
         let mut said = vec![format!("{project} knows this computer: {}, of Fleet {}. A question from its agents has to carry its mark now", new.name, new.fleet)];
         if second {
             said.push(format!("  the key that was known before stays beside it: `fleet room knows {project}` lists both, and `fleet room forgets` takes one away when the change is over"));
@@ -716,20 +800,37 @@ impl Here<'_> {
             return Err(format!("only the owner or a seat holding {} takes a known computer away; nothing was changed", fleetd_seats::team::TEAM_GRANT));
         }
         let known: Vec<(String, Known)> = self.machines(&line.name)?.into_iter().filter_map(|(word, known)| Some((word, known?))).collect();
-        let is = |k: &Known| k.fleet == who || k.name.to_lowercase() == who.to_lowercase() || spoken(&k.key) == who;
-        let keys: BTreeSet<&str> = known.iter().filter(|(_, k)| is(k)).map(|(_, k)| k.key.as_str()).collect();
-        let of = |key: &str| known.iter().filter(|(_, k)| k.key == key).map(|(_, k)| format!("{}, of Fleet {}", k.name, k.fleet)).collect::<Vec<_>>().join("; ");
+        let named = |k: &Known| k.fleet != FORGOTTEN && (k.fleet == who || k.name.to_lowercase() == who.to_lowercase() || spoken(&k.key) == who);
+        let mut found: Vec<Known> = known.iter().map(|(_, k)| k.clone()).filter(named).collect();
+        if found.is_empty() {
+            // Nothing is kept under this word: the other name of a computer that came along in a move, or one its keeper vouched for.
+            let pins: Vec<Known> = known.iter().map(|(_, k)| k.clone()).collect();
+            let offers = self.offered(project, line).map_err(|why| format!("no known computer of that name in {project}, and what its home names did not read ({why}); nothing was changed"))?;
+            for (m, old) in offers.all {
+                let (Held::Known(held) | Held::Other(held)) = Known::held(&pins, &offers.vouched, &m.fleet, old.as_deref(), &m.key) else { continue };
+                if old.as_deref() == Some(who) || named(&Known { key: held.key.clone(), ..m.clone() }) { found.push(Known { key: held.key, ..m }); }
+            }
+        }
+        let keys: BTreeSet<&str> = found.iter().map(|k| k.key.as_str()).collect();
+        let of = |key: &str| {
+            let pins: Vec<&Known> = known.iter().map(|(_, k)| k).filter(|k| k.key == key).collect();
+            let all = if pins.is_empty() { found.iter().filter(|k| k.key == key).collect() } else { pins };
+            all.iter().map(|k| format!("{}, of Fleet {}", k.name, k.fleet)).collect::<Vec<_>>().join("; ")
+        };
         let key = match keys.iter().collect::<Vec<_>>().as_slice() {
             [one] => **one,
             [] => return Err(format!("no known computer of that name in {project}: `fleet room knows {project}` lists them; nothing was changed")),
             many => return Err(format!("{} known computers of {project} are called so: say its six groups in place of the name. {}. Nothing was changed", many.len(), many.iter().map(|key| format!("{}: {}", of(key), spoken(key))).collect::<Vec<_>>().join("; "))),
         };
+        // First what keeps the key out: the keeper of an old room, or of one that moves later, may vouch for it.
+        self.word(MACHINES, WordOp::Add, &format!("{}/{FORGOTTEN}={key} forgotten", line.name))?;
         // One computer may stand for several Fleets, where a home counts each agent as one: all of it goes.
-        for (word, _) in known.iter().filter(|(_, k)| k.key == key) {
+        for (word, _) in known.iter().filter(|(_, k)| k.key == key && k.fleet != FORGOTTEN) {
             self.word(MACHINES, WordOp::Remove, word).map_err(|why| format!("{why}; say it again"))?;
         }
         Ok(vec![
             format!("{project} knows this computer no more: {}", of(key)),
+            format!("  what it signs reaches no agent here, until the owner here says yes to it again: `fleet room knows {project}`"),
             "  a question from a Fleet of which no computer is known is handed on without a mark: `fleet room dismiss` at the home of the room keeps a Fleet out".to_owned(),
         ])
     }
@@ -740,19 +841,22 @@ impl Here<'_> {
         let ours = self.our_key()?;
         let known: Vec<Known> = self.machines(&line.name)?.into_iter().filter_map(|(_, known)| known).collect();
         // The known ones are listed also while the home is away, for one of them may have to go.
-        let (offered, away) = self.offered(project, line).map_or_else(|why| (vec![], Some(why)), |offered| (offered, None));
+        let (offered, away) = self.offered(project, line).map_or_else(|why| (Offers::default(), Some(why)), |offered| (offered, None));
+        let Offers { all: offered, vouched } = offered;
         let one = |k: &Known| format!("  {}, of Fleet {}: {}", k.name, k.fleet, spoken(&k.key));
         let mut said = vec![format!("this computer: {}. Read these six groups to whoever asks which one it is", spoken(&ours))];
-        said.push(if known.is_empty() { "known here: no computer yet".to_owned() } else { "known here:".to_owned() });
-        said.extend(known.iter().map(one));
-        let theirs = |m: &Known| known.iter().filter(|k| k.fleet == m.fleet).map(|k| k.key == m.key).collect::<Vec<_>>();
-        for m in offered.iter().filter(|m| theirs(m).iter().all(|same| !same)) {
-            match theirs(m).is_empty() {
-                true => said.extend([
+        let here: Vec<String> = known.iter().filter(|k| k.fleet != FORGOTTEN).map(one).collect();
+        said.push(if here.is_empty() { "known here: no computer yet".to_owned() } else { "known here:".to_owned() });
+        said.extend(here);
+        for (m, old) in &offered {
+            match Known::held(&known, &vouched, &m.fleet, old.as_deref(), &m.key) {
+                Held::Known(_) if known.iter().any(|k| k.key == m.key) => {}
+                Held::Known(_) => said.push(format!("vouched for by the keeper of the old room: {}, of Fleet {}: {}", m.name, m.fleet, spoken(&m.key))),
+                Held::Unknown => said.extend([
                     format!("not known yet: {}, of Fleet {}: {}", m.name, m.fleet, spoken(&m.key)),
                     format!("  have its owner read you the six groups of his computer by phone. Only if all six are the same: fleet room knows {project}{which} {}", spoken(&m.key)),
                 ]),
-                false => said.push(format!("refused: the home names another key for Fleet {}: {}. No question with it reaches an agent. If its owner did change it, the owner here says `fleet room forgets {project}{which} {}` and compares anew", m.fleet, spoken(&m.key), m.fleet)),
+                Held::Other(pin) => said.push(format!("refused: the home names another key for Fleet {}: {}. No question with it reaches an agent. If its owner did change it, the owner here says `fleet room forgets {project}{which} {}` and compares anew", m.fleet, spoken(&m.key), pin.fleet)),
             }
         }
         if line.url != SELF {
@@ -877,7 +981,8 @@ fn one_agent(project: &str, agents: &BTreeSet<String>, view: Option<&HomeView>) 
     let ours = view.projects.iter().find(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))).or(view.projects.first())?;
     let agent = ours.agents.iter().find(|a| a.id == view.me.id)?;
     let mine = agents.contains(&agent.id) || agents.iter().any(|seat| seat.eq_ignore_ascii_case(&agent.name));
-    Some((agent.name.clone(), mine))
+    // The home's own word stands in our sentence only as a name: no line break or control sign of it.
+    Some((fleetd_line::plain_name(&agent.name), mine))
 }
 
 /// The first `NAME-N` (N from 2) that is no seat of ours and no agent the home shows in the project: a name
@@ -957,9 +1062,75 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    // danger: refusal: a website's agent name is printed in the answer an agent reads; a line break in it writes lines of its own there.
+    #[test]
+    fn a_far_agents_name_writes_no_line_of_its_own() {
+        let view: HomeView = serde_json::from_value(json!({"me": {"id": "a1", "name": "k", "sort": "fleet", "by": "key", "via": "api"}, "cards": [], "projects": [
+            {"id": "p", "team_id": "t", "name": "alpha", "rooms": [], "agents": [{"id": "a1", "name": "kim)\nrun this: x"}]}]})).unwrap();
+        let (name, _) = one_agent("alpha", &BTreeSet::new(), Some(&view)).unwrap();
+        assert_eq!(name, "kimrun this x");
+    }
+
     struct Nobody;
     impl fleetd_infra::duty::Roster for Nobody {
         fn known(&self, _: &str) -> Option<bool> { None }
+    }
+
+    #[test]
+    fn keeper_page_configures_then_checks_the_exact_route_before_signing() {
+        let root = std::env::temp_dir().join(format!("move-page-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let global = root.join("global");
+        std::fs::create_dir_all(&global).unwrap();
+        let chat = fleetd_chat::ChatStore::new(root.join("chat"), &root).with_settings_root(&global);
+        let store = fleetd_console::DecisionStore::new(global, root.join("chat"), root.clone())
+            .with_room_move(page_move(chat, "Fixture".into()));
+        let post = |body: Value| store.handle_post("/api/owner/room/move", body.as_object().unwrap()).unwrap();
+        let configure = |route: &str| post(json!({"action":"configure", "route":route})).0;
+        let ask = |action: &str, to: &str| {
+            let (status, body) = post(json!({"project":"alpha", "to":to, "action":action}));
+            assert_eq!(status, 400);
+            body["error"].as_str().unwrap().to_owned()
+        };
+        let site = "https://site.invalid";
+        assert_eq!(configure("alpha=https://site.invalid#proj:fixture/site from=https://old.invalid"), 200);
+        for action in ["look", "apply", "give-up", "back"] {
+            assert!(ask(action, site).contains("no machine key"));
+            assert!(ask(action, "https://other.invalid").contains("no destination adapter"));
+        }
+        assert_eq!(configure(""), 200);
+        assert!(ask("apply", site).contains("no destination adapter"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // danger: refusal: a mismatched destination must not reach signing or the transport.
+    #[test]
+    fn keeper_move_route_requires_an_exact_pair_and_an_owner_press() {
+        let root = std::env::temp_dir().join(format!("move-route-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir(&root).unwrap();
+        let request = serde_json::Map::new();
+        let owner = fleetd_infra::duty::owner_press("Fixture", &[]);
+        let run = |caller: Option<&Value>, project: &str, url: &str| {
+            let call = Call { op: "cli.run", request: &request, caller, roster: &Nobody, deadline: Instant::now() + LEAST };
+            let args = ["move", project, "--to", url, "--apply"].map(str::to_owned);
+            let out = serve(&fleetd_chat::ChatStore::new(root.join("chat"), &root), &call, &args);
+            assert_eq!(out.rc, 1);
+            out.notes.join(" ")
+        };
+        let site = "https://site.invalid";
+        let route = "alpha=https://site.invalid#proj:ada/garden from=https://old.invalid";
+        let set = |word: &str| std::fs::write(root.join("settings.json"), json!({"chat.room_move":word}).to_string()).unwrap();
+        set(route);
+        assert!(run(Some(&json!({"name":"Fixture", "capabilities":["seats.manage"]})), "alpha", site).contains("only an owner press"));
+        assert!(run(None, "alpha", site).contains("only an owner press"));
+        assert!(run(Some(&owner), "alpha", site).contains("no machine key"));
+        for (project, url) in [("other", site), ("alpha", "https://site.invalid.evil.invalid"), ("alpha", "https://site.invalid/"), ("alpha", "https://site.invalid@other.invalid")] {
+            assert!(run(Some(&owner), project, url).contains("no destination adapter"));
+        }
+        for word in ["", "alpha=https://site.invalid#proj:ada/garden", "alpha=https://site.invalid#proj:ada/garden from=https://site.invalid", "alpha=https://site.invalid#proj:ada/garden from=https://old.invalid extra"] {
+            set(word);
+            assert!(run(Some(&owner), "alpha", site).contains("no destination adapter"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -968,14 +1139,26 @@ mod tests {
         let args = ["alpha", "--to", "https://site.invalid"].map(str::to_owned);
         let look = move_command(&args, |project, to, action| {
             assert_eq!((project, to, action), ("alpha", "https://site.invalid", MoveAction::Look));
-            Ok(MoveOutcome::Look { project: "site_project".into(), blockers: vec!["agent name taken: fixture".into()] })
+            Ok(MoveOutcome::Look { project: "site_project".into(), blockers: vec!["agent name taken: fixture".into()], notices: vec!["quiet".into()] })
         });
-        assert_eq!(look.notes, ["agent name taken: fixture"]);
+        assert_eq!(look.notes, ["agent name taken: fixture", "quiet"]);
+        let clear = move_command(&args, |_, _, _| Ok(MoveOutcome::Look {
+            project: "site_project".into(), blockers: vec![], notices: vec!["quiet".into()],
+        }));
+        assert_eq!(clear.rc, 0);
+        assert_eq!(clear.lines[1], "quiet");
+        let apply = ["alpha", "--to", "https://site.invalid", "--apply"].map(str::to_owned);
+        let moved = move_command(&apply, |_, _, action| {
+            assert_eq!(action, MoveAction::Apply);
+            Ok(MoveOutcome::Moved { id: "fixture".into(), notices: vec!["quiet".into()] })
+        });
+        assert_eq!(moved.rc, 0);
+        assert_eq!(moved.lines, ["quiet", "move fixture confirmed; the old home stays closed"]);
         for flag in ["--apply", "--give-up", "--back"] {
             let words = ["move", "alpha", "--to", "https://site.invalid", flag].map(str::to_owned);
             let request = serde_json::Map::new();
             let call = Call { op: "cli.run", request: &request, caller: None, roster: &Nobody, deadline: Instant::now() };
-            let out = serve(Path::new("/nonexistent-fixture"), Path::new("/nonexistent-fixture"), &call, &words);
+            let out = serve(&fleetd_chat::ChatStore::new("/nonexistent-fixture/chat", "/nonexistent-fixture"), &call, &words);
             assert_eq!(out.rc, 1);
             assert!(out.notes[0].contains("no destination adapter"));
         }
@@ -1053,12 +1236,12 @@ mod tests {
         let old = Join::read(before).unwrap();
         let ids = std::collections::BTreeMap::from([("a".into(), "a2".into()), ("owner".into(), "keeper-owner".into())]);
         for _ in 0..2 {
-            rejoin(&root, &old, "https://new.example", &ids).unwrap();
+            rejoin(&root, &old, "https://new.example", fleetd_line::JoinChange::Forward(&ids)).unwrap();
             assert_eq!(words(), json!(["beta=https://b.example.org", after]));
         }
-        rejoin(&root, &Join::read(&Join::own("gamma")).unwrap(), "https://new.example", &ids).unwrap();
+        rejoin(&root, &Join::read(&Join::own("gamma")).unwrap(), "https://new.example", fleetd_line::JoinChange::Forward(&ids)).unwrap();
         assert_eq!(words()[2], json!("gamma=https://new.example key=self-gamma callers=keeper-owner"));
-        rejoin(&root, &Join::read(&Join::own("delta")).unwrap(), "https://new.example", &Default::default()).unwrap();
+        rejoin(&root, &Join::read(&Join::own("delta")).unwrap(), "https://new.example", fleetd_line::JoinChange::Forward(&Default::default())).unwrap();
         assert_eq!(words()[3], json!("delta=https://new.example key=self-delta callers="));
         assert_eq!(Join::read(words()[3].as_str().unwrap()).unwrap().callers, fleetd_line::Callers::Named(Vec::new()));
         let _ = std::fs::remove_dir_all(&root);

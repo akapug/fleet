@@ -81,7 +81,7 @@ impl Pass {
         };
         let tell = |_: &str, text: &str, key: &str| self.told.borrow_mut().push((text.to_owned(), key.to_owned()));
         let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: None };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: None, page: None };
         let meter = |cli: &str, window: &str, _: f64| -> Result<f64, String> {
             assert_eq!(cli, "devin", "the meter is asked for the login the seat's CLI draws");
             match (window, self.spent.get()) {
@@ -338,7 +338,7 @@ fn a_rest_a_hand_replaces_during_the_doors_look_stands() {
             walldoor::HandLook { spent_until: spent.then_some(at + 3600.0), stopped: true }
         };
         let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: Some(&hands) };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: Some(&resume), waker: None, quiet: None, tell: &tell, hands: Some(&hands), page: None };
         let lines = Door::new(&estate.global).tick(&seams, until + 1.0);
         let pause = estate.record();
         assert_eq!((pause.by.as_str(), pause.because.as_str(), pause.until, pause.ended.is_none()), ("owner", "owner pause", None, true),
@@ -782,7 +782,7 @@ fn a_seat_the_door_stopped_is_woken_once_at_its_reset_and_never_out_of_another_r
             let stop = |_: &str, _: &str| { stops.set(stops.get() + 1); Ok(Said { ok: true, words: "stopped".into() }) };
             let resume = |_: &str, _: &str| { resumes.set(resumes.get() + 1); Ok(Said { ok: true, words: "resumed".into() }) };
             let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
-            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: Some(&resume), waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: Some(&resume), waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None };
             estate.duty.wall_door_turn(&door, &seams, &|_| Some(page.clone()), &|_, _, _| Err("no meter".into()), now)
         };
         let lines = tick(now);
@@ -810,11 +810,11 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
     let (at, until) = (1_798_155_141.464147_f64, 1_798_358_700.0_f64);
     let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
     for (row, by, because, readings, back) in [
-        ("the live case", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
-        ("one good reading, read twice", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
-        ("an empty reading between two", "fleet-demohd-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
-        ("never seen at its end", "fleet-demohd-expert", DEVIN, vec![Some(first), Some(second)], false),
-        ("no reading", "fleet-demohd-expert", DEVIN, vec![Some(empty), None, None], false),
+        ("the live case", "fleet-demokd-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("one good reading, read twice", "fleet-demokd-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
+        ("an empty reading between two", "fleet-demokd-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
+        ("never seen at its end", "fleet-demokd-expert", DEVIN, vec![Some(first), Some(second)], false),
+        ("no reading", "fleet-demokd-expert", DEVIN, vec![Some(empty), None, None], false),
         ("on the owner's word", "owner-a", DEVIN, vec![Some(empty), Some(first), Some(second)], false),
         ("another reason", "lead-a", "stand-down: quiet by order until the review is read", vec![Some(empty), Some(first), Some(second)], false),
     ] {
@@ -834,7 +834,7 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
         }
     }
     let estate = Estate::new(json!({"chat.owner_names": ["owner-a"]}));
-    let (rc, said) = estate.rest_as("fleet-demohd-expert", &["--until", "2h", "--because", DEVIN]);
+    let (rc, said) = estate.rest_as("fleet-demokd-expert", &["--until", "2h", "--because", DEVIN]);
     assert_eq!(rc, 0, "{said}");
     let rested = estate.record();
     let until = rested.until.expect("a dated rest");
@@ -864,10 +864,10 @@ fn a_wall_door_rest_ends_early_when_its_meter_refills_and_stays_fail_closed() {
         let stop = |_: &str, _: &str| Ok(Said { ok: true, words: "stopped".into() });
         let wall = walldoor::Wall { until, reading: "Your usage quota has been exhausted.", since: at, meter: &|| Ok(until), login: None, refused_at: None };
         if watch_only {
-            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
             door.enter_pane(&seams, SEAT, &wall, at, Some("daily|1798358700"));
         } else {
-            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
             door.enter(&seams, SEAT, &wall, at);
         }
         if pooled {
@@ -888,11 +888,11 @@ fn a_wall_door_rest_ends_early_when_its_meter_refills_and_stays_fail_closed() {
             assert!(estate.record().ended.is_some(), "{row}: rest ended: {lines:?}");
             let first_line = &pass.resumed.borrow()[0].1;
             assert!(first_line.contains("your meter reads 100 percent left"), "{row}: {first_line}");
-            assert_eq!(first_line.contains("Monitors and background waiter ended"), !watch_only, "{row}: {first_line}");
+            assert_eq!(first_line.contains("Monitors and background commands ended"), !watch_only, "{row}: {first_line}");
             assert_eq!(told.len(), 1, "{row}: lead gets one line: {told:?}");
             assert!(told[0].contains("100 percent left"), "{row}: {told:?}");
             let resumed_at = estate.entry().expect("entry")["resumed"].as_f64().expect("resumed");
-            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
             assert!(door.enter(&seams, SEAT, &wall, resumed_at + 60.0).contains("not rested again"), "{row}: old refusal must not re-enter");
             let next = walldoor::Wall { until, reading: "new refusal after refill", since: resumed_at + 120.0, meter: &|| Ok(until), login: None, refused_at: None };
             assert!(door.enter(&seams, SEAT, &next, resumed_at + 120.0).contains("is RESTING until"), "{row}: new refusal with same reset must enter");

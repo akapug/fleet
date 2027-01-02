@@ -160,7 +160,6 @@ fn an_asleep_or_parked_seat_takes_no_share_of_the_window() {
     }
 }
 
-// danger: stuck: seats with work are cut while lanes stand empty.
 #[test]
 fn an_idle_seat_keeps_no_place_from_a_working_one() {
     let need = |name, need, running| Seat { need, running: Some(running), ..seat(name, 16) };

@@ -111,7 +111,6 @@ mod ledger_cache_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: plan-lead-tick and lane-fill-nudge call active_helper_owners_for_seat_with_census across
     /// every seat; without sharing HeadlessSnapshot and spawnreserve::takes inside a PassScope, each seat re-walks
     /// headless panes twice and spawnreserve once (62 pane walks per plan-lead-tick).
     #[cfg(target_os = "linux")]
@@ -248,7 +247,7 @@ mod ledger_cache_tests {
 
 #[cfg(test)]
 mod lane_tip_git_tests {
-    // danger: stuck: every held lane is asked on every pass, and a program per question starved the machine of starts.
+    // danger: reached-people: every held lane is asked on every pass, and a program per question starved the machine of starts.
     #[test]
     fn a_lane_that_has_not_moved_starts_no_git() {
         let dir = std::env::temp_dir().join(format!("g5lf-kept-{}", std::process::id()));

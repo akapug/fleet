@@ -103,6 +103,9 @@ func unrunnable(repo, tip string, command []string) string {
 	if _, err := exec.LookPath(first); err == nil {
 		return ""
 	}
+	if byname.Program(first) {
+		return ""
+	}
 	// Not on this PATH: is it a file in the tree the job ships?
 	out, err := exec.Command("git", "-C", repo, "ls-tree", "--name-only", "--full-tree", tip, "--", first).Output()
 	if err != nil || len(out) > 0 {

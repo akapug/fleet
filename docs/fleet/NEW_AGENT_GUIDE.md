@@ -7,11 +7,11 @@ Run `fleet <command> --help` or `fab <command> --help` before you use a command 
 ## Start
 
 1. `fleet seat boot-brief` tells you your name, your room, what you owe and how to listen for messages.
-2. Start listening, as the brief says. With Claude Code, run `fleet chat wait --seat <you> --replace` as a background task, and use the Monitor tool on it with `--follow` only while you expect messages within the half hour. With another program the brief may say to start no listener, because Fleet types new messages into your window. If it tells you to listen, run `fleet chat wait --seat <you>` as a background task. It ends when a message arrives; start it again after you answer.
+2. With Claude Code start no listener: Fleet waits for your messages and each arrives by itself. With another program do as the brief says: start none where Fleet types messages into your window; else run `fleet chat wait --seat <you>` as a background task, and start it again after you answer.
 3. `fleet chat read --dm` shows messages that wait for you.
 4. `fab task list` shows the open tasks.
 
-Keep exactly one listener. Only the main conversation starts it. Your subagents do not start, replace or stop it.
+Where you run a listener, keep exactly one. Only the main conversation starts it; your subagents do not start, replace or stop it.
 
 ## Words Fleet uses
 
@@ -56,7 +56,7 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit and runs the s
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
 - Need a choice from a person? `fleet decide file "<what to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Without all three flags it is refused with an example.
 - A web page you have open with `agent-browser` needs a person (a sign-in, a captcha)? File it with `--where "/seats?seat=YOURNAME#page"` and the one option `* Done, go on :: I go on with the page`: they see your page there, click and type in it, then answer. Never ask for a password in words.
-- Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`. Card review is off by default (it runs when `inject.aftlog_model` names a reader and `asks.read_back_s` is above `0`); when on, that model reads the card as it is filed and tells you where a newcomer did not understand it; the card is filed all the same.
+- Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`. Card review is off by default (it runs when `inject.aftlog_model` names a reader and `asks.read_back_s` is above `0`); when on, that model reads the card before it is filed, and one a newcomer cannot say back is sent back to you with what was not understood: nothing is filed, so fix the words and file it again. `fleet asks try` with the same words reads them and files nothing.
 - A person's console session is theirs. No agent opens or uses one, on any machine. To press the console's buttons yourself, [start a toy fleet and be its owner](../two-agents.md#press-the-buttons-as-a-toys-owner).
 
 ## Your context

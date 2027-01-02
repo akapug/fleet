@@ -2,10 +2,12 @@
 
 use super::*;
 
+const PIN: &str = "\u{1f4cc}";
+
 /// The signs he may press in a shared room, of those this console offers; none is drawn while there are none.
 pub(crate) fn offered(signs: &[String]) -> Vec<String> {
     let mut all = signs.to_vec();
-    all.push("\u{1f4cc}".into());
+    all.push(PIN.into());
     all
 }
 
@@ -31,7 +33,7 @@ impl Rooms {
         // (rules/thread.rs wants adds.root to be none), so the row is read from the page itself.
         // The page asks for the one row at its own number, not the newest 200: a message older than
         // that window still has its bar pressed, and only an id that is not a number gets 404.
-        let number = id.strip_prefix('e').and_then(|rest| rest.split_once('-')).and_then(|(n, _)| n.parse().ok());
+        let number = id.strip_prefix('e').and_then(|rest| rest.split_once('-')).and_then(|(n, _)| n.parse::<u64>().ok()).filter(|n| *n < u64::MAX);
         let Some(number) = number else { return err_json(404, "No such message in this room.") };
         let page = Op::Page {
             room: Some(room.clone()),
@@ -45,12 +47,13 @@ impl Rooms {
             },
             _ => return err_json(503, "The room did not answer."),
         };
-        let (on, post) = if sign == "\u{1f4cc}" {
+        let (on, post) = if sign == PIN {
+            if me.id != OWNER { return err_json(403, NOT_YOURS); }
             let on = !look.as_ref().is_some_and(|l| l.pinned);
             (on, Post::Pin { target: id.to_owned(), on, from: Speaker::default() })
         } else {
             let ids = look.as_ref().and_then(|l| l.reactions.get(sign));
-            let on = !ids.is_some_and(|ids| ids.iter().any(|id| id == OWNER));
+            let on = !ids.is_some_and(|ids| ids.contains(&me.id));
             (on, Post::React { target: id.to_owned(), sign: sign.to_owned(), on, from: Speaker::default() })
         };
         let request_id = fleetd_infra::crypto::random_bytes::<16>()

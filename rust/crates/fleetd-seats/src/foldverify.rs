@@ -47,8 +47,8 @@ fn str_of<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
     d.get(key).and_then(Value::as_str)
 }
 
-/// Each JSON object record in the first `size` bytes of `path`, with its 1-based line, one at a time (foldprocess::parse
-/// reads the same lines the same way: a line that is not a JSON object is no record).
+/// Each JSON object record in the first `size` bytes of `path`, with its 1-based line, one at a time (a line that
+/// is not a JSON object is no record).
 fn each_record(path: &Path, start: u64, end: u64, mut each: impl FnMut(i64, &Value)) -> Result<(), String> {
     let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
         .map_err(|e| format!("{}: {e}", path.display()))?;

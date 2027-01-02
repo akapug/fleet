@@ -254,13 +254,15 @@ reclaim_pull() {
   [ "$DRY" = 1 ] && { dry_said docker pull "$RIMG"; return 1; }
   [ "${RECLAIM_PULL_TRIED:-0}" = 0 ] || return 1
   RECLAIM_PULL_TRIED=1
-  timeout 600 docker pull --quiet "$RIMG" >/dev/null 2>&1 || return 1
+  timeout 120 docker pull --quiet "$RIMG" >/dev/null 2>&1 || return 1
   # The pin is what the reclaim runs through: read it back after the pull, so a pull that reports success without
   # landing the digest fails here, where the receipt can still name it.
   docker image inspect "$RIMG" >/dev/null 2>&1 || return 1
   echo "reclaim: pulled the image $RIMG by digest for $B (once, this pass)"
 }
 
+# Only the folders change owner: that is all a removal needs, and a file here can be a file outside too, by a second name
+# (a hard link), whose owner would change with it.
 reclaim_claimed() {
   [ -n "$ME_G" ] && [ -n "$(find "$Q" ! -user "$ME_U" -print -quit 2>/dev/null)" ] || return 1
   if [ "$RECLAIM" != 1 ]; then LEFT="entries not owned by uid $ME_U; node.gc_docker_reclaim off"
@@ -269,7 +271,7 @@ reclaim_claimed() {
   elif case "$RIMG" in ?*@sha256:????????????????????????????????????????????????????????????????) false;; *) true;; esac; then LEFT="entries not owned by uid $ME_U; node.gc_docker_reclaim_image '$RIMG' is not pinned as name@sha256:digest"
   elif ! docker image inspect "$RIMG" >/dev/null 2>&1 && ! reclaim_pull; then LEFT="entries not owned by uid $ME_U; reclaim image $RIMG not present locally, and pulling that digest failed"
   elif ! claimed_eligible; then return 1
-  elif ! docker run --rm --pull never --network none --mount "type=bind,src=$Q,dst=/x,bind-recursive=disabled" "$RIMG" chown -R -h -P "$ME_U:$ME_G" /x >/dev/null 2>&1; then
+  elif ! docker run --rm --pull never --network none --mount "type=bind,src=$Q,dst=/x,bind-recursive=disabled" "$RIMG" find /x -xdev -type d -exec chown -h "$ME_U:$ME_G" {} + -exec chmod u+rwx {} + >/dev/null 2>&1; then
     LEFT="docker reclaim through $RIMG failed"
   elif ! claimed_eligible; then return 1
   elif ! rm -rf --one-file-system -- "$Q" 2>/dev/null && ! unlock_owned; then LEFT="still not removable after the docker reclaim through $RIMG"
@@ -291,7 +293,7 @@ reap_dir() {
         echo "class $C: removed $B after making $UNLOCKED read-only directories writable (in quarantine, links not followed)"
         DONE=1
       elif claimed_eligible && reclaim_claimed; then
-        echo "class $C: reclaimed $B through docker ($RIMG chown -R -h -P $ME_U:$ME_G in quarantine, network none)"
+        echo "class $C: reclaimed $B through docker ($RIMG gave its folders to $ME_U:$ME_G in quarantine, network none)"
         DONE=1
       fi
     fi
@@ -383,7 +385,7 @@ room_due(){ local B=$1 MT=$2 EX="$L/$1.exit" RAW= L2= L3= H_LIM= RCUT=
   fi
 }
 room_pinned(){
-  [ -e "$L/$1.keep" ] || [ -L "$L/$1.keep" ] || [ -e "$L/$1.quota-pending" ] || [ -L "$L/$1.quota-pending" ]
+  [ -e "$L/$1.keep" ] || [ -L "$L/$1.keep" ]
 }
 room_held(){ local B=$1 D=$2
   [ -e "$D/.fab-keep" ] || [ -L "$D/.fab-keep" ] ||

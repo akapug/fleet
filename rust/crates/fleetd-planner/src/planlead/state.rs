@@ -82,7 +82,6 @@ pub(super) struct Kept {
     pub(super) move_waited: Vec<crate::rowmove::Waited>,
     pub(super) look_tries: BTreeMap<String, LookTry>,
     pub(super) own: BTreeMap<String, OwnTold>,
-    pub(super) held_lanes: BTreeMap<String, String>,
     pub(super) morning_notes: BTreeMap<String, MorningNote>,
 }
 
@@ -101,11 +100,6 @@ pub(super) fn read_state(root: &Path) -> Result<Kept, String> {
     let times = |key: &str| -> BTreeMap<String, f64> {
         doc.get(key).and_then(Value::as_object).into_iter().flatten()
             .filter_map(|(id, at)| Some((id.clone(), at.as_f64().filter(|v| v.is_finite())?)))
-            .collect()
-    };
-    let strings = |key: &str| -> BTreeMap<String, String> {
-        doc.get(key).and_then(Value::as_object).into_iter().flatten()
-            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect()
     };
     let look_tries = doc.get("look_tries").and_then(Value::as_object).into_iter().flatten()
@@ -132,7 +126,6 @@ pub(super) fn read_state(root: &Path) -> Result<Kept, String> {
             Some((pool.clone(), OwnTold { at: num("at")?, left_pct: num("left_pct")?, refill_at: num("refill_at")?,
                                           idle_said: t["idle_said"] == true }))
         }).collect(),
-        held_lanes: strings("held_lanes"),
         morning_notes: doc["morning_notes"].as_object().into_iter().flatten().filter_map(|(proj, m)| {
             let day = m["day"].as_str()?.to_owned();
             let lead = m["lead"].as_str().unwrap_or_default().to_owned();
@@ -160,6 +153,6 @@ pub(super) fn write_state(root: &Path, kept: &Kept) {
     let doc = json!({"v": 1, "own": own, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
                      "rows_told": kept.rows_told, "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told,
                      "move_waited": crate::rowmove::waited_doc(&kept.move_waited),
-                     "look_tries": look_tries, "held_lanes": kept.held_lanes, "morning_notes": morning_notes});
+                     "look_tries": look_tries, "morning_notes": morning_notes});
     let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
 }

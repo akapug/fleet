@@ -1,0 +1,78 @@
+#!/bin/bash
+# Build the box once with each tool and once with all, then let each tool do one real thing; sizes, times and memory printed.
+# Run as `walk` is run (see its head) with --memory-gb 30: the images lie in the machine's memory. TOOLS names fewer of them.
+set -u
+cd "$(dirname "$0")" || exit 1
+: "${BOX_MODEL_URL:?}"
+read -ra tools <<<"${TOOLS:-$(ls -x tools | tr '\n' ' ')}"
+mib() { echo $(($(docker image inspect -f '{{.Size}}' "$1") / 1048576)); }
+build() { # build IMAGE TOOL...
+  local i=$1 t=$SECONDS; shift
+  docker build --network none --progress=plain --build-arg TOOLS="$*" -t "$i" . >"/tmp/$i.log" 2>&1 || { echo "== $i was not built"; tail -30 "/tmp/$i.log"; return 1; }
+  echo "SIZE $i $(mib "$i") MiB, built in $((SECONDS - t)) s; $(grep -hoE 'box-tool: .* is in.*' "/tmp/$i.log" | tr '\n' ' ')"
+}
+build box-plain || exit 1
+[ -n "${ONLY_ALL:-}" ] || for t in "${tools[@]}"; do build "box-$t" "$t" && echo "ADDS $t $(($(mib "box-$t") - $(mib box-plain))) MiB" && docker rmi "box-$t" >/dev/null; done
+build box-all "${tools[@]}" || exit 1
+
+n=all; port=$((20000 + RANDOM))
+docker run -d --name $n --network none --memory 3g -v tools:/state -e BOX_MODEL_URL -e P=$port --entrypoint sleep box-all infinity >/dev/null
+id=$(docker inspect -f '{{.Id}}' $n)
+x() { timeout 180 docker exec -w /state "$n" "$@"; }
+# What the box's processes hold, a shared page counted once, the pages of the programs themselves included.
+mem() { local p f=(); for p in $(cat "/sys/fs/cgroup/docker/$id/cgroup.procs"); do f+=("/proc/$p/smaps_rollup"); done; echo "MEM $1: $(cat "${f[@]}" 2>/dev/null | awk '/^Pss:/{s+=$2} END{printf "%d MiB",s/1024}')"; }
+try() {
+  local t=$SECONDS out p
+  : >/tmp/mem; (for _ in $(seq 1700); do mem '' >>/tmp/mem; sleep 0.1; done) & p=$!
+  out=$(x bash -c "$2" 2>&1); kill $p; wait $p 2>/dev/null
+  p="$((SECONDS - t)) s, at most $(grep -oE '[0-9]+ MiB' /tmp/mem | sort -n | tail -1) in use"
+  if grep -qE "$3" <<<"$out"; then echo "OK $1, $p"; else echo "RED $1, wanted $3; $p"; fi
+  tail -n "${4:-6}" <<<"$out" | cut -c1-300; }
+model=$(x bash -c 'curl -s $BOX_MODEL_URL/models | node -p "JSON.parse(require(\"fs\").readFileSync(0)).data[0].id"'); echo "model $model"
+mem 'nothing runs'
+x box-tool; x bash -c 'node -v; type -a agent-browser; npm ls -g --depth 0'
+for t in "${tools[@]}"; do
+  case $t in
+    browser)
+      x bash -c '(umask 077; echo secret >mine); mkdir site'
+      docker exec -i $n sh -c 'cat >/state/site/index.html' <<'E'
+<title>t</title><input id=n aria-label=Name><button onclick="o.textContent='Hello '+n.value">Go</button><p id=o></p>
+E
+      docker exec -d -w /state/site $n node -e 'require("http").createServer((q,r)=>{r.setHeader("content-type","text/html");r.end(require("fs").readFileSync("index.html"))}).listen(+process.env.P,"127.0.0.1")'
+      sleep 1
+      try 'browser: a field, a button, the answer' 'agent-browser open http://127.0.0.1:$P/ && agent-browser fill "#n" Robin && agent-browser click button && agent-browser get text "#o" && agent-browser screenshot /state/shot.png && ls -l /state/shot.png' 'Hello Robin' 9
+      mem 'a page is open'
+      try 'browser: it runs as a user of its own' 'ps -eo user,args | grep -i "[h]eadless.shell" | cut -c1-110 | head -3' '^browser' 3
+      try 'browser: that user cannot read the agents files' 'sudo -nu browser cat /state/mine' 'Permission denied' 2
+      x agent-browser close >/dev/null 2>&1 ;;
+    claude)
+      try 'claude: an answer' "ANTHROPIC_BASE_URL=\${BOX_MODEL_URL%/v1} ANTHROPIC_AUTH_TOKEN=none CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model '$model' 'What is 17 times 23? Answer with the number.'" 391
+      try 'claude: it writes a file' "ANTHROPIC_BASE_URL=\${BOX_MODEL_URL%/v1} ANTHROPIC_AUTH_TOKEN=none CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model '$model' --allowedTools Write -- 'Write the file /state/bird.txt with the one word HERON.'; cat /state/bird.txt" '^HERON' ;;
+    codex)
+      try 'codex: an answer' "codex exec --skip-git-repo-check -c model_provider=box -c 'model_providers.box={name=\"box\",base_url=\"'\$BOX_MODEL_URL'\",wire_api=\"responses\"}' -m '$model' 'What is 17 times 23? Answer with the number.' </dev/null" 391 12 ;;
+    pi)
+      x mkdir -p /state/.pi/agent
+      x node -e 'const [f,url,id]=process.argv.slice(1);require("fs").writeFileSync(f,JSON.stringify({providers:{box:{baseUrl:url,api:"openai-completions",apiKey:"none",models:[{id}]}}}))' /state/.pi/agent/models.json "$BOX_MODEL_URL" "$model"
+      try 'pi: an answer' "pi -p --provider box --model '$model' 'What is 17 times 23? Answer with the number.' </dev/null" 391 ;;
+    sccache)
+      docker exec -u 0 $n bash -c 'command -v gcc || (apt-get update -q && apt-get install -yq gcc)' >/dev/null 2>&1
+      try 'sccache: the second build of a file comes from its store' 'export SCCACHE_DIR=/tmp/sc SCCACHE_SERVER_UDS=/tmp/sc.sock; echo "int f(void){return 7;}" >/tmp/a.c; for i in 1 2; do sccache gcc -c /tmp/a.c -o /tmp/a.o; done; sccache --show-stats | grep -E "Cache hits  +[1-9]"' 'Cache hits +1' ;;
+    tailscale)
+      docker exec -d $n tailscaled --tun=userspace-networking --port=0 --statedir=/tmp/ts --socket=/tmp/ts.sock
+      try 'tailscale: it runs in a box without rights of its own and waits for a sign-in' 'for _ in $(seq 20); do tailscale --socket=/tmp/ts.sock status 2>&1 | grep "Logged out" && break; sleep 0.5; done' 'Logged out' ;;
+    basics) try 'basics: python3 runs, rg finds, gcc builds' 'cd /tmp && python3 -c "print(17*23)" >n && rg -q 391 n && echo "int main(void){return 0;}" >m.c && gcc m.c -o m && ./m && echo all three' 'all three' ;;
+    go) try 'go: it builds and runs a program' 'mkdir -p /tmp/g && cd /tmp/g && printf "package main\nfunc main() { println(17 * 23) }\n" >m.go && go run m.go' 391 ;;
+    rust) try 'rust: cargo builds and tests a program' 'cd /tmp && rm -rf r && cargo new -q r --lib && cd r && cargo test -q 2>&1 | grep -m1 "1 passed"' '1 passed' ;;
+    adb) try 'adb: its server starts and lists phones' 'export ANDROID_ADB_SERVER_PORT=$((P + 1)); adb devices; adb kill-server' 'List of devices attached' ;;
+    proxy)
+      try 'proxy: it answers with a list, and only to its own key' 'mkdir -p /tmp/px/auth; printf "host: 127.0.0.1\nport: %s\nauth-dir: /tmp/px/auth\napi-keys: [box-key]\n" $((P + 2)) >/tmp/px/config.yaml
+        cli-proxy-api --config /tmp/px/config.yaml >/tmp/px/log 2>&1 & sleep 4; u=http://127.0.0.1:$((P + 2))/v1/models
+        echo "without a key: $(curl -s -o /dev/null -w "%{http_code}" $u); with it: $(curl -s -H "Authorization: Bearer box-key" $u | head -c 60)"; kill %1' 'without a key: 401; with it: .*"data"' ;;
+    agy | devin | grok) # closed programs with a sign-in of their own: what can be shown without one is that they start in the box's home
+      try "$t: it starts" "$t --version && ls -la /root/.$t* 2>&1 | head -5" '[0-9]+[.][0-9]+[.][0-9]+' ;;
+    gh) try 'gh: it runs and asks for a sign-in' 'gh --version; gh auth status' 'not logged in' ;;
+  esac
+done
+# Last, so that the talk of the agents above is there to be found.
+case " ${tools[*]} " in *' cv '*) try 'cv: finds what an agent was asked' 'cv ls | head -5; cv search "17 times 23" | head -8' '17 times 23' 14 ;; esac
+docker rm -f $n >/dev/null

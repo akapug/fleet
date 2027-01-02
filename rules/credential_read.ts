@@ -534,7 +534,7 @@ function credentialSays(
   const wordPart = formatMatchedWords(matched, lines);
   const rulePart = ruleInfo ? " (matched rule: " + ruleInfo + ")" : "";
   const scriptWayOn = fromScript
-    ? " If that word is only data and not a file you open, keep it in a plain word list that never reaches `open`, `Path`, `read_text`, `glob`, or a join."
+    ? " If that word is only data and not a file you open, leave it out: name the fields you want printed, not the ones to hide, or ask the tool's own command (`fleet settings get NAME`, `fleet friction`)."
     : "";
   if (base.startsWith(".git-credentials") || base.startsWith("git-credentials") ||
       norm.endsWith("/git/credentials") || norm === "git/credentials") {
@@ -2505,10 +2505,15 @@ function scriptReadsOne(
 /** A variable whose name says it may hold a credential, read wider than SECRET_NAME: what `env | grep` prints is not one
  *  named variable but every line that matches, so a doubtful name keeps the refusal. */
 const DOUBTFUL_NAME = /(?:TOKEN|SECRET|PASS|_PWD|PWD_|(?:^|_)PW(?:_|$)|(?:^|_)PAT(?:_|$)|(?:^|_)PEM(?:_|$)|KEY|CRED|AUTH|COOKIE|SESSION|SIGN|PRIVATE|DSN|BEARER|JWT|HMAC|NETRC|NPMRC|WEBHOOK)/iu;
+/** Fleet's own path-only env vars set on every seat: their names contain KEY but their values are file paths (still
+ *  checked by `env.grep`'s `opaque` secret-shape detector, so a real secret stored under them is still refused). */
+const FLEET_PATH_VARS: readonly string[] = ["FLEET_SEAT_KEY_FILE", "FLEETD_KEY_FILE"];
 /** `grep` flags that keep it printing only lines that match: never `-v`, `-z`, a context flag or a file option. */
-const MATCHING_ONLY = /^(?:-[EFGiowxhsqcn]+|--color=never|--ignore-case|--only-matching|--extended-regexp)$/u;
+const MATCHING_ONLY = /^(?:-[EFGiowxhsqcn]+|--color=never|--ignore-case|--only-matching|--extended-regexp|--count)$/u;
 /** One alternative of such a pattern: a variable's name or the start of one, anchored or not. */
 const NAMED = /^(\^?)([A-Za-z_][A-Za-z0-9_]{2,})(=?)$/u;
+/** One anchored name-prefix alternative for count-only `env | grep -c ^X`: prints only a line count, never values. */
+const COUNT_NAMED = /^(\^)([A-Za-z_][A-Za-z0-9_]*)(=?)$/u;
 /** Words beside it that may give the shell variables the caller does not have. */
 const ENV_MUTATORS: readonly string[] = [
   "source", ".", "eval", "exec", "set", "read", "mapfile", "export", "declare", "typeset", "readonly", "local",
@@ -2521,7 +2526,7 @@ const PARAM_ASSIGN = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?:?=|\$\(\([^)]*=|
 const KNOWN_BESIDE: readonly string[] = [
   "env", "grep", "egrep", "rg", "cd", "pwd", "echo", "printf", "true", "false", ":", "test", "[", "ls", "cat", "head", "tail", "cut", "sed", "awk",
   "sort", "uniq", "tr", "wc", "jq", "date", "id", "whoami", "hostname", "uname", "ps", "pgrep", "which", "file", "stat", "realpath", "readlink",
-  "basename", "dirname", "sleep", "git", "fab", "fleet", "python3", "bash", "sh", "ssh",
+  "basename", "dirname", "sleep", "git", "fab", "fleet", "go", "cargo", "python3", "bash", "sh", "ssh",
 ];
 /** A function definition anywhere in the text, or a coprocess: either can answer for a word this rule reads as a program. */
 const REDEFINES = /(?:^|[\s;&|({])(?:function|coproc)\s|[\w.:[\]/+@-]\s*\(\s*\)/u;
@@ -2584,9 +2589,38 @@ function envAsksVersionOrHelp(text: string): boolean {
     trimmed === "/bin/env --version" || trimmed === "/bin/env --help";
 }
 
-/** Whether the bare `env` at `at` prints only variables it names: `env | grep NAME` where neither NAME nor any variable of
- *  the caller's whose line it would print is a credential's (host.d.ts `env.grep`: names only, never a value). The guard
- *  was made for a whole environment in a transcript, tokens with it; anything this cannot read plainly stays that. */
+function cutsEnvNamesOnly(reader: ShellCommand): boolean {
+  if (reader.program !== "cut" || reader.origin !== "top" || reader.words[0]?.text !== "cut") return false;
+  if (reader.args.some((w) => w.dynamic) || Object.keys(reader.assigns).length > 0 || reader.wrapped.length > 0) return false;
+  let delimEq = false;
+  let fieldOne = false;
+  const args = reader.args.map((w) => w.text);
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "-s" || a === "--only-delimited") continue;
+    if (a === "-d" || a === "--delimiter") {
+      if (i + 1 >= args.length || args[i + 1] !== "=") return false;
+      delimEq = true;
+      i += 1;
+      continue;
+    }
+    if (a === "-d=" || a === "-sd=" || a === "--delimiter==") { delimEq = true; continue; }
+    if (a === "-f" || a === "--fields") {
+      if (i + 1 >= args.length || args[i + 1] !== "1") return false;
+      fieldOne = true;
+      i += 1;
+      continue;
+    }
+    if (a === "-f1" || a === "-sf1" || a === "--fields=1") { fieldOne = true; continue; }
+    return false;
+  }
+  return delimEq && fieldOne;
+}
+
+/** Whether the bare `env` at `at` prints only variables it names or no values at all: `env | cut -d= -f1` (names only),
+ *  `env | grep -c ^X` (count of anchored non-secret name prefixes), or `env | grep NAME` where neither NAME nor any
+ *  variable of the caller's whose line it would print is a credential's (host.d.ts `env.grep`: names only, never a value).
+ *  The guard was made for a whole environment in a transcript, tokens with it; anything this cannot read plainly stays that. */
 function namesItsVariables(host: Host, text: string, shell: ShellRead, at: number): boolean {
   if (shell.unread !== null || shell.assigned.length > 0 || Object.keys(shell.bound).length > 0 || shell.cwd_unsettled) return false;
   const commands = shell.commands;
@@ -2601,23 +2635,38 @@ function namesItsVariables(host: Host, text: string, shell: ShellRead, at: numbe
   if (dump.wrapped.length > 1 || dump.wrapped.some((w: string) => w !== "env")) return false;
   if (dump.words.length > 0 && dump.words[0].text !== "env") return false;
   const readers = commands.filter((c) => c.piped_from === at);
-  if (readers.length !== 1 || !["grep", "egrep"].includes(readers[0].program) || readers[0].origin !== "top") return false;
+  if (readers.length !== 1 || readers[0].origin !== "top") return false;
+  if (cutsEnvNamesOnly(readers[0])) {
+    const info = host.fact("env.grep", { words: [], ignore_case: false });
+    return info !== null && info.multiline === false;
+  }
+  if (!["grep", "egrep"].includes(readers[0].program)) return false;
   if (readers[0].words[0]?.text !== readers[0].program) return false; // A path of its own is another grep.
   const args = readers[0].args;
   if (args.some((w) => w.dynamic) || Object.keys(readers[0].assigns).length > 0 || readers[0].wrapped.length > 0) return false;
   const flags = args.filter((w) => w.text.startsWith("-")).map((w) => w.text);
   const patterns = args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
   if (patterns.length !== 1 || !flags.every((f) => MATCHING_ONLY.test(f))) return false;
-  const whole = /^(\^?)\(([^()]+)\)(=?)$/u.exec(patterns[0]);
+  const countOnly = flags.some((f) => f === "--count" || /^-[A-Za-z]*c/.test(f)) &&
+    !flags.some((f) => f === "--only-matching" || /^-[A-Za-z]*o/.test(f));
+  const fixed = flags.some((f) => /^-[A-Za-z]*F/.test(f));
+  const whole = /^(\^?)\(([^()]+)\)([A-Za-z0-9_]*=?)$/u.exec(patterns[0]);
   const spelled = whole === null ? patterns[0].split(/\\?\|/) : whole[2].split(/\\?\|/).map((p) => whole[1] + p + whole[3]);
   const words: { readonly text: string; readonly anchored: boolean }[] = [];
   for (const part of spelled) {
-    const m = NAMED.exec(part);
+    const m = (countOnly ? COUNT_NAMED.exec(part) : null) ?? NAMED.exec(part);
     if (m === null || DOUBTFUL_NAME.test(m[2])) return false;
+    // Under `-F`, `^` is literal rather than a start-of-line anchor and can match inside a secret value.
+    if (fixed && m[1] !== "") return false;
     words.push({ text: m[2] + m[3], anchored: m[1] !== "" });
   }
+  if (countOnly && words.every((w) => w.anchored)) {
+    const info = host.fact("env.grep", { words: [], ignore_case: false });
+    return info !== null && info.multiline === false;
+  }
   const printed = host.fact("env.grep", { words, ignore_case: flags.some((f) => f === "--ignore-case" || /^-[A-Za-z]*i/.test(f)) });
-  return printed !== null && !printed.opaque && printed.names.every((name) => !DOUBTFUL_NAME.test(name));
+  return printed !== null && !printed.opaque &&
+    printed.names.every((name) => FLEET_PATH_VARS.includes(name) || !DOUBTFUL_NAME.test(name));
 }
 
 function isTextOnlySink(c: ShellCommand): boolean {
@@ -2655,7 +2704,9 @@ function isNonPushingHeredocText(shell: ShellRead): boolean {
 
 function unreadDetail(shell: ShellRead): string {
   const why = shell.unread ?? "";
-  return typeof shell.unread_line === "number" ? why + ", line " + shell.unread_line : why;
+  const line = typeof shell.unread_line === "number" ? ", line " + shell.unread_line : "";
+  const col = (why === "quote" || why === "backtick") && typeof shell.unread_col === "number" ? ", column " + shell.unread_col : "";
+  return why + line + col;
 }
 
 export function judge(facts: Facts, host: Host): Verdict {

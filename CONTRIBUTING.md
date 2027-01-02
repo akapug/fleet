@@ -4,7 +4,7 @@ Thanks for helping. Keep a change small and about one problem, and show the comm
 
 ## Before you start
 
-You need Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel), Git 2.41 or newer, Python 3, a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). Not tried on Linux ARM64 or an Intel Mac. The [README](README.md#quickstart) and [docs/install.md](docs/install.md) cover using a built release; this page is for building from a checkout.
+You need Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel), Git 2.41 or newer, Python 3, the OpenSSH client (`ssh-keygen`), a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). Not tried on Linux ARM64 or an Intel Mac. The [README](README.md#quickstart) and [docs/install.md](docs/install.md) cover using a built release; this page is for building from a checkout.
 
 ## Build and install from a checkout
 
@@ -63,7 +63,7 @@ flowchart LR
 | `docs/` | guides for people who use Fleet |
 | `go/kept-client/routes.json` | the route table for routed `fleet` and `fab` commands (a few commands, such as `fab init-local`, are handled directly in Go in `go/client/cmd/fleet/route.go`). `scripts/routes-client` makes the small copy an installed client reads |
 | `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
-| `checks/` | the push scan the Git hooks run (`checks --pushed`), its policy in `settings.json`, and the budgets the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
+| `checks/` | the push scan the Git hooks run (`checks --pushed`) and its policy in `settings.json`; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |
 | `scripts/` | the install, release-packing and staging scripts the guides run: `install`, `package-release`, `stage-fleetd` |
 
@@ -93,7 +93,7 @@ A setting is retired by moving its line from `keys` to `retired` in
 Before you retire a key, `git grep` it in the public notes and docs too:
 
 ```sh
-git grep -n "some.setting.key" -- README.md docs export culture
+git grep -n "some.setting.key" -- README.md AGENTS.md CONTRIBUTING.md docs culture contrib
 ```
 
 A key a public page names as coming or staying is not retired without a new public note saying so. A promise on a

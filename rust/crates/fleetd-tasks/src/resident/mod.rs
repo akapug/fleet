@@ -18,6 +18,7 @@ pub mod lanespawn;
 pub mod liveseen;
 pub mod lookrun;
 pub mod offer;
+pub mod offasks;
 pub mod placebook;
 pub mod pushretry;
 pub mod notwhole;

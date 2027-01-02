@@ -97,11 +97,13 @@ pub fn unrecord(estate: &Path, repo: &Path) -> io::Result<bool> {
 fn id(repo: &Path) -> String { crate::crypto::sha256_hex(repo.as_os_str().as_bytes())[..16].to_owned() }
 
 /// Record the hooks just installed in `repo`, each by its door and its text.
+/// No sync, one per repository and file and folder at every release flip: a record a power cut leaves short names no hook, and
+/// the installer is asked again ([`as_written`]).
 pub fn wrote(estate: &Path, repo: &Path, hooks: &[(&'static str, String)]) -> io::Result<()> {
     let dir = estate.join(WRITTEN);
     crate::fs::create_private_dirs(&dir)?;
     let lines: String = hooks.iter().map(|(door, text)| format!("{door} {}\n", crate::crypto::sha256_hex(text.as_bytes()))).collect();
-    crate::fs::replace_atomic(&dir.join(id(repo)), lines.as_bytes(), crate::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| io::Error::other(e.to_string()))
+    crate::fs::replace_unsynced(&dir.join(id(repo)), lines.as_bytes(), crate::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// Whether each of `guards` is a hook the installer wrote in `repo`, unchanged. No record, or one that does not read, is no.

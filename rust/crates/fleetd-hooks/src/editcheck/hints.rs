@@ -564,7 +564,11 @@ pub(super) fn not_checked_reason(text: &str, code: Option<i32>) -> String {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let named: Vec<&str> = lines.clone().filter(|l| ["gap:", "reason:", "not checked:", "NOT JUDGED:"].iter().any(|p| l.starts_with(p))).collect();
     let said = if named.is_empty() {
-        lines.find(|l| !l.contains(": hint: ")).unwrap_or("no output").to_string()
+        let first = lines.find(|l| !l.contains(": hint: ")).unwrap_or("no output");
+        match lines.rfind(|l| !l.contains(": hint: ")) {
+            Some(last) if first.contains(": clean") => format!("{last}; {first}"),
+            _ => first.to_string(),
+        }
     } else {
         // The gap is the short name of the answer, so it leads and survives the cut.
         let (gap, rest): (Vec<&str>, Vec<&str>) = named.into_iter().partition(|l| l.starts_with("gap:"));
@@ -871,25 +875,15 @@ impl BeatPass {
 
 impl fleetd_bones::clock::Body for BeatPass {
     fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
-        ctx.wake_in(self.every);
-        let now_s = ctx
-            .now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        match case_window(&self.counters, self.window_s, self.min_runs, now_s) {
-            Ok(w) => {
-                let sig = (w.seen, w.acted, w.unacted);
-                let changed = self.last_sig.replace(sig).is_some_and(|prev| prev != sig);
-                ctx.cases_window(w);
-                if changed {
-                    fleetd_bones::clock::Outcome::Changed
-                } else {
-                    fleetd_bones::clock::Outcome::Unchanged
-                }
-            }
-            Err(why) => fleetd_bones::clock::Outcome::Failed(why),
-        }
+        crate::history::run_beat(
+            ctx,
+            &self.counters,
+            self.window_s,
+            self.min_runs,
+            self.every,
+            &mut self.last_sig,
+            case_window,
+        )
     }
 }
 

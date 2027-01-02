@@ -103,17 +103,6 @@ impl Lines<File> {
         file.seek(SeekFrom::Start(from))?;
         Ok(Lines::new(file, from))
     }
-
-    /// The whole lines in the last `last` bytes of `file` (of `size` bytes): a start inside a line skips to the next one,
-    /// as a tail reader drops its first, partial line.
-    pub fn tail(file: File, size: u64, last: u64) -> io::Result<Lines<File>> {
-        let from = size.saturating_sub(last);
-        let mut lines = Lines::from_offset(file, from)?;
-        if from > 0 {
-            lines.skip_line()?;
-        }
-        Ok(lines)
-    }
 }
 
 impl<R: Read> Lines<R> {
@@ -264,18 +253,6 @@ mod tests {
     fn a_line_past_the_bound_is_consumed_not_held_and_the_offsets_stay_exact() {
         let got = all(b"ok\n0123456789\nnext\n", 4);
         assert_eq!(got, vec![(0, 3, true, false, b"ok".to_vec()), (3, 11, true, true, vec![]), (14, 5, true, false, b"next".to_vec())]);
-    }
-
-    #[test]
-    fn a_tail_drops_its_partial_first_line() {
-        let dir = std::env::temp_dir().join(format!("fleet-infra-lines-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("l.jsonl");
-        std::fs::write(&path, b"first\nsecond\nthird\n").unwrap();
-        let mut got = Vec::new();
-        let end = Lines::tail(File::open(&path).unwrap(), 19, 10).unwrap().for_each(|l| got.push(l.bytes().to_vec())).unwrap();
-        assert_eq!((got, end), (vec![b"third".to_vec()], 19));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
 }

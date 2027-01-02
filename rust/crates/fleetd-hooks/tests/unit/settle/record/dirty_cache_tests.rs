@@ -151,7 +151,7 @@ fn dirty_probe_dedups_across_sessions_and_readonly_bash_and_invalidates_on_chang
         assert_eq!(spawn_count(&log), 3, "index change must invalidate worktree cache immediately");
         assert_eq!(read_last_dirty(&dir, "s5"), Some(1));
 
-        // danger: false-green: a commit still running (a hook may yet refuse it) silences the uncommitted-work count.
+        // danger: reached-people: a commit still running (a hook may yet refuse it) silences the uncommitted-work count.
         let mut moved = bash_payload("s5", &repo, "git commit -m 'update a'");
         moved.insert("tool_response".into(), serde_json::json!({"stdout": "", "stderr": "", "backgroundTaskId": "b1"}));
         record(&env, &moved, 1_700_000_065.5, None).unwrap();

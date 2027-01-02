@@ -11,6 +11,7 @@ use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::plain_file_name as safe_component;
 use fleetd_infra::lines::read_span;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Value};
@@ -27,10 +28,6 @@ const DEFAULT_DIGEST_OVER: usize = 3;
 const DEFAULT_DIGEST_LINE_CHARS: usize = 160;
 const DEFAULT_MAX_POSTS_PER_PASS: usize = 32;
 const TRAILERS: &[&str] = &["This is how Claude Code surfaces messages", "Address this before completing your current task."];
-
-pub(crate) fn safe_component(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\\') && !s.contains('\0')
-}
 
 pub(crate) fn subagent_tombstone(chat_dir: &Path, session: &str, agent: &str) -> Result<(), String> {
     if session.is_empty() || agent.trim().is_empty() { return Err("subagent_tombstone requires session and agent".into()); }

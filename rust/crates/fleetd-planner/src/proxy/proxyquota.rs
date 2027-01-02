@@ -1,9 +1,9 @@
 //! The vendor's own reading is the budget pass's `.state/codex-pool-budget.json` (codexbudget.rs): a row whose state is ok
 //! and no window of which is at 100% says the account is allowed. Each proxy `proxywatch.quota_clear_proxies` names
-//! (globs over `<global>/seats/codex/instances`) is asked `GET /v0/management/auth-files` (CLIProxyAPI
-//! internal/api/handlers/management/auth_files.go: each auth's file `name`, `auth_index`, `unavailable`,
-//! `next_retry_after`, `updated_at`); an auth of an allowed file that the proxy still holds unavailable, whose hold the
-//! reading postdates, gets `POST /v0/management/reset-quota {"auth_index": ...}` (quota.go ResetQuota). Right after an
+//! (globs over `<global>/seats/codex/instances`) is asked `GET /v8/management/credentials` (CLIProxyAPI
+//! internal/api/handlers/management/auth_files.go, served from the v8 tree too: each auth's file `name`, `auth_index`,
+//! `unavailable`, `next_retry_after`, `updated_at`); an auth of an allowed file that the proxy still holds unavailable, whose hold the
+//! reading postdates, gets `POST /v8/management/routing/cooldown/reset {"auth_index": ...}` (quota.go ResetQuota). Right after an
 //! autoreset CONSUME the spent account's file is cleared on every proxy whatever the older reading says. Each clear is one
 //! [FYI] row in the `seats` room. The calls go through proxymgmt.rs, the proxyusage meter's own client, with
 //! the proxy's own `proxyusage.secret_file`; the key is never logged, and a row names the auth by its index, never by
@@ -22,8 +22,8 @@ pub const ENABLED: &str = "proxywatch.quota_clear_enabled";
 pub const INSTANCES_REL: &str = "seats/codex/instances";
 const SECRET_FILE: &str = "proxyusage.secret_file";
 const TIMEOUT_S: f64 = 2.0;
-const AUTH_FILES: &str = "/v0/management/auth-files";
-const RESET_QUOTA: &str = "/v0/management/reset-quota";
+const AUTH_FILES: &str = "/v8/management/credentials";
+const RESET_QUOTA: &str = "/v8/management/routing/cooldown/reset";
 const CONFIG_MAX: u64 = 1 << 20;
 const SECRET_MAX: u64 = 4096;
 

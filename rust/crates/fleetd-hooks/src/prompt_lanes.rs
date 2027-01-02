@@ -1,5 +1,4 @@
-//! Prompt-time lanes beyond pinned and JIT: reflex, owner posture, and bones state pulse
-//! (`gap-prompt-lanes-every-harness`).
+//! Prompt-time lanes beyond pinned and JIT: reflex, owner posture, and bones state pulse (`gap-prompt-lanes-every-harness`).
 //!
 //! Each lane reads through `fleetd_infra::fs::read_regular` (no raw `std::fs::read`, no symlink
 //! following) and caps its output to whole lines within its configured UTF-8 byte budget.
@@ -13,16 +12,23 @@ use fleetd_chat::owneraway;
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::json;
 use fleetd_infra::regex::{python as compile_python_regex, Regex};
-use fleetd_infra::time::{parse_ts_epoch, Zone};
-use fleetd_seats::identity;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+use crate::settle::owner_provenance::HookPrompt;
 
 const REFLEX_TAG: &str = "REFLEX: ";
 const POSTURE_TAG: &str = "[fleet posture] ";
 const STATE_TAG: &str = "[fleet state] ";
 
-const SHORT_POSTURE: &str = "[fleet posture] passive: one headline line.";
+/// How every turn ends, whoever opened it and whenever the owner last wrote: said once in a context, and it fits every
+/// prompt. What ends the turn without a word of his follows it.
+const ONE_WAY: &str = "A turn with the owner's words in it: answer in full, plainly, once. A question to him: a card, always. Every other turn: ";
+/// The same on a prompt of his, to a context that heard it.
+const HIS_WORDS: &str = "answer it in full, plainly, once";
+
+const GOODBYE_ASK: &str =
+    "he says goodbye (/away), so answer so that he can go: every point of his with the agent whose work it is, going now, not later, held or on trial; decide what you can, ask only what he alone can do and has not done or allowed; look up what he said and had before you name a fault, its cause and its cure; no side finding";
 
 #[derive(Default)]
 struct ReflexEntry {
@@ -375,74 +381,16 @@ pub(crate) fn reflex_lane(global_dir: &Path, project: Option<&str>, prompt: &str
     reflex_lane_for_arrival(global_dir, project, prompt, None, budget)
 }
 
-fn read_posture_doc(path: &Path) -> Option<Result<serde_json::Map<String, Value>, String>> {
-    match read_regular(path) {
-        Ok(bytes) => match json::decode::<Value>(&bytes) {
-            Ok(Value::Object(obj)) => Some(Ok(obj)),
-            Ok(_) | Err(_) => Some(Err(format!("{POSTURE_TAG}unread: {} did not decode", path.display()))),
-        },
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => Some(Err(format!("{POSTURE_TAG}unread: {} ({e})", path.display()))),
-    }
-}
-
-/// A rendered posture notice paired with its unclipped canonical lines, so cadence digesting detects edits past the
-/// byte-budget cut while the emitted prompt note remains strictly within `budget`.
+/// A rendered posture block paired with its unclipped canonical lines, so cadence digesting judges the same text the
+/// prompt carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostureRender {
     pub(crate) block: String,
     pub(crate) canonical: String,
-    /// When the owner wrote the notice, where its record says.
-    pub(crate) noticed: Option<i64>,
 }
 
-fn notice_epoch(obj: &serde_json::Map<String, Value>) -> Option<i64> {
-    obj.get("ts")
-        .and_then(|v| {
-            v.as_str()
-                .and_then(parse_ts_epoch)
-                .map(|t| t.floor() as i64)
-                .or_else(|| v.as_i64())
-                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.floor() as i64))
-        })
-        .filter(|&epoch| epoch > 0)
-}
-
-/// Format an `owner-notice` record as `By, MM-DD H:MM AM/PM PT, standing: TEXT` when `"by"` and/or `"ts"` are
-/// present, falling back to plain `TEXT` when neither is present or parseable.
-fn format_standing_notice(obj: &serde_json::Map<String, Value>, raw_text: &str) -> String {
-    let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let by = obj
-        .get("by")
-        .and_then(Value::as_str)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let mut chars = s.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        });
-    let when = notice_epoch(obj)
-        .map(|epoch| {
-            let (zone, label) = match Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles") {
-                Ok(z) => (z, "PT"),
-                Err(_) => (Zone::utc(), "UTC"),
-            };
-            let (_, m, d) = zone.date_at(epoch);
-            format!("{m:02}-{d:02} {} {label}", zone.clock_12h(epoch))
-        });
-    match (by, when) {
-        (Some(by), Some(when)) => format!("{by}, {when}, standing: {text}"),
-        (Some(by), None) => format!("{by}, standing: {text}"),
-        (None, Some(when)) => format!("{when}, standing: {text}"),
-        (None, None) => text,
-    }
-}
-
-/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status,
-/// capped to `budget` UTF-8 bytes, alongside the unclipped canonical lines for cadence digesting.
+/// Render what stands about the owner beside the prompt: the away flag's own read status, capped to `budget` UTF-8
+/// bytes, alongside the same lines unclipped for cadence digesting.
 pub(crate) fn posture_lane_with_canonical(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<PostureRender> {
     if budget == 0 { return None; }
     let dir = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| global_dir.join("chat"));
@@ -450,194 +398,73 @@ pub(crate) fn posture_lane_with_canonical(global_dir: &Path, chat_dir: Option<&P
     if let owneraway::Flag::Unknown(why) = owneraway::read(&dir) {
         lines.push(format!("{POSTURE_TAG}unread: {why}"));
     }
-    let notice_path = dir.join("owner-notice");
-    let mut noticed = None;
-    if let Some(res) = read_posture_doc(&notice_path) {
-        noticed = res.as_ref().ok().and_then(notice_epoch);
-        match res {
-            Ok(obj) => match obj.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                Some(text) => lines.push(format!("{POSTURE_TAG}{}", format_standing_notice(&obj, text))),
-                None => lines.push(format!("{POSTURE_TAG}unread: {} holds no notice text", notice_path.display())),
-            },
-            Err(line) => lines.push(line),
-        }
-    }
     let block = join_within_budget(&lines, budget)?;
-    let canonical = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(PostureRender { block, canonical, noticed })
+    let canonical = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+    Some(PostureRender { block, canonical })
 }
 
-/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status, capped to `budget` UTF-8 bytes.
+/// [`posture_lane_with_canonical`]'s block, for direct callers and tests.
 #[cfg(test)]
 pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
     posture_lane_with_canonical(global_dir, chat_dir, budget).map(|r| r.block)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arrival {
-    /// A proven owner prompt: this turn is PRESENT and ends normally.
-    Present,
-    /// Words that could be his whose record is not written yet: the Stop settles it.
-    Pending,
-    /// Every other turn: it owes the passive ending.
-    Passive,
-}
-
-/// The posture line this turn says, and the memo pair (`[arm, rule fingerprint]`) its context records once the answer
-/// has left. `memo` None leaves the seen file's pair as it was.
+/// The line on how turns end that this prompt carries, and the memo pair (`[what ends a silent turn, rule fingerprint]`)
+/// its context records once the answer has left. `memo` None leaves the seen file's pair as it was.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Ending {
     pub(crate) block: Option<String>,
     pub(crate) memo: Option<Value>,
     pub(crate) over_budget: Option<usize>,
-    /// A quiet seat's ending in short, when this context has heard the whole: said again only behind the owner's
-    /// standing notice, whose words ask every seat for a headline.
-    pub(crate) short: Option<String>,
 }
 
-/// `arrival` is checked in active modes even without a face: only proven owner prompts get PRESENT.
-/// `quiet` ([`crate::away_ending::owner_quiet`]) is asked of every turn not proven his: the marker mode is then its passive ending.
-/// `heard` is checked only when a passive directive exists and returns the pair the context last recorded
-/// (`settle::prompt::heard_ending`).
+/// The memo pair's first word where a turn without a word of his is taught to end without text
+/// ([`crate::away_ending::missed_silence`]).
+pub(crate) const SILENT: &str = "silent";
+
+/// How a turn ends ([`ONE_WAY`]), said once in a context: again after a compaction (the seen file's `reset`), under a changed rule (the fingerprint), on a seen file that does not read, and after a turn that should have ended silent and did not (the Stop hook drops the pair).
+///
+/// A prompt that is or may be his says so in a few words where the line is not said whole, and his `goodbye`
+/// (`owneraway::goodbye` of the prompt) says what its answer holds ([`GOODBYE_ASK`]). `heard` answers the pair the context
+/// last recorded (`settle::prompt::heard_ending`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ending_lane(
-    global_dir: &Path,
+    goodbye: bool,
+    by_command: Option<String>,
     settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>,
-    seat: Option<&str>,
     session: Option<&str>,
-    arrival: impl FnOnce() -> Arrival,
+    whose: impl FnOnce() -> HookPrompt,
     heard: impl FnOnce() -> Result<Option<Value>, String>,
-    quiet: impl FnOnce() -> bool,
     budget: usize,
-    helper: bool,
 ) -> Ending {
     if budget == 0 || session.is_none_or(str::is_empty) { return Ending::default(); }
-    let mode_owned = crate::away_ending::ending_mode(settings);
-    let mode = mode_owned.as_str();
+    let mode = crate::away_ending::ending_mode(settings);
     if mode == "off" { return Ending::default(); }
-    let entry = if helper { "" } else { environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("") };
+    let entry = environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
     if crate::away_ending::is_headless_entrypoint(entry) { return Ending::default(); }
-    let render = |line: String, memo| {
-        Ending { block: join_within_budget(&[line], budget), memo: Some(memo), ..Ending::default() }
+    let arm = SILENT;
+    let (ends, command) = match by_command {
+        Some(taught) => ("end it by a command, without text.".to_owned(), format!("\n{taught}")),
+        None => (crate::away_ending::ending_directive(settings), String::new()),
     };
-    let arrival = arrival();
-    if arrival == Arrival::Present {
-        return Ending {
-            block: join_within_budget(
-                &[format!("{POSTURE_TAG}PRESENT: the owner just wrote in this pane; answer them directly, and this turn ends normally.")],
-                budget,
-            ),
-            memo: None,
-            ..Ending::default()
-        };
-    }
-    // On Pending too, whose line first says to answer him if the words are his: "otherwise a headline" was read as the
-    // rule of every later turn.
-    let quieted;
-    let is_quiet = quiet();
-    let (settings, mode) = if is_quiet {
-        quieted = crate::away_ending::as_marker(settings);
-        (&quieted, "marker")
-    } else {
-        (settings, mode)
-    };
-    let face = seat.and_then(|name| {
-        let path = identity::path_for(&identity::state_dir_of(global_dir));
-        identity::worn_for_display(identity::faces_read(&path), name)
-    });
-    let directive = if crate::away_ending::has_explicit_directive_config(settings, mode) {
-        crate::away_ending::ending_directive(settings, face.as_deref())
-    } else {
-        match (mode, face.as_deref()) {
-            ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}; no text between tools"),
-            ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face; no text between tools".to_string(),
-            (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
-            _ => return Ending::default(),
-        }
-    };
-    if arrival == Arrival::Pending {
-        let known = crate::away_ending::has_explicit_directive_config(settings, mode) && matches!(heard(), Ok(Some(_)));
-        let directive = if known { crate::away_ending::ending_short(settings, face.as_deref()) } else { directive };
-        return Ending {
-            block: join_within_budget(
-                &[format!("{POSTURE_TAG}pending: this prompt's source is recorded after this hook. If the owner wrote it, answer them and end normally; otherwise the passive ending: {directive}")],
-                budget,
-            ),
-            memo: None,
-            ..Ending::default()
-        };
-    }
-    let line = format!("{POSTURE_TAG}passive ending: {directive}");
+    let line = format!("{POSTURE_TAG}{ONE_WAY}{ends}");
+    let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
+    let whole = line + &command;
     // What is remembered is what was said: a line cut to its room is one saying, and more room is another (fleet/299: a cut
     // line left no memo, so it was said again on every notice).
-    let cut = if line.len() > budget { format!("\0cut:{budget}") } else { String::new() };
-    let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}{cut}").as_bytes())[..16].to_string();
-    let memo = serde_json::json!(["passive", fp]);
-    if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
-        let short = if mode == "headline" {
-            SHORT_POSTURE.to_string()
-        } else {
-            format!("{POSTURE_TAG}passive: {}", crate::away_ending::ending_short(settings, face.as_deref()))
-        };
-        let short = join_within_budget(&[short], budget);
-        return Ending { block: short.clone(), memo: Some(memo), short, ..Ending::default() };
-    }
-    let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
-    let mut out = render(line, memo);
-    if past > 0 {
-        out.over_budget = Some(past);
-    }
-    out
-}
-
-fn tokens_word(n: i64) -> String {
-    if n >= 1_000_000 {
-        let s = format!("{:.1}M", n as f64 / 1e6);
-        s.replace(".0M", "M")
-    } else {
-        format!("{}k", ((n as f64) / 1000.0).round() as i64)
-    }
-}
-
-pub(crate) fn fill_clause(
-    global_dir: &Path,
-    _settings: &BTreeMap<String, Value>,
-    seat: Option<&str>,
-    transcript_path: Option<&str>,
-) -> Option<String> {
-    let share = 0.4_f64;
-    let seat = seat.filter(|s| !s.is_empty())?;
-    let transcript = transcript_path.filter(|s| !s.is_empty())?;
-    let fill_path = global_dir.join(".state").join("autofold-fill.json");
-    let bytes = match read_regular(&fill_path) {
-        Ok(b) => b,
-        Err(_) => return None,
+    let cut = if whole.len() > budget { format!("\0cut:{budget}") } else { String::new() };
+    let fp = fleetd_infra::crypto::sha256_hex(format!("{whole}{cut}").as_bytes())[..16].to_string();
+    let memo = serde_json::json!([arm, fp]);
+    let known = matches!(heard(), Ok(Some(ref prior)) if *prior == memo);
+    let his = match (goodbye || known).then(whose) {
+        Some(HookPrompt::Owner) => Some("The owner wrote this"),
+        Some(HookPrompt::Unwritten) => Some("If the owner wrote this"),
+        Some(HookPrompt::Other) | None => None,
     };
-    let Value::Object(doc) = serde_json::from_slice::<Value>(&bytes).ok()? else {
-        return None;
-    };
-    let row = doc.get(seat).and_then(Value::as_object)?;
-    let window = row.get("window").and_then(Value::as_i64)?;
-    let trigger = row.get("trigger").and_then(Value::as_i64)?;
-    if window <= 0 {
-        return None;
-    }
-    let tokens = fleetd_seats::foldresume::context_tokens(transcript, 262_144)?;
-    if tokens <= 0 || (tokens as f64) < share * (window as f64) {
-        return None;
-    }
-    Some(format!(
-        "context {} of {}, fold at {}",
-        tokens_word(tokens),
-        tokens_word(window),
-        tokens_word(trigger)
-    ))
+    let his = his.map(|his| format!("{POSTURE_TAG}{his}: {}.", if goodbye { GOODBYE_ASK } else { HIS_WORDS }));
+    let lines: Vec<String> = (!known).then_some(whole).into_iter().chain(his).collect();
+    Ending { block: join_within_budget(&lines, budget), memo: Some(memo), over_budget: (past > 0 && !known).then_some(past) }
 }
 
 /// Keep the directives among `notes` within `budget` bytes, whole notes only, in their order: the owner's posture and the state lane (the capacity board's start line).
@@ -670,26 +497,19 @@ pub(crate) struct StateLane {
     pub(crate) clear_owes: bool,
 }
 
+pub(crate) fn at_the_time(line: &str, time: &str) -> String {
+    match line.trim_end() {
+        said if said == STATE_TAG.trim_end() => format!("{STATE_TAG}{time}"),
+        said => format!("{said} \u{00b7} {time}"),
+    }
+}
+
 /// Render the bones pulse state lane (`[fleet state]...`), never collapsing an unreadable pulse.
-#[cfg(test)]
 pub(crate) fn state_lane(
     global_dir: &Path,
     budget: usize,
     active: bool,
     owed: crate::facts::owed_by::OwedCounts,
-    seat: Option<&str>,
-    heard: Option<&str>,
-) -> StateLane {
-    state_lane_with_fill(global_dir, budget, active, owed, None, seat, heard)
-}
-
-/// State lane with an optional context-fill clause (`inject.fill_share`).
-pub(crate) fn state_lane_with_fill(
-    global_dir: &Path,
-    budget: usize,
-    active: bool,
-    owed: crate::facts::owed_by::OwedCounts,
-    fill: Option<&str>,
     seat: Option<&str>,
     heard: Option<&str>,
 ) -> StateLane {
@@ -750,11 +570,9 @@ pub(crate) fn state_lane_with_fill(
         }
         Err(e) => Some(format!("{STATE_TAG}unread: pulse read failed ({e})")),
     };
-    let combined = match (base, fill.filter(|s| !s.is_empty())) {
-        (Some(line), Some(f)) => format!("{} \u{00b7} {f}", if fold { fold_owed(&line, owed) } else { line }),
-        (Some(line), None) => if fold { fold_owed(&line, owed) } else { line },
-        (None, Some(f)) => format!("{STATE_TAG}{f}"),
-        (None, None) => return StateLane::default(),
+    let combined = match base {
+        Some(line) => if fold { fold_owed(&line, owed) } else { line },
+        None => return StateLane::default(),
     };
     out.line = join_within_budget(&[combined], budget);
     out
@@ -869,51 +687,70 @@ fn fold_owed(line: &str, owed: crate::facts::owed_by::OwedCounts) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ending_lane, join_within_budget, posture_lane, reflex_lane_items_for_arrival, state_lane, Arrival, Ending,
-        SHORT_POSTURE,
+        ending_lane, join_within_budget, posture_lane, reflex_lane_items_for_arrival, state_lane, Ending, HookPrompt, GOODBYE_ASK,
+        HIS_WORDS, ONE_WAY,
     };
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
-    #[test]
-    fn posture_ending_can_be_heard_after_a_clipped_notice() {
-        let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!("headline"))]);
-        let render = |budget, prior| ending_lane(
-            Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-            || Arrival::Passive, || Ok(prior), || false, budget, false,
-        );
-        let clipped = render(16, None);
-        assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
-        let short = render(16, clipped.memo.clone());
-        assert_eq!(
-            short.block.as_deref(),
-            Some("[fleet posture]"),
-            "the same cut line is not said again, but the one short line is, within its room"
-        );
-        assert!(short.short.is_some(), "the short line rides behind the owner notice too");
-        let heard = render(640, clipped.memo);
-        assert!(heard.block.as_deref().is_some_and(|s| s.contains("passive ending: End a passive turn")));
-        assert!(heard.memo.is_some(), "a complete directive must be remembered");
-        let held = render(640, heard.memo);
-        assert_eq!(held.block.as_deref(), Some(SHORT_POSTURE), "the full ending is said once, then the one short line");
-        assert_eq!(held.short.as_deref(), Some(SHORT_POSTURE));
+    fn said(mode: &str, by_command: Option<&str>, goodbye: bool, whose: HookPrompt, prior: Option<serde_json::Value>, budget: usize) -> Ending {
+        let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(mode))]);
+        ending_lane(goodbye, by_command.map(str::to_owned), &settings, &BTreeMap::new(), Some("test-session"), || whose, || Ok(prior), budget)
     }
 
     #[test]
-    fn posture_ending_says_present_without_a_face() {
-        for mode in ["journal", "custom"] {
-            let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(mode))]);
-            let render = |arrival| ending_lane(
-                Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-                || arrival, || panic!("this arm has no passive directive to compare"), || false, 640, false,
-            );
-            let present = render(Arrival::Present);
-            assert!(present.block.as_deref().is_some_and(|s| s.starts_with("[fleet posture] PRESENT:")), "{mode}");
-            assert_eq!(present.memo, None, "{mode}: the pair stands, so the rule already held is not overwritten");
-            assert_eq!(render(Arrival::Passive), Ending::default(), "{mode} without a face adds no directive");
+    fn a_cut_line_is_one_saying_and_the_whole_one_another() {
+        let render = |budget, prior| said("marker", None, false, HookPrompt::Other, prior, budget);
+        let clipped = render(16, None);
+        assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
+        assert_eq!(render(16, clipped.memo.clone()).block, None, "the same cut line is not said again");
+        let heard = render(640, clipped.memo);
+        assert!(heard.block.as_deref().is_some_and(|s| s.contains("whole text is . alone")), "{heard:?}");
+        assert_eq!(render(640, heard.memo).block, None, "said once in a context");
+    }
+
+    #[test]
+    fn one_line_fits_every_prompt_and_every_mode() {
+        for (mode, by_command, ends) in [
+            ("headline", Some("The command: x"), "end it by a command, without text.\nThe command: x"),
+            ("marker", None, "whole text is . alone (prose then . fails)"),
+            ("dots", None, "whole text is . alone (prose then . fails)"),
+            ("journal", None, "whole text is . alone (prose then . fails)"),
+        ] {
+            let first = said(mode, by_command, false, HookPrompt::Other, None, 2400);
+            let line = first.block.clone().unwrap();
+            assert!(line.starts_with(&format!("[fleet posture] {ONE_WAY}{ends}")), "{line}");
+            assert!(first.over_budget.is_none(), "{mode}: {first:?}");
+            for whose in [HookPrompt::Owner, HookPrompt::Unwritten] {
+                assert_eq!(said(mode, by_command, false, whose, None, 2400), first, "the same line to him");
+                let again = said(mode, by_command, false, whose, first.memo.clone(), 2400).block.unwrap();
+                assert!(again.ends_with(&format!("he owner wrote this: {HIS_WORDS}.")) && !again.contains(ONE_WAY), "{again}");
+            }
+        }
+        assert_eq!(said("off", Some("x"), true, HookPrompt::Owner, None, 2400), Ending::default());
+    }
+
+    #[test]
+    fn a_stored_shaped_mode_reads_as_marker_and_teaches_the_dot() {
+        for stored in ["headline", "journal", "time", "count", "custom", "dots"] {
+            let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(stored))]);
+            assert_eq!(crate::away_ending::ending_mode(&settings), "marker", "{stored}");
+        }
+        let ending = said("headline", None, false, HookPrompt::Other, None, 2400);
+        let line = ending.block.expect("the marker ending is taught");
+        assert!(line.contains("whole text is . alone"), "{line}");
+    }
+
+    #[test]
+    fn a_goodbye_is_answered_so_that_he_can_go() {
+        let first = said("headline", None, false, HookPrompt::Other, None, 2400);
+        for prior in [None, first.memo] {
+            for (whose, goodbye) in [(HookPrompt::Owner, true), (HookPrompt::Unwritten, true), (HookPrompt::Owner, false), (HookPrompt::Other, true)] {
+                let line = said("headline", None, goodbye, whose, prior.clone(), 2400).block.unwrap_or_default();
+                assert_eq!(line.contains(GOODBYE_ASK), goodbye && whose != HookPrompt::Other, "{whose:?} {goodbye}: {line}");
+            }
         }
     }
 
@@ -922,6 +759,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("posture-lane-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_live_away_flag_says_nothing_per_turn() {
+        let dir = scratch("flag");
+        let flag = dir.join("owner-away");
+        fs::write(&flag, b"declared by bob (owner-prompt:demo-front)\n").unwrap();
+        fs::set_permissions(&flag, fs::Permissions::from_mode(0o600)).unwrap();
+        let lane = posture_lane(&dir, Some(&dir), 640);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(lane, None);
+    }
+
+    /// A flag whose directory cannot be examined is not "present": the lane says so, and says it while the flag stands.
+    #[test]
+    fn an_away_flag_that_cannot_be_examined_says_so() {
+        let dir = scratch("unread-flag");
+        fs::write(dir.join("owner-away"), b"declared by bob (web)\n").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let lane = posture_lane(&dir, Some(&dir), 640);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let line = lane.expect("a flag that cannot be read says why");
+        assert!(line.starts_with("[fleet posture] unread: cannot read the away flag at "), "{line}");
     }
 
     #[test]
@@ -951,68 +812,6 @@ mod tests {
         assert_eq!(Some(cut.clone()), join_within_budget(&[whole], 12));
         assert!(!cut.is_empty() && cut.len() <= 12, "{cut:?}");
         assert_eq!(cut_items, [("a-short".to_owned(), cut.clone())]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_live_away_flag_says_nothing_per_turn() {
-        let dir = scratch("flag");
-        let flag = dir.join("owner-away");
-        fs::write(&flag, b"declared by bob (owner-prompt:demo-front)\n").unwrap();
-        fs::set_permissions(&flag, fs::Permissions::from_mode(0o600)).unwrap();
-        let lane = posture_lane(&dir, Some(&dir), 640);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(lane, None);
-    }
-
-    /// The notice surface stays: a standing owner notice still renders.
-    #[test]
-    fn the_owner_notice_still_renders() {
-        let dir = scratch("notice");
-        fs::write(dir.join("owner-notice"), br#"{"text": "back at  noon"}"#).unwrap();
-        let lane = posture_lane(&dir, Some(&dir), 640);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(lane.as_deref(), Some("[fleet posture] back at noon"));
-    }
-
-    /// Standing notice includes `"by"` and `"ts"` in PT (`By, MM-DD H:MM AM/PM PT, standing: TEXT`),
-    /// with graceful fallbacks when either field is missing or unparseable.
-    #[test]
-    fn the_owner_notice_renders_by_and_pt_stamp_when_present() {
-        let dir = scratch("notice-stamp");
-        let check = |body: &str, expected: &str| {
-            fs::write(dir.join("owner-notice"), body).unwrap();
-            assert_eq!(posture_lane(&dir, Some(&dir), 640).as_deref(), Some(expected), "body={body}");
-        };
-        check(
-            r#"{"v": 1, "text": "keep polishing  fab, get the next version live .", "by": "alice", "door": "owner-prompt:demo-front", "ts": "2026-12-25T19:36:42Z"}"#,
-            "[fleet posture] Alice, 12-25 11:36 AM PT, standing: keep polishing fab, get the next version live .",
-        );
-        // Numeric epoch ts (as console chat writes via now_s()) and DST (PDT, UTC-7).
-        check(
-            r#"{"v": 1, "text": "back at 3pm", "by": "Alice", "door": "web", "ts": 1783188300}"#,
-            "[fleet posture] Alice, 07-04 11:05 AM PT, standing: back at 3pm",
-        );
-        // Only "by" present or unparseable "ts".
-        check(
-            r#"{"text": "check in later", "by": "alice", "ts": "not-a-ts"}"#,
-            "[fleet posture] Alice, standing: check in later",
-        );
-        // Only "ts" present ("by" missing/empty).
-        check(
-            r#"{"text": "check in later", "by": " ", "ts": "2026-12-25T19:36:42Z"}"#,
-            "[fleet posture] 12-25 11:36 AM PT, standing: check in later",
-        );
-        // Epoch 0 / fallback timestamp is treated as absent.
-        check(
-            r#"{"text": "check in later", "by": "alice", "ts": 0}"#,
-            "[fleet posture] Alice, standing: check in later",
-        );
-        // Legacy text-only record still falls back to plain "[fleet posture] TEXT".
-        check(
-            r#"{"text": "back at  noon"}"#,
-            "[fleet posture] back at noon",
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 

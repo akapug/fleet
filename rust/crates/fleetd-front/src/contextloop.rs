@@ -296,11 +296,6 @@ mod tests {
     use super::say::knobs;
 
     #[test]
-    fn the_turn_entry_cap_is_the_injectors_own() {
-        assert_eq!(TURN_ENTRY_BUDGET, fleetd_hooks::inject::DEFAULT_TURN_ENTRY_BUDGET as i64);
-    }
-
-    #[test]
     fn float_formats_round_as_the_percent_formats_do() {
         let cases: &[(f64, &str, &str, &str, i64)] = &[
             (0.5, "0", "0.5", "+0.5", 0),

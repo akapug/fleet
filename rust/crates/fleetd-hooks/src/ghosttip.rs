@@ -15,6 +15,7 @@ use fleetd_infra::regex::{python as compile_python_regex, Regex};
 use fleetd_seats::host::{self, DraftState, Settings as HostSettings};
 use serde_json::{json, Value};
 
+use crate::facts::setting;
 use crate::settle::owner_provenance::{prompt_words, Ledgers};
 use crate::Object;
 
@@ -28,10 +29,6 @@ const LOG_TAIL_BYTES: u64 = 65_536;
 fn trace_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
 pub(crate) fn enabled(settings: &Settings, seat: Option<&str>) -> bool {

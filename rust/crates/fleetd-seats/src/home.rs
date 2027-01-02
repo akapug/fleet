@@ -20,6 +20,7 @@
 use crate::pytext::one_line;
 use crate::Error;
 use fleetd_infra::fs::configwrite::Unsaved;
+use fleetd_infra::fs::LockGuard;
 use serde_json::Value;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -365,48 +366,6 @@ fn planted(path: &Path, root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A bounded directory read: the names read (sorted), how many were skipped past the cap, and whether
-/// the cap was hit. Never recurses. An entry whose name is not UTF-8 is counted as skipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bounded {
-    /// The names read, up to the cap.
-    pub names: Vec<String>,
-    /// Entries not read because the cap was reached, plus names that were not UTF-8.
-    pub skipped: usize,
-    /// Whether the cap stopped the read early.
-    pub truncated: bool,
-}
-
-/// Read at most `max` entry names from `dir`, reporting what it skipped. A read error is
-/// [`Error::Unreadable`], never an empty answer.
-pub fn read_bounded(dir: &Path, max: usize) -> Result<Bounded, Error> {
-    let mut names = Vec::new();
-    let mut skipped = 0usize;
-    let mut truncated = false;
-    let rd = fs::read_dir(dir)
-        .map_err(|err| Error::unreadable(format!("cannot read {}: {err}", dir.display())))?;
-    for entry in rd {
-        let entry = entry.map_err(|err| {
-            Error::unreadable(format!("cannot read an entry of {}: {err}", dir.display()))
-        })?;
-        if names.len() >= max {
-            truncated = true;
-            skipped += 1;
-            continue;
-        }
-        match entry.file_name().to_str() {
-            Some(name) => names.push(name.to_owned()),
-            None => skipped += 1,
-        }
-    }
-    names.sort();
-    Ok(Bounded {
-        names,
-        skipped,
-        truncated,
-    })
-}
-
 // A seat's checkout must be trusted in its OWN config home before Claude Code launches, or the
 // harness parks on the folder-trust dialog and the seat is dead until a hand answers. Trust is
 // WRITTEN only for a worktree the repository itself ATTESTs, and only where the same home already
@@ -645,11 +604,23 @@ pub fn accept_trust(doc: &mut Value, top: &Path) -> Result<(), Error> {
 #[must_use = "dropping the guard releases the config lock"]
 pub struct ConfigLock {
     path: PathBuf,
+    /// The device and inode of the folder this guard created, so drop releases
+    /// only THAT folder: a lock broken as stale and retaken by another resume
+    /// is theirs, and an unconditional `remove_dir` by path would delete their
+    /// live lock and let a third resume in beside them.
+    dev: u64,
+    ino: u64,
 }
 
+/// How long a lock folder's mtime must be stale before a dead holder's leftover is broken.
+pub const STALE_LOCK_AFTER: Duration = Duration::from_secs(60);
+
 impl ConfigLock {
-    /// Take `<path>.lock`, retrying every 50 ms until `wait` elapses, then refusing. A non-`AlreadyExists`
-    /// create error is [`Error::Unreadable`].
+    /// Take `<path>.lock`, retrying every 50 ms until `wait` elapses. A non-`AlreadyExists` create
+    /// error is [`Error::Unreadable`]. When the wait runs out the lock is stale only if it is an
+    /// EMPTY folder nobody alive can hold ([`lock_is_dead`]): then it is removed by `remove_dir`
+    /// and taken once more by `create`. Younger, unreadable or non-empty: the wait refusal stands,
+    /// naming the age and the exact `rmdir` line.
     pub fn acquire(path: &Path, wait: Duration) -> Result<Self, Error> {
         let lock = lock_path(path);
         let deadline = Instant::now().checked_add(wait);
@@ -657,14 +628,56 @@ impl ConfigLock {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(&lock) {
-                Ok(()) => return Ok(ConfigLock { path: lock }),
+                Ok(()) => return ConfigLock::held(lock),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Err(Error::refused(format!(
-                            "{} is held by a Claude Code save past {:.0}s; no trust was written",
-                            lock.display(),
-                            wait.as_secs_f64()
-                        )));
+                        // One stale break per acquire, fenced: the judge (`metadata`), the
+                        // `remove_dir` and the retake `create` must be one step, or two resumes
+                        // that judged the same dead folder interleave so the loser's `remove_dir`
+                        // lands on the winner's fresh lock — both then hold it and write
+                        // `.claude.json` at once. The sibling flock file serializes every fleet
+                        // breaker of this lock, in this process and in any other (`fleet seat
+                        // rehome` runs the same seed); Claude Code itself never breaks, it only
+                        // waits on the folder. A breaker killed mid-fence leaves nothing: flock
+                        // dies with its holder.
+                        let fence = break_fence(&lock);
+                        let fence_deadline = Instant::now().checked_add(wait).unwrap_or_else(Instant::now);
+                        let _fence = LockGuard::exclusive_until(
+                            &fence,
+                            fence_deadline,
+                            Duration::from_millis(50),
+                        )
+                        .map_err(|err| match err.kind() {
+                            io::ErrorKind::TimedOut => Error::refused(format!(
+                                "{} is being freed by another resume; no trust was written",
+                                lock.display()
+                            )),
+                            _ => Error::unreadable(format!(
+                                "cannot take the lock fence {}: {err}",
+                                fence.display()
+                            )),
+                        })?;
+                        // When the wait runs out, break a stale empty lock once, then take it
+                        // once more by `create`. A fresh `create` by another resume wins the
+                        // race: the loser sees `AlreadyExists` and refuses (a deliberate no),
+                        // never breaking a lock that just became live.
+                        if let Err(refusal) = stale_lock_break(&lock, wait) {
+                            return Err(refusal);
+                        }
+                        let mut builder = fs::DirBuilder::new();
+                        builder.mode(0o700);
+                        match builder.create(&lock) {
+                            Ok(()) => return ConfigLock::held(lock),
+                            // The lock was taken between the break and this create: a deliberate
+                            // no, never UNKNOWN — the loser refuses, one holder stands.
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                                return Err(Error::refused(format!(
+                                    "{} is held by another resume that took it just now; no trust was written",
+                                    lock.display()
+                                )))
+                            }
+                            Err(err) => return Err(Error::unreadable(format!("cannot take {}: {err}", lock.display()))),
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -679,9 +692,101 @@ impl ConfigLock {
     }
 }
 
+impl ConfigLock {
+    /// The guard for a folder `create` just made at `lock`: records the folder's
+    /// device and inode so [`Drop`] releases only that folder.
+    fn held(lock: PathBuf) -> Result<Self, Error> {
+        let meta = fs::symlink_metadata(&lock).map_err(|err| {
+            Error::unreadable(format!("cannot examine {}: {err}", lock.display()))
+        })?;
+        Ok(ConfigLock { path: lock, dev: meta.dev(), ino: meta.ino() })
+    }
+}
+
+/// The fence that makes a stale-lock break and its retake one step: a sibling
+/// flock file only this module takes (`<lock>.break`), so two resumes — threads
+/// of one fleetd or the `fleet seat rehome` process beside it — cannot interleave
+/// `remove_dir` and `create` on the same judged folder.
+fn break_fence(lock: &Path) -> PathBuf {
+    let mut name = lock.as_os_str().to_owned();
+    name.push(".break");
+    PathBuf::from(name)
+}
+
+/// When the wait has run out, break a lock folder left by a dead process and hand back nothing; else
+/// hand back the wait refusal. Breaks only an EMPTY folder that is dead by its age or by this start of the computer
+/// ([`lock_is_dead`]): `remove_dir` refuses a folder with content, so a lock that is not this lock
+/// is never touched. Younger, unreadable or non-empty: the refusal names the age and the exact
+/// `rmdir` line, so the person can decide with the fact in hand.
+fn stale_lock_break(lock: &Path, wait: Duration) -> Result<(), Error> {
+    let held = format!(
+        "{} is held by a Claude Code save past {:.0}s; no trust was written",
+        lock.display(),
+        wait.as_secs_f64()
+    );
+    let meta = match fs::metadata(lock) {
+        Ok(meta) => meta,
+        Err(_) => return Err(Error::refused(held)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::refused(held));
+    }
+    let age = match meta.modified() {
+        Ok(mtime) => std::time::SystemTime::now().duration_since(mtime).unwrap_or_default(),
+        Err(_) => return Err(Error::refused(held)),
+    };
+    if !lock_is_dead(age, uptime()) {
+        return Err(Error::refused(format!(
+            "{held} (its mtime is {} old, within the {}s stale window; a live save keeps it fresh: `rmdir {}` breaks it only when its holder died)",
+            humantime(age),
+            STALE_LOCK_AFTER.as_secs(),
+            lock.display()
+        )));
+    }
+    match fs::remove_dir(lock) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::refused(format!(
+            "{held} (its mtime is {} old, but `rmdir {}` was refused: the folder is not empty)",
+            humantime(age),
+            lock.display()
+        ))),
+    }
+}
+
+/// Whether nobody alive can hold a lock of this age: older than [`STALE_LOCK_AFTER`], or than this start of the computer.
+pub fn lock_is_dead(age: Duration, up: Option<Duration>) -> bool {
+    age >= STALE_LOCK_AFTER || up.is_some_and(|up| age > up)
+}
+
+/// How long the computer has been up; None where that does not read, and then the age alone decides.
+fn uptime() -> Option<Duration> {
+    // fail-open-allow: no uptime never makes a lock dead, the minute decides as before
+    let secs: f64 = fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+/// An age as `Ns`/`Nm`/`Nh`, for the refusal text.
+fn humantime(age: Duration) -> String {
+    let secs = age.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
 impl Drop for ConfigLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.path);
+        // Release only the folder this guard created: when the path now names a
+        // different folder — this lock was broken as stale and retaken by
+        // another resume — that folder is theirs and stays.
+        let ours = fs::symlink_metadata(&self.path)
+            .is_ok_and(|md| md.dev() == self.dev && md.ino() == self.ino);
+        if ours {
+            let _ = fs::remove_dir(&self.path);
+        }
     }
 }
 
@@ -916,8 +1021,11 @@ fn trusted_folder(config_home: &Path, cwd: &Path) -> Result<Option<PathBuf>, Err
 }
 
 /// What a pane start in `cwd` refuses when `config_home` does not trust it and no seed will grant it, naming a folder
-/// the home does trust when one exists. `Ok(None)` when trust is already held or seeded by the start.
-pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Result<Option<String>, Error> {
+/// the home does trust when one exists. `seat` is the start's own seat — its name and the worktree `--approve-start`
+/// binds (`None` inside when the record names none), `None` outside when no seat's verbs apply (an expert wake's own
+/// check): a start asked for another folder is told `fleet seat set --cwd`, the one verb that makes it the seat's own,
+/// since approving the worktree never covers this `--cwd`. `Ok(None)` when trust is already held or seeded by the start.
+pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>, seat: Option<(&str, Option<&Path>)>) -> Result<Option<String>, Error> {
     let trust = start_trust(config_home, cwd, minted)?;
     let reason = match trust {
         StartTrust::Held | StartTrust::Owed => return Ok(None),
@@ -938,8 +1046,18 @@ pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>
             config_home.display(), cwd.display()
         ),
     };
+    let at = |p: &Path| realpath(p).unwrap_or_else(|| normalize(p));
+    let cwd_at = at(cwd);
     let way = match trusted_folder(config_home, cwd)? {
         Some(p) => format!("; that home trusts {0}, so `--cwd {0}` starts it there", p.display()),
+        None if seat.is_some_and(|(_, wt)| wt.is_none_or(|wt| at(wt) != cwd_at)) => {
+            let (seat, _) = seat.unwrap();
+            let approve = match minted {
+                Some(approved) => format!(", and the approval it holds for {} follows it", approved.display()),
+                None => format!("; {APPROVE_HINT}"),
+            };
+            format!("; `--approve-start` binds {seat}'s own worktree, not this start's `--cwd`: `fleet seat set {seat} --cwd {}` makes it so{approve}", cwd.display())
+        }
         // An approval never writes over a no in the seat's own folder, so it is named only where it would help.
         None if matches!(start_trust(config_home, cwd, realpath(cwd).as_deref())?, StartTrust::Owed) => format!("; {APPROVE_HINT}"),
         None => "; `fleet seat launch SEAT` in a terminal shows that page to the person who may answer it".to_owned(),
@@ -1150,10 +1268,6 @@ pub const CLAUDE_HOMES_KEY: &str = "seatconfig.claude_homes";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillsLinkStatus { Ok, Missing, Noncanonical, Unknown }
 
-pub(crate) fn expand_tilde(raw: &str, user_home: &Path) -> PathBuf {
-    if raw == "~" { user_home.to_path_buf() } else if let Some(rest) = raw.strip_prefix("~/") { user_home.join(rest) } else { PathBuf::from(raw) }
-}
-
 /// `[(label, real_path)]` for each catalog vendor CLI skills folder that exists here, one row per
 /// real folder naming every CLI that reads it, in setting order (`seatconfig.py` `vendor_homes`).
 pub fn vendor_homes(words: &[String], user_home: &Path) -> Vec<(String, PathBuf)> {
@@ -1162,7 +1276,7 @@ pub fn vendor_homes(words: &[String], user_home: &Path) -> Vec<(String, PathBuf)
         let Some((cli, folder)) = word.split_once('=') else { continue };
         let (cli, folder) = (cli.trim(), folder.trim());
         if cli.is_empty() || folder.is_empty() { continue; }
-        let Ok(real) = fs::canonicalize(expand_tilde(folder, user_home)) else { continue };
+        let Ok(real) = fs::canonicalize(fleetd_infra::fs::configwrite::expand_path(folder, Some(user_home))) else { continue };
         if !real.is_dir() { continue; }
         if let Some(entry) = rows.iter_mut().find(|(r, _, _)| *r == real) { entry.2.push(cli.to_owned()); }
         else { rows.push((real, folder.to_owned(), vec![cli.to_owned()])); }
@@ -1189,7 +1303,7 @@ pub fn agy_shared_config_dir(vendor_words: &[String], user_home: &Path) -> PathB
         .rev()
         .find_map(|w| {
             let (k, v) = w.split_once('=')?;
-            (k.trim() == "agy" && !v.trim().is_empty()).then(|| expand_tilde(v.trim(), user_home))
+            (k.trim() == "agy" && !v.trim().is_empty()).then(|| fleetd_infra::fs::configwrite::expand_path(v.trim(), Some(user_home)))
         })
         .unwrap_or_else(|| user_home.join(".gemini/config"))
 }
@@ -1423,7 +1537,7 @@ pub(crate) fn vendor_skills_dir(record: &serde_json::Map<String, Value>, vendor_
     };
     vendor_words.iter().rev().find_map(|w| {
         let (k, v) = w.split_once('=')?;
-        (k.trim() == cli && !v.trim().is_empty()).then(|| expand_tilde(v.trim(), &base_home))
+        (k.trim() == cli && !v.trim().is_empty()).then(|| fleetd_infra::fs::configwrite::expand_path(v.trim(), Some(&base_home)))
     })
 }
 

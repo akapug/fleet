@@ -207,7 +207,6 @@ mod tests {
         json!({"standdown": {"by": "lead", "reason": "paused by the owner", "reason_test": "fab task show task/68 status is closed", "ts": ts}})
     }
 
-    // danger: stuck: a hold with no end hides a task row forever unless asked once while keeping the hold intact.
     #[test]
     fn a_hold_with_no_end_and_a_retest_is_asked_about_once_at_its_default_end_and_stays_held() {
         let rows = BTreeMap::from([held("task/1", park(json!(SINCE - 90.0 * DAY)))]);
@@ -234,7 +233,7 @@ mod tests {
         assert_eq!(held_why.as_deref(), Some("stood down: paused by the owner"), "a default end is an ask, never an end");
     }
 
-    // danger: stuck: a hold dated after the pass shipped must count from its own date, and an owner's park with no re-test must never be asked.
+    // danger: reached-people: a hold dated after the pass shipped must count from its own date, and an owner's park with no re-test must never be asked.
     #[test]
     fn a_hold_written_since_the_pass_counts_its_default_from_its_own_date_and_a_park_stays_silent() {
         let late = SINCE + DAY;
@@ -279,7 +278,7 @@ mod tests {
         assert_eq!(due(&again, now + 3600.0).len(), 1, "a new time set is heard again");
     }
 
-    // danger: stuck: a lapsed stand-down must tell its holder or project lead once so the resumed work is picked up.
+    // danger: reached-people: a lapsed stand-down must tell its holder or project lead once so the resumed work is picked up.
     #[test]
     fn a_hold_whose_written_end_ran_out_is_told_once_to_its_holder_or_the_leads() {
         let now = SINCE + 10.0 * DAY;

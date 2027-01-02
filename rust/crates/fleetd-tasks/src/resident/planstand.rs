@@ -527,6 +527,14 @@ fn judge(parts: &[Part], rows: &BTreeMap<String, std::sync::Arc<Map<String, Valu
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
+        let could_go_on = |n: &u64| !row(n).is_some_and(|r| {
+            crate::actuator::standdown_rests_until(r, now, super::idleassigned::STANDDOWN_LIFT_S).is_some()
+                || super::offer::is_waiting(r, now).is_some()
+        });
+        // The part's own tasks and the tasks its open pieces name: every one of the part is what the page shows.
+        // A part with no open task at all is called still as before: nobody has a task on what is open there.
+        let mut open = p.tasks.iter().chain(p.pieces.iter().filter(|x| !x.ended).flat_map(|x| &x.tasks)).filter(|n| !ended(n)).peekable();
+        let working = open.peek().is_none() || open.any(|n| could_go_on(n));
         let stands = match () {
             () if done => None,
             () if p.tasks.is_empty() => Some("no task".to_owned()),
@@ -535,7 +543,7 @@ fn judge(parts: &[Part], rows: &BTreeMap<String, std::sync::Arc<Map<String, Valu
                 Some(a) if now - a <= STILL_S => None,
                 _ => was["stands"].as_str().filter(|s| *s != "waits for a clock").map(str::to_owned),
             },
-            () if repos.is_some() && anchor.is_some_and(|a| now - a > STILL_S) => Some("no landing".to_owned()),
+            () if repos.is_some() && anchor.is_some_and(|a| now - a > STILL_S) && working => Some("no landing".to_owned()),
             () => waiting.map(|_| "waits for a clock".to_owned()),
         };
         let waits = waiting.filter(|_| stands.as_deref() == Some("waits for a clock")).map(|x| x.name.as_str());
@@ -807,7 +815,7 @@ mod tests {
 
     #[test]
     fn on_with_a_clock_written_with_colon_or_dash_still_closes() {
-        let page = "| part | task | keeper |\n| --- | --- | --- |\n| A: a | 5001 | keeper-one |\n## Pieces\n| part | piece, as a person sees it | task or lane | who | state | lines |\n| --- | --- | --- | --- | --- | --- |\n| A | a | 5001 | a | ON 6:20 AM | +1 |\n| A | b | 5001 | a | ON 12-31 at 09:00 | +1 |\n| A | c | 5001 | a | ON 12:34 AM, seen by fleet-demopc-expert on the live site, phone and desk | +1 |\n| A | d | 5001 | a | **ON** 12:38 AM PT, seen by a helper of demoqb-expert-claude | +1 |\n";
+        let page = "| part | task | keeper |\n| --- | --- | --- |\n| A: a | 5001 | keeper-one |\n## Pieces\n| part | piece, as a person sees it | task or lane | who | state | lines |\n| --- | --- | --- | --- | --- | --- |\n| A | a | 5001 | a | ON 6:20 AM | +1 |\n| A | b | 5001 | a | ON 12-31 at 09:00 | +1 |\n| A | c | 5001 | a | ON 12:34 AM, seen by fleet-demoqc-expert on the live site, phone and desk | +1 |\n| A | d | 5001 | a | **ON** 12:38 AM PT, seen by a helper of demoqb-expert-claude | +1 |\n";
         let (parts, _) = parse(page);
         assert_eq!(parts[0].pieces.iter().map(|p| p.ended).collect::<Vec<_>>(), [true, true, true, true]);
     }
@@ -851,6 +859,16 @@ mod tests {
         (format!("task/{n}"), Arc::new(m))
     }
 
+    fn row_held(n: u64, created: f64, standdown: Value, waits_for: Value, due: Value) -> (String, Arc<Map<String, Value>>) {
+        let Value::Object(mut m) = json!({"state": "active", "created": created}) else { unreachable!() };
+        for (k, v) in [("standdown", standdown), ("waits_for", waits_for), ("due", due)] {
+            if !v.is_null() {
+                m.insert(k.into(), v);
+            }
+        }
+        (format!("task/{n}"), Arc::new(m))
+    }
+
     struct World {
         root: PathBuf,
         k: Knobs,
@@ -878,6 +896,13 @@ mod tests {
             let rows: Arc<BTreeMap<_, _>> = Arc::new([row(5001, now - WINDOW_S)].into_iter().collect());
             let k = Knobs { project: "proj-a".into(), page, repos: vec![("one".into(), repo)] };
             World { root, k, rows: Arc::new(move || Ok(Arc::clone(&rows))), companions: BTreeMap::new() }
+        }
+
+        fn with_rows(tag: &str, now: f64, rows: Vec<(String, Arc<Map<String, Value>>)>) -> Self {
+            let mut w = Self::new(tag, now);
+            let map: Arc<BTreeMap<_, _>> = Arc::new(rows.into_iter().collect());
+            w.rows = Arc::new(move || Ok(Arc::clone(&map)));
+            w
         }
 
         fn look(&mut self, held: &mut BTreeMap<String, Repo>, told: &mut BTreeSet<String>, tell: &Tell, now: f64) -> Value {
@@ -969,6 +994,45 @@ mod tests {
         assert!(doc["why"].as_str().unwrap().starts_with("the page did not read"), "{doc}");
         assert_eq!((doc["parts"].as_array().map(Vec::len), &doc["parts"][0]["h2"]), (Some(1), &Value::Null));
         assert_eq!(count(&said), 0);
+    }
+
+    #[test]
+    fn a_part_whose_every_open_task_rests_or_waits_is_not_called_still() {
+        let now = 1_800_000_000.0;
+        let (tell, said) = sink();
+        let repo_row = |w: &World| w.k.repos[0].1.clone();
+        // A part whose one open task rests until a time ahead: nothing landed for hours, and no wake.
+        let mut w = World::with_rows("rests", now, vec![row_held(5001, now - WINDOW_S, json!({"reason": "waiting on the owner", "until": now + 3.0 * 86400.0}), Value::Null, Value::Null)]);
+        land(&repo_row(&w), "a", "task/5001", now - 6.0 * 3600.0);
+        let doc = w.look(&mut BTreeMap::new(), &mut BTreeSet::new(), &tell, now);
+        assert_eq!(doc["parts"][0]["stands"], Value::Null, "{doc}");
+        assert_eq!(count(&said), 0, "{:?}", said.lock().unwrap());
+        // A part whose one open task waits for a named row until a due still ahead: not called still.
+        let mut w = World::with_rows("waits", now, vec![row_held(5001, now - WINDOW_S, Value::Null, json!("task/6002 the release"), json!(now + 86400.0))]);
+        land(&repo_row(&w), "a", "task/5001", now - 6.0 * 3600.0);
+        let doc = w.look(&mut BTreeMap::new(), &mut BTreeSet::new(), &tell, now);
+        assert_eq!(doc["parts"][0]["stands"], Value::Null, "{doc}");
+        assert_eq!(count(&said), 0, "{:?}", said.lock().unwrap());
+        // One open task that could go on is enough for the call as today, beside the resting one.
+        let mut w = World::with_rows("mixed", now, vec![
+            row_held(5001, now - WINDOW_S, json!({"reason": "waiting on the owner", "until": now + 3.0 * 86400.0}), Value::Null, Value::Null),
+            row(5002, now - WINDOW_S),
+        ]);
+        std::fs::write(&w.k.page, "| part | task | keeper |\n| --- | --- | --- |\n| E: teams | 5001, 5002 | keeper-one |\n").unwrap();
+        land(&repo_row(&w), "a", "task/5001", now - 6.0 * 3600.0);
+        land(&repo_row(&w), "b", "task/5002", now - 6.0 * 3600.0);
+        let doc = w.look(&mut BTreeMap::new(), &mut BTreeSet::new(), &tell, now);
+        assert_eq!(doc["parts"][0]["stands"], "no landing", "{doc}");
+        // A clock that has run out counts as one that could go on: its rest no longer silences the part.
+        let mut w = World::with_rows("passed", now, vec![row_held(5001, now - WINDOW_S, json!({"reason": "waiting on the owner", "until": now - 60.0}), Value::Null, Value::Null)]);
+        land(&repo_row(&w), "a", "task/5001", now - 6.0 * 3600.0);
+        let doc = w.look(&mut BTreeMap::new(), &mut BTreeSet::new(), &tell, now);
+        assert_eq!(doc["parts"][0]["stands"], "no landing", "{doc}");
+        // A wait whose due has come is no wait either: the part is called as today.
+        let mut w = World::with_rows("due-passed", now, vec![row_held(5001, now - WINDOW_S, Value::Null, json!("task/6002 the release"), json!(now - 60.0))]);
+        land(&repo_row(&w), "a", "task/5001", now - 6.0 * 3600.0);
+        let doc = w.look(&mut BTreeMap::new(), &mut BTreeSet::new(), &tell, now);
+        assert_eq!(doc["parts"][0]["stands"], "no landing", "{doc}");
     }
 
     #[test]

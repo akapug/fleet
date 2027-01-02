@@ -74,7 +74,7 @@ pub fn stack_read(rows: &[LayerRow], at: f64, max_age_s: f64) -> Value {
 }
 
 pub const PANE_BAR: &str = "each pane slice at its box_weight.pane_slices weight";
-pub const TOOL_BAR: &str = "each tool call scope at its box_weight.tool_memory_high_mb and box_weight.tool_io_weight line";
+pub const TOOL_BAR: &str = "each tool call scope at its box_weight.tool_memory_high_mb and fixed IOWeight line";
 pub const P99_MIN_SAMPLES: usize = 100;
 pub const RESIDENTS_RING_MAX: usize = 512;
 
@@ -157,9 +157,7 @@ pub fn layer_verdict(row: &LayerRow) -> String {
     }
 }
 
-pub(crate) fn fmt_g(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
-}
+pub(crate) use fleetd_infra::pyjson::num_word as fmt_g;
 
 pub fn broken_reading(row: &LayerRow, now: Option<f64>) -> String {
     let joined = row.items.iter().filter(|i| i.state == LayerState::Broken).map(|i| {
@@ -197,12 +195,6 @@ impl PropValue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropJudge { Ok, Off, Unknown }
-
-impl PropJudge {
-    pub fn as_str(self) -> &'static str {
-        match self { PropJudge::Ok => "ok", PropJudge::Off => "off", PropJudge::Unknown => "unknown" }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JudgedProp { pub property: &'static str, pub want: Option<u64>, pub now: PropValue }

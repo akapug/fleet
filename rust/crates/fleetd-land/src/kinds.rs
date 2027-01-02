@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// A full Git object id: 40 or 64 lower-case hex digits, never an abbreviation, a ref or the null id. Its digits are held once.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -154,9 +154,43 @@ pub struct ChangeId(pub String);
 
 /// ONE test: a part of the project (a crate, a package, a folder), the program or file that holds it, and its name there.
 /// A part or a program alone is a suite and does not read.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "[String; 3]", into = "[String; 3]")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TestId(Arc<[String; 3]>);
+
+impl Serialize for TestId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match crate::log::test_number(&self.0) {
+            Some(n) => n.serialize(s),
+            None => self.0.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TestId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Test;
+        impl<'de> serde::de::Visitor<'de> for Test {
+            type Value = TestId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a test's part, program and name, or the number of one named before")
+            }
+            fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<TestId, E> {
+                crate::log::test_named(n).map(TestId).ok_or_else(|| E::custom(format!("test {n} was not named before")))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TestId, A::Error> {
+                let words: [String; 3] = [
+                    seq.next_element()?.ok_or_else(|| serde::de::Error::custom("a test of no part"))?,
+                    seq.next_element()?.ok_or_else(|| serde::de::Error::custom("a test of no program"))?,
+                    seq.next_element()?.ok_or_else(|| serde::de::Error::custom("a test of no name"))?,
+                ];
+                let id = TestId::try_from(words).map_err(serde::de::Error::custom)?;
+                crate::log::test_recorded(id.0.clone());
+                Ok(id)
+            }
+        }
+        d.deserialize_any(Test)
+    }
+}
 
 /// What is held, and how many they may be before the next sweep.
 pub(crate) type Once<T> = LazyLock<Mutex<(HashSet<Arc<T>>, usize)>>;
@@ -176,6 +210,12 @@ pub(crate) fn held_once<T: ?Sized + Eq + std::hash::Hash>(all: &Once<T>, name: i
     let held = name.into();
     all.0.insert(held.clone());
     held
+}
+
+/// A mutex's guard, a poisoned one taken as it stands: what a part that died mid-hold wrote is whole or gone, and the next
+/// holder goes on with what is there.
+pub(crate) fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl TestId {

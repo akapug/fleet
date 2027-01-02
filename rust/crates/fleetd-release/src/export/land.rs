@@ -5,13 +5,14 @@
 //! checks: the builder's export check read only the export tree of the tip, and land-gate ran its own Go copy
 //! (checks/private_land.go) over the merge, so two tips passed the first and failed the second with 4 and 7 names.
 //!
-//! The names come from the hub's names table (the export's own loader, `scrub::names_for_keys`) under the keys the
+//! The names come from the hub's names table (the shared loader, `private_lists::names_for_keys`) under the keys the
 //! base's checks/settings.json names (`leak.names_keys`); the base supplies the allow rows (`leak.allow_file`) and the
 //! folders no scan reads (`unscanned_dirs`). Nothing it returns carries a name: a count, and each path with its names
 //! masked to their entry numbers.
 
 use super::blobcache;
-use super::scrub::{mask_name_spans, name_parts, names_for_keys_from_bytes, word_name_spans};
+use super::private_lists::names_for_keys_from_bytes;
+use super::scrub::{mask_name_spans, name_parts, word_name_spans};
 use super::{git_cmd, read_git_tree, stream_git_objects, ResourceLimits};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
@@ -92,7 +93,7 @@ fn leak_policy_with_raw(repo: &Path, base: &str) -> Result<(LeakPolicy, Vec<u8>)
 
 /// The first `n` hex digits of the sha256 of the lower-cased token (checks' leakIDRaw): an allow row's id.
 fn leak_id(token: &str, n: usize) -> String {
-    let h = sha256_hex(token.to_ascii_lowercase().as_bytes());
+    let h = sha256_hex(token.to_lowercase().as_bytes());
     if n == 0 || n > h.len() { h } else { h[..n].to_owned() }
 }
 
@@ -312,8 +313,7 @@ pub fn private_names_by_prefix_with_disk(
     let mut record_bucket = |path: &str, n: usize| {
         if n == 0 { return; }
         let prefix = path.find('/').map_or("/", |i| &path[..=i]);
-        // Never let an allow row authorize printing a name, including one embedded in a longer word.
-        let folded = prefix.to_ascii_lowercase();
+        let folded = prefix.to_lowercase();
         let private = names.iter().any(|name| folded.contains(name.as_str())) || !word_name_spans(prefix.as_bytes(), &parts).is_empty();
         let key = if private { "<redacted>" } else { prefix };
         *counts.entry(key.to_owned()).or_default() += n;

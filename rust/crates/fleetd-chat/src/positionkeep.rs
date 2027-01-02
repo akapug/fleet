@@ -689,11 +689,6 @@ impl Keeper {
         self.delta_needs_compact = loaded.delta.needs_compact;
     }
 
-    /// Files held now, per family (the pass's cost line).
-    pub fn held(&self) -> BTreeMap<String, usize> {
-        self.held.iter().map(|(f, h)| (f.clone(), h.len())).collect()
-    }
-
     fn heap_bytes(&self) -> usize {
         self.held
             .values()
@@ -1160,6 +1155,9 @@ pub fn put_back(store: &ChatStore) -> io::Result<BTreeMap<String, usize>> {
             if name.contains('/') || name.is_empty() || name == "." || name == ".." || !kept_name(name) {
                 continue;
             }
+            if !stands_for_a_member(store, name) {
+                continue;
+            }
             path.push(name);
             let exists = fs::symlink_metadata(&path).is_ok();
             if !exists {
@@ -1173,6 +1171,154 @@ pub fn put_back(store: &ChatStore) -> io::Result<BTreeMap<String, usize>> {
         }
     }
     Ok(out)
+}
+
+/// Whether a kept file of `family` named `name` stands for a member of the room it names.
+fn stands_for_a_member(store: &ChatStore, name: &str) -> bool {
+    let Some((room, after)) = name.split_once(".cursor.") else { return true };
+    if !crate::meld::standing::is_standing_room(room) {
+        return true;
+    }
+    let bare = after.split('.').next().unwrap_or("");
+    let hex8 = |s: &str| s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit());
+    let holds = |n: &str| fleetd_infra::pair_room::may_hold(room, n);
+    if holds(bare) {
+        return true;
+    }
+    let Some((seat, _)) = bare.rsplit_once('-').filter(|(_, tail)| hex8(tail)) else { return false };
+    if holds(seat) {
+        return true;
+    }
+    crate::roster::aliases_for(store, seat).iter().any(|n| holds(n))
+}
+
+/// Seconds a cursor of a room that is gone must sit untouched before its position is reaped.
+const GONE_ROOM_CURSOR_S: u64 = 3600;
+/// The shortest gap between two passes of [`drop_unheld`]: the owed index is folded once per pass and the live hub's
+/// cursor family is tens of thousands of files, so the drop is an hourly pass inside the 180 s keep pass.
+pub const DROP_MIN_GAP_S: u64 = 3600;
+/// When the last drop pass ran, in unix seconds; 0 when none ran.
+static DROPPED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// One live cursor, and what the standing-room rule asks of it.
+struct Cand {
+    path: PathBuf,
+    room: String,
+    /// The seat the cursor's key stands for, its digest tail cut off.
+    bare: String,
+    of_others: bool,
+}
+
+/// `min_gap_s` is how long the last pass must be; 0 runs whenever called. Best-effort throughout: a cursor family this
+/// store cannot read answers 0, and every cursor a fault leaves in doubt stands. The keeper drops what the live directory
+/// no longer holds on its own (`scan_dirty_entry`'s `Deleted`), so nothing here touches `.positions.json`.
+pub fn drop_unheld(store: &ChatStore, min_gap_s: u64) -> io::Result<usize> {
+    let dir = crate::cursor::cursor_dir(store);
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(0),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last = DROPPED_AT.load(Ordering::Relaxed);
+    if min_gap_s > 0 && last != 0 && now.saturating_sub(last) < min_gap_s {
+        return Ok(0);
+    }
+    DROPPED_AT.store(now, Ordering::Relaxed);
+
+    let mut cands: Vec<Cand> = Vec::new();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if !kept_name(&name) {
+            continue;
+        }
+        let path = dir.join(&name);
+        let Some(cn) = crate::cursor::parse_cursor_path(&path) else { continue };
+        let bare = seat_stem(&cn.seat_key);
+        // A room that is not a standing room, and a standing room this seat is one of the pair of, stands as it stands.
+        let pair_room = crate::meld::standing::is_standing_room(&cn.room);
+        let of_others = pair_room && !fleetd_infra::pair_room::may_hold(&cn.room, &bare);
+        cands.push(Cand { path, room: cn.room, bare, of_others });
+    }
+    if cands.is_empty() {
+        return Ok(0);
+    }
+
+    // A standing room of two others is one only where a row of it names the seat: the owed index is what
+    // `boundary::standing_rooms` admits a room by, so a room the index files under no key of this seat is a room whose
+    // boundary pass would have given it no position either. An index not caught up keeps every cursor of the kind, and
+    // so does a room the index does not know (a gone room is the roomless rule's, not this one's).
+    if cands.iter().any(|c| c.of_others) {
+        // An index not caught up is no ground to take a position away on: `standing_rooms` asks the index and
+        // does not read its `complete`, so this pass reads it itself and keeps every cursor of the kind while the
+        // index is behind (the rule the comment above states). A room the index does not know keeps its position
+        // too: a gone room is the roomless rule's, not this one's.
+        let complete = crate::owedindex::rooms_for(store, &BTreeSet::new()).complete;
+        let mut rooms_of: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
+        for c in cands.iter().filter(|c| c.of_others && complete) {
+            rooms_of.entry(c.bare.clone()).or_default().insert(c.room.clone());
+        }
+        let mut admitted: std::collections::HashMap<String, BTreeSet<String>> = std::collections::HashMap::new();
+        for (bare, rooms) in rooms_of {
+            let scope = crate::deliverable::seat_scope(store, &bare, now as i64);
+            let mut names = crate::deliverable::seat_names(&bare, &scope);
+            // The scope forgets a former name a day after the rename; the reach pass never does, and rings every old row
+            // of a room whose position went.
+            names.extend(crate::roster::aliases_for(store, &bare));
+            let listed: Vec<String> = rooms.into_iter().collect();
+            let theirs = crate::boundary::standing_rooms(store, &listed, &names, &bare).into_iter().collect();
+            admitted.insert(bare, theirs);
+        }
+        for c in cands.iter_mut().filter(|c| c.of_others) {
+            c.of_others = complete && !admitted.get(&c.bare).is_some_and(|rooms| rooms.contains(&c.room));
+        }
+    }
+
+    let restored = store.restored_sentinel().exists();
+    let mut dropped = 0usize;
+    cands.retain(|c| {
+        let roomless = restored && room_gone(store, &c.room) && aged(&c.path, now, GONE_ROOM_CURSOR_S) && carries_ino(&c.path);
+        if !c.of_others && !roomless {
+            return true;
+        }
+        match fs::remove_file(&c.path) {
+            Ok(()) => {
+                dropped += 1;
+                false
+            }
+            // A cursor another pass took out from under us stands for the next one.
+            Err(_) => true,
+        }
+    });
+    Ok(dropped)
+}
+
+fn seat_stem(seat_key: &str) -> String {
+    let hex8 = |s: &str| s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit());
+    seat_key
+        .rsplit_once('-')
+        .filter(|(_, tail)| hex8(tail))
+        .map_or_else(|| seat_key.to_owned(), |(seat, _)| seat.to_owned())
+}
+
+/// Whether `room` has no log to read.
+fn room_gone(store: &ChatStore, room: &str) -> bool {
+    if room.starts_with("dm-") {
+        return false;
+    }
+    !fs::symlink_metadata(store.room_path(room)).is_ok_and(|m| m.is_file())
+}
+
+/// Whether `path` has sat untouched for at least `secs` seconds.
+fn aged(path: &Path, now: u64, secs: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| now.saturating_sub(m.mtime().max(0) as u64) >= secs)
+}
+
+fn carries_ino(path: &Path) -> bool {
+    fleetd_infra::fs::read_regular(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|row| row.get("ino").and_then(Value::as_u64))
+        .is_some()
 }
 
 pub fn put_back_roster(store: &ChatStore) -> io::Result<usize> {
@@ -1309,7 +1455,7 @@ mod tests {
 
         let mut keeper = Keeper::new();
         assert_eq!(keeper.keep(&store).unwrap(), 3);
-        let held = keeper.held();
+        let held: BTreeMap<String, usize> = keeper.held.iter().map(|(f, h)| (f.clone(), h.len())).collect();
         assert_eq!(held.get("cursor"), Some(&2));
         assert_eq!(held.get("ack"), Some(&1));
 
@@ -1414,7 +1560,7 @@ mod tests {
         // Cold-start load skips non-string/non-object junk, verifies all 4 valid files unchanged -> 0 writes.
         let mut keeper = Keeper::new();
         assert_eq!(keeper.keep(&store).unwrap(), 0);
-        assert_eq!(keeper.held().get("cursor"), Some(&4));
+        assert_eq!(keeper.held.get("cursor").map(|h| h.len()), Some(4));
         assert_eq!(fs::symlink_metadata(&durable).unwrap().ino(), seeded_ino);
 
         // Mutate one, add one, delete two, and replace one with a symlink.
@@ -1426,7 +1572,7 @@ mod tests {
         symlink(cur_dir.join("keep.cursor.s1"), cur_dir.join("becomes-link.cursor.s4")).unwrap();
 
         assert_eq!(keeper.keep(&store).unwrap(), 5);
-        assert_eq!(keeper.held().get("cursor"), Some(&2));
+        assert_eq!(keeper.held.get("cursor").map(|h| h.len()), Some(2));
         let doc: Value = serde_json::from_slice(&fs::read(&durable).unwrap()).unwrap();
         let cur_map = doc["families"]["cursor"].as_object().unwrap();
         assert_eq!(cur_map.len(), 2);
@@ -1475,8 +1621,8 @@ mod tests {
         fs::write(cur_dir.join("room-9999.cursor.seat-new"), &added).unwrap();
 
         assert_eq!(keeper.keep(&store).unwrap(), 6);
-        assert_eq!(keeper.held().get("cursor"), Some(&500));
-        assert_eq!(keeper.held().get("ack"), Some(&19));
+        assert_eq!(keeper.held.get("cursor").map(|h| h.len()), Some(500));
+        assert_eq!(keeper.held.get("ack").map(|h| h.len()), Some(19));
 
         // Wipe RAM and verify put_back restores all 519 files accurately.
         fs::remove_dir_all(&chat).unwrap();
@@ -1539,12 +1685,12 @@ mod tests {
         fs::write(cur_dir.join("c.cursor.s3"), format!("{}\n", serde_json::json!({"off": 30}))).unwrap();
 
         assert_eq!(keeper.keep(&store).unwrap(), 3); // a updated, b deleted, c added
-        assert_eq!(keeper.held().get("cursor"), Some(&2));
+        assert_eq!(keeper.held.get("cursor").map(|h| h.len()), Some(2));
 
         // Watch must be re-armed on the replacement directory and pick up subsequent incremental changes.
         fs::write(cur_dir.join("d.cursor.s4"), format!("{}\n", serde_json::json!({"off": 40}))).unwrap();
         assert_eq!(keeper.keep(&store).unwrap(), 1);
-        assert_eq!(keeper.held().get("cursor"), Some(&3));
+        assert_eq!(keeper.held.get("cursor").map(|h| h.len()), Some(3));
     }
 
     #[test]

@@ -19,6 +19,9 @@ pub(super) fn decide(
         }
         Post::Delete { .. } if own || keeps_order(rules, role, target) => {
             // Nobody owes an answer to words that are gone.
+            for (id, _) in rules.project.waiting.iter().filter(|(_, w)| w.n == target.n) {
+                entry.kept.change.waiting.insert(id.clone(), None);
+            }
             for (id, work) in rules
                 .project
                 .work

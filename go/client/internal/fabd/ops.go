@@ -167,21 +167,6 @@ func HubPortPreview(b *Binding, fields map[string]any, key string, began time.Ti
 	}
 }
 
-// NodeList calls node.list (NOT nodes.list).
-func NodeList(b *Binding) ([]any, error) {
-	reply, err := CallRetrying(b, proto.Request{Op: "node.list"}, "")
-	if err != nil {
-		return nil, err
-	}
-	nodes, _ := reply["nodes"].([]any)
-	return nodes, nil
-}
-
-// Whoami calls whoami.
-func Whoami(b *Binding) (map[string]any, error) {
-	return CallRetrying(b, proto.Request{Op: "whoami"}, "")
-}
-
 // JobGet calls job.get using the exact server field name "job" (NOT job_id).
 func JobGet(b *Binding, project, jobID string) (map[string]any, error) {
 	reply, err := CallRetrying(b, proto.Request{Op: "job.get", Fields: map[string]any{"project": firstNonEmpty(project, b.Project), "job": jobID}}, "")

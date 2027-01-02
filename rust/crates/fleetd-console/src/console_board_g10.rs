@@ -306,7 +306,7 @@ fn clean_word(s: &str) -> String {
 
 pub(crate) fn culture_reading(seats_page: Option<&PageData>) -> Value {
     let bar = "no running agent shows a red mark; a yellow one is said and fails nothing";
-    let basis = "in-process console seat cards (BackingStore::read_seats_stated; badges from fleetd-console seat_card::TRAITS)";
+    let basis = "in-process console seat cards (BackingStore::read_seats_stated; badges from the seat's own row)";
     let say = |value: Value, ok: Value, why: Option<String>| {
         let mut r = CULTURE.say(value, ok, basis, why);
         r["bar"] = json!(bar);

@@ -812,29 +812,6 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
     if !bad_door_b.is_empty() {
         doc["door_b_unread_words"] = json!(bad_door_b);
     }
-    if !tier_words.is_empty() {
-        let min_pct = fleetd_tasks::brief::DEFAULT_MIN_PCT;
-        let lands_res = call.sources.lands.as_ref().map(|f| f());
-        let mut summary = match &lands_res {
-            Some(Ok(outcomes)) => fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, Some(outcomes)),
-            Some(Err(why)) => {
-                let mut sum = fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, None);
-                sum.unread = Some(why.clone());
-                sum
-            }
-            None => fleetd_tasks::brief::daily_summary(call.state_root, now, min_pct, None),
-        };
-        if summary.begun > 0 || summary.unread.is_some() {
-            if let Ok(v) = serde_json::to_value(&summary) {
-                doc["tier_briefs"] = v;
-            }
-        } else {
-            summary.unread = None;
-            if let Ok(v) = serde_json::to_value(&summary) {
-                doc["tier_briefs"] = v;
-            }
-        }
-    }
     let startable_slice = open.is_ok().then_some(startable_rows.as_slice());
     if unknown_project {
         doc["unknown_project"] = json!(true);

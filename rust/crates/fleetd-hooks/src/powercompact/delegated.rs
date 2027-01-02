@@ -990,18 +990,20 @@ mod tests {
             .fold((0, 0), |(n, b), (_, e)| (n + 1, b + e.rows.iter().map(|r| est_row(r)).sum::<usize>()))
     }
 
-    /// 462 rooms whose tails sum far past the tail-cache budget: the cache holds under
+    /// 96 rooms whose tails sum far past (>2x) the tail-cache budget: the cache holds under
     /// `compaction.delegated_tail_cache_bytes`, and each seat's carry renders exactly what an unbounded cache renders.
     #[test]
     fn tail_cache_stays_under_its_byte_budget_and_renders_the_unbounded_carry() {
         let td = tmp_dir("budget");
         let (global, chat, fab) = (td.join("global"), td.join("chat"), td.join("fab"));
         for d in [&global, &chat, &fab] { std::fs::create_dir_all(d).unwrap(); }
-        let chatter = "routine status chatter that no carry reads ".repeat(6);
+        let chatter = "routine status chatter that no carry reads ".repeat(10);
+        let store = ChatStore::new(&chat, &global);
         let mut raw = 0u64;
-        for room in 0..462usize {
+        let mut buf = Vec::with_capacity(48 * 1024);
+        for room in 0..96usize {
             let path = chat.join(format!("room-{room:03}.jsonl"));
-            let mut f = File::create(&path).unwrap();
+            buf.clear();
             for i in 0..40usize {
                 let ts = format!("2026-12-08T{:02}:{:02}:{:02}Z", room % 24, i, room % 60);
                 let who = ["seat-a", "seat-b", "seat-c"][i % 3];
@@ -1010,11 +1012,13 @@ mod tests {
                     8 => serde_json::json!({"id": format!("c{room:03}-{i:02}"), "from": "seat-c", "ts": ts, "text": format!("[ACT] @seat-a review {room}/{i} {chatter}")}),
                     _ => serde_json::json!({"id": format!("m{room:03}-{i:02}"), "from": who, "ts": ts, "text": format!("{chatter} {room}/{i}"), "meta": {"pad": chatter}}),
                 };
-                writeln!(f, "{row}").unwrap();
+                serde_json::to_writer(&mut buf, &row).unwrap();
+                buf.push(b'\n');
             }
+            std::fs::write(&path, &buf).unwrap();
             let asks = [3usize, 13, 23, 33].map(|i| format!("a{room:03}-{i:02}"));
-            fleetd_chat::pending::record(&ChatStore::new(&chat, &global), &format!("room-{room:03}"), &fleetd_chat::pending::Act { seat: "seat-b", keys: &asks, state: "done", session: None, note: None, evidence: None }).unwrap();
-            raw += std::fs::metadata(&path).unwrap().len();
+            fleetd_chat::pending::record(&store, &format!("room-{room:03}"), &fleetd_chat::pending::Act { seat: "seat-b", keys: &asks, state: "done", session: None, note: None, evidence: None }).unwrap();
+            raw += buf.len() as u64;
         }
         let cap = 256 * 1024usize;
         let empty = BTreeMap::new();
@@ -1025,11 +1029,12 @@ mod tests {
         };
         let (full_a, full_c) = (render(1 << 40, "seat-a"), render(1 << 40, "seat-c"));
         let (before_n, before_b) = fixture_tail_bytes(&cache, &td);
+        assert!(before_b > cap * 2, "fixture must overflow cap by >2x so eviction runs: before_b={before_b}, cap={cap}");
         let (small_a, small_c) = (render(cap, "seat-a"), render(cap, "seat-c"));
         let (after_n, after_b) = fixture_tail_bytes(&cache, &td);
         let counted = cache.lock().unwrap().bytes;
         assert!(counted <= cap, "tail cache counts {counted}B past its {cap}B budget");
-        eprintln!("tail cache on 462 rooms ({raw}B raw): unbounded {before_n} entries {before_b}B; budget {cap}B -> {after_n} entries {after_b}B");
+        eprintln!("tail cache on 96 rooms ({raw}B raw): unbounded {before_n} entries {before_b}B; budget {cap}B -> {after_n} entries {after_b}B");
         assert!(full_a.contains("asker=seat-a actor=seat-b outcome=done") && full_c.contains("asker=seat-c to=seat-a outcome=owed"), "fixture renders asks: {}", &full_a[..full_a.len().min(600)]);
         assert_eq!(small_a, full_a, "seat-a carry under the budget differs from the unbounded carry");
         assert_eq!(small_c, full_c, "seat-c carry under the budget differs from the unbounded carry");

@@ -252,7 +252,7 @@ mod account_cache_tests {
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
-    /// danger: stuck: `rehome::account_of` and `rehome::plan_of` previously called uncached `read_regular` on
+    /// danger: revert: `rehome::account_of` and `rehome::plan_of` previously called uncached `read_regular` on
     /// ~400 KiB `.claude.json` files per seat on every `capacity-board` and `seat-facts` run (~9-16 MiB/run);
     /// settled files must serve from a stamp-keyed cache (0 B read) while immediately following fleet-home
     /// directory symlink swaps and failing closed on symlinked `.claude.json`.

@@ -171,10 +171,8 @@ impl Tick {
             self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
             let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
             let waited_before = self.kept.move_waited.clone();
-            let held_lanes_before = self.kept.held_lanes.clone();
             let (move_look, reused) = self.move_rows(s, at, None);
-            self.check_tier_brief_floor(s, at);
-            if !move_look.moved.is_empty() || self.kept.move_waited != waited_before || self.kept.held_lanes != held_lanes_before {
+            if !move_look.moved.is_empty() || self.kept.move_waited != waited_before {
                 write_state(&self.root, &self.kept);
             }
             self.tell_own_accounts(s, at);
@@ -359,7 +357,7 @@ impl Tick {
             }).collect();
             let noun = if items.len() == 1 { "look" } else { "looks" };
             let row = format!(
-                "[ACT] {} {} owed (check in one turn; comment `SEEN: ...` if it holds):\n{}",
+                "[ACT] {} {} owed (check in one turn; comment `SEEN: ...` if it holds). What the live Fleet cannot show, look at on a throw-away Fleet of the live version, with its own made-up sign-in and a control on an older version, and say so in the SEEN line:\n{}",
                 items.len(),
                 noun,
                 lines.join("\n")
@@ -436,12 +434,10 @@ impl Tick {
         self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
         let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
         let waited_before = self.kept.move_waited.clone();
-        let held_lanes_before = self.kept.held_lanes.clone();
 
         // Read all rows but filter to only the freed ones for the move judgment.
         let (move_look, reused) = self.move_rows(s, at, Some(freed));
-        self.check_tier_brief_floor(s, at);
-        if !move_look.moved.is_empty() || self.kept.move_waited != waited_before || self.kept.held_lanes != held_lanes_before {
+        if !move_look.moved.is_empty() || self.kept.move_waited != waited_before {
             write_state(&self.root, &self.kept);
         }
 
@@ -545,47 +541,6 @@ impl Tick {
         out
     }
 
-    pub(super) fn mover_cases(&mut self, look: &crate::rowmove::Look, scoped: Option<&BTreeSet<String>>) -> (u64, u64) {
-        let mut current_held: BTreeMap<String, String> = BTreeMap::new();
-        for w in &look.waited {
-            if !w.id.is_empty()
-                && (w.why.starts_with("live lane")
-                    || look.refused.get(&w.id).is_some_and(|c| c == "a live lane of its number"))
-            {
-                current_held.insert(w.id.clone(), format!("{}|{}", w.from, w.why));
-            }
-        }
-        let mut refused_cases = 0u64;
-        for (id, class) in &look.refused {
-            if let Some(state) = current_held.get(id) {
-                if self.kept.held_lanes.get(id) != Some(state) {
-                    refused_cases += 1;
-                }
-            } else if class == "a live lane of its number" {
-                let state = class.clone();
-                if self.kept.held_lanes.get(id) != Some(&state) {
-                    refused_cases += 1;
-                }
-                current_held.insert(id.clone(), state);
-            } else {
-                refused_cases += 1;
-            }
-        }
-        match scoped {
-            None => self.kept.held_lanes = current_held,
-            Some(ids) => {
-                for id in ids {
-                    if let Some(state) = current_held.get(id) {
-                        self.kept.held_lanes.insert(id.clone(), state.clone());
-                    } else {
-                        self.kept.held_lanes.remove(id);
-                    }
-                }
-            }
-        }
-        (look.moved.len() as u64 + refused_cases, look.moved.len() as u64)
-    }
-
     /// Hand ready rows to a seat with room and none of its own ([`crate::rowmove`]); nothing is read while `runnext.move_seats` names no seat.
     pub(super) fn move_rows(
         &mut self,
@@ -597,14 +552,12 @@ impl Tick {
             self.move_unheard.clear();
             self.move_waited.clear();
             self.kept.move_waited.clear();
-            self.kept.held_lanes.clear();
             return (crate::rowmove::Look::default(), None);
         }
         let (Some(read), Some(fill), Some(hand)) = (&self.reads.rows, &self.reads.fill, &self.reads.hand) else {
             self.move_unheard.clear();
             self.move_waited.clear();
             self.kept.move_waited.clear();
-            self.kept.held_lanes.clear();
             return (crate::rowmove::Look::default(), None);
         };
         let (Ok((seats, register)), Ok(all_rows)) = (self.rooms(s, at), read(&|pick| pick(&crate::board::open_status))) else {
@@ -641,40 +594,10 @@ impl Tick {
         );
         self.move_waited = look.waited.clone();
         self.kept.move_waited = look.waited.clone();
-        self.last_cases = self.mover_cases(&look, freed);
+        let moved = look.moved.len() as u64;
+        self.last_cases = (moved + look.refused.len() as u64, moved);
         let reused_rows = look.moved.is_empty().then_some(all_rows);
         (look, Some((seats, register, reused_rows)))
-    }
-
-    pub(super) fn check_tier_brief_floor(&self, s: &Settings, at: f64) {
-        let tier_words = s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY);
-        if tier_words.is_empty() {
-            return;
-        }
-        let min_pct = fleetd_tasks::brief::DEFAULT_MIN_PCT;
-        if min_pct == 0 {
-            return;
-        }
-        let lands = self.reads.lands.as_ref().map(|f| fleetd_bones::clock::note_spent("lands", || f())).and_then(|f| f.ok());
-        let sum = fleetd_tasks::brief::daily_summary(&self.root, at, min_pct, lands.as_deref());
-        if !sum.below_floor || fleetd_tasks::brief::alarm_already_sent(&self.root, &sum.day) {
-            return;
-        }
-        let keeper = fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()])
-            .or_else(|| self.recipient(s, None, at).ok());
-        let line = format!(
-            "[ACT] tier 2/3 brief share fell under {min_pct}% on {}: {} of {} code jobs owing a brief ({}%) had one ({} had a draft test; {} begun owed none). Read `fleet capacity board` for the 'needs a brief' list.",
-            sum.day, sum.with_brief, sum.owing, sum.brief_pct.unwrap_or(0), sum.with_draft_test, sum.owing_none
-        );
-        match (keeper, self.reads.tell.as_ref()) {
-            (Some(keeper), Some(tell)) => match tell(&keeper, &line, &format!("tier-brief-floor@{}", sum.day)) {
-                Ok(()) => {
-                    let _ = fleetd_tasks::brief::mark_alarm_sent(&self.root, &sum.day, at);
-                }
-                Err(e) => eprintln!("planlead: {line}; the DM to {keeper} was refused: {e}"),
-            },
-            _ => eprintln!("planlead: {line}; no keeper or delivery to tell"),
-        }
     }
 
     /// One fire's rows — one per project group — or why it stays quiet: the tick names work only as a (free seat,
@@ -1131,9 +1054,6 @@ impl Tick {
         for row in held {
             let Some(map) = row.as_object() else { continue };
             if map.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
-                continue;
-            }
-            if fleetd_tasks::brief::no_cure_hold(Some(self.root.as_path()), map).is_some() {
                 continue;
             }
             let Some(who) = owner(row) else { continue };

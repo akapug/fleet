@@ -86,6 +86,23 @@ struct Row {
     denom: f64,
 }
 
+/// The files a runner's name for a test says it is, beside its program: PATH of SUITE/PATH (the Go runner's
+/// "TestSuites/<path>", go/suites/suites_test.go), and where the name is a file (`spec/lib/door_spec.rb`; `test/room.test.ts`
+/// of the part `workers/room`) that file, from the repository's root and from its part.
+fn files_named(part: &str, name: &str) -> Vec<String> {
+    let mut files: Vec<String> = name.split_once('/').map(|(_, path)| path.to_owned()).filter(|p| !p.is_empty()).into_iter().collect();
+    if name.contains(['/', '.']) && !name.contains("::") {
+        files.extend([format!("{}/{name}", part.trim_end_matches('/')), name.to_owned()]);
+    }
+    files
+}
+
+/// Whether one of these changed files is the test's own.
+pub(crate) fn own_file_in(test: &TestId, paths: &crate::kinds::Names) -> bool {
+    let [part, program, name]: [String; 3] = test.clone().into();
+    files_named(&part, &name).into_iter().chain([program]).any(|file| paths.iter().any(|p| p.as_str() == file))
+}
+
 pub struct Chooser {
     rules: Rules,
     tests: Vec<Row>,
@@ -96,7 +113,7 @@ pub struct Chooser {
     exotic_parts: Vec<(String, usize)>,
     /// Tests belonging to each part_id.
     parts: Vec<Vec<usize>>,
-    /// `program` path -> test indices.
+    /// The file a test is (its program, or the path in its name) -> test indices.
     by_program: FastMap<String, Vec<usize>>,
     /// Lower-case word (len > 3) -> `(idf^2, sorted distinct test indices)`.
     word_index: FastMap<String, (f64, Vec<usize>)>,
@@ -218,6 +235,7 @@ impl Chooser {
         }
         let [part, program, name]: [String; 3] = test.clone().into();
         let n = self.tests.len();
+        let files = files_named(&part, &name);
 
         let part_id = if let Some(&id) = self.part_index.get(part.as_str()) {
             id
@@ -237,12 +255,8 @@ impl Chooser {
         } else {
             self.by_program.insert(program, vec![n]);
         }
-        // A name of the form SUITE/PATH (the Go runner's "TestSuites/<path>", go/suites/suites_test.go) is known under
-        // PATH too, so a change of that file scores the test's own file, as one whose program is the file does.
-        if let Some((_, path)) = name.split_once('/') {
-            if !path.is_empty() {
-                self.by_program.entry(path.to_owned()).or_default().push(n);
-            }
+        for file in files {
+            self.by_program.entry(file).or_default().push(n);
         }
 
         // Index distinct lower-case words (len > 3) of `name`; avoid allocating new Strings for words already in `word_index`.
@@ -389,9 +403,11 @@ impl Chooser {
         // 2 & 3. Own file (program or stem token in part), touched part, and dependent part.
         let stems_by_part = self.touched_stems(touched);
         let mut seen_own = vec![false; count];
+        let mut is_touched = vec![false; count];
         for p in &touched.paths {
             if let Some(list) = self.by_program.get(p.as_str()) {
                 for &n in list {
+                    is_touched[n] = true;
                     if !seen_own[n] {
                         seen_own[n] = true;
                         add(n, rules.own_file, "its own file is touched");
@@ -496,17 +512,17 @@ impl Chooser {
         order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
         let (mut choice, mut left) = (Choice::default(), core_ms);
-        for (i, (_, n)) in order.iter().enumerate() {
-            if left == 0 {
-                choice.left_out += order.len() - i;
-                break;
-            }
+        for (_, n) in &order {
             let cost = if price[*n] == 0 { default_price } else { price[*n] };
-            if cost > left {
-                choice.left_out += 1;
-                continue;
+            // A test whose own file the change touched always runs right behind it, whatever it costs, and takes nothing
+            // from the limit: without it a green there says nothing about what the change itself wrote.
+            if !is_touched[*n] {
+                if cost > left {
+                    choice.left_out += 1;
+                    continue;
+                }
+                left -= cost;
             }
-            left -= cost;
             choice.tests.push(Picked { test: self.tests[*n].test.clone(), core_ms: cost, why: scores[*n].2.to_string() });
         }
         // Nothing fitted, so every one of them costs more than the whole limit.

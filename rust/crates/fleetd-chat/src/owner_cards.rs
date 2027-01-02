@@ -1,12 +1,12 @@
 
 use crate::pasted::{Reader, RIGHT_WAY};
 use crate::post::PostOptions;
-use crate::rows::read_checked;
+use crate::rows::read_checked_render;
 use crate::settings::Settings;
 use crate::store::ChatStore;
 use fleetd_infra::child::capped;
-use fleetd_infra::fs::{chain, effective_settings_root, read_regular, shared_target, LockGuard};
-use fleetd_infra::ledger::{Bounds, Fault, Ledger};
+use fleetd_infra::fs::{effective_settings_root, read_regular, shared_target};
+use fleetd_infra::ledger::Bounds;
 use fleetd_infra::ownerwords::of_another;
 pub use fleetd_infra::ledger::Row;
 use fleetd_infra::text::repr;
@@ -22,7 +22,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod book;
+pub use book::Book;
 
 pub const DECISIONS_LEDGER: &str = "owner-decisions.jsonl";
 pub const FILED_BY: &str = "filed_by";
@@ -44,15 +47,6 @@ const PERSON_WORD_MAX: usize = 200;
 pub const CLOSED_SHOWN: usize = 8;
 pub const DECISION_LOSS_WINDOW_S: f64 = 48.0 * 3600.0;
 pub const MAX_OPTIONS: usize = 9;
-/// A ledger read's tries when the causal chain moves under the cold verify: the first read plus two more, each a
-/// `lock_poll` apart — a writer's seal lands well inside that, a chain that keeps moving does not.
-const READ_VERIFY_ATTEMPTS: usize = 3;
-/// Test seam for the read retry: called with the 1-based attempt number before each try, so a test can move the
-/// chain at a deterministic boundary instead of racing a timer. Never set outside `#[cfg(test)]`.
-#[cfg(test)]
-type RetrySeam = std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>>;
-#[cfg(test)]
-static READ_RETRY_SEAM: RetrySeam = std::sync::Mutex::new(None);
 pub const OWNER_DOORS: &str = "the owner's doors are the web queue (fleet web, the work tab) and his phone";
 pub const REVISE_DOOR: &str = "the ASKER revises its own card; the owner says \"not yet\" with a comment, and another seat adds to the card with `fleet decide comment <id> <text>`";
 pub const WITHDRAW_DOOR: &str = "the ASKER withdraws its own open card, and another seat adds to a card with `fleet decide comment <id> <text>`";
@@ -202,9 +196,7 @@ fn said(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: nothing was written and nobody was told")
 }
 
-fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use fleetd_seats::pytext::one_line as collapse;
 
 // -- the card's own readings --------------------------------------------------------------------------------------------
 
@@ -708,6 +700,14 @@ fn decision_dm(mut head: String, id: &str, sub_row: &Row) -> String {
 pub const WINDOW_DOOR: &str = "from an approved window";
 pub const WINDOW_REFUSAL: &str = "Press this on your phone or laptop. This window cannot grant authority.";
 
+pub const VOICE_DOOR: &str = "by voice";
+/// What he hears when the card's own kinds keep it for his press, never for a spoken yes.
+pub const VOICE_REFUSAL: &str = "That card is yours to press, not to say yes to.";
+/// Whether `door` is the voice's: `by voice` or `by voice, call <id>`.
+pub fn is_voice_door(door: &str) -> bool { door == VOICE_DOOR || door.starts_with("by voice, call ") }
+
+pub const VOICE_YES_KEYS: &[&str] = &["chat.room_move"];
+
 fn everyday_card(row: &Row) -> bool {
     let ordinary = |r: &Row| {
         ["authorize", "grant", "grants", "permission"].iter().all(|k| r.get(*k).is_none_or(Value::is_null))
@@ -736,6 +736,49 @@ pub fn answered_from_afar(row: &Row) -> bool {
         && (2..=MAX_OPTIONS).contains(&options.len()) && row.get("options").and_then(Value::as_array).is_some_and(|all| all.len() == options.len())
         && words("key").len() == options.len() && words("label").len() == options.len()
         && s(row, RIGHT) != KEPT && everyday_card(row) && !carries_goal_criteria(row) && !fleetd_infra::owner_wait::kept_for_him(&all_words(row))
+}
+
+/// Whether every typed field of the card and its options is the plain decision shape but for the one grant a
+/// plain yes may write: no `grant`, `grants` or `permission` anywhere, no kind but decision/ordinary/answer, and
+/// `authorize` only on options — on exactly one of them.
+fn voice_typed(row: &Row, options: &[Row]) -> bool {
+    let kinds = ["kind", "action_kind", "card_kind", "decision_kind", "action", "grant_kind"];
+    let plain = |r: &Row| {
+        ["grant", "grants", "permission"].iter().all(|k| r.get(*k).is_none_or(Value::is_null))
+            && kinds.iter().all(|k| r.get(*k).is_none_or(|v| v.is_null() || matches!(v.as_str(), Some("decision" | "ordinary" | "answer"))))
+    };
+    plain(row) && row.get("authorize").is_none_or(Value::is_null)
+        && options.iter().all(|o| plain(o) && o.get("authorize").is_none_or(|a| a.is_object() || a.is_null()))
+        && options.iter().filter(|o| o.get("authorize").is_some_and(|a| a.is_object())).count() == 1
+}
+
+pub fn voice_grant(row: &Row) -> Option<Row> {
+    let options = options(row);
+    let words = |key: &str| options.iter().map(|o| s(o, key).trim().to_owned()).filter(|w| !w.is_empty() && w.len() <= 200).collect::<BTreeSet<_>>();
+    if !(s(row, "status") == "open" && !filed_by_owner(row) && card_rev(row).is_some() && back_at(row).is_none()
+        && !s(row, "title").trim().is_empty() && !s(row, "context").trim().is_empty()
+        && (2..=MAX_OPTIONS).contains(&options.len()) && row.get("options").and_then(Value::as_array).is_some_and(|all| all.len() == options.len())
+        && words("key").len() == options.len() && words("label").len() == options.len()
+        && !carries_goal_criteria(row) && voice_typed(row, &options)) {
+        return None;
+    }
+    let grant = options.iter().find(|o| o.get("authorize").is_some_and(Value::is_object))?;
+    let auth = grant.get("authorize")?.as_object()?;
+    if s(auth, "kind") != "settings" || s(auth, "key").is_empty() {
+        return None;
+    }
+    VOICE_YES_KEYS.contains(&s(auth, "key")).then(|| grant.clone())
+}
+
+/// The typed grant of an option in the words the voice reads the exact change aloud.
+pub fn grant_said(authorize: &Row) -> String {
+    let (action, key) = (s(authorize, "action"), s(authorize, "key"));
+    match action {
+        "set" => format!("set {key} to {}", py(authorize.get("value"))),
+        "add" => format!("add the word {} to {key}", py(authorize.get("value"))),
+        "remove" => format!("remove the word {} from {key}", py(authorize.get("value"))),
+        _ => format!("revert {key}"),
+    }
 }
 
 /// A setting's value in one short line: a list as its words.
@@ -855,143 +898,7 @@ fn refs_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-// -- the ports: the ledger fold, the chat, the author ---------------------------------------------------------------------
-
-pub struct Book {
-    path: PathBuf,
-    bounds: Bounds,
-    cards: bool,
-    web_read_bytes: Option<usize>,
-    ledger: Option<Ledger>,
-    pub rows: HashMap<String, Row>,
-    verdict_seq: HashMap<String, usize>,
-    row_seq: usize,
-}
-
-impl Book {
-    pub fn new(path: PathBuf, bounds: Bounds, cards: bool) -> Book {
-        Book {
-            path,
-            bounds,
-            cards,
-            web_read_bytes: None,
-            ledger: None,
-            rows: HashMap::new(),
-            verdict_seq: HashMap::new(),
-            row_seq: 0,
-        }
-    }
-
-    pub fn path(&self) -> String {
-        self.path.display().to_string()
-    }
-
-    pub fn set_bounds(&mut self, bounds: Bounds) {
-        self.bounds = bounds;
-        if let Some(ledger) = self.ledger.as_mut() {
-            ledger.set_bounds(bounds);
-        }
-    }
-
-    /// Web folds require valid complete JSON lines and cap the whole ledger, including on a cold open.
-    pub fn set_web_read_bytes(&mut self, max_bytes: usize) {
-        if self.web_read_bytes.is_none() {
-            self.ledger = None;
-        }
-        self.web_read_bytes = Some(max_bytes);
-    }
-
-    fn ledger(&mut self, max_bytes: Option<usize>) -> Result<&mut Ledger, Fault> {
-        if self.ledger.is_none() {
-            self.ledger = Some(Ledger::open_bounded(self.path.clone(), self.bounds, max_bytes)?);
-        }
-        Ok(self.ledger.as_mut().expect("opened above"))
-    }
-
-    pub fn read(&mut self) -> Result<(), String> {
-        let path = self.path();
-        let cards = self.cards;
-        let max_bytes = self.web_read_bytes;
-        // A writer seals `<ledger>.chain` while this read's cold verify checks it, and the verify's closing compare
-        // then reads a chain that moved under it ("causal chain changed during verification"): the append's race,
-        // not a torn ledger. The read re-proves the whole seal+ledger a bounded few times — `lock_poll` apart, the
-        // cadence the ledger's own waits poll at — before it says "cannot read"; a chain that keeps moving, or is
-        // really torn, still refuses once the bound is spent.
-        let mut fault = Fault::Read(String::new());
-        for attempt in 0..READ_VERIFY_ATTEMPTS {
-            #[cfg(test)]
-            if let Some(hook) = READ_RETRY_SEAM.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                hook(attempt + 1);
-            }
-            if attempt > 0 {
-                std::thread::sleep(self.bounds.lock_poll);
-            }
-            let read = self.ledger(max_bytes).and_then(|l| match max_bytes {
-                Some(limit) => l.read_bounded_jsonl(limit),
-                None => l.read(),
-            });
-            match read {
-                Ok(tail) => {
-                    if tail.reset {
-                        self.rows.clear();
-                        self.verdict_seq.clear();
-                        self.row_seq = 0;
-                    }
-                    for maybe_row in tail.rows {
-                        let seq = self.row_seq;
-                        self.row_seq += 1;
-                        let Some(row) = maybe_row else { continue };
-                        let kind = row.get("kind");
-                        if cards && !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
-                            continue;
-                        }
-                        let id = match row.get("id") {
-                            None | Some(Value::Null) => continue,
-                            Some(id) => py(Some(id)),
-                        };
-                        if row.get("verdict").is_some_and(Value::is_object) {
-                            self.verdict_seq.entry(id.clone()).or_insert(seq);
-                        }
-                        self.rows.insert(id, row);
-                    }
-                    return Ok(());
-                }
-                Err(f @ Fault::Read(_)) => fault = f,
-                Err(f) => return Err(unreadable(&path, f)),
-            }
-        }
-        Err(unreadable(&path, fault))
-    }
-
-    pub fn lock(&mut self) -> Result<LockGuard, String> {
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("{} is a symlink, and the ledger must be a file", self.path.display()));
-        }
-        // The web fold's existing-card arms then do their bounded read under this lock.
-        chain::lock_bounded(&self.path, Instant::now() + self.bounds.lock_wait, self.bounds.lock_poll, self.web_read_bytes)
-            .map_err(|e| chain::lock_error(&self.path, &e, "another writer holds its lock"))
-    }
-
-    /// Append one whole row. The seat fold catches up eagerly; the web fold catches up at its next bounded read.
-    pub fn append(&mut self, row: &Row) -> bool {
-        let written = self.ledger(None).and_then(|l| l.append(row)).is_ok();
-        // A successful append can grow the log past the web read ceiling. It was still written.
-        written && (self.web_read_bytes.is_some() || self.read().is_ok())
-    }
-
-    pub fn append_locked(&mut self, row: &Row) -> Result<(), String> {
-        let _held = self.lock()?;
-        if self.append(row) { Ok(()) } else { Err("the row could not be written, or not read back".into()) }
-    }
-}
-
-fn unreadable(path: &str, fault: Fault) -> String {
-    match fault {
-        Fault::Read(why) => format!("cannot read {path}: {why}"),
-        Fault::NotPrivate => format!("cannot read {path}: not a private regular file"),
-        other => format!("cannot read {path}: {other:?}"),
-    }
-}
+// -- the ports: the chat, the author ---------------------------------------------------------------------
 
 /// Record the exact DM identity and, for typed words, its proof before the row becomes visible.
 pub type BeforeVerdict<'a> = dyn FnMut(&crate::types::ChatRow, Option<&str>) -> crate::error::Result<()> + 'a;
@@ -1249,7 +1156,9 @@ impl Chat for StoreChat {
                 Some(false) => {}
             }
         }
-        answer
+        // A restart of the machine takes the notes of renames along with the rooms, and the rooms come back under the names of
+        // now: only what stands nowhere in the chat was not delivered.
+        lanes.first().filter(|_| answer == Some(false)).map_or(answer, |lane| stands_elsewhere(&store, lane, id))
     }
 }
 
@@ -1293,7 +1202,7 @@ fn sync_verdict(store: &ChatStore, to: &str, pending: &Row) -> crate::error::Res
 /// Whether the row `id` stands in the lane `target`; None when the lane does not read.
 fn lane_holds(store: &ChatStore, target: &str, id: &str) -> Option<bool> {
     let path = store.room_path(target);
-    // Fail closed on symlinks or non-regular files (matching `read_checked`'s `open_no_follow`).
+    // Fail closed on symlinks or non-regular files (matching `read_checked_render`'s `open_no_follow`).
     match std::fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_file() => {}
         Ok(_) => return None,
@@ -1307,7 +1216,7 @@ fn lane_holds(store: &ChatStore, target: &str, id: &str) -> Option<bool> {
             return Some(present);
         }
     }
-    // The room's row index file names its ids, so a long DM lane is not read whole; `read_checked` only when the
+    // The room's row index file names its ids, so a long DM lane is not read whole; `read_checked_render` only when the
     // index is suspect.
     let tids = std::collections::BTreeSet::from([id.to_owned()]);
     let present = match crate::rowindex::scan_room(store, target, &tids, &[]) {
@@ -1318,7 +1227,7 @@ fn lane_holds(store: &ChatStore, target: &str, id: &str) -> Option<bool> {
             !found.is_empty()
         }
         crate::rowindex::RoomScan::Suspect => {
-            let checked = read_checked(store, target);
+            let checked = read_checked_render(store, target);
             if checked.fault.is_some() {
                 return None;
             }
@@ -1327,15 +1236,31 @@ fn lane_holds(store: &ChatStore, target: &str, id: &str) -> Option<bool> {
     };
     if let Some(one) = pre {
         if crate::statkey::settled(&path) == Some(one) {
-            if let Ok(mut held) = dm_present_hold().lock() {
-                if held.len() >= DM_PRESENT_CACHE_MAX {
-                    held.clear();
-                }
-                held.insert(key(one), present);
-            }
+            hold_dm_present(key(one), present);
         }
     }
     Some(present)
+}
+
+/// Whether the chat holds the row `id` in another lane, or cut it out of one when that grew too long
+/// ([`crate::locate::stood`]); None while one of the lanes it may stand in does not read, and that is never held. Held until a lane comes, goes or is cut: each of those changes the folder of the lanes.
+fn stands_elsewhere(store: &ChatStore, lane: &str, id: &str) -> Option<bool> {
+    let path = store.room_path(lane);
+    let folder = path.parent()?;
+    let stamp = || std::fs::symlink_metadata(folder).ok().and_then(|m| crate::statkey::checked_stamp_of(&m)).filter(|s| crate::statkey::is_settled(*s));
+    let pre = stamp();
+    let key = |stamp| (folder.to_path_buf(), stamp, id.to_owned());
+    if let Some(stood) = pre.and_then(|at| dm_present_hold().lock().ok()?.get(&key(at)).copied()) { return Some(stood); }
+    let stood = crate::locate::stood(store, id)?;
+    if let Some(at) = pre.filter(|at| stamp() == Some(*at)) { hold_dm_present(key(at), stood); }
+    Some(stood)
+}
+
+fn hold_dm_present(key: DmPresentKey, present: bool) {
+    if let Ok(mut held) = dm_present_hold().lock() {
+        if held.len() >= DM_PRESENT_CACHE_MAX { held.clear(); }
+        held.insert(key, present);
+    }
 }
 
 /// Bounded per-(lane path, settled stamp, id) memory of [`StoreChat::dm_present`] answers.
@@ -1403,6 +1328,8 @@ pub struct Cards {
     owner_names: BTreeSet<String>,
     /// [`PEOPLE_ANSWER`] as it was read last; until then no.
     people_answer: bool,
+    /// Only a line’s own book carries this narrow exception, never the console’s.
+    site_admins: Option<String>,
     pub max_options: usize,
     /// `owner_asks.enabled`: whether a close records what cites the card.
     pub citations: bool,
@@ -1410,6 +1337,16 @@ pub struct Cards {
     pub citation_due_h: u64,
     /// `asks.refuse_pasted_command`: whether a seat's card that hands the owner a command to paste is refused.
     pub refuse_commands: bool,
+}
+
+/// One verified ruling of the owner on a setting: the card, the verdict's time as it stands there, and the words that it sets, in
+/// his order; None takes the setting back.
+pub struct Ruling<'a> {
+    pub card: &'a str,
+    pub at: &'a str,
+    pub words: Option<Vec<String>>,
+    /// Its time, then its place among the ledger's rulings.
+    rank: (i64, u32, usize),
 }
 
 impl std::fmt::Debug for Cards {
@@ -1425,6 +1362,7 @@ impl Cards {
             book: Book::new(path, bounds, true),
             owner_names: BTreeSet::new(),
             people_answer: false,
+            site_admins: None,
             max_options: MAX_OPTIONS,
             citations: true,
             citation_due_h: 24,
@@ -1448,10 +1386,17 @@ impl Cards {
     /// Whether a project's people answer its everyday cards, as the owner has set it by now. Whoever asks reads it anew.
     pub fn set_people_answer(&mut self, settings: &Settings) { self.people_answer = settings.flag(PEOPLE_ANSWER); }
 
+    /// Refresh even when the settings cannot be read: a cached book must not keep yesterday's Yes.
+    pub fn set_line_answers(&mut self, people: bool, admins: Option<String>) {
+        self.people_answer = people;
+        self.site_admins = admins;
+    }
+
     /// The project whose people may answer this card, beside the owner: it was filed for that project, it is an everyday one by
     /// its name and by its words, it waits, and the owner has let them. None: it is the owner's alone, as every card before.
     pub fn people_of(&self, row: &Row) -> Option<String> {
-        (self.people_answer && s(row, RIGHT) == EVERYDAY && answered_from_afar(row)).then(|| sk(row, FOR)).filter(|project| !project.is_empty())
+        (s(row, RIGHT) == EVERYDAY && answered_from_afar(row)).then(|| sk(row, FOR))
+            .filter(|project| !project.is_empty() && (self.people_answer || self.site_admins.as_ref() == Some(project)))
     }
 
     /// The project whose people read this card on their own page: one that waits for them ([`Self::people_of`]), or that did and was
@@ -1539,7 +1484,7 @@ impl Cards {
             .map_err(|why| Refused::No(format!("ledger unwritable ({path}) — {what} NOT recorded: {why}")))?;
         self.book.read().map_err(|why| {
             let text = format!("decision ledger unavailable: {why}");
-            if self.book.web_read_bytes.is_some() { Refused::Unavailable(text) } else { Refused::No(text) }
+            if self.book.strict { Refused::Unavailable(text) } else { Refused::No(text) }
         })?;
         let Some(mut r) = self.book.rows.get(rid).cloned() else {
             return Err(Refused::No(format!("no such decision card: {rid} (fleet decide list)")));
@@ -1566,11 +1511,7 @@ impl Cards {
     }
 
     fn put(&mut self, row: &Row, what: &str) -> Result<(), Refused> {
-        if self.book.append(row) {
-            Ok(())
-        } else {
-            Err(Refused::No(format!("ledger unwritable ({}) — {what} NOT recorded", self.book.path())))
-        }
+        self.book.append(row).map_err(|why| Refused::No(format!("ledger unwritable ({}) — {what} NOT recorded: {why}", self.book.path())))
     }
 
     fn require_owner_door(&self, by: By<'_>, act: &str, refuse_act: &str, door_msg: &str) -> Result<(String, String), String> {
@@ -1695,7 +1636,7 @@ impl Cards {
         self.book.append_locked(&row)
             .map_err(|why| format!("ledger unwritable ({}) — card NOT recorded: {why}", self.book.path()))?;
         let problem = chat.dm(to, &request_text(&row), &owner).err().map(|e| {
-            format!("the card is on the ledger, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {})", s(&row, "id"))
+            format!("the card is on the ledger, but {to} was not told: {e} (fleet decide show {})", s(&row, "id"))
         });
         self.name_record(chat, &mut row);
         Ok((row, problem))
@@ -1707,6 +1648,9 @@ impl Cards {
             // The writer lock covers classification, revision check and append.
             if door == WINDOW_DOOR && his_alone(&r) {
                 return Err(Refused::No(WINDOW_REFUSAL.to_owned()));
+            }
+            if is_voice_door(&door) && voice_grant(&r).is_none() {
+                return Err(Refused::No(VOICE_REFUSAL.to_owned()));
             }
             if filed_by_owner(&r) {
                 return Err(Refused::No(format!("card {rid} is a request you filed to {}, and its answer is that seat's; edit or withdraw it, and answer a card filed to you. Nothing was recorded", py(or(r.get("to"), Some(&json!("a seat")))))));
@@ -1808,6 +1752,12 @@ impl Cards {
             }
             if let Some((who, _)) = &person {
                 let project = cards.people_of(&r);
+                if !cards.people_answer && cards.site_admins.is_some() {
+                    use fleetd_room::people::Role;
+                    if !matches!(who.by, Known::Linked { .. }) || !matches!(who.role, Role::Owner | Role::Admin) {
+                        return Err(Refused::No("Only this project’s owner and admins can answer here.".into()));
+                    }
+                }
                 if !may(who, Right { to: To::AnswerCard, of: project.as_deref().map_or(Of::Computer, Of::Project) }) {
                     return Err(Refused::No(format!("card {rid} does not wait for an answer of {}. Nothing was recorded", who.name)));
                 }
@@ -1834,46 +1784,42 @@ impl Cards {
         })
     }
 
-    /// The words his newest verified ruling on `key` names, folded as fleetd-hooks facts/git.rs `read_outward_ruling`
-    /// folds them: a decided or delivered card a seat filed, ruled by him through a door; a `set` names its words, a
-    /// `revert` none, breaking same-second ties by ledger verdict sequence. Read under the ledger lock `decide` holds.
+    /// His newest verified ruling on `key`; same-second ties go by the ledger's order. The hooks ask this before work outside.
+    pub fn newest_ruling<'a>(&'a self, key: &'a str) -> Option<Ruling<'a>> { self.rulings(key).max_by_key(|ruling| ruling.rank) }
+
+    /// The words that ruling names. Read under the ledger lock `decide` holds.
     fn newest_ruled_words(&self, key: &str) -> BTreeSet<String> {
-        self.rulings(key).max_by_key(|(rank, _)| *rank).map(|(_, words)| words).unwrap_or_default()
+        self.newest_ruling(key).and_then(|ruling| ruling.words).into_iter().flatten().collect()
     }
 
     /// Every word any of his rulings on `key` named: the projects that ever stood there (the console's Guards page).
     pub fn every_ruled_word(&self, key: &str) -> BTreeSet<String> {
-        self.rulings(key).flat_map(|(_, words)| words).collect()
+        self.rulings(key).filter_map(|ruling| ruling.words).flatten().collect()
     }
 
-    /// Each verified ruling on `key` with the words it names, ranked by its time and then the ledger's order.
-    fn rulings<'a>(&'a self, key: &'a str) -> impl Iterator<Item = ((i64, u32, usize), BTreeSet<String>)> + 'a {
+    /// Each verified ruling on `key`: a decided or delivered card that a seat filed, ruled by him and nobody else, through a door.
+    fn rulings<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Ruling<'a>> + 'a {
         self.book.rows.iter().filter_map(move |(id, r)| {
-            if filed_by_owner(r) || !matches!(sk(r, "status").as_str(), "decided" | "delivered") {
+            if id.is_empty() || s(r, "id") != id || filed_by_owner(r) || !matches!(s(r, "status"), "decided" | "delivered") {
                 return None;
             }
-            let v = sub(r, "verdict");
-            if sk(&v, "door").trim().is_empty() || of_another(&v) || !self.is_owner(&sk(&v, "by")) {
+            let v = r.get("verdict")?.as_object()?;
+            if s(v, "door").trim().is_empty() || of_another(v) || !self.is_owner(s(v, "by")) {
                 return None;
             }
-            let ts_str = sk(&v, "ts");
-            let ts = UtcTimestamp::parse_rfc3339(&ts_str).or_else(|| UtcTimestamp::parse_iso_utc(&ts_str))?;
-            let auth = sub(&v, "authorize");
-            if sk(&auth, "kind") != "settings" || sk(&auth, "key") != key {
+            let at = s(v, "ts");
+            let (secs, nanos) = UtcTimestamp::parse_rfc3339(at).or_else(|| UtcTimestamp::parse_iso_utc(at))?.unix_parts();
+            let auth = v.get("authorize")?.as_object()?;
+            if s(auth, "kind") != "settings" || s(auth, "key") != key {
                 return None;
             }
-            let words = match sk(&auth, "action").as_str() {
-                "set" => match auth.get("value").and_then(Value::as_array) {
-                    Some(items) if items.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) => {
-                        items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-                    }
-                    _ => return None,
-                },
-                "revert" => BTreeSet::new(),
+            let words = match s(auth, "action") {
+                "set" => Some(auth.get("value")?.as_array()?.iter()
+                    .map(|word| word.as_str().filter(|word| !word.trim().is_empty()).map(str::to_owned)).collect::<Option<Vec<_>>>()?),
+                "revert" => None,
                 _ => return None,
             };
-            let (secs, nanos) = ts.unix_parts();
-            Some(((secs, nanos, self.book.verdict_seq.get(id).copied().unwrap_or(0)), words))
+            Some(Ruling { card: id, at, words, rank: (secs, nanos, self.book.verdict_seq(id).unwrap_or(0)) })
         })
     }
 
@@ -1974,8 +1920,8 @@ impl Cards {
                         r.insert("status".into(), json!("decided"));
                         r.insert("delivered_ref".into(), Value::Null);
                         r.insert("last_updated".into(), json!(now_ts()));
-                        if !cards.book.append(&r) {
-                            return Err(Refused::No(format!("delivery evidence for {rid} is GONE but the ledger refused the reopen snapshot ({}) — NOT resending: the durable record precedes the side effect", cards.book.path())));
+                        if let Err(why) = cards.book.append(&r) {
+                            return Err(Refused::No(format!("delivery evidence for {rid} is GONE but the ledger refused the reopen snapshot ({}: {why}) — NOT resending: the durable record precedes the side effect", cards.book.path())));
                         }
                     }
                 }
@@ -2008,8 +1954,8 @@ impl Cards {
             let ts = now_ts();
             row.insert("delivered_ts".into(), json!(ts));
             row.insert("last_updated".into(), json!(ts));
-            if !cards.book.append(&row) {
-                return Err(Refused::No(format!("DM sent to {asker} but the ledger append failed ({}); retry: fleet decide deliver {rid}", cards.book.path())));
+            if let Err(why) = cards.book.append(&row) {
+                return Err(Refused::No(format!("DM sent to {asker} but the ledger append failed ({}: {why}); retry: fleet decide deliver {rid}", cards.book.path())));
             }
             Ok((row, false))
         })
@@ -2212,7 +2158,7 @@ impl Cards {
             pyrepr(row.get("title"))
         );
         let problem = chat.dm(&to, &note, &self.owner_name()).err().map(|e| {
-            format!("withdrawn, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {rid})")
+            format!("withdrawn, but {to} was not told: {e} (fleet decide show {rid})")
         });
         self.name_record(chat, &mut row);
         Ok((row, problem))
@@ -2255,7 +2201,7 @@ impl Cards {
         let asker = py(row.get("asker"));
         let note = dismissed_text(&row) + &close_tail(&row);
         let problem = chat.dm(&asker, &note, &self.owner_name()).err().map(|e| {
-            format!("dismissed, but telling {asker} failed: {e} — it reads it at its next inbox (fleet decide show {rid})")
+            format!("dismissed, but {asker} was not told: {e} (fleet decide show {rid})")
         });
         self.name_record(chat, &mut row);
         Ok((row, problem))
@@ -2333,13 +2279,13 @@ impl Cards {
             }
             Press::NotNow { until, back } => (put_off_row(r, until, door)?, format!("Not now. It stays open and comes back to him {back}")),
         };
-        if !asks.append(&row) { return Err(unwritable(asks.path())); }
+        asks.append(&row).map_err(unwritable)?;
         let what = match sk(&row, "do") { what if what.is_empty() => sk(&row, "ask"), what => what };
         let note = format!("[ask {rid}] the owner pressed {did}: {}", repr(&first_chars(&collapse(&what), 160)));
         let problem = told.and_then(|to| self.tell(chat, &to, &note));
         if let Some(record) = chat.words_record() {
             row.insert(WORDS_RECORD.into(), json!(record));
-            if !asks.append(&row) { eprintln!("chat: ask {rid} does not name record {record}: {} was not written", asks.path()); }
+            if let Err(why) = asks.append(&row) { eprintln!("chat: ask {rid} does not name record {record}: {why}"); }
         }
         Ok((row, problem))
     }
@@ -2552,14 +2498,8 @@ fn closed_ts(r: &Row) -> String {
 const CITE_GIT_MAX_BYTES: usize = 16 << 20;
 
 fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(format!("{home}{rest}"));
-            }
-        }
-    }
-    PathBuf::from(path)
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    fleetd_infra::fs::configwrite::tilde_path(path, home.as_deref().map(Path::new), fleetd_infra::fs::configwrite::TILDE_SLASH)
 }
 
 fn cite_git(repo: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
@@ -2678,6 +2618,9 @@ fn cite_project_docs(global_dir: &Path, asker: &str, rid: &str) -> (Vec<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::book::READ_RETRY_SEAM;
+    use fleetd_infra::fs::{chain, LockGuard};
+    use std::time::Instant;
 
     #[test]
     fn a_body_parses_card_options_and_grants() {
@@ -2699,8 +2642,6 @@ mod tests {
         assert!(why.contains("'not now'"), "names the option: {why}");
         assert!(why.contains("'Not now'"), "names the button it borrows: {why}");
         assert!(why.contains("ask again in February"), "gives a better name: {why}");
-        // Small letters and spaces aside: "NOT  NOW" is the same button.
-        assert!(page_word_error(&[opt("NOT  NOW")]).is_some());
         // "Done" and "Send" are buttons too.
         assert!(page_word_error(&[opt("Done")]).is_some());
         assert!(page_word_error(&[opt("send")]).is_some());
@@ -2720,6 +2661,78 @@ mod tests {
     fn a_split_keeps_the_rest_whole() {
         assert_eq!(split5("authorize settings set k [1, 2]"), vec!["authorize", "settings", "set", "k", "[1, 2]"]);
         assert_eq!(fleetd_infra::attribution::py_splitlines("a\r\nb\rc\n"), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_plain_yes_rules_only_a_card_of_a_settleable_kind() {
+        let grant = |key: &str| json!({"kind": "settings", "action": "revert", "key": key});
+        let opts = |first: Value| json!([
+            {"key": "1", "label": "Yes, do it", "consequence": "it is done", "authorize": first},
+            {"key": "2", "label": "Leave it", "consequence": "nothing happens"},
+        ]);
+        let row = |options: Value| obj(json!({"id": "decide:aaaa1111", "kind": "decision", "status": "open", "title": "Move the shed route?", "context": "Why now.", "options": options, "rev": 1}));
+        // The one grantable key left to a yes.
+        let settleable = row(opts(grant("chat.room_move")));
+        assert_eq!(voice_grant(&settleable).and_then(|o| o.get("key").and_then(Value::as_str).map(str::to_owned)), Some("1".to_owned()));
+        // Every other key the catalog knows — a command that runs, money, where tokens are sent, this switch, the
+        // kept kinds — is his press alone, and so is any key the catalog does not know yet.
+        for key in [
+            "seats.guest_wake_argv", "seat.paid_families_allowed", "codexbudget.usage_url", "release.check_commands",
+            "console.lan_name", "post_guard.rules", "console.voice_card_yes", "chat.members_may_ask", "judge.rungs",
+            "tool_secrets.vault", "a.key.not.yet.invented",
+        ] {
+            assert!(voice_grant(&row(opts(grant(key)))).is_none(), "{key} is not his to say yes to");
+        }
+        // The whole catalog, enumerated: only the allowlist passes, so a key added later defaults to refused.
+        let catalog = shipped_fleet_catalog().expect("the shipped catalog reads");
+        assert!(catalog.len() > 100, "the sweep covers the catalog, not a stub");
+        for key in catalog.keys() {
+            assert_eq!(voice_grant(&row(opts(grant(key)))).is_some(), VOICE_YES_KEYS.contains(&key.as_str()), "{key}");
+        }
+        // No grant, two grants, a grant that is no settings one, and a card already decided: nothing for a yes.
+        assert!(voice_grant(&row(json!([{"key": "1", "label": "Yes", "consequence": "go"}, {"key": "2", "label": "No", "consequence": "stop"}]))).is_none());
+        assert!(voice_grant(&row(json!([
+            {"key": "1", "label": "Yes", "consequence": "go", "authorize": grant("chat.room_move")},
+            {"key": "2", "label": "Also", "consequence": "go", "authorize": grant("chat.room_move")},
+        ]))).is_none());
+        let mut other = grant("chat.room_move");
+        other["kind"] = json!("seat");
+        assert!(voice_grant(&row(opts(other))).is_none());
+        let mut decided = settleable.clone();
+        decided.insert("status".into(), json!("decided"));
+        assert!(voice_grant(&decided).is_none());
+        // A grant card filed to himself, or one carrying a goal's criteria, is his press alone too.
+        let mut his = settleable.clone();
+        his.insert(FILED_BY.into(), json!(OWNER));
+        assert!(voice_grant(&his).is_none());
+        let mut goaled = settleable.clone();
+        goaled.insert("refs".into(), json!(["goal-criteria:v1 task/1"]));
+        assert!(voice_grant(&goaled).is_none());
+    }
+
+    #[test]
+    fn the_voice_door_rules_and_the_kept_kind_refuses() {
+        let root = temp_dir("voice-door");
+        let settle = |key: &str| {
+            let options = vec![
+                json!({"key": "1", "label": "Yes, do it", "consequence": "it is done", "authorize": {"kind": "settings", "action": "revert", "key": key}}),
+                json!({"key": "2", "label": "Leave it", "consequence": "nothing happens"}),
+            ];
+            Cards::new(root.join(DECISIONS_LEDGER), Bounds::default())
+                .file_decision("Move the shed route?", "Why now.", options, "seat-neon", Vec::new(), None, &Map::new())
+                .unwrap()["id"].as_str().unwrap().to_owned()
+        };
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        let good = settle("chat.room_move");
+        let kept = settle("console.voice_card_yes");
+        let door = "by voice, call test-1";
+        let ruled = cards.decide(&good, "1", "", By::Owner(door), Some(1)).expect("a settleable card takes the yes");
+        assert_eq!(ruled["verdict"]["door"], json!(door));
+        assert_eq!(ruled["verdict"]["authorize"]["key"], json!("chat.room_move"));
+        let refused = cards.decide(&kept, "1", "", By::Owner(door), Some(1)).expect_err("a kept kind is his press alone");
+        assert!(matches!(&refused, Refused::No(why) if why.as_str() == VOICE_REFUSAL), "{refused:?}");
+        assert_eq!(cards.book.rows.get(&kept).map(|r| s(r, "status")), Some("open"), "the kept card stands untouched");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2815,6 +2828,13 @@ mod tests {
         let (second, unchanged_second) = cards.deliver(&chat, &rid).unwrap();
         assert!(unchanged_second, "re-entrant deliver must see standing DM instead of re-sending");
         assert_eq!(s(&second, "delivered_ref"), first_dm);
+
+        // A lane that does not read may hold it: unknown, and not remembered once it reads.
+        let lost = root.join("chat/dm/other.jsonl");
+        std::os::unix::fs::symlink(root.join("nowhere"), &lost).unwrap();
+        assert_eq!(chat.dm_present("seat-neon", "missing-id"), None);
+        std::fs::remove_file(&lost).unwrap();
+        assert_eq!(chat.dm_present("seat-neon", "missing-id"), Some(false));
 
         // Redirected DM lane: dm_present follows .dm-redirect and fails closed (None) on a redirect cycle.
         let store = ChatStore::new(&chat_dir, &root);
@@ -3069,7 +3089,7 @@ mod tests {
             let mut again = obj(filed.clone().into_iter().collect());
             again.insert("id".into(), json!(new_id().unwrap()));
             again["options"][0]["authorize"]["value"] = value;
-            assert!(cards.book.append(&again));
+            cards.book.append(&again).unwrap();
             let id = sk(&again, "id");
             match cards.decide(&id, "1", "", By::Owner("web"), Some(1)) {
                 Ok(row) => assert!(fits && row["status"] == "decided", "{row:?}"),

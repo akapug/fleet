@@ -1112,7 +1112,7 @@ mod tests {
             dates[&keys[0]],
             "carry history across batches"
         );
-        // danger: false-green: a date kept from an earlier release must not answer for a default that changed since,
+        // danger: reached-people: a date kept from an earlier release must not answer for a default that changed since,
         // also when it changed back; an unchanged row is carried.
         let kept = repo.join("kept.json");
         keep(&kept, &docs, MAIN, LIMITS, &after);

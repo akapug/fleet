@@ -9,12 +9,11 @@ use crate::settings::Settings;
 use crate::stated::parse_ts_epoch;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use fleetd_infra::fs::{read_no_follow, regular_files, replace_atomic, LockGuard, ReplaceOptions};
-use fleetd_infra::tail::StatKey;
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -114,29 +113,9 @@ fn one_line(text: &str, limit: Option<usize>) -> String {
     match limit { Some(n) => flat.chars().take(n).collect(), None => flat }
 }
 
-#[cfg(target_os = "linux")]
 fn hub_name() -> String {
-    read_no_follow(Path::new("/proc/sys/kernel/hostname"), 1024, false)
-        .ok()
-        .and_then(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().split('.').next().filter(|s| !s.is_empty()).map(str::to_owned))
-        .unwrap_or_else(|| "hub".to_owned())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn hub_name() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .or_else(|_| std::process::Command::new("/bin/hostname").output())
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-        })
-        .and_then(|raw| raw.trim().split('.').next().filter(|s| !s.is_empty()).map(str::to_owned))
-        .unwrap_or_else(|| "hub".to_owned())
+    let hub = fleetd_infra::hostname::machine_short_hostname_as_spelled();
+    if hub.is_empty() { "hub".to_owned() } else { hub }
 }
 
 fn local_last_error(code: u16, text: &str, origin: Option<&str>) -> Option<String> {
@@ -507,16 +486,10 @@ fn proxy_config(rec: &Map<String, Value>) -> Option<(Option<u16>, Option<String>
     Some((port, key))
 }
 
-/// own-stamp: fold: the watcher's StatKey is the identity as its own struct
-fn stat_regular_no_follow(path: &Path) -> std::io::Result<Option<StatKey>> {
+/// The watcher's own stat: no-follow, a regular file only, answered as the workspace's FileStamp.
+fn stat_regular_no_follow(path: &Path) -> std::io::Result<Option<FileStamp>> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => Ok(Some(StatKey {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
-        })),
+        Ok(m) if m.file_type().is_file() => Ok(Some(FileStamp::from_meta(&m))),
         Ok(_) => Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file")),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -682,11 +655,11 @@ pub(crate) struct Pass {
     canary_fn: CanaryFn,
     run_lock: Arc<Mutex<()>>,
     last_full: Option<f64>,
-    prior_cache: Option<(StatKey, Map<String, Value>)>,
+    prior_cache: Option<(FileStamp, Map<String, Value>)>,
     /// Bounded stat-keyed cache of seat JSON files (`None` for non-`claude-proxy` / minted records so they cost ~0 bytes).
-    seat_cache: BTreeMap<PathBuf, (StatKey, Option<Map<String, Value>>)>,
+    seat_cache: BTreeMap<PathBuf, (FileStamp, Option<Map<String, Value>>)>,
     /// Bounded stat-keyed cache of `<proxy_dir>/desired-down.json` reasons.
-    down_cache: BTreeMap<PathBuf, (StatKey, String)>,
+    down_cache: BTreeMap<PathBuf, (FileStamp, String)>,
     /// The drift rung's fold and clock (crate::proxydrift).
     drift: crate::proxydrift::Drift,
 }
@@ -1360,8 +1333,8 @@ mod tests {
         dir
     }
 
-    /// A loopback stand-in for a codex proxy's management routes: answers `GET /v0/management/auth-files` with `files` and
-    /// `POST /v0/management/reset-quota` with 200, and records each request's line, management key and body.
+    /// A loopback stand-in for a codex proxy's management routes: answers `GET /v8/management/credentials` with `files` and
+    /// `POST /v8/management/routing/cooldown/reset` with 200, and records each request's line, management key and body.
     type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 
     fn management_proxy(files: Value) -> (u16, Seen) {
@@ -1390,7 +1363,7 @@ mod tests {
                 };
                 let line = head.lines().next().unwrap_or_default().to_owned();
                 let key = head.lines().find_map(|l| l.strip_prefix("X-Management-Key: ")).unwrap_or_default().to_owned();
-                let answer = if line.starts_with("GET /v0/management/auth-files") { files.to_string() } else { r#"{"status":"ok"}"#.to_owned() };
+                let answer = if line.starts_with("GET /v8/management/credentials") { files.to_string() } else { r#"{"status":"ok"}"#.to_owned() };
                 log.lock().unwrap().push((line, key, body));
                 let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
             }
@@ -1423,7 +1396,7 @@ mod tests {
     }
 
     fn resets(seen: &Mutex<Vec<(String, String, String)>>) -> Vec<(String, String, String)> {
-        seen.lock().unwrap().iter().filter(|r| r.0.starts_with("POST /v0/management/reset-quota")).cloned().collect()
+        seen.lock().unwrap().iter().filter(|r| r.0.starts_with("POST /v8/management/routing/cooldown/reset")).cloned().collect()
     }
 
     /// The vendor's reading says the account is allowed after the hold began, so the pass asks the proxy to reset that

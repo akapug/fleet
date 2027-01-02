@@ -36,7 +36,7 @@
 {"id":"invocation:shape:fleet q subscriptions","prior_source":"fleetd/seats/ops.py:881","status":"tested","class":"invocation","duty":5}
 {"id":"invocation:q:fleet q bnw","producer_duty":4,"prior_source":"fleetd/bones/bnw.py:192","status":"tested","class":"invocation","duty":5}
 {"id":"invocation:q:fleet q conflict","producer_duty":9,"prior_source":"fleetd/bones/conflict.py:634","status":"mapped","class":"invocation","duty":5}
-{"id":"invocation:q:fleet q rollout","producer_duty":5,"prior_source":"fleetd/bones/rollout.py:158","status":"tested","divergence":"served as fleet q rollout; the one-release alias q rollout is gone (task/17101)","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q rollout","producer_duty":5,"prior_source":"fleetd/bones/rollout.py:158","status":"gap","class":"invocation","duty":5}
 {"id":"invocation:q:fleet q fire-inbox","producer_duty":14,"prior_source":"fleetd/bones/fireinbox.py:148","status":"gap","class":"invocation","duty":5}
 {"id":"invocation:q:fleet q heal","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1537","status":"tested","class":"invocation","duty":5}
 {"id":"invocation:q:fleet q lag","producer_duty":4,"prior_source":"fleetd/bones/lag.py:156","status":"tested","class":"invocation","duty":5}
@@ -103,7 +103,7 @@
 {"id":"timer:kernel:tick:ask-landed","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.asks.look_s","prior_source":"fleetd/bones/asks.py:972","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:ask-lanes","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.asks.look_s","prior_source":"fleetd/bones/asks.py:973","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:bnw-rows","kind":"kernel-tick","producer_duty":4,"interval_setting":"none in current: the event clock re-reads the task union when its ledgers, route index or the native record move, and at the instant the next owed row reaches bones.bnw.live_max_min; prior bones.bnw.look_s retired (divergence bnw-look-s-retired)","prior_source":"fleetd/bones/bnw.py:191","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:tick:routes","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pulse.routes_look_s","prior_source":"fleetd/bones/rollout.py:157","clock":"look","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:routes","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pulse.routes_look_s","prior_source":"fleetd/bones/rollout.py:157","clock":"look","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:family-rest","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.family_rest.look_s","prior_source":"fleetd/bones/familylanes.py:256","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:precompute","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.precompute.watch_s","prior_source":"fleetd/bones/flagsrefresh.py:707","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:helper-pool","kind":"kernel-tick","producer_duty":8,"interval_setting":"every pass (bones.poll_s)","prior_source":"fleetd/bones/helperpool.py:546","status":"delete","class":"timer","duty":5}
@@ -178,7 +178,7 @@
 {"id":"timer:kernel:sub:goal-main","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/goal.py:5349","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:unmeasured-record","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1585","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:unearned","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1630","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:sub:drift-bar","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1685","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:drift-bar","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1685","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:helper-pool-claim","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/helperpool.py:593","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:helper-pool-results","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/helperpool.py:609","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:helper-pool-done","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/helperpool.py:623","status":"delete","class":"timer","duty":5}
@@ -213,7 +213,7 @@
 {"id":"timer:kernel:remedy:bnw-wake","kind":"kernel-remedy","producer_duty":4,"prior_source":"fleetd/bones/bnw.py:234","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:conflict-digest","kind":"kernel-remedy","producer_duty":9,"prior_source":"fleetd/bones/conflict.py:680","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:incident-resume","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/flips.py:52","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:remedy:drift-bar-page","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1697","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:drift-bar-page","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1697","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:heal-post","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1708","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:helper-pool-release","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/helperpool.py:656","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:idle-seat-wake","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/idleseat.py:593","status":"mapped","class":"timer","duty":5}
@@ -351,9 +351,9 @@
 {"id":"setting:bones.json:bones.retain_days","prior_source":"fleetd/defaults.d/bones.json:291","status":"mapped","class":"setting","duty":5}
 {"id":"setting:bones.json:bones.read_timeout_s","prior_source":"fleetd/defaults.d/bones.json:292","status":"mapped","class":"setting","duty":5}
 {"id":"setting:bones.json:bones.keeper.wake_enabled","prior_source":"fleetd/defaults.d/bones.json:300","status":"mapped","class":"setting","duty":5}
-{"id":"setting:bones.json:bones.pulse.routes_look_s","prior_source":"fleetd/defaults.d/bones.json:304","status":"mapped","class":"setting","duty":5}
-{"id":"setting:bones.json:bones.pulse.routes_window_min","prior_source":"fleetd/defaults.d/bones.json:305","status":"mapped","class":"setting","duty":5}
-{"id":"setting:bones.json:bones.pulse.old_route_values","prior_source":"fleetd/defaults.d/bones.json:306","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.routes_look_s","prior_source":"fleetd/defaults.d/bones.json:304","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.routes_window_min","prior_source":"fleetd/defaults.d/bones.json:305","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.old_route_values","prior_source":"fleetd/defaults.d/bones.json:306","status":"delete","class":"setting","duty":5}
 {"id":"setting:bones.json:bones.waits.min_s","prior_source":"fleetd/defaults.d/bones.json:323","status":"mapped","class":"setting","duty":5}
 {"id":"setting:bones.json:bones.threads.look_s","prior_source":"fleetd/defaults.d/bones.json:324","status":"mapped","class":"setting","duty":5}
 {"id":"setting:bones.json:bones.threads.path","prior_source":"fleetd/defaults.d/bones.json:325","status":"mapped","class":"setting","duty":5}
@@ -597,7 +597,7 @@
 {"id":"timer:pass:seat-facts","kind":"resident-pass","producer_duty":10,"interval_setting":"seats.facts_publish_s","prior_source":"rust/crates/fleetd-bin/src/seat_facts_publish.rs:28","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:desktop-wake","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.desktop_wake.every_s","clock":"look","status":"tested","class":"timer","duty":5}
 {"id":"timer:pass:owner-push-retry","kind":"resident-pass","producer_duty":8,"interval_setting":"decide.push_retry_s","prior_source":"fleetd/ownerqueue.py:1319","clock":"look","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:tick:row-first-commit","kind":"kernel-tick","producer_duty":8,"interval_setting":"tasks.first_commit.look_s","prior_source":"current-only (task/14091: no prior sensor; composes bones.asks.first_commit_min's obligation path, fleetd/bones/asks.py, onto task rows)","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:row-first-commit","kind":"kernel-tick","producer_duty":8,"interval_setting":"tasks.first_commit.look_s","prior_source":"current-only (task/14091: no prior sensor; composes bones.asks.first_commit_min's obligation path, fleetd/bones/asks.py, onto task rows)","clock":"worker","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:row-first-commit-owner","kind":"kernel-remedy","producer_duty":8,"prior_source":"current-only (task/14091)","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:row-first-commit-lead","kind":"kernel-remedy","producer_duty":8,"prior_source":"current-only (task/14091)","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:row-first-commit-offer","kind":"kernel-remedy","producer_duty":8,"prior_source":"current-only (task/14091)","status":"mapped","class":"timer","duty":5}
@@ -624,6 +624,7 @@
 {"id":"timer:kernel:source:trunk","kind":"kernel-source","producer_duty":4,"prior_source":"current-only (rust/crates/fleetd-gates/src/watch.rs: the moves of main, read from the trunk's reflog; prior's TrunkTail, fleetd/bones/land.py, was no job of its own)","clock":"worker","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:rest-weekly","kind":"kernel-tick","producer_duty":2,"interval_setting":"seats.rest_weekly.look_s","prior_source":"current-only pass (task/14999: prior's rest had no weekly listing of stands with no end)","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:source:computer-use","kind":"kernel-source","producer_duty":2,"prior_source":"current-only (rust/crates/fleetd-infra/src/computer_use.rs: asks the program computer.use names what it can do; prior had no computer use)","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:source:his-computers","kind":"kernel-source","producer_duty":2,"prior_source":"current-only (rust/crates/fleetd-chat/src/hiscomputers.rs: when the computers the owner writes from leave his network and return; prior looked at no device)","clock":"look","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:not-whole","kind":"kernel-tick","producer_duty":8,"interval_setting":"tasks.not_whole.look_s","prior_source":"current-only (task/14965): a row filed without --criterion or --ref was told at the door and left; its owner (the filer while it has none) hears once an hour later if it is still not whole, and an active row nobody worked reads open again; prior had no such pass","clock":"worker","status":"tested","class":"timer","duty":5}
 {"id":"invocation:routes:fleet web read","prior_source":"none: a verb born in current (task/15118)","status":"mapped","class":"invocation","duty":5}
 {"id":"timer:pass:start-history","kind":"resident-pass","producer_duty":6,"prior_source":"current-only (task/15554): watches .state/start-history.jsonl for builders/fixers started vs told of earlier work, replacing start-history-silent","status":"tested","class":"timer","duty":5}
@@ -631,3 +632,4 @@
 {"id":"timer:kernel:tick:stand-in","kind":"kernel-tick","producer_duty":2,"prior_source":"current-only (task/15871): the first stand-in a team names that can answer steps in for a lead that took no turn for seats.stand_in_after_min while asks wait for it, and the lead's next turn ends it","clock":"worker","status":"tested","class":"timer","duty":5}
 {"id":"timer:pass:room-lines","kind":"resident-pass","producer_duty":9,"interval_setting":"(no interval: the settings file)","prior_source":"none: (a room had one home, this computer)","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:shared-owner-push","kind":"resident-pass","producer_duty":9,"interval_setting":"(on Commit.tell and settings file)","prior_source":"none: (prior had no shared rooms)","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:off-asks","kind":"kernel-tick","producer_duty":8,"interval_setting":"LITERAL LOOK_S=3600 (rust/crates/fleetd-tasks/src/resident/offasks.rs)","prior_source":"current-only (task/18388): a settings key the shipped catalogs make up and ship off stood off for ever after its flip row closed, and nothing told anybody; prior had no such pass","clock":"worker","status":"tested","class":"timer","duty":5}

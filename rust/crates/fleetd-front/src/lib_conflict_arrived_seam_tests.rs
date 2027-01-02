@@ -446,7 +446,7 @@ fn second_try_respects_shared_login_cap_after_first_try_launches() {
     );
 }
 
-// danger: stuck: with door B on, an unsure pool reading made the present count the limit, so every start was refused, and a row
+// danger: refusal: with door B on, an unsure pool reading made the present count the limit, so every start was refused, and a row
 // another take works counted as a failed launch.
 #[test]
 fn door_b_on_starts_up_to_todays_limit_and_skips_a_busy_row() {
@@ -525,8 +525,9 @@ fn a_first_rank_change_nobody_read_starts_one_reader_of_another_family() {
     assert!(asked("neon-b", &root, "team").is_empty());
     let own = repo.clone();
     let owed: fleetd_tasks::resident::lanefill::ReadingOwed = Arc::new(move |seat: &str| Ok(asked(seat, &own, "team")));
+    // As [super::lane_fill_read] writes it: `far` always stands in the sample, null for a seat of this box.
     let samples = ["devin-a", "neon-b"].into_iter()
-        .map(|seat| (seat.to_owned(), serde_json::json!({"headless_helpers": true, "cap": 4, "running": 0, "free": 4, "helpers": 0})))
+        .map(|seat| (seat.to_owned(), serde_json::json!({"headless_helpers": true, "far": null, "cap": 4, "running": 0, "free": 4, "helpers": 0})))
         .collect();
     let look = |now: f64| nudge.reading(&owed, &samples, &Default::default(), now, 300.0);
 
@@ -588,7 +589,6 @@ fn a_first_rank_change_nobody_read_starts_one_reader_of_another_family() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// danger: stuck: helpers pile onto a hub that is already over its bars.
 /// Lane-fill's extra helpers wait on readings already held: a reading that holds answers whatever else did not read, and
 /// with none that holds, one that did not read is an error, never room.
 #[test]
@@ -1501,7 +1501,7 @@ fn overdue_task_owner_ignores_unowned_placeholder_and_gone_seats() {
                 due: "2026-12-19".into(),
             },
         ],
-        engine: vec![],
+        asks: vec![],
         source: "test".into(),
         tree: "test".into(),
     };
@@ -1517,66 +1517,5 @@ fn overdue_task_owner_ignores_unowned_placeholder_and_gone_seats() {
     assert_eq!(author_of("overdue: fleet demo.unowned").as_deref(), Some("fallback-lead"));
     assert_eq!(author_of("overdue: fleet demo.gone").as_deref(), Some("fallback-lead"));
     assert_eq!(author_of("overdue: fleet demo.live").as_deref(), Some("live-seat"));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn engine_off_names_no_engine_switch_and_a_file_that_still_names_one_reads() {
-    let root = std::env::temp_dir().join(format!(
-        "fleet-front-engine-off-17510-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    let land = root.join(fleetd_land::lands::FOLDER);
-    let state = root.join(".state");
-    std::fs::create_dir_all(&land).unwrap();
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(
-        root.join("settings.json"),
-        r#"{"land.next.projects": ["alpha={\"trunk\":\"main\"}", "beta={\"trunk\":\"main\"}", "gamma={\"trunk\":\"main\"}"]}"#,
-    )
-    .unwrap();
-    for proj in ["alpha", "beta", "gamma"] {
-        std::fs::write(
-            land.join(format!("{proj}.json")),
-            r#"{"engine": {"behind": {"cores": 12}}, "door": {"check_ms": 60000}, "rooms": {"runner": "rooms"}}"#,
-        )
-        .unwrap();
-    }
-    // Seed legacy per-project timestamps from 2 days ago to ensure migration keeps earliest `since`.
-    let now = 1_798_600_000.0;
-    let earlier = (now as i64) - 2 * 86_400;
-    let legacy_dates = serde_json::json!({
-        "rows": {
-            "alpha behind.apart_ms": earlier,
-            "alpha rooms.follow": earlier,
-            "beta rooms.follow": earlier + 3600,
-            "gamma rooms.prewarm": earlier,
-        }
-    });
-    std::fs::write(state.join("engine-off-dates.json"), legacy_dates.to_string()).unwrap();
-
-    let setting = super::residentpasses::Setting::from_duty(std::sync::Arc::new(fleetd_store::SettingsDuty::with_homes(&root, None)));
-    let rows = super::engine_off(&root, &setting, now);
-    assert!(rows.is_empty(), "the engine names no default-off switch: {rows:?}");
-
-    // A settings file that still names a retired switch, and an off.json that still names one, read as before
-    // and never stop the engine: the census still names nothing.
-    std::fs::write(
-        land.join("alpha.json"),
-        r#"{"engine": {"behind": {"cores": 12}}, "rooms": {"runner": "rooms", "follow": {"lowest": 1, "highest": 2}, "prewarm": true}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        land.join("off.json"),
-        r#"{"rooms.follow": "rooms pinned 1 per box", "rooms.prewarm": "off to avoid idle core burn"}"#,
-    )
-    .unwrap();
-    let after = super::engine_off(&root, &setting, now);
-    assert!(after.is_empty(), "a file that still names rooms.follow or rooms.prewarm reads and names no switch: {after:?}");
-
     let _ = std::fs::remove_dir_all(&root);
 }

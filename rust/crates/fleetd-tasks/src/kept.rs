@@ -1,9 +1,3 @@
-//! A question about named objects alone (full SHAs: a merge base, a diff, a patch id) rests on no watch: nothing that
-//! moves a ref or a room changes it. Those answers (`Fixed`) stand on the repository's `Ground`, the few files that can
-//! change what an object reads as, checked by stat at every question, so neither a lost event nor `work.git_kept_s` ends
-//! one still being asked. One nobody asked for in many times `work.git_kept_s` goes, and they have a `work.git_kept_bytes` of their own.
-//! They outlive the process too ([`Kept::take_unsaved`], [`Kept::adopt`]): a restart finds them on disk under the ground they
-//! stood on. Every release restarts the front, and at 450 rooms its first board asked git for 294 s what it had known.
 
 use crate::git::{Git, How, Ran};
 use fleetd_infra::wait::{Signal, Waiter};
@@ -649,19 +643,24 @@ impl Kept {
         self.fit();
     }
 
+    /// Past the byte bound the longest unasked go, down to three quarters of it.
     fn fit(&mut self) {
-        while self.fixed_bytes > self.bounds.kept_bytes {
-            let mut ages: Vec<Instant> = self.fixed.values().flat_map(|f| f.held.values().map(|s| s.asked)).collect();
-            if ages.is_empty() {
-                break;
-            }
-            ages.sort_unstable();
-            let past = ages[(ages.len() - 1) / 4];
-            self.shed(|s| s.asked > past);
+        let cap = self.bounds.kept_bytes;
+        if self.fixed_bytes <= cap {
+            return;
         }
+        self.shed(|s| s.size <= cap);
+        let mut held: Vec<(Instant, usize)> = self.fixed.values().flat_map(|f| f.held.values().map(|s| (s.asked, s.size))).collect();
+        held.sort_unstable_by(|a, b| b.cmp(a));
+        let Some(&(_, newest)) = held.first() else { return };
+        let low = newest.max(cap / 4 * 3);
+        let mut sum = 0;
+        let Some(&(past, _)) = held.iter().find(|(_, size)| { sum += size; sum > low }) else { return };
+        let mut room = low - held.iter().filter(|(asked, _)| *asked > past).map(|(_, size)| size).sum::<usize>();
+        self.shed(|s| s.asked > past || (s.asked == past && room.checked_sub(s.size).map(|left| room = left).is_some()));
     }
 
-    fn shed(&mut self, stays: impl Fn(&Settled) -> bool) {
+    fn shed(&mut self, mut stays: impl FnMut(&Settled) -> bool) {
         for fixed in self.fixed.values_mut() {
             fixed.held.retain(|_, s| stays(s));
         }
@@ -900,7 +899,7 @@ fn config_non_branch_remote_digest(common: &Path, cap: usize) -> Option<[u8; 32]
         return None;
     }
     let body = String::from_utf8(bytes).ok()?;
-    let entries = crate::gitfiles::parse_config(&body)?;
+    let entries = crate::gitread::parse_config(&body)?;
     let mut h = fleetd_infra::crypto::Sha256Running::new();
     for (key, value) in &entries {
         if key.starts_with("include.") || key.starts_with("includeif.") {
@@ -1360,6 +1359,23 @@ mod tests {
         assert_eq!([Duration::ZERO, hour / 4, hour * 8, hour * 1000].map(believed), [kept_for, kept_for, hour * 4, QUIET_MAX]);
     }
 
+    /// A restart adopts a repository's answers at one instant.
+    #[test]
+    fn a_restart_over_the_cap_keeps_what_fits() {
+        let r = scratch("over-cap");
+        repo(&r);
+        let common = r.join(".git");
+        let mut first = kept();
+        let (now, _) = first.facts(&common, "kind", &[]);
+        first.learn(&common, "kind", now, (0..64).map(|n| (format!("path {n}"), "x".repeat(4096))).collect());
+        let saved: Saved = serde_json::from_slice(&serde_json::to_vec(&first.take_unsaved().expect("new answers")).unwrap()).unwrap();
+        let mut next = Kept::new(Bounds { kept_bytes: 128 * 1024, ..kept().bounds });
+        next.adopt(saved);
+        assert!(next.fixed_bytes <= 128 * 1024, "{} bytes past the cap", next.fixed_bytes);
+        assert!(next.fixed_bytes > 64 * 1024, "a restart kept only {} bytes of a cap of 131072", next.fixed_bytes);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
     /// What a release does to the front: another process, the same repository.
     #[test]
     fn a_saved_answer_is_taken_back_on_its_own_ground_by_its_own_judge() {
@@ -1694,7 +1710,6 @@ mod tests {
         assert_eq!(rerun(&mut kept, &rooms[2]), 0, "the last room's answer is kept: the evicted ones let go of their watches");
     }
 
-    /// danger: stuck: what the front keeps for rooms that ended only grows.
     #[test]
     fn a_room_that_was_closed_lets_go_of_its_folders_at_once() {
         let t = scratch("closed-room");

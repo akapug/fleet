@@ -8,10 +8,10 @@ use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const CURSOR_MARK: &str = ".cursor.";
 pub const BEACON_PREFIX: &str = ".beacon-";
@@ -663,11 +663,6 @@ pub fn commit_with_finish(
     commit_updates(store, &updates, Some(finish))
 }
 
-/// Write one cursor image directly, for a caller already holding the closure (a redaction's remap).
-pub fn write_image(path: &Path, row: &Value) -> Result<()> {
-    durable_json(path, row)
-}
-
 /// A rename changes the reader, not the room (even for an old DM or a pair room). Hold the
 /// roster writer above this pass. Keep the old images for a running reader and for reversal;
 /// the same merge in the opposite direction then takes any further progress back with it.
@@ -732,20 +727,6 @@ pub fn entries(store: &ChatStore, room: &str) -> Result<Vec<CursorName>> {
         .collect())
 }
 
-/// Read at most `cap` bytes of a room file from `off`, from one open fd (the delivery window's read).
-pub fn read_window(path: &Path, off: u64, cap: usize) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
-    let mut fh = fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true)?;
-    let meta = fh.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    fh.seek(std::io::SeekFrom::Start(off))?;
-    let avail = meta.len().saturating_sub(off).min(cap as u64).min(4 << 20);
-    let mut buf = Vec::with_capacity((avail as usize).saturating_add(1));
-    fh.take(cap as u64).read_to_end(&mut buf)?;
-    Ok((buf, meta))
-}
-
 /// Modify a row's `held`/`done` token lists: sorted, deduped, and the key dropped when empty.
 pub fn set_tokens(row: &mut Map<String, Value>, field: &str, tokens: BTreeSet<String>) {
     if tokens.is_empty() {
@@ -753,11 +734,6 @@ pub fn set_tokens(row: &mut Map<String, Value>, field: &str, tokens: BTreeSet<St
     } else {
         row.insert(field.into(), json!(tokens));
     }
-}
-
-/// The wall clock in nanoseconds, the unit a cursor's `ct` holds.
-pub fn now_ns() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
 }
 
 #[cfg(test)]

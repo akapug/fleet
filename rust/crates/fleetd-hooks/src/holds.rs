@@ -329,11 +329,6 @@ impl Publisher {
         }
     }
 
-    /// The file this publisher writes.
-    pub fn path(&self) -> &Path {
-        &self.target
-    }
-
     /// Write the document when its source moved or the file is gone (always when `force`). True when it wrote. Never
     /// fails: a hook calls it, and a failed publish leaves the last document and retries on the next call.
     pub fn refresh(&self, force: bool, settings: &BTreeMap<String, Value>) -> bool {
@@ -437,7 +432,7 @@ mod tests {
             let s1 = disarmed.clone();
             std::thread::spawn(move || p.refresh(false, &s1))
         };
-        crate::testwait::until("thread A to enter publish", || entered_rx.recv().ok());
+        crate::testwait::until("thread A to enter publish", || entered_rx.try_recv().ok());
 
         // Invoke a concurrent non-forced refresh B with armed S2 (the standing ban, width 0).
         let (b_tx, b_rx) = mpsc::channel();
@@ -451,7 +446,7 @@ mod tests {
         };
         // B must return without waiting on A's blocked I/O. The wait is for B's own answer, not for a time this test
         // guessed: a loaded box only makes it late, and a red here still means B did block on A.
-        let b_wrote = crate::testwait::until("concurrent refresh B to answer without blocking on A", || b_rx.recv().ok());
+        let b_wrote = crate::testwait::until("concurrent refresh B to answer without blocking on A", || b_rx.try_recv().ok());
         assert!(!b_wrote, "B leaves publishing to active writer A");
         b.join().unwrap();
 
@@ -459,7 +454,7 @@ mod tests {
         let _ = release_tx.send(());
         assert!(a.join().unwrap(), "A published");
 
-        let on_disk: Value = serde_json::from_slice(&std::fs::read(publisher.path()).unwrap()).unwrap();
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(state.join(FILE)).unwrap()).unwrap();
         let names: Vec<&str> = on_disk["holds"].as_array().unwrap().iter().filter_map(|h| h["name"].as_str()).collect();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(

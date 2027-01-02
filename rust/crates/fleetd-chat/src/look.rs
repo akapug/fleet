@@ -47,6 +47,10 @@ pub struct Look {
 pub struct Bundle {
     pub every: f64,
     pub flush: Option<f64>,
+    /// Fleet's own hook holds this wait: what it prints opens the agent's next turn.
+    pub hook: bool,
+    /// And it writes each ring into the session's own inbox, which shows it between two steps of a turn that runs.
+    pub inbox: bool,
 }
 
 /// Whether a row says itself that it waits for nothing: it opens as an FYI or ends with `[NO REPLY]`, and asks for nothing
@@ -58,18 +62,42 @@ fn wants_nothing(text: &str, lead: &str) -> bool {
 }
 
 /// Whether a bundling watch still brings `row` at once: the owner's, one in the seat's own DM lane that does not say it
-/// [`wants_nothing`], an ask of it, a question put to it in a room elsewhere, or a row tagged `[P0]`.
+/// [`wants_nothing`], an ask of it, an answer to it, a question put to it in a room elsewhere, or a row tagged `[P0]`.
 /// Read from its sender, its room and its form, never from its prose.
 pub(crate) fn never_bundled(settings: &crate::settings::Settings, seat: &str, room: &str, row: &Row, names: &[String]) -> bool {
     let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     let lead = crate::address::lead_tokens(text);
     crate::needs_act::owner_message(row, settings)
         || crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
-        || (crate::store::is_lane_of(room, seat) && !wants_nothing(text, &lead))
+        || (crate::store::is_lane_of(room, seat) && !wants_nothing(text, &lead) && !is_chore(row))
         || crate::address::has_tag(&lead, "P0")
         || (crate::post::brings_a_person(row) && crate::pending::names_seat(row, text, names))
         || (!crate::wait::is_service_sender(settings, row) && (crate::pending::waits_for_answer(row, names)
-            || crate::pending::read_first_tag(&lead) && crate::pending::names_seat(row, text, names)))
+            || (crate::pending::read_first_tag(&lead) || answers(row, text, &lead, names)) && crate::pending::names_seat(row, text, names)))
+}
+
+/// Whether `row` is a chore of Fleet's own keeper: an order for today and not for this minute ("2 looks owed", "your rows are live"), unless it tells of a red.
+pub(crate) fn is_chore(row: &Row) -> bool {
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
+    row.get("from").and_then(Value::as_str) == Some("bones") && crate::address::has_tag(&crate::address::lead_tokens(text), "ACT")
+        && !text.split(|c: char| !c.is_alphanumeric()).any(|word| word.eq_ignore_ascii_case("red"))
+}
+
+/// An `[ANSWER]`, or a reply to a row of this seat that does not say it [`wants_nothing`].
+fn answers(row: &Row, text: &str, lead: &str, names: &[String]) -> bool {
+    crate::address::has_tag(lead, "ANSWER")
+        || (!wants_nothing(text, lead) && row.get("rfrom").and_then(Value::as_str).is_some_and(|to| names.iter().any(|n| crate::names::recipient_matches(to, n))))
+}
+
+/// Whether `row` only tells: an agent's, no turn of a meld, with no question and no plain order in it, or a chore ([`is_chore`]).
+pub(crate) fn only_tells(settings: &crate::settings::Settings, row: &Row, names: &[String]) -> bool {
+    if fleetd_infra::chat_lead::is_foreign(row) {
+        return false;
+    }
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
+    is_chore(row) || !crate::wait::is_service_sender(settings, row)
+        && !crate::address::has_tag(&crate::address::lead_tokens(text), "MELD")
+        && !crate::needs_act::clear_ask(settings, text, names)
 }
 
 /// The reset of a standing `walldoor` wall for `seat`, else `None`.
@@ -213,7 +241,7 @@ enum Until {
     /// The seat's move into this folder.
     Moved(String),
     /// The end of the turn that began then, and the rows the doorbell still holds from before it.
-    OwnTurn { began: f64, held: BTreeSet<String> },
+    OwnTurn { began: f64, held: BTreeSet<String>, direct: bool },
     /// The end of what another asks ([`crate::delivery::AskedFirst`]); no turn is told.
     Asker,
 }
@@ -228,7 +256,7 @@ impl<'a> ForLater<'a> {
                 match crate::delivery::outside_turn(store, settings, seat).filter(|turn| turn.runs()) {
                     Some(turn) => {
                         let held = doorbell::load(store, seat).map(|st| st.unrung.iter().filter_map(|e| e.get("id")?.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-                        (Until::OwnTurn { began: turn.began, held }, turn.given)
+                        (Until::OwnTurn { began: turn.began, held, direct: turn.direct }, turn.given)
                     }
                     None if first.is_some() => (Until::Asker, BTreeSet::new()),
                     None => return None,
@@ -251,7 +279,8 @@ impl<'a> ForLater<'a> {
                 Until::Moved(_) => crate::needs_act::addresses(self.settings, row, &self.names) && !passes_restart(self.store, self.settings, self.seat, row, self.now),
                 // One from before this turn that no doorbell holds may be what the turn was started for: it is read as ever.
                 until => crate::delivery::calls_from_outside(self.settings, row, &self.names)
-                    && (matches!(until, Until::OwnTurn { began, held } if held.contains(word("id")) || crate::readop::parse_ts_epoch(word("ts")).is_some_and(|at| at as f64 >= began.floor()))
+                    && (matches!(until, Until::OwnTurn { began, held, direct } if *direct
+                            && (held.contains(word("id")) || crate::readop::parse_ts_epoch(word("ts")).is_some_and(|at| at as f64 >= began.floor())))
                         || self.first.as_ref().is_some_and(|first| first.keeps(self.settings, row)))
                     && { if crate::delivery::member_asks(self.settings, row, &self.names).is_some() { self.member.set(true); } true },
             }
@@ -353,6 +382,12 @@ pub fn edges_running((call, opened, ended): (Option<f64>, Option<f64>, Option<f6
     ended.is_none_or(|e| e < active) && now - active < window
 }
 
+/// Whether a turn of `session` runs as far as its hooks told, for the wait that put a ring into the session's inbox: the
+/// inbox waits for the turn's next step, or for its end.
+pub(crate) fn inbox_waits(store: &ChatStore, session: &str, now: f64) -> bool {
+    fleetd_seats::gather::hook_times(store.fleet_global(), session, now).is_some_and(|edges| edges_running(edges, now, SILENT_TURN_S))
+}
+
 /// Of the rows from outside that would ring now, those of the asker who comes first, and the rest. A member's question goes before a
 /// guest's, and nobody's before one that the agent has not answered yet ([`crate::delivery::AskedFirst`]).
 fn one_askers(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, theirs: Aside) -> (Aside, Aside) {
@@ -372,10 +407,15 @@ fn one_askers(store: &ChatStore, settings: &crate::settings::Settings, seat: &st
     (split(now), others)
 }
 
-fn open_doorbell(store: &ChatStore, seat: &str) -> Result<(crate::store::RoomLockGuard, doorbell::DoorbellState)> {
+fn open_doorbell(store: &ChatStore, seat: &str) -> Result<(crate::store::RoomLockGuard, doorbell::DoorbellState, Option<crate::statkey::Stamp>)> {
     let lock = store.named_lock(&format!("seat.{}.lock", seat_key(seat)))?;
-    let st = doorbell::load(store, seat)?;
-    Ok((lock, st))
+    match doorbell::load_for_update(store, seat) {
+        Ok((st, stamp)) => Ok((lock, st, Some(stamp))),
+        Err(e) => {
+            eprintln!("fleetd: chat.wait: degraded: cannot read the doorbell of {seat} ({e}); leaving it untouched");
+            Ok((lock, doorbell::DoorbellState::default(), None))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +432,8 @@ pub fn look(
     look_bundled(store, seat, session, names, found, catch_up, whole_scan, now, None)
 }
 
-/// [`look`] for a watch that may bundle: its [`Bundle`], and the keys of `found` that never wait for it ([`never_bundled`]).
+/// [`look`] for a watch that may bundle: its [`Bundle`], the keys of `found` that never wait for it ([`never_bundled`]), and
+/// those that wait for another ([`only_tells`]).
 /// A scan that left rows unread holds nothing back: an ask may stand among them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn look_bundled(
@@ -404,17 +445,26 @@ pub(crate) fn look_bundled(
     catch_up: bool,
     whole_scan: bool,
     now: f64,
-    bundle: Option<(Bundle, &BTreeSet<String>)>,
+    bundle: Option<(Bundle, &BTreeSet<String>, &BTreeSet<String>)>,
 ) -> Result<Look> {
     let settings = store.settings();
-    let (_lock, mut st) = open_doorbell(store, seat)?;
+    let (_lock, mut st, base) = open_doorbell(store, seat)?;
+    let keep = |st: &doorbell::DoorbellState| {
+        if let Some(stamp) = base {
+            if let Err(e) = doorbell::save_look(store, seat, st, stamp) {
+                eprintln!("fleetd: chat.wait: degraded: the doorbell of {seat} was not saved ({e}); the wait goes on from memory");
+            }
+        }
+    };
     let mut stale = false;
     let pace_rest = answers_only(store, &settings, seat, now);
-    let last_turn = crate::delivery::outside_turn(store, &settings, seat).map(|turn| turn.began.abs());
-    let told = last_turn.is_some();
+    let turn = crate::delivery::outside_turn(store, &settings, seat);
+    let last_turn = turn.as_ref().map(|turn| turn.began.abs());
+    let told = turn.is_some();
     for f in found {
         let ev = WakeEvent { room: f.room.clone(), rows: vec![f.row.clone()], at: f.at, start: f.start, line: f.line.clone() };
-        let own_turn = (told && crate::delivery::calls_from_outside(&settings, &f.row, names)).then(|| crate::delivery::member_asks(&settings, &f.row, names).is_some());
+        let own_turn = (turn.as_ref().is_some_and(|t| t.direct) && crate::delivery::calls_from_outside(&settings, &f.row, names))
+            .then(|| crate::delivery::member_asks(&settings, &f.row, names).is_some());
         if doorbell::record_row(&settings, &mut st, &ev, seat, names, now, own_turn) {
             // An answer this seat waits on is not held by the gap between wakes, else two seats each wait it out.
             if crate::delivery::answers_ask_of(store, &f.room, &f.row, seat) {
@@ -446,7 +496,7 @@ pub(crate) fn look_bundled(
     }
     if let Some(reset) = wall_reset_at(store, seat, session, now) {
         if stale {
-            keep(store, seat, &st);
+            keep(&st);
         }
         let held = st.owed.len() + st.unrung.len();
         return Ok(Look { recheck: Some(reset), held, wall: Some(reset), ..Look::default() });
@@ -476,7 +526,7 @@ pub(crate) fn look_bundled(
     stale |= moved || st.owed.len() + st.unrung.len() != held;
     let busy = turn_running(store, session, now);
     let decide = |st: &doorbell::DoorbellState| match bundle {
-        Some((b, at_once)) => doorbell::bundle_due(&settings, st, now, busy, at_once, if whole_scan { b.every } else { 0.0 }, b.flush),
+        Some((b, at_once, tells)) => doorbell::bundle_due(&settings, st, now, busy && !b.inbox, at_once, tells, if whole_scan { b.every } else { 0.0 }, b.flush, b.hook && !busy),
         None => (doorbell::due(&settings, st, now, catch_up, busy), doorbell::next_check(&settings, st, now, busy)),
     };
     // A row from outside opens a turn of its own: it rings in none that runs, and not with one of ours or right behind it.
@@ -524,6 +574,9 @@ pub(crate) fn look_bundled(
     }
     stale |= offer.is_some();
     let mut recheck = decide(&st).1;
+    if busy && bundle.is_some_and(|(b, ..)| b.hook) {
+        recheck = recheck.map(|at| at.min(now + 20.0)); // the turn may end meanwhile, and an idle agent hears sooner
+    }
     if let Some(until) = rest_until {
         recheck = Some(recheck.map_or(until, |r| r.min(until)));
     }
@@ -533,29 +586,36 @@ pub(crate) fn look_bundled(
         whole.since = since;
     }
     if stale {
-        keep(store, seat, &whole);
+        keep(&whole);
     }
     Ok(Look { why, offer, recheck, held: whole.owed.len() + whole.unrung.len(), wall: None, aside: aside_keys })
 }
 
 pub fn rung(store: &ChatStore, seat: &str, offer: &str, now: f64) -> Result<bool> {
-    let settings = store.settings();
-    let (_lock, mut st) = open_doorbell(store, seat)?;
-    let moved = doorbell::rung(&settings, &mut st, offer, now);
-    if moved {
-        keep(store, seat, &st);
-    }
-    Ok(moved)
+    confirm(store, seat, offer, now, Confirmation::Last)
 }
 
-/// Save the doorbell, and a save that fails degrades the look, never the wait: the look still answers from what it
-/// holds and the failure goes to the front's log. Nothing is lost by going on unsaved: the wake cursor moves only
-/// at `chat.rung`, so a held row the scan found is found again, and a rung offer that was never saved moves
-/// nothing.
-fn keep(store: &ChatStore, seat: &str, st: &doorbell::DoorbellState) {
-    if let Err(e) = doorbell::save(store, seat, st) {
-        eprintln!("fleetd: chat.wait: degraded: the doorbell of {seat} was not saved ({e}); the wait goes on from memory");
+pub(crate) enum Confirmation<'a> {
+    Delegate,
+    Rooms(BTreeSet<&'a str>),
+    Last,
+}
+
+pub(crate) fn confirm(store: &ChatStore, seat: &str, offer: &str, now: f64, how: Confirmation<'_>) -> Result<bool> {
+    let (_lock, mut st, _) = open_doorbell(store, seat)?;
+    let moved = match how {
+        // Keep the offer unrung as before: a helper's touch is not evidence the seat saw it.
+        Confirmation::Delegate => st.offers.iter().any(|(id, _)| id == offer),
+        Confirmation::Rooms(rooms) => doorbell::rung_rooms(&mut st, offer, &rooms, now),
+        Confirmation::Last => doorbell::rung(&store.settings(), &mut st, offer, now),
+    };
+    if moved {
+        if let Err(e) = doorbell::save(store, seat, &st) {
+            eprintln!("fleetd: chat.rung: could not keep the owed rows of {seat} ({e}); leaving the wake cursor behind");
+            return Ok(false);
+        }
     }
+    Ok(moved)
 }
 
 pub use fleetd_infra::time::now_epoch as epoch_now;

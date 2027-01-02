@@ -252,8 +252,6 @@ impl Ratios {
             _ => {}
         }
     }
-
-    pub fn to_value(self) -> Value { json!({"cache_read": self.cache_read, "cache_write_5m": self.cache_write_5m, "cache_write_1h": self.cache_write_1h}) }
 }
 
 /// The shipped weights (Anthropic's published multipliers), the named defaults of the three `tokencost.*_ratio` settings.

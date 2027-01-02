@@ -92,7 +92,7 @@ The packer builds `THIRD-PARTY-LICENSES` from [reviewed inputs](../scripts/relea
 
 ## Check a release yourself
 
-You don't have to trust the published files: the same commit, packed with the same compilers, gives the same bytes. The release names those compilers in `BUILT-WITH`; a container with the same ones is enough. For Linux x86-64, check out the release tag in a clean clone. If `git describe --tags --exact-match` fails, fetch the tags with `git fetch --tags` and check out the published tag before continuing:
+You don't have to trust the published files: the same commit, packed with the same compilers, gives the same bytes. The release names those compilers in `BUILT-WITH`; a container with the same ones is enough. For Linux x86-64, on an x86-64 computer, check out the release tag in a clean clone. If `git describe --tags --exact-match` fails, fetch the tags with `git fetch --tags` and check out the published tag before continuing:
 
 ```sh
 docker run --rm -v "$PWD":/src:ro ubuntu:26.04 bash -ec '

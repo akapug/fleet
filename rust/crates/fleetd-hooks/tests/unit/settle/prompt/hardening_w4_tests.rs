@@ -224,7 +224,7 @@ fn record_agy_wake_clears_pending_reset_only_when_reset_seen_is_true_and_preserv
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// danger: stuck: PostToolUse deliver_post_compact_rules_on_tool calls is_post_compact_epoch and heard_pinned uncached on every tool call
+/// danger: reached-people: PostToolUse deliver_post_compact_rules_on_tool calls is_post_compact_epoch and heard_pinned uncached on every tool call
 #[test]
 fn post_compact_epoch_and_heard_pinned_read_zero_bytes_when_settled() {
     let dir = std::env::temp_dir().join(format!(

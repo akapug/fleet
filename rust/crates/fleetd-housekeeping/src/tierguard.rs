@@ -115,11 +115,6 @@ impl Guard {
         got
     }
 
-    /// Units moved across looks.
-    pub fn moved(&self) -> u64 {
-        self.moved
-    }
-
     pub fn watched(&self) -> Option<PathBuf> {
         let dir = self.watched_dir();
         dir.is_dir().then_some(dir)
@@ -262,7 +257,7 @@ impl Guard {
             /// Globs of systemd scope names that carry the tool-call cgroup line.
             const TOOL_SCOPES: [&str; 2] = ["fleet-call-*.scope", "fleet-escape-run-*.scope"];
             let line = if is_tool_scope(&TOOL_SCOPES, &unit) {
-                tool_props(self.int("box_weight.tool_memory_high_mb"), self.int("box_weight.tool_io_weight"))
+                tool_props(self.int("box_weight.tool_memory_high_mb"), TOOL_IO_WEIGHT)
             } else if self.window_outlives_oom {
                 // An agent's window: systemd's default ends the whole scope, the agent with it, when the kernel ends one program
                 // in it for want of memory.
@@ -484,6 +479,9 @@ fn glob_one(pat: &str, name: &str) -> bool {
     let Some((pre, suf)) = pat.split_once('*') else { return pat == name };
     name.starts_with(pre) && name.len() >= pre.len() + suf.len() && name[pre.len()..].ends_with(suf)
 }
+
+/// IOWeight of one tool call scope.
+const TOOL_IO_WEIGHT: i64 = 1;
 
 fn tool_props(memory_high_mb: i64, io_weight: i64) -> Vec<(String, String, String)> {
     let mut props = Vec::new();

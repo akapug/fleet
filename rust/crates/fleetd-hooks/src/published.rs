@@ -1,5 +1,5 @@
 //! THE STAMP IS THE POST-WRITE STAT, not the content: [`note`] runs right after the write lands and
-//! records the file's [`fleetd_infra::tail::StatKey`] beside the doc. [`doc`] re-stats the path and
+//! records the file's [`fleetd_infra::filecache::FileStamp`] beside the doc. [`doc`] re-stats the path and
 //! serves the held doc only while the key still matches — the bytes on disk are then provably the ones
 //! the doc was built from. Any other writer (another process's publish, a test's `fs::write`, a delete)
 //! moves dev/ino/size/mtime/ctime and the reader falls back to the file, so a stale answer is never
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use fleetd_infra::tail::StatKey;
+use fleetd_infra::filecache::FileStamp;
 use serde_json::Value;
 
 /// Distinct published paths one process remembers; past it the path-ordered oldest goes (a miss only
@@ -18,13 +18,13 @@ use serde_json::Value;
 const PUBLISHED_MAX: usize = 32;
 
 struct Entry {
-    sig: StatKey,
+    sig: FileStamp,
     doc: Arc<Value>,
 }
 
 
 struct BookEntry {
-    sig: StatKey,
+    sig: FileStamp,
     published_at: AtomicU64,
     book: Arc<RwLock<crate::hubcost::book::Book>>,
 }
@@ -45,7 +45,7 @@ pub(crate) fn write_guard() -> std::sync::MutexGuard<'static, ()> {
 /// fails records nothing: the reader then takes the file path as before. Callers hold
 /// [`write_guard`] across the write and this call.
 pub(crate) fn note(path: &Path, doc: Value) {
-    let Ok(Some(sig)) = fleetd_infra::tail::stat_key(path) else {
+    let Ok(Some(sig)) = fleetd_infra::filecache::stat_key(path) else {
         return;
     };
     if let Some(books) = BOOKS.get() {
@@ -62,14 +62,14 @@ pub(crate) fn note(path: &Path, doc: Value) {
 }
 
 /// Record `book` as the live in-process backing of the v1 book just written to `path`, stamped by
-/// the post-write stat and `published_at`. Returns the recorded [`StatKey`] on success. Callers
+/// the post-write stat and `published_at`. Returns the recorded [`FileStamp`] on success. Callers
 /// hold [`write_guard`] across the write and this call.
 pub(crate) fn note_book(
     path: &Path,
     published_at: f64,
     book: Arc<RwLock<crate::hubcost::book::Book>>,
-) -> Option<StatKey> {
-    let sig = fleetd_infra::tail::stat_key(path).ok()??;
+) -> Option<FileStamp> {
+    let sig = fleetd_infra::filecache::stat_key(path).ok()??;
     if let Some(docs) = DOCS.get() {
         docs.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
@@ -92,7 +92,7 @@ pub(crate) fn note_book(
 /// hold [`write_guard`].
 pub(crate) fn refresh_book_at(
     path: &Path,
-    sig: StatKey,
+    sig: FileStamp,
     published_at: f64,
     book: Arc<RwLock<crate::hubcost::book::Book>>,
 ) {
@@ -121,11 +121,11 @@ pub(crate) fn refresh_book_at(
 /// The doc this process last published at `path`, while the file's stat still matches the post-write
 /// stamp; `None` on any mismatch, absence, or stat error — the caller then reads the file itself.
 pub(crate) fn doc(path: &Path) -> Option<Arc<Value>> {
-    doc_at(path, fleetd_infra::tail::stat_key(path).ok()??)
+    doc_at(path, fleetd_infra::filecache::stat_key(path).ok()??)
 }
 
-/// [`doc`] for a caller that already holds the path's current [`StatKey`].
-pub(crate) fn doc_at(path: &Path, sig: StatKey) -> Option<Arc<Value>> {
+/// [`doc`] for a caller that already holds the path's current [`FileStamp`].
+pub(crate) fn doc_at(path: &Path, sig: FileStamp) -> Option<Arc<Value>> {
     let held = DOCS.get()?.lock().unwrap_or_else(|e| e.into_inner());
     held.get(path)
         .filter(|e| e.sig == sig)
@@ -136,7 +136,7 @@ pub(crate) fn doc_at(path: &Path, sig: StatKey) -> Option<Arc<Value>> {
 /// while the file's stat still matches `sig`.
 pub(crate) fn book_at(
     path: &Path,
-    sig: StatKey,
+    sig: FileStamp,
 ) -> Option<(f64, Arc<RwLock<crate::hubcost::book::Book>>)> {
     let held = BOOKS.get()?.lock().unwrap_or_else(|e| e.into_inner());
     held.get(path)

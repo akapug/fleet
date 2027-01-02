@@ -74,12 +74,12 @@ pub fn current_names(global_dir: &std::path::Path) -> std::sync::Arc<std::collec
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
-    type Kept = BTreeMap<PathBuf, (crate::tail::StatKey, Arc<BTreeMap<String, String>>)>;
+    type Kept = BTreeMap<PathBuf, (crate::filecache::FileStamp, Arc<BTreeMap<String, String>>)>;
     static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
     const KEPT_MAX: usize = 32;
     const SETTLE_NS: i128 = 2_000_000_000;
     let Ok(path) = crate::fs::shared_target(&lineage_path(global_dir)) else { return Default::default() };
-    let Ok(Some(key)) = crate::tail::stat_key(&path) else { return Default::default() };
+    let Ok(Some(key)) = crate::filecache::stat_key(&path) else { return Default::default() };
     let kept = KEPT.get_or_init(Default::default);
     if let Some((_, names)) = kept.lock().ok().as_ref().and_then(|k| k.get(&path)).filter(|(at, _)| *at == key) {
         return names.clone();
@@ -92,7 +92,7 @@ pub fn current_names(global_dir: &std::path::Path) -> std::sync::Arc<std::collec
         .unwrap_or_default();
     let names = Arc::new(parsed);
     let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
-    if now_ns - key.mtime_ns.max(key.ctime_ns) >= SETTLE_NS {
+    if now_ns - key.changed_ns() >= SETTLE_NS {
         if let Ok(mut kept) = kept.lock() {
             if kept.len() >= KEPT_MAX && !kept.contains_key(&path) { kept.clear(); }
             kept.insert(path, (key, names.clone()));

@@ -4,13 +4,13 @@ An old office PC, a big workstation nobody uses, a server you rent for an evenin
 
 ## Ask the computer
 
-For one you can sign in to with `ssh`, from your project's folder ([what you need first](more-machines.md)):
+For a Linux computer you can sign in to with `ssh`, from your project's folder ([what you need first](more-machines.md)):
 
 ```sh
 fab node add old-pc --ssh me@192.0.2.10 --project app
 ```
 
-It looks first and changes nothing. Then it says, in a few lines, what the computer is, what it is good for, which settings follow, any administrator commands, and the one cheap part that would help most. At an interactive terminal, it ends with one question. Answer `y` or `yes` and it is part of your Fleet; answer anything else and it is as it was (without a terminal, or with `--ssh -` or `--json`, it does not ask and only looks unless `--yes` is given). The look writes one small file to time the drive, and removes it.
+It looks first and sets nothing up. Then it says, in a few lines, what the computer is, what it is good for, which settings follow, any administrator commands, and the one cheap part that would help most. At an interactive terminal, it ends with one question. Answer `y` or `yes` and it is part of your Fleet; answer anything else and it is as it was (without a terminal, or with `--ssh -` or `--json`, it does not ask and only looks unless `--yes` is given). The look writes one small file to time the drive, and removes it. Where `bubblewrap` is installed there, one empty folder stays, `~/.cache/fleet/fab-ask-overlay`.
 
 **Several at once.** Give `--ssh` more than once, or a list, one computer a line:
 
@@ -38,7 +38,7 @@ One computer can be more than one of these; the look says so.
 
 ## Say what the computer is for
 
-The computer Fleet runs on often has to do two things: carry your agents, and run the tests they ask for. `fab init-local` shares it between them the first time you run it (on Linux): the word is `both`. Say another word whenever you like, in your project's folder:
+The computer Fleet runs on often has to do two things: carry your agents, and run the tests they ask for. `fab init-local` shares it between them the first time you run it (on Linux): the word is `both`. On Linux, say another word whenever you like, in your project's folder:
 
 ```sh
 fab init-local --as hub
@@ -48,7 +48,7 @@ fab init-local --as hub
 |---|---|
 | `both` | Fleet, your agents, and jobs behind them. A job gets only the processor time nobody else wants, half the threads at most, and a fixed part of the memory. One that needs more memory is ended alone. None starts while memory is short |
 | `hub` | Fleet and your agents only. No test or build job runs here. If no other computer can take a job, it is refused at once, and the refusal says what you can do |
-| `node` | This computer runs jobs for a Fleet on another computer. It prints the line to type there and sets nothing up here |
+| `node` | This computer runs jobs for a Fleet on another computer. It prints the line to type there. Where you ran `fab init-local` here before, it also takes that word's limits back, and Fab here runs no jobs of its own |
 | `none` | Takes the word back, with everything it set |
 
 A word counts at once. `fab init-local` alone says which one stands. Did you change the project's repository in Fab's client file by hand? Then don't run it again: it can put its own back.
@@ -73,7 +73,7 @@ It refuses a number that would take the agents' part, and names the most you can
 
 ## How long the drive lasts
 
-Builds write a great deal, and an SSD takes only so much in its life. Where the drive tells how much of its life is used, the look reckons what is left at the rate since the computer was started: "Its drive lasts about 6 months at this rate". That is the maker's rating; many drives go on longer. The look also says when the builds lie on a file system inside a file (a partition of their own is better), when packages lie on another file system than the builds (then they are copied for each job, not linked), and when the computer has written much of its memory out to the drive.
+Builds write a great deal, and an SSD takes only so much in its life. Where the drive of a Linux computer tells how much of its life is used, the look reckons what is left at the rate since the computer was started: "Its drive lasts about 6 months at this rate". That is the maker's rating; many drives go on longer. The look also says when the builds lie on a file system inside a file (a partition of their own is better), when packages lie on another file system than the builds (then they are copied for each job, not linked), and when the computer has written much of its memory out to the drive.
 
 **Memory that goes to the drive.** Linux keeps files it has read in memory, and when room gets short it may write programs' memory to the drive before it lets go of those files. One of our build machines wrote 1.08 TB that way in a day, with 96 GB free. So a build machine that has swap on a drive, a `vm.swappiness` of 60, and no `/etc/sysctl.d/90-fab-build-swap.conf` yet is told to let go of the files first: `vm.swappiness` goes from 60 to 10 in that file. The look says so before your yes; `fab node remove` takes the file away when it still has administrator rights (otherwise it prints the command for you) and puts 60 back if the value is still 10. Any other starting value stays, and so does the setting of a computer somebody works at.
 
@@ -97,7 +97,7 @@ They come from six machines of ours, from 4 to 64 cores, and what 18,506 jobs di
 | 6 GB for a job Fab has not measured | Nine in ten of our jobs took 5.7 GB or less, half of them 1.7 GB |
 | Two threads for a job | Three in four of our jobs used 1.8 or less |
 | 1.6 GB for each core stays for the jobs, beside a folder in memory | What all jobs held together, 95 minutes in a hundred, on the machine with 64 cores. The other five held 3.25 GB, and that much stays before the whole work folder goes into memory |
-| A quarter of the memory for that folder, 40 GB at most, none under 32 | On a machine with 251 GB, 40 GB was enough. With 80, jobs waited for memory. One Rust build may grow to 24 GB |
+| A quarter of the memory for that folder, 40 GB at most, none under 32 | On a machine with 251 GB, 40 GB was enough. With 80, jobs waited for memory. |
 | One thread in 24 stays free, four at most | What we had arrived at by hand on five of the six |
 
 One look cannot see the busiest hour of a computer. The rules count what runs there now as growing by half, by no more than a quarter of what is free or 8 GB where that is more, and never past what the computer has, and give no folder in memory to a computer that is writing memory out to its drive while they look. A folder in memory that is there already counts as in use like the rest: joining makes a folder of its own and replaces none. Where programs that run now are what limits the jobs, the look says how much they use, the largest of them, and how many jobs would run if that were free; it names more memory as the part to add only for a computer that would be short of it with nothing else on it.

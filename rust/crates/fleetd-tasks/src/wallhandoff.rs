@@ -534,17 +534,14 @@ use super::{wall_handoff, Episode, Fire, Pass, Wall, WallHandoffs};
 use crate::actuator::Actuator;
 use crate::settings::Settings;
 use serde_json::{json, Map, Value};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
-}
+// The estate fixtures (the dated reading, the seat/row/pool bodies, the counting reader and the recording
+// effect owner) stand once in crate::custody_fixtures, with the suite's actuator tests.
+use crate::custody_fixtures::{
+    lease_seat, policy_rev, pool, reading, row, seat, state_of, store_doc, u64_of, Effects, Reader,
+};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -556,141 +553,13 @@ fn tmpdir(tag: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 /// A state root with `settings.json` holding `extra` merged over the defaults, and the settings it loads to.
 fn root_with(extra: Value) -> (PathBuf, Settings) {
-    let root = tmpdir("root");
-    let doc = match extra {
-        Value::Object(fields) => fields,
-        _ => Map::new(),
-    };
-    fs::write(
-        root.join("settings.json"),
-        fleetd_infra::json::encode(&Value::Object(doc)).unwrap(),
-    )
-    .unwrap();
-    let settings = Settings::load(&root).expect("settings load");
-    (root, settings)
-}
-
-fn reading(rows: Value, seats: Value, pools: Value) -> Value {
-    json!({
-        "complete": true,
-        "at": now(),
-        "valid_until": now() + 30.0,
-        "rows": rows,
-        "seats": seats,
-        "pools": pools,
-        "policy_rev": 1,
-        "policy": {
-            "custody.any_project_seats": [],
-            "capacity.provider_families": ["anthropic=claude", "codex=codex"],
-        },
-    })
-}
-
-fn row(id: &str, owner: Value, status: &str) -> (String, Value) {
-    (
-        id.to_owned(),
-        json!({"project": "proj", "status": status, "owner": owner, "refs": [],
-               "title": format!("task {id}"), "kind": "task"}),
-    )
-}
-
-fn seat(name: &str, family: &str) -> (String, Value) {
-    (
-        name.to_owned(),
-        json!({"project": "proj", "family": family, "running": 0, "width": 6,
-               "parked": false, "walled": false, "program_alive": true, "requests": 0,
-               "running_rows": [], "finished_rows": []}),
-    )
-}
-
-/// A shared pool a `claude` family seat draws from, with `left` percent measured.
-fn pool(left: f64) -> Value {
-    json!([{"family": "claude", "scope": "shared", "left_pct": left,
-            "valid_until": now() + 300.0, "state": "ON PACE", "quota_known": true}])
-}
-
-/// A fixture reader: the doc it answers, and how many times it was called.
-#[derive(Clone)]
-struct Reader {
-    doc: Arc<Mutex<Value>>,
-    calls: Arc<Mutex<usize>>,
-}
-
-impl Reader {
-    fn new(doc: Value) -> Reader {
-        Reader {
-            doc: Arc::new(Mutex::new(doc)),
-            calls: Arc::new(Mutex::new(0)),
-        }
-    }
-    fn set(&self, doc: Value) {
-        *self.doc.lock().unwrap() = doc;
-    }
-    /// Each call answers the doc dated at that call, as the live reader does: a doc dated once, when the estate was
-    /// built, went stale under the claims of a slow run ("custody evidence stale or undated").
-    fn port(&self) -> impl Fn() -> Result<Value, String> + Send + Sync + 'static {
-        let (doc, calls) = (self.doc.clone(), self.calls.clone());
-        move || {
-            *calls.lock().unwrap() += 1;
-            let mut answer = doc.lock().unwrap().clone();
-            answer["at"] = json!(now());
-            answer["valid_until"] = json!(now() + 30.0);
-            for pool in answer["pools"].as_array_mut().into_iter().flatten() {
-                pool["valid_until"] = json!(now() + 300.0);
-            }
-            Ok(answer)
-        }
-    }
-}
-
-/// An effect owner that records every delivery and answers `reply`.
-#[derive(Clone)]
-struct Effects {
-    seen: Arc<Mutex<Vec<(String, Value)>>>,
-    reply: Arc<Mutex<Value>>,
-}
-
-impl Effects {
-    fn new() -> Effects {
-        Effects {
-            seen: Arc::new(Mutex::new(Vec::new())),
-            reply: Arc::new(Mutex::new(json!({"state": "OK"}))),
-        }
-    }
-    fn port(&self) -> impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static {
-        let (seen, reply) = (self.seen.clone(), self.reply.clone());
-        move |id: &str, body: &Value| {
-            seen.lock().unwrap().push((id.to_owned(), body.clone()));
-            Ok(reply.lock().unwrap().clone())
-        }
-    }
-}
-
-fn store_doc(root: &Path) -> Value {
-    fleetd_infra::json::decode(&fs::read(root.join("custody.json")).expect("the custody store exists"))
-        .expect("the custody store reads")
-}
-
-fn lease_seat(doc: &Value, row_id: &str) -> Option<String> {
-    doc["leases"][row_id]["seat"].as_str().map(str::to_owned)
-}
-
-fn state_of(answer: &Value) -> &str {
-    answer["state"].as_str().unwrap_or("<none>")
-}
-
-fn u64_of(v: &Value) -> u64 {
-    v.as_u64().expect("a revision count")
-}
-
-fn policy_rev(snap: &Value) -> u64 {
-    snap["policy_rev"].as_u64().unwrap_or(1)
+    crate::custody_fixtures::root_with(|| tmpdir("root"), extra)
 }
 
 /// An estate where `target-0` is free and each `parked-i` seat holds one open row: rows and the UNPARKED seat
@@ -722,7 +591,8 @@ fn walled_estate(
     }
     let rows = Value::Object(rows);
     let seats = Value::Object(seats);
-    let reader = Reader::new(reading(rows.clone(), seats.clone(), pool(80.0)));
+    // The dated reader: these seats are claimed over several passes, and a reading dated once went stale.
+    let reader = Reader::dated(reading(rows.clone(), seats.clone(), pool(80.0)));
     let effects = Effects::new();
     (root, settings, parked, rows, seats, reader, effects)
 }

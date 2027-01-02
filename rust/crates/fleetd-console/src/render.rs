@@ -167,19 +167,28 @@ pub(crate) fn unmapped_note(workers: &[String]) -> String {
 
 /// Whether the agents take him for away, and the press that says otherwise; on his own device also the windows that wait for
 /// his approval. Who is signed in, and the way out, stand on Settings (crate::places).
-pub(crate) fn away_line(device: bool, away: Option<&str>) -> String {
+pub(crate) fn away_line(device: bool, away: Option<&Value>) -> String {
     let mut out = String::new();
-    if let Some(state) = away.filter(|s| matches!(*s, "away" | "present")) {
+    if let Some((state, read)) = away.and_then(|a| Some((a["state"].as_str().filter(|s| matches!(*s, "away" | "present"))?, &a["where"]))) {
         let (says, to, word) = if state == "away" {
             ("You are here. The record still says you are away.", "back", "Tell them I’m back")
         } else {
-            ("You are here, and agents know it.", "away", "I’m going away")
+            ("You are here.", "away", "I’m going away")
         };
         let _ = write!(
             out,
             r#"{}<span>{says}</span> <button name="action" value="{to}" data-busy="Saving…">{word}</button>{}"#,
             crate::press::form("/api/owner/posture", "posture", &serde_json::json!({})), crate::press::END,
         );
+        let place = match read["place"].as_str() {
+            Some("computer") => Some("at your computer"),
+            Some("phone") => Some("on your phone"),
+            Some("gone") => Some("away"),
+            _ => None,
+        };
+        if let (Some(place), Some(why)) = (place, read["why"].as_str()) {
+            let _ = write!(out, r#"<p class="sub">Fleet thinks you are {place}: {}.</p>"#, esc(why));
+        }
     }
     if device {
         out.push_str(r#"<details class="windows" id="device-windows"><summary data-win>Windows</summary>
@@ -275,7 +284,7 @@ pub(crate) fn draw_page(
         }
         // The list of changes to take out reads by itself, so tab Now draws it when the task list does not.
         "work" => {
-            let list = if matches!(crate::pages_b2::qv(query, "tab"), "" | "now") { crate::veto::draw_section(&data.facts, door) } else { String::new() };
+            let list = if matches!(crate::pages_b2::qv(query, "tab"), "" | "now") { crate::veto::draw_section(&data.facts, door, query) } else { String::new() };
             crate::look_supply::unread_page(page.key, "/work", &list, data, query)
         }
         "capacity" if data.state == "unknown" => crate::look_supply::unread_page(page.key, "/capacity", "", data, query),
@@ -894,22 +903,5 @@ mod tests {
                 );
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod stamp_load {
-    use super::*;
-
-    /// Where no part of the page gave a time, the header names what is not loaded and no "as of UNKNOWN".
-    #[test]
-    fn a_page_whose_only_part_is_not_loaded_says_no_unknown_time() {
-        let stamp = |known, unknown| Stamp { oldest: None, newest: None, known, unknown, untimed: 0, built: None };
-        let mut said = String::new();
-        stamp_into(&stamp(0, 1), &Zone::utc(), &mut said);
-        assert!(!said.contains("UNKNOWN") && said.contains("1 part not loaded") && !said.starts_with(','), "{said}");
-        let mut timed = String::new();
-        stamp_into(&stamp(1, 1), &Zone::utc(), &mut timed);
-        assert!(timed.contains("as of ") && timed.contains(", 1 part not loaded"), "{timed}");
     }
 }

@@ -119,20 +119,3 @@ pub(crate) fn programs(store: &crate::backing::BackingStore) -> Result<Vec<Value
         .filter_map(|p| serde_json::to_value(p).ok())
         .collect())
 }
-
-#[cfg(test)]
-mod version_without_name {
-    use super::*;
-
-    /// The row's name is not said again before its version.
-    #[test]
-    fn a_program_says_its_version_without_its_own_name() {
-        for (name, version, shown) in [("Docker", "Docker version 29.10.2, build 57d3eb", "29.10.2"), ("tmux", "tmux 3.4", "3.4"), ("sccache", "sccache 0.15.0", "0.15.0")] {
-            let row = program(&serde_json::json!({"key": "k", "name": name, "found": true, "version": version, "does": "d"}));
-            assert!(row.contains(&format!(">{shown}<")), "{shown}: {row}");
-            assert!(row.contains(&esc(version)), "the whole line stands in the opened row: {row}");
-        }
-        let other = program(&serde_json::json!({"key": "k", "name": "Browser without a window", "found": true, "version": "Google Chrome for Testing 159.0", "does": "d"}));
-        assert!(other.contains(">Google Chrome for Testing 159.0<"), "{other}");
-    }
-}

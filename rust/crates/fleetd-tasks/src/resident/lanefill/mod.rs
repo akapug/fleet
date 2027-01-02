@@ -22,8 +22,8 @@
 //! Three consecutive empty starts end the refilling: the seat is back to its tellings, and each due Start tries one
 //! helper until one gets somewhere. At 1 a look, one helper runs at a time, as before.
 //!
-//! A ROW RESTS after [`REST_KEY`] starts in a row that brought nothing to main ([`Brought`]), a commit on a lane or a job
-//! aside, until its revision is one somebody other than the seat made; its lead is told once. 0 turns it off. ONE start is
+//! A ROW RESTS after [`REST_AFTER_EMPTY`] starts in a row that brought nothing to main ([`Brought`]), a commit on a lane
+//! or a job aside, until its revision is one somebody other than the seat made; its lead is told once. ONE start is
 //! enough where main already named the row ([`on_main_note`]) and its helper found nothing missing ([`asked_of`]).
 //!
 //! A LANE ITS LAST HELPER LEFT holds its row no longer than [`LEFT_START_DEFAULT_S`] seconds ([`left_lane`]): the next helper
@@ -60,6 +60,7 @@ use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::lane_passes::{
     lanefill_decide, lanefill_stopped_line, LaneFillDecision, LaneFillRow, LaneFillState,
 };
+use fleetd_bones::seat_passes::parse_ts_epoch;
 use fleetd_bones::Bones;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,7 +92,7 @@ const TRIED_KEPT: usize = 64;
 /// How many stops of the refill the ledger keeps for each seat.
 const STOPS_KEPT: usize = 64;
 /// How many starts in a row on one row may bring nothing to main before the row rests.
-pub const REST_KEY: &str = "lanefill.rest_after_empty";
+pub const REST_AFTER_EMPTY: u64 = 2;
 const LANE_LEFT_KEPT: usize = 64;
 const LANE_LEFT_TIPS: usize = 8;
 const PASSED_OVER_RETOLD_S: f64 = 86_400.0;
@@ -627,16 +628,72 @@ pub fn starter_offer(global: &Path, sample: &Value) -> Result<(usize, usize), St
     })
 }
 
-/// native-only: these are task.report producer receipts, which are issued and counted
-/// only by the native report door. Read the fold and its unread count under one lock.
-/// Closed headers keep the title and creation time but not the cause.
-pub fn shortage_receipts(tasks: &crate::Tasks, cause: &str, title: &str) -> Result<Option<Vec<Value>>, String> {
+/// native-only: these are task.report producer receipts, which are issued and counted only by the native report door.
+pub fn shortage_receipts(tasks: &crate::Tasks, cause: &str, title: &str) -> Result<Option<(Vec<Value>, f64)>, String> {
     tasks.with_record(|r| {
         r.refresh()?;
         if r.unread() != 0 { return Ok(None); }
-        Ok(Some(r.records().filter(|row| crate::record::s(row, "cause") == cause || crate::record::s(row, "title").starts_with(title))
-            .map(|row| json!({"state":row.get("state"), "created":row.get("created")})).collect()))
+        let matched: Vec<&crate::record::Row> = r.records()
+            .filter(|row| crate::record::s(row, "cause") == cause || crate::record::s(row, "title").starts_with(title))
+            .collect();
+        let ids: Vec<&str> = matched.iter().map(|row| crate::record::s(row, "id")).collect();
+        let whole = r.full_batch(&ids)?;
+        let rows = matched.iter().zip(whole.iter()).map(|(row, full)| {
+            let created = crate::record::f(row, "created").filter(|at| *at > 0.);
+            // When the ask was answered, never before it was filed: its close, else its last stamp, else its filing.
+            let answered = crate::duetruth::closed_at(row)
+                .or_else(|| crate::record::f(row, "at"))
+                .or(created)
+                .map(|at| created.map_or(at, |made| at.max(made)));
+            let quiet = full.as_ref().is_some_and(|w| quiet_answer(w));
+            json!({"state":row.get("state"), "created":row.get("created"), "answered":answered, "quiet":quiet})
+        }).collect();
+        Ok(Some((rows, newest_supply(&r))))
     })
+}
+
+fn quiet_answer(row: &crate::record::Row) -> bool {
+    row.get("closed").and_then(|c| c.get("why")).and_then(Value::as_str)
+        .is_some_and(|why| why.to_lowercase().contains("qualif"))
+}
+
+/// native-only: the fold is already open under one lock for the receipts above, and a second pass over the rows would read the record twice.
+fn newest_supply(r: &crate::record::Record) -> f64 {
+    r.records().filter_map(supply_at).fold(0., f64::max)
+}
+
+/// One row's newest supply stamp, or None where it carries none.
+fn supply_at(row: &crate::record::Row) -> Option<f64> {
+    let mut best = crate::record::f(row, "created").filter(|at| *at > 0.);
+    let mut take = |at: Option<f64>| {
+        if let Some(at) = at.filter(|at| at.is_finite() && *at > 0.) {
+            best = Some(best.map_or(at, |b| b.max(at)));
+        }
+    };
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        if supply_comment(comment) {
+            take(comment.get("at").or_else(|| comment.get("ts")).and_then(parse_ts_epoch));
+        }
+    }
+    if let Some(landed) = row.get("landed").and_then(Value::as_object) {
+        take(landed.get("ts").or_else(|| landed.get("at")).and_then(parse_ts_epoch));
+    }
+    best
+}
+
+/// Whether `comment` says work moved: an `UNBLOCKED:` line — fleetd-bones' one reader, whoever wrote it, so the
+/// blockend sweep's own lifts count — or a landing line, the first-words shape the land receipts and seats' land
+/// notes take ("landed on main ...").
+fn supply_comment(comment: &Value) -> bool {
+    fleetd_bones::row_block::unblocks(comment)
+        || landing_line(comment.get("text").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// The comment's first words are `landed`, the landing line fleetd-bones' lifecycle reads the same way.
+fn landing_line(text: &str) -> bool {
+    let first = text.lines().map(str::trim_start).find(|line| !line.is_empty()).unwrap_or("");
+    first.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("landed"))
+        && first[6..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
 /// The starter's own census for a shortage request. Unlike a board count, a stop,
@@ -844,7 +901,7 @@ impl Nudge {
     pub fn reading(&self, owed: &ReadingOwed, samples: &BTreeMap<String, Value>, state: &LaneFillState, now: f64, window: f64) -> Reading {
         let mut out = Reading::default();
         let mut seats: Vec<_> = samples.iter()
-            .filter(|(_, sample)| sample["headless_helpers"] == true && sample.get("far").is_none())
+            .filter(|(_, sample)| sample["headless_helpers"] == true && sample["far"].is_null())
             .map(|(seat, sample)| (seat, sample, owed(seat)))
             .collect();
         seats.sort_by_key(|(.., due)| due.iter().flatten().map(|o| o.place).min());
@@ -932,8 +989,17 @@ impl Nudge {
                     put(&[])?;
                     return Ok(format!("not started: {e}"));
                 }
-                // A rule's no is a decision: said on the seat's line, no failure of the look.
-                Err(e) if e.ends_with(SEAT_HELD_NOT_STARTING) || is_row_skip_refusal(&e) => waits.push(format!("{project}: not started: {e}")),
+                // A rule holds all of this seat's starts: it stays due for the next seat, and no other project is asked.
+                Err(e) if e.ends_with(SEAT_HELD_NOT_STARTING) => {
+                    put(&[])?;
+                    waits.push(format!("{project}: not started: {e}"));
+                    break;
+                }
+                // A rule's no for this row is a decision: it stays due for the next seat, and this seat tries the next project.
+                Err(e) if is_row_skip_refusal(&e) => {
+                    put(&[])?;
+                    waits.push(format!("{project}: not started: {e}"));
+                }
                 // The record stays, so a door that keeps refusing is asked once a window and not every look. One project's
                 // refusal never stops the next; two are the door's answer and end the look, as for rows.
                 Err(e) => {
@@ -1306,19 +1372,19 @@ impl Nudge {
                 .unwrap_or(false);
             return (!self.ledger.rests(seat, next, rev) || woke).then_some(0);
         }
-        let settings = super::values_arc(&self.ledger.global);
         let looked = !left
             && ran.get("look").and_then(Value::as_str).is_some_and(|asked| {
                 let row = self.passed_over.as_ref().and_then(|read| read(next).ok().flatten());
                 row.and_then(|row| asked_of(seat, &row)).as_deref() == Some(asked)
             });
-        let after = settings.get(REST_KEY).and_then(Value::as_u64).unwrap_or(2).min(if looked { 1 } else { u64::MAX });
+        let after = REST_AFTER_EMPTY.min(if looked { 1 } else { u64::MAX });
         let (Some(brought), Some(rev), Some(at)) = (&self.brought, rev, ran.get("at").and_then(Value::as_f64)) else { return Some(0) };
         let before = ran.get("empty").and_then(Value::as_u64).unwrap_or(0);
         match brought(seat, next, at) {
             Ok(Some(true)) => return Some(0),
             // A trial says nothing about the row: its block comes back by itself.
             Ok(Some(false)) if ran.get("trial") == Some(&Value::Bool(true)) => return Some(before),
+            Ok(Some(false)) if !fleetd_infra::outside::guests(&self.ledger.global, seat, None).is_ok_and(|held| held.is_empty()) => return Some(before),
             Ok(Some(false)) if after == 0 || before + 1 < after => return Some(before + 1),
             Ok(Some(false)) => {}
             Ok(None) => {
@@ -1448,10 +1514,10 @@ impl Nudge {
             };
             let record = self.passed_over.as_ref().and_then(|read| read(next).ok().flatten());
             let on_main = record.as_ref().and_then(|row| on_main_note(&self.ledger.global, row));
-            let look = on_main.as_ref().and(record.as_ref()).and_then(|row| asked_of(seat, row));
+            let look = on_main.as_ref().filter(|note| note.look).and(record.as_ref()).and_then(|row| asked_of(seat, row));
             let last = self.ledger.ran(seat, next).and_then(|r| r.get("at")?.as_f64());
             if retry && (on_main.is_some() || !now_standing.empty_lane(next)) { continue; }
-            let mut note = before_note(next, &now_standing, on_main);
+            let mut note = before_note(next, &now_standing, on_main.map(|note| note.words));
             if retry {
                 let (Some(record), Some(rev), Some(at)) = (&record, rev, last) else { continue };
                 let Some(words) = retry_note(&self.ledger.global, seat, next, record, rev, at, now) else { continue };

@@ -24,9 +24,11 @@ pub(super) fn is_filler(job: &JobRecord) -> bool { job.extra.contains_key(FILL_K
 const HELD_END: &str = "its node takes no work now; fabd asks for it again once the node does and a job there misses it";
 /// Between two looks: each walks the jobs held in memory once.
 const LOOK_EVERY_MS: u64 = 60_000;
-/// A folder is made anew at most this often, and only when main moved and a job used the node since. So is one tried again that
-/// failed: a filler that can lay none here ends before it builds (node_runner _cb_can), and one main breaks ends at that build.
+/// A filler that failed is tried again after this: one that can lay none here ends before it builds (node_runner _cb_can), and one
+/// main breaks ends at that build.
 const EVERY_MS: u64 = 3_600_000;
+/// A folder is made anew at most this often, and only when main moved and a job used the node since.
+const SPACED_MS: u64 = 2 * EVERY_MS;
 /// And so much later as it cost the node's drive: one hour for each so many bytes the last filler wrote there. In
 /// memory it writes next to nothing; where its layer found no room there, a folder an hour was the most any job
 /// wrote on that node.
@@ -436,8 +438,11 @@ impl JobEngine {
                     // reading, taken inside the scope before _cb_next ran. A filler whose layer was on the drive counts both.
                     let fold = job.extra.get("terminal_resources").and_then(|r| r.get("fold_wrote_bytes")).and_then(Value::as_u64).unwrap_or(0);
                     let wrote = drives.into_iter().flatten().filter_map(|d| d.get("written_bytes")?.as_u64()).max().unwrap_or(0) + fold;
-                    at.every_ms = EVERY_MS.max((wrote / (WRITTEN_AN_HOUR / 1000)).saturating_mul(EVERY_MS / 1000));
-                    at.fill_tip = job.extra.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    at.every_ms = (if job.state == JobState::Failed { EVERY_MS } else { SPACED_MS }).max((wrote / (WRITTEN_AN_HOUR / 1000)).saturating_mul(EVERY_MS / 1000));
+                    // One the node refused before it built (node_runner _fab_refuse) read nothing of main: main need not move for the
+                    // next. A project that lands rarely got none after its cure.
+                    let refused = job.state == JobState::Failed && job.exit_code == Some(125);
+                    at.fill_tip = job.extra.get("tip").and_then(Value::as_str).filter(|_| !refused).unwrap_or_default().to_owned();
                 }
             } else if used { at.used.push(job.created_ms); }
         }
@@ -687,7 +692,7 @@ mod tests {
 
     // danger: lost-data: an hourly fill of 4 to 10 GB onto the drive, the folders it leaves behind never counted.
     #[test]
-    fn a_filler_that_laid_6_gb_is_not_asked_again_for_two_hours() {
+    fn a_filler_that_laid_9_gb_is_not_asked_again_for_three_hours() {
         let c = commits("fold-spaced");
         let gb = 1_000_000_000u64;
         let r = rig("fold-spaced", (0..USES_MIN).map(|i| ran(&c, &format!("u{i}"), 8, JobState::Succeeded, &["cargo", "test"])).collect());
@@ -722,12 +727,12 @@ mod tests {
             *r.engine.fill_looks.lock().unwrap() = Looks::default();
             look(min)
         };
-        // The record sees next to nothing: no drives reading and no fold. An hour is its own wait.
-        assert_eq!(at(&first[0], &c.main, 60, json!({})).len(), 1, "asked after the hour: every_ms is a minimum, not a wait");
-        // 6 GB laid, 0 in its drives: not asked again after one hour, and after two.
-        assert_eq!(at(&first[0], &c.main, 60, json!({ "fold_wrote_bytes": 6 * gb })).len(), 0, "6 GB laid: not after one hour");
-        let second = at(&first[0], &c.main, 120, json!({ "fold_wrote_bytes": 6 * gb }));
-        assert_eq!(second.len(), 1, "asked after two hours");
+        // The record sees next to nothing: no drives reading and no fold. Two hours is its own wait.
+        assert_eq!((at(&first[0], &c.main, 119, json!({})).len(), at(&first[0], &c.main, 120, json!({})).len()), (0, 1), "two hours at least");
+        // 9 GB laid, 0 in its drives: not asked again after two hours, and after three.
+        assert_eq!(at(&first[0], &c.main, 120, json!({ "fold_wrote_bytes": 9 * gb })).len(), 0, "9 GB laid: not after two hours");
+        let second = at(&first[0], &c.main, 180, json!({ "fold_wrote_bytes": 9 * gb }));
+        assert_eq!(second.len(), 1, "asked after three hours");
         // A filler whose layer was on the drive counts both: 6 in its drives and 6 laid, four hours.
         let both = json!({ "fold_wrote_bytes": 6 * gb, "drives": [{ "written_bytes": 6 * gb }] });
         assert_eq!(at(&second[0], &c.two, 120, both.clone()).len(), 0, "12 GB counted: not after two hours");
@@ -769,7 +774,7 @@ mod tests {
         assert_eq!((job.extra[FILL_KEY].as_str(), job.extra["tip"].as_str(), job.pin_host.as_deref(), job.env.len()), (Some("n"), Some(c.base.as_str()), Some("n"), 0), "main as its origin has it, not as a submitter says");
         assert_eq!(job.command[4..], ["", "test -p app", "build -p far", "check -p app -p lib"], "the words of the jobs that ended well");
         assert_eq!(look(now + 200 * MIN), Vec::<String>::new(), "one at a time");
-        // It ended and enough jobs came since: due after an hour if main moved, also when it failed.
+        // It ended and enough jobs came since: due after two hours if main moved, after one when it failed.
         let at = |state: JobState, main: &str, min: u64, came: usize| {
             { let mut guard = r.store.lock().unwrap();
               let snap = guard.snapshot_mut();
@@ -786,18 +791,22 @@ mod tests {
             *r.engine.fill_looks.lock().unwrap() = Looks::default();
             look(now + min * MIN).len()
         };
-        assert_eq!(at(JobState::Succeeded, &c.base, 120, USES_MIN), 0, "main stands where it stood");
-        assert_eq!(at(JobState::Succeeded, &c.main, 120, USES_MIN - 1), 0, "fewer spare less than a folder costs");
-        assert_eq!((at(JobState::Succeeded, &c.main, 50, USES_MIN), at(JobState::Failed, &c.main, 120, USES_MIN), at(JobState::Succeeded, &c.main, 120, USES_MIN)), (0, 1, 1));
+        assert_eq!(at(JobState::Succeeded, &c.base, 130, USES_MIN), 0, "main stands where it stood");
+        assert_eq!(at(JobState::Succeeded, &c.main, 130, USES_MIN - 1), 0, "fewer spare less than a folder costs");
+        assert_eq!((at(JobState::Succeeded, &c.main, 110, USES_MIN), at(JobState::Failed, &c.main, 70, USES_MIN), at(JobState::Succeeded, &c.main, 130, USES_MIN)), (0, 1, 1));
+        // Where main stands still: none after a build of it failed, one after the node refused to build at all.
+        assert_eq!(at(JobState::Failed, &c.base, 70, USES_MIN), 0);
+        r.store.lock().unwrap().snapshot_mut().jobs.get_mut(&first[0]).unwrap().exit_code = Some(125);
+        assert_eq!((at(JobState::Failed, &c.base, 50, USES_MIN), at(JobState::Failed, &c.base, 110, USES_MIN)), (0, 1));
         // Nearly all jobs build through a script: none, until the project says the line.
         for i in 0..80 {
             let mut j = ran(&c, &format!("script{i}"), 0, JobState::Succeeded, &["bash", "build"]);
             j.created_ms = now + 43 * MIN;
             r.store.lock().unwrap().snapshot_mut().jobs.insert(j.job_id.clone(), j);
         }
-        assert_eq!(at(JobState::Succeeded, &c.main, 120, USES_MIN), 0);
+        assert_eq!(at(JobState::Succeeded, &c.main, 130, USES_MIN), 0);
         set(&r, "shared_base", &json!({ "nodes": ["n"], "origin": ORIGIN, "fill": "bash build all" }));
-        assert_eq!(at(JobState::Succeeded, &c.main, 120, USES_MIN), 1);
+        assert_eq!(at(JobState::Succeeded, &c.main, 130, USES_MIN), 1);
         assert!(r.store.lock().unwrap().snapshot().jobs.values().any(|j| j.job_id != first[0] && j.command.get(3..6) == Some(&["fabd-fill".to_owned(), "bash build all".to_owned(), "test -p app".to_owned()][..])));
         // A request that says it is one is a job like any other.
         let mut req: SubmitRequest = serde_json::from_value(json!({ "project": "p", "repo": "r", "command": ["cargo", "test"], "shared_fill": "n", "extra": { "shared_fill": "n" }, "min_cores": 1, "max_cores": 1 })).unwrap();

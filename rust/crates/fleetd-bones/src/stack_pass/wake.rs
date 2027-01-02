@@ -23,6 +23,7 @@ use crate::bnw::Tell;
 use crate::holder::{Asked, Duties, Holders};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
+use crate::say::norm_seat;
 use crate::say::{SayBook, SayOutcome, Still};
 use crate::settings::file_values;
 use fleetd_infra::time::pk_span;
@@ -101,10 +102,6 @@ impl BreachSettings {
             task_grace_max_h: BREACH_TASK_GRACE_MAX_H,
         }
     }
-}
-
-fn norm_seat(s: &str) -> String {
-    s.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
 /// A task that answers a breach: when it was routed and when it is due, in seconds since the epoch.
@@ -1083,13 +1080,9 @@ fn seat_lead_page(state_root: &Path, tell: &Tell, bar: &SeatBar, b: &Breach, s: 
     }
 }
 
-/// Mount the wake over the stack look's held reading `hub` (look.rs `mount`), paging through `tell` (duty 9's DM lane);
-/// the card breaks down this process's own threads.
-pub fn mount(bones: &Bones, tell: Tell, hub: &Hub) -> Result<(), String> {
-    mount_with(bones, tell, hub, Path::new("/proc"), std::process::id())
-}
-
-/// The same over a `/proc` and a front pid of the caller's.
+/// Mount the wake over the stack look's held reading `hub` ([`crate::stack_pass::look::mount_seat`]), paging through
+/// `tell` (duty 9's DM lane); the card breaks down this process's own threads. Over a `/proc` and a front pid of the
+/// caller's.
 pub fn mount_with(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u32) -> Result<(), String> {
     mount_bar(bones, tell, hub, proc_root, pid, SeatBar::default())
 }

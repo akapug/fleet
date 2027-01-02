@@ -86,6 +86,8 @@ pub(crate) struct RoomMove {
     pub new: String,
     /// Each live worktree registered below `old`, as its path under the room (`.scratch-r11`).
     pub nested: Vec<String>,
+    /// `new` is a link to this room (an earlier move left it): it goes before the move and returns with an undo.
+    pub relink: bool,
 }
 
 /// One `git worktree list --porcelain` read: each entry's path and whether git calls it prunable.
@@ -168,9 +170,12 @@ pub(crate) fn plan_room_move(old: &str, new: &str) -> Result<RoomMove, String> {
     if below.iter().any(|b| new.starts_with(b.as_str())) || resolved_new.starts_with(&canon) {
         return Err(format!("{new} lies inside {old}, the room it would move"));
     }
+    let mut relink = false;
     match fs::symlink_metadata(new) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{new} does not read ({e})")),
+        // A link to this very room (the one a move leaves behind) gives way to the room itself.
+        Ok(meta) if meta.file_type().is_symlink() && fs::canonicalize(new).is_ok_and(|to| to == canon) => relink = true,
         Ok(_) => {
             let there = Path::new(new);
             let other = git(there, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word();
@@ -183,7 +188,7 @@ pub(crate) fn plan_room_move(old: &str, new: &str) -> Result<RoomMove, String> {
             return Err(format!("{new} is already there, and --move makes it: name a path that is not there (a plain --cwd binds a folder that exists)"));
         }
     }
-    Ok(RoomMove { main, old: old.trim_end_matches('/').to_owned(), new: new.trim_end_matches('/').to_owned(), nested })
+    Ok(RoomMove { main, old: old.trim_end_matches('/').to_owned(), new: new.trim_end_matches('/').to_owned(), nested, relink })
 }
 
 /// A gone room made fresh: a detached worktree of the repository that owns NEW's room directory, at its trunk.
@@ -315,8 +320,12 @@ pub(crate) fn move_room(m: &RoomMove) -> Result<(), String> {
     if let Some(parent) = Path::new(&m.new).parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{} could not be made ({e}); nothing moved", parent.display()))?;
     }
+    if m.relink { fs::remove_file(&m.new).map_err(|e| format!("the link {} could not be taken away ({e}); nothing moved", m.new))?; }
     let ran = git(&m.main, &["worktree", "move", &m.old, &m.new], false);
-    if !ran.ok() { return Err(format!("git worktree move refused ({}); nothing moved", ran.err.trim())); }
+    if !ran.ok() {
+        if m.relink { let _ = std::os::unix::fs::symlink(&m.old, &m.new); }
+        return Err(format!("git worktree move refused ({}); nothing moved", ran.err.trim()));
+    }
     repair_nested(&m.main, &m.new, &m.nested).map_err(|why| match move_back(m) {
         Ok(()) => format!("{why}; the room was moved back to {}", m.old),
         Err(back) => format!("{why}; moving it back failed too ({back}), so the room stands at {}", m.new),
@@ -327,6 +336,7 @@ pub(crate) fn move_room(m: &RoomMove) -> Result<(), String> {
 pub(crate) fn move_back(m: &RoomMove) -> Result<(), String> {
     let ran = git(&m.main, &["worktree", "move", &m.new, &m.old], false);
     if !ran.ok() { return Err(format!("git worktree move back refused ({})", ran.err.trim())); }
+    if m.relink { let _ = std::os::unix::fs::symlink(&m.old, &m.new); }
     repair_nested(&m.main, &m.old, &m.nested)
 }
 

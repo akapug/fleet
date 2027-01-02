@@ -72,7 +72,6 @@ var DefaultOpDeadlines = map[string]int{
 	"work.gc":               OpDeadlineWorkMs,
 	"work.peek":             OpDeadlineWorkMs,
 	"work.reap":             OpDeadlineWorkMs,
-	"work.repair-remote":    OpDeadlineWorkMs,
 	"work.release":          OpDeadlineWorkMs,
 	"work.stash":            OpDeadlineWorkMs,
 }

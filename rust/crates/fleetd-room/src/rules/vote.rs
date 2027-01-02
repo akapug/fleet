@@ -93,7 +93,10 @@ pub(super) fn result(vote: &Vote, counts: &[usize], now: u64) -> (VoteStatus, Op
     if most == 0 {
         return (NoVotes, None);
     }
-    let winner = |i: usize| (Winner, Some(vote.choices[i].clone()));
+    let winner = |i: usize| match vote.choices.get(i) {
+        Some(choice) => (Winner, Some(choice.clone())),
+        None => (NoConsensus, None),
+    };
     if vote.mode == DecisionMode::One {
         return vote
             .ballots
@@ -133,15 +136,17 @@ pub(super) fn standing(rules: &Rules, rooms: &[Room]) -> Vec<VoteView> {
         .into_iter()
         .map(|(id, vote)| {
             let mut counts = vec![0; vote.choices.len()];
-            for &index in vote.ballots.values() {
-                counts[index] += 1;
+            let mut ballots = Vec::new();
+            let mut mine = None;
+            for (by, &i) in &vote.ballots {
+                let Some((choice, count)) = vote.choices.get(i).zip(counts.get_mut(i)) else { continue };
+                *count += 1;
+                if me.sort == Sort::Person && by == &me.id {
+                    mine = Some(choice.clone());
+                }
+                ballots.push(VoteBallot { by: by.clone(), choice: choice.clone() });
             }
             let (status, winner) = result(vote, &counts, rules.ask.now);
-            let mine = vote
-                .ballots
-                .get(&me.id)
-                .filter(|_| me.sort == Sort::Person)
-                .map(|&i| vote.choices[i].clone());
             let can_vote = status == VoteStatus::Open
                 && by_hand(me)
                 && vote.eligible.contains(&me.id)
@@ -160,11 +165,7 @@ pub(super) fn standing(rules: &Rules, rooms: &[Room]) -> Vec<VoteView> {
                 mine,
                 status,
                 winner,
-                ballots: vote
-                    .ballots
-                    .iter()
-                    .map(|(by, &i)| VoteBallot { by: by.clone(), choice: vote.choices[i].clone() })
-                    .collect(),
+                ballots,
             }
         })
         .collect()

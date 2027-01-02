@@ -1,13 +1,13 @@
 
 use super::alarm::{clear_text, overload_text, owner_text, page_text, sustained_text, Pass};
-use super::proxylog::{local_stamp, Done, Run};
+use super::proxylog::{cred, local_stamp, Done, Run};
 use super::transcript::tests::{file_minutes, seat_minutes};
 use super::transcript::{
     self, parse_answer, script_words, Answer, Ending, Nodes, Request, SeatAnswer,
 };
 use super::walls::{self, refusal_wall, state_walls, stated_reset, QUOTA_WALL};
 use super::{
-    cred, held_endings, key_line, line, lines, rates,
+    held_endings, key_line, line, lines,
     read_memo, sources, Found, Held, Journal, JournalFollower,
     Reader, Row, Rows, SeatEnding, BELOW_COUNT, BREACH, FEW, OVERLOAD, UNDER,
 };
@@ -20,6 +20,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
+
+fn rates(found: &Found, now: f64, window_min: i64, tail_bytes: u64, journal: Option<&mut dyn Journal>,
+         nodes: Option<&mut dyn Nodes>, held: Option<&BTreeMap<String, Held>>) -> Rows {
+    Reader::default().rates(found, now, window_min, tail_bytes, journal, nodes, held)
+}
 
 const NOW: f64 = 1_795_480_000.0; // a minute boundary
 const KEY: &str = "sk-test-morph-key";
@@ -654,7 +659,7 @@ fn the_real_1310_line_is_a_quota_wall_with_its_reset_in_zais_zone() {
     let reset = reset.unwrap();
     assert!(reset.at.is_none());
     assert!(reset.why.contains("UNKNOWN"));
-    // danger: stuck: a direct seat's weekly wall stated nowhere keeps its line dispatchable until the reset.
+    // danger: reached-people: a direct seat's weekly wall stated nowhere keeps its line dispatchable until the reset.
     let (_, weekly) = refusal_wall(Some(429), "You've hit your weekly limit \u{b7} resets in 4d", None, ZNOW, ZNOW, &zi);
     assert_eq!(weekly.and_then(|w| w.at), Some(ZNOW + 4.0 * 86_400.0));
     assert_eq!(walls::wall_window("weekly limit, resets in 5 hours", ZNOW, ZNOW + 18_000.0), "weekly");

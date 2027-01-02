@@ -1,0 +1,17 @@
+#!/bin/bash
+# The agent program agy: the Antigravity CLI, a closed program a person signs in to inside the box
+set -euo pipefail
+check() { agy --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "tools/agy is written for x86_64, this is $(uname -m)" >&2; exit 1; }
+m=$(curl --proto '=https' --tlsv1.2 -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
+pick() { printf '%s' "$m" | node -p "JSON.parse(require('fs').readFileSync(0)).$1"; }
+d=$(mktemp -d /tmp/box-tool.XXXXXX); cd "$d"
+curl --proto '=https' --tlsv1.2 -fsSL "https://$(pick url | cut -d/ -f3)/$(pick url | cut -d/ -f4-)" -o cli.tar.gz
+echo "$(pick sha512)  cli.tar.gz" | sha512sum -c -
+tar xzf cli.tar.gz
+mkdir -p /opt/agy && mv antigravity /opt/agy/
+# The image decides the version: agy's own updater is off in every run of it, never a later `agy update`.
+printf '%s\n' '#!/bin/sh' 'AGY_CLI_DISABLE_AUTO_UPDATE=1 exec /opt/agy/antigravity "$@"' >/usr/local/bin/agy
+chmod 755 /usr/local/bin/agy
+check

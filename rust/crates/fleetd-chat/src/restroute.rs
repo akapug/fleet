@@ -68,6 +68,9 @@ pub(crate) fn leads(store: &ChatStore, settings: &Settings, record: &Map<String,
 
 /// Would `row` reach `seat` through its rest?
 pub(crate) fn admits(store: &ChatStore, settings: &Settings, seat: &str, row: &Map<String, Value>, now: f64) -> bool {
+    if credit_page_admits(store, settings, seat, row, now) {
+        return true;
+    }
     let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
     let control = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| matches!(w, "HOLD" | "STOP"));
     if !control && !crate::address::declared_act(text) {
@@ -75,6 +78,25 @@ pub(crate) fn admits(store: &ChatStore, settings: &Settings, seat: &str, row: &M
     }
     let from = row.get("from").and_then(Value::as_str).unwrap_or("");
     !from.is_empty() && leads(store, settings, &record_of(store, seat), now).iter().any(|lead| recipient_matches(lead, from))
+}
+
+fn credit_page_admits(store: &ChatStore, settings: &Settings, seat: &str, row: &Map<String, Value>, now: f64) -> bool {
+    let rec = match crate::look::rest_record(store, settings, seat) {
+        fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => rec,
+        _ => return false,
+    };
+    let Some(key) = rec.rest.get(fleetd_seats::walldoor::CREDIT_ROW_FIELD).and_then(Value::as_str) else { return false };
+    if !key.starts_with(fleetd_seats::walldoor::CREDIT_ROW_KEY_PREFIX) {
+        return false;
+    }
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
+    if !crate::address::declared_act(text) {
+        return false;
+    }
+    let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+    let lane = crate::store::dm_room(seat);
+    row.get("id").and_then(Value::as_str)
+        .is_some_and(|id| id == crate::post::keyed_id_for_room(&lane, from, key))
 }
 
 /// The seat's register record where no seat side is bound (a machine writer, a front without duty 2): the chat store's
@@ -149,10 +171,7 @@ fn lane_owner(store: &ChatStore, lane: &str, row: &ChatRow) -> Option<String> {
     named.chain(roster).find(|n| !n.trim().is_empty() && crate::store::is_lane_of(lane, n))
 }
 
-/// The store writer's routing, called on a row before it is signed and appended to `lane` (its resolved room). A room
-/// row addressed to a resting seat gains its target as an addressee stamped `routed_from` (its other addressees are
-/// stamped as the signed post stamps them); a DM-lane row whose seat rests is stamped `routed_to`, and [`deliver`]
-/// writes the target's copy once the row is in. A reaction, an ambient record and a routed copy are not routed again.
+/// The store writer's routing, called on a row before it is signed and appended to `lane` (its resolved room).
 pub(crate) fn stamp(store: &ChatStore, lane: &str, row: &mut ChatRow, now: f64) -> Vec<(String, String)> {
     let text = row.text.clone().unwrap_or_default();
     if text.trim().is_empty() || row.react.as_deref().is_some_and(|r| !r.is_empty()) || row.extra.contains_key(ROUTED_FROM)
@@ -165,6 +184,11 @@ pub(crate) fn stamp(store: &ChatStore, lane: &str, row: &mut ChatRow, now: f64) 
     let route = |seat: &str| target(store, &settings, seat, &sender, now, &|| record_of(store, seat), &|c| down(store, c));
     if lane.starts_with(DM_PREFIX) {
         let Some(seat) = lane_owner(store, lane, row).filter(|s| !recipient_matches(s, &sender)) else { return Vec::new() };
+        if let Ok(Value::Object(shown)) = serde_json::to_value(&*row) {
+            if credit_page_admits(store, &settings, &seat, &shown, now) {
+                return Vec::new();
+            }
+        }
         let Some(to) = route(&seat) else { return Vec::new() };
         row.extra.insert(ROUTED_TO.into(), json!(to));
         return vec![(seat, to)];
@@ -217,9 +241,11 @@ pub(crate) fn deliver(store: &ChatStore, lane: &str, stored: &Map<String, Value>
     if quoted.len() < said.len() {
         quoted.push_str(" [clipped]");
     }
+    // An order stays one in its copy's lead, or the copy counts as a report and gathers (21352655 waited six minutes).
+    let to_act = if crate::address::declared_act(original) { format!("@{to} [ACT]") } else { format!("@{to}") };
     let text = match shared {
-        Some(_) => format!("@{to} routed to you: {from} wrote this to resting agents (first: @{seat}): {quoted}"),
-        None => format!("@{to} routed to you from @{seat}, which rests (seats.rest_rows_to is lead); {from} wrote to @{seat} (row {id}): {quoted}"),
+        Some(_) => format!("{to_act} routed to you: {from} wrote this to resting agents (first: @{seat}): {quoted}"),
+        None => format!("{to_act} routed to you from @{seat}, which rests (seats.rest_rows_to is lead); {from} wrote to @{seat} (row {id}): {quoted}"),
     };
     let opts = crate::post::PostOptions {
         sign_seed: crate::agreement::load_machine_seed(store).ok().flatten(),

@@ -45,9 +45,6 @@ macro_rules! say {
 /// The protocol version this front speaks (client/PROTOCOL.md: v1).
 pub const PROTO: u64 = 1;
 pub const SERVER: &str = "fleetd/0.1";
-/// The words the transport answers itself, before any duty. With duty 1's handlers (crate::duty::FRONT_OPS) they are
-/// exactly what the ledger marks `native` (routes::tests).
-pub const TRANSPORT_OPS: [&str; 3] = ["hello", "page.next", "ping"];
 const HELLO_FIELDS: [&str; 6] = ["op", "proto", "client", "boot_id", "extensions", "requires"];
 /// Protocol extensions this front admits in a hello's `requires`. None yet.
 const EXTENSIONS: [&str; 0] = [];
@@ -159,7 +156,7 @@ pub struct Front {
     refusal_notice: Arc<crate::refusal_notice::RefusalNotice>,
     /// Stop signal shared with `fleetd-warm` and `fleetd-heap-census` so stop wakes them immediately.
     bg_stop: Arc<(Mutex<bool>, Condvar)>,
-    /// Join handles for `fleetd-warm` and `fleetd-heap-census`, joined on stop before `Front::stop()` returns.
+    /// Join handles for `fleetd-warm` and `fleetd-heap-census`, joined on stop before `Front::stop_within()` returns.
     bg_threads: Mutex<[Option<std::thread::JoinHandle<()>>; 2]>,
     /// The service manager's watchdog, armed and kept alive from the accept loop's turns (crate::watchdog).
     watchdog: Arc<Watchdog>,
@@ -273,19 +270,6 @@ pub(crate) fn console_tasks(duty: Option<Arc<dyn Duty>>) -> fleetd_console::Task
             .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
             .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
             .open_rows()
-    })
-}
-
-/// Duty 8's rows with these ids, open or ended, off the same resident fold as [`console_tasks`]: what landed is named by
-/// its tasks' titles, and most of those have ended.
-pub(crate) fn console_tasks_by_id(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TasksById {
-    Arc::new(move |ids: &[String]| {
-        let ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        duty.as_deref()
-            .and_then(Duty::as_any)
-            .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
-            .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
-            .rows_where(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| ids.contains(id)))
     })
 }
 
@@ -709,7 +693,7 @@ pub(crate) struct WebStackSlots {
     pub(crate) picture: Arc<OnceLock<fleetd_line::Picture>>,
 }
 
-mod owner_peer;
+pub(crate) mod owner_peer;
 
 /// Use only Self in the local Tailscale status snapshot, never a peer, an alias guessed from the
 /// hostname, or a reverse DNS lookup. An unavailable/mismatched snapshot leaves the IP door intact.
@@ -883,7 +867,6 @@ fn start_web_listeners(
     let seats = crate::seats_duty(global, state_root, chat_dir);
     let press: fleetd_seats::atrest::Press = Arc::new(move |seat: &str, interrupt: bool, label: &str| seats.at_rest_pressed(seat, interrupt, label));
     let mut store = DecisionStore::new(global.to_path_buf(), chat_dir.to_path_buf(), state_root.to_path_buf())
-        .with_max_bytes(console_settings.decisions_read_bytes)
         .with_own_home(crate::startlog::own_home())
         .with_rest_door(press);
     // `/on-you`'s owner-asks section reads duty 8's open task rows for state, owner, by-when and the link of each ask.
@@ -903,6 +886,9 @@ fn start_web_listeners(
     store = store.with_project_add(crate::projects::page_add(state_root, global));
     let account = crate::projects::page_account(state_root, global, store.owner_name().to_owned());
     store = store.with_project_account(account);
+    let chat = fleetd_chat::ChatStore::new(chat_dir, state_root).with_settings_root(global);
+    let mover = crate::projects::room::page_move(chat, store.owner_name().to_owned());
+    store = store.with_room_move(mover);
     if let Some(seats) = duty(2) {
         let verb = owner_seat_verb(seats, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
         store = store.with_seat_verb(verb);
@@ -1177,12 +1163,7 @@ fn start_web_listeners(
             console_duty.bind_boards(std::sync::Arc::new(move |name| console.upgrade().ok_or("the console is stopping")?.board(name)));
         }
         {
-            let console_b = Arc::downgrade(&console);
-            chat_page.bind_briefing(std::sync::Arc::new(move || {
-                console_b.upgrade().map_or_else(fleetd_console::VoiceBriefing::default, |c| c.voice_briefing())
-            }));
             let mut lookups = console.voice_lookups();
-            lookups.named = Some(console_tasks_by_id(tasks.clone()));
             if let Some((pid, start)) = replaced {
                 lookups.replaced_alive = Some(std::sync::Arc::new(move || {
                     fleetd_infra::proc::process_starttime(pid) == Some(start)
@@ -1205,7 +1186,10 @@ fn start_web_listeners(
             let weak_console = Arc::downgrade(&console);
             let _ = slots.console_pages.set(Arc::new(move || {
                 let c = weak_console.upgrade()?;
-                let times = c.metrics().page_times(c.settings());
+                // The alarm judges the last ten minutes: six slow draws from a start stood half an hour at a page nobody
+                // opened again. Fewer draws than its floor judge nothing. /health keeps its own window.
+                let lately = fleetd_console::ConsoleSettings { page_window_s: c.settings().page_window_s.min(600.0), ..c.settings().clone() };
+                let times = c.metrics().page_times(&lately);
                 let over = c.metrics().overweight();
                 let reads = c.metrics().page_reads();
                 let sample_reads = |page: &str| {
@@ -1607,7 +1591,6 @@ fn start_with_settings(
         ))),
         None => (listen::bind(&socket).map_err(stop)?, listen::identity(&socket)),
     };
-    if let Err(why) = listen::lay_box_socket(state_root, &socket) { eprintln!("fleetd: no socket for agents of a walled-off project, so none of them starts: {why}"); }
     let abort = |e: String| { listen::unlink_own(&socket, made); registry.stop(); e };
     let limits = AcceptLimits {
         max_connections: settings.max_connections,
@@ -2035,12 +2018,6 @@ impl Front {
         &self.watchdog
     }
 
-    /// Stop: publish "stopping", take no new call, give admitted ones up to 20 s (`stop_active`), then unlink the socket this front made (a passed one stays the service manager's).
-    pub fn stop(&self) {
-        self.seal(Instant::now(), self.settings.stop_budget);
-        self.stop_as(false, |_| {});
-    }
-
     /// Seal the duties' background work to the stop's end: `budget`, past the wait for calls under way if any are.
     fn seal(&self, began: Instant, budget: Duration) {
         let wait = if self.acceptor.active() > 0 { self.settings.stop_active } else { Duration::ZERO };
@@ -2302,6 +2279,7 @@ impl Front {
         self.phase.asked(signal);
     }
 
+    /// Stop: publish "stopping", take no new call, give admitted ones up to 20 s (`stop_active`), then unlink the socket this front made (a passed one stays the service manager's).
     pub fn stop_within(self: &Arc<Front>, budget: Duration) -> bool {
         self.stop_as_within(false, budget)
     }
@@ -2414,7 +2392,7 @@ impl Front {
 
     /// The heap census (crate::heap): a line at once, then one every `fleetd.heap_census_s`, each under the census
     /// settings as the host override reads now (crate::heap::Schedule), until the front stops. It holds the front only
-    /// for a look or a pass, and waits on `bg_stop` so `Front::stop()` wakes and joins it immediately.
+    /// for a look or a pass, and waits on `bg_stop` so `Front::stop_within()` wakes and joins it immediately.
     fn census_loop(front: &std::sync::Weak<Front>, stop: &(Mutex<bool>, Condvar)) {
         let mut schedule = match front.upgrade() {
             Some(this) => {
@@ -2844,11 +2822,23 @@ impl Front {
             let verb = request.get("verb").and_then(Value::as_str);
             if held {
                 let left = if words.is_empty() { verb.unwrap_or(&op).to_owned() } else { words.iter().take(3).cloned().collect::<Vec<_>>().join(" ") };
+                let _ = fleetd_infra::friction::append(&self.global, json!({"guard": "service", "seat": caller.name.as_deref(), "session": caller.name.as_deref(), "reason": format!("reads_only.{}", note.verb.as_deref().unwrap_or(op.as_str()))}));
                 return Err(Refusal::with("reads_only", fleetd_seats::identity::reads_only_refusal(&left)).into());
             }
-            let why = caller.name.as_deref().and_then(|name| fleetd_infra::outside::refused(&self.global, name, &op, &words, verb));
+            let helper = if fleetd_infra::outside::watched(&self.global) && !fleetd_infra::outside::admits(&op, &words, verb) {
+                credentials
+                    .and_then(|c| caller::env_of(c.pid(), c.uid(), |name| name == fleetd_chat::delivery::HELPER_CALL || name == fleetd_chat::delivery::HELPER_AGENT_ENV))
+                    .and_then(|env| env.get(fleetd_chat::delivery::HELPER_CALL).or_else(|| env.get(fleetd_chat::delivery::HELPER_AGENT_ENV)).cloned())
+                    .and_then(|v| v.as_str().map(str::to_owned).filter(|h| !h.trim().is_empty()))
+            } else {
+                None
+            };
+            let why = caller.name.as_deref().and_then(|name| fleetd_infra::outside::refused(&self.global, name, &op, &words, verb, helper.as_deref()));
             // Whatever the owner made of the check before each tool (`judge.guard_modes`): that easing opens none of these.
-            if let Some(why) = why { return Err(Refusal::with("asked_from_outside", why).into()); }
+            if let Some(why) = why {
+                let _ = fleetd_infra::friction::append(&self.global, json!({"guard": "service", "seat": caller.name.as_deref(), "session": caller.name.as_deref(), "reason": format!("asked_from_outside.{}", note.verb.as_deref().unwrap_or(op.as_str()))}));
+                return Err(Refusal::with("asked_from_outside", why).into());
+            }
         }
         // Direct policy calls have the same estate boundary as `hook`, but keep their routed reply shape.
         if op == "hook.policy" {

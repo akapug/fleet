@@ -278,7 +278,19 @@ impl Console {
                     self.calls.ring();
                     result(granted.and_then(|()| self.calls_state(d, addr, time)))
                 }
+                // Call pressed in an agent's own chat, or on the Voice page (no seat), by the one device that may call.
+                Some("call-for") => {
+                    let seat = fields.get("seat").and_then(Value::as_str).unwrap_or("");
+                    let his = self.windows.call(time).is_ok_and(|w| w.is_some_and(|w| w.binding == d.binding));
+                    // One that comes late, with its call up already, would stand for the next call.
+                    if !his || self.calls.told().up_since.is_some() || !(seat.is_empty() || self.chat.as_ref().is_some_and(|chat| chat.can_call(seat))) {
+                        return HttpResponse::json(403, json!({"error":"No call can go to that agent from here."}));
+                    }
+                    self.calls.next_is_for(&d.binding, seat);
+                    HttpResponse::json(200, json!({"ok": true}))
+                }
                 Some("call-off") => {
+                    self.calls.next_is_for(&d.binding, "");
                     let ended = self.windows.call(time).and_then(|w| w.map_or(Ok(Value::Null), |w| self.windows.end(&w.id, time)));
                     result(ended.and_then(|_| self.calls_state(d, addr, time)))
                 }
@@ -289,7 +301,7 @@ impl Console {
                 }
                 _ => return denied(),
             };
-            if matches!(action, Some("call-on" | "call-off" | "call-end")) {
+            if matches!(action, Some("call-on" | "call-off" | "call-end" | "call-for")) {
                 response = self.with_write_receipt(path, response, &format!("{} · calls", d.binding));
             } else if !matches!(action, Some("list" | "call")) {
                 let label = format!(

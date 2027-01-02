@@ -13,12 +13,12 @@ func TestJobListMineResolvesRenamedSeat(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	lineage := `{"v":1,"by_name":{"fleet-demozb-claude-32":"a1","fleet-demoxc-claude":"a1"},"actors":{"a1":{"canonical_name":"fleet-demoxc-claude","aliases":["fleet-demozb-claude-32"]}}}`
+	lineage := `{"v":1,"by_name":{"fleet-demobc-claude-32":"a1","fleet-demobd-claude":"a1"},"actors":{"a1":{"canonical_name":"fleet-demobd-claude","aliases":["fleet-demobc-claude-32"]}}}`
 	if err := os.WriteFile(filepath.Join(stateDir, "actors.json"), []byte(lineage), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("FLEET_HOME", fleetHome)
-	t.Setenv("FLEET_CHAT_NAME", "fleet-demozb-claude-32")
+	t.Setenv("FLEET_CHAT_NAME", "fleet-demobc-claude-32")
 
 	root := filepath.Join(t.TempDir(), "client-root")
 	var gotSeat any
@@ -38,7 +38,7 @@ func TestJobListMineResolvesRenamedSeat(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("fab job list --mine exited %d: %s", code, stderr)
 	}
-	if gotSeat != "fleet-demoxc-claude" {
-		t.Fatalf("job.list seat = %v, want fleet-demoxc-claude", gotSeat)
+	if gotSeat != "fleet-demobd-claude" {
+		t.Fatalf("job.list seat = %v, want fleet-demobd-claude", gotSeat)
 	}
 }

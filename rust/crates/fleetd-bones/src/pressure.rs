@@ -30,9 +30,7 @@ const STATE_MAX: u64 = 4 << 20;
 const PROCS_MAX: u64 = 16 << 20;
 const EVENTS_MAX: u64 = 64 << 10;
 
-fn safe_duration_secs(secs: f64) -> Duration {
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+use fleetd_infra::time::safe_duration_secs;
 
 fn num(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| v.is_number()).and_then(Value::as_f64)

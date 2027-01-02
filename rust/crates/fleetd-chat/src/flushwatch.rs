@@ -402,7 +402,7 @@ fn room_window_sweep(
     if window_s <= 0.0 {
         return Ok((0, 0, Vec::new()));
     }
-    let cap = store.room_size_cap_bytes;
+    let from = store.room_size_cap_bytes.min(ChatStore::ROOM_WINDOW_FLOOR_BYTES);
     let min_drop = store.room_window_min_drop_bytes;
     let floor = now - window_s;
     let mut looked = 0usize;
@@ -420,7 +420,7 @@ fn room_window_sweep(
         }
         let path = store.room_path(&room);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if size < cap || crate::meld::standing::is_standing_room(&slug(&room)) {
+        if size < from || crate::meld::standing::is_standing_room(&slug(&room)) {
             continue;
         }
         // Stream only the aged prefix: when no rows are older than `floor` OR the aged prefix is
@@ -456,7 +456,7 @@ fn room_window_sweep(
 }
 
 /// Set aside torn/undecodable lines in any quarantined room that `room_window_sweep` did not clear
-/// (rooms under the 2 MiB size cap, standing rooms, `room_window_s <= 0`, or tears
+/// (rooms under 2 MiB, standing rooms, `room_window_s <= 0`, or tears
 /// standing inside the kept/in-window region). Zero work when `quarantined` is empty.
 fn torn_quarantine_sweep(
     store: &ChatStore,
@@ -891,7 +891,7 @@ mod tests {
         let ts_in_window = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 60.0) as i64, 0)
             .unwrap()
             .format_utc_seconds();
-        // Seed a ~3 MiB room (> default 2 MiB room size cap) with in-window timestamps.
+        // Seed a ~3 MiB room (past the 2 MiB where the window sweep begins) with in-window timestamps.
         let room_path = store.room_path("bigroom");
         {
             use std::io::Write;
@@ -1055,7 +1055,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: a room with a torn line in its expired prefix was skipped by room_window_sweep and stayed untrimmed forever until repaired by hand
     #[test]
     fn flush_pass_trims_room_with_torn_line_in_expired_prefix_and_recovers() {
         let dir = std::env::temp_dir().join(format!("flushwatch-torn-heal-{}", std::process::id()));
@@ -1115,7 +1114,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: a room under 2 MiB or a standing room with a torn line is never window-cut, so it stayed degraded forever and re-read whole every 180 s
+    /// danger: revert: a room under 2 MiB or a standing room with a torn line is never window-cut, so it stayed degraded forever and re-read whole every 180 s
     #[test]
     fn flush_pass_quarantines_torn_lines_in_small_and_standing_rooms_and_recovers() {
         use std::os::unix::fs::MetadataExt;
@@ -1133,7 +1132,7 @@ mod tests {
         store.room_window_min_drop_bytes = 0;
         store.room_window_s = 60.0;
         store.ensure_dirs().unwrap();
-        // Default 2 MiB cap so small-room is well under cap; standing room is never window-cut regardless.
+        // The sweep begins at 2 MiB, small-room is well under it; standing room is never window-cut regardless.
         let settings = Settings::new(&dir);
         let wake = WakePlane::new();
         let pass = Pass::new(&store, &settings, &wake, &dir);
@@ -1297,7 +1296,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: a 39 MiB active room rotated every 12 min to trim 256 KiB (0.65% of file), thrashing disk I/O and invalidating every stat-keyed cache
     #[test]
     fn room_window_sweep_scales_min_drop_proportionally_for_large_rooms() {
         use std::io::Write;

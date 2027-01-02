@@ -17,21 +17,6 @@ const LIST_FLAGS: &[Flag] = &[
     Flag("--all-projects", "all_projects", Arity::Switch), Flag("--id-prefix", "prefix", Arity::Many),
     Flag("--to", "to", Arity::Value), Flag("--lane", "lane", Arity::Value),
 ];
-#[cfg(test)]
-pub(super) fn read(rows: &Rows, seat: &str, verb: &str, args: &[String], melds_window_h: u64) -> Say {
-    let (op, rest) = match (verb, args) {
-        ("fab dispatch", [op, rest @ ..]) => (op.as_str(), rest),
-        (op, rest) => (op, rest),
-    };
-    match op {
-        "list" => list(None, rows, seat, rest),
-        "show" | "triage" => show(rows, rest),
-        "weekly" => weekly(rows, rest, crate::clock::now()),
-        "melds" => melds(rows, rest, crate::clock::now(), melds_window_h),
-        _ => Say::default().fail(2, "usage: fab dispatch list | show <row-id-prefix> | weekly [--days N] [--json] | melds [--hours N]"),
-    }
-}
-
 /// Dispatch read over the bounded resident book: serves `--open`/`--held` directly from hot RAM,
 /// rehydrates only matching cold entries for `show`/`--id-prefix`/`weekly`/`melds`, and materializes
 /// a temporary full view only for unfiltered historical `list` without pinning cold rows in RAM.
@@ -316,26 +301,6 @@ fn show_book(book: &super::dispatch::Book, args: &[String]) -> Say {
     say
 }
 
-#[cfg(test)]
-fn show(rows: &Rows, args: &[String]) -> Say {
-    let mut ids = args.iter().filter(|a| !a.starts_with('-')).peekable();
-    if ids.peek().is_none() {
-        return Say::default().fail(2, "usage: fab dispatch show <row-id-prefix>");
-    }
-    let mut say = Say::default();
-    let now = crate::clock::now();
-    for id in ids {
-        match super::reviewrows::resolve(rows, id) {
-            Ok(row) => format_show_row(&mut say, row, now),
-            Err(why) => {
-                say.err(&format!("fab dispatch: {why}"));
-                say.code = 1;
-            }
-        }
-    }
-    say
-}
-
 fn melds_book(book: &super::dispatch::Book, args: &[String], now: f64, default_hours: u64) -> Result<Say, String> {
     let opts = match options(args, &[Flag("--hours", "hours", Arity::Value)]) {
         Ok(opts) => opts,
@@ -485,7 +450,9 @@ mod tests {
 
     fn run(rows: &Rows, verb: &str, words: &[&str]) -> Say {
         let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        read(rows, "seat-x", verb, &args, 168)
+        let book = super::super::dispatch::Book::from_rows_for_test(rows.clone());
+        let root = std::env::temp_dir().join(format!("fleetd-tasks-dispatchread-rows-{}", std::process::id()));
+        read_book(&root, &book, "seat-x", verb, &args, 168).expect("read_book over the test rows")
     }
 
     fn ids(say: Say) -> Vec<String> {

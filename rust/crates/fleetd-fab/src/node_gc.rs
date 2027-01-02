@@ -186,7 +186,7 @@ pub const DEFAULT_GC_DOCKER_KEEP_MAX_S: u64 = 604_800;
 /// start that died or a claim whose records are gone, and holds no warm slot, cache entry, docker object or mirror.
 /// A start writes its monitor pid at once and its payload pid within about 30 s.
 pub const DEFAULT_GC_CLAIM_START_GRACE_S: u64 = 3600;
-pub const DEFAULT_GC_DOCKER_RECLAIM: bool = false;
+pub const DEFAULT_GC_DOCKER_RECLAIM: bool = true;
 /// node.gc_docker_bind_dirs: whether node gc removes the host directory a finished job's volume was labelled to bind
 /// (fab.bind-path), and the loop devices on its files. Off, it names them and leaves them with their volume.
 pub const DEFAULT_GC_DOCKER_BIND_DIRS: bool = false;
@@ -197,8 +197,8 @@ pub fn docker_bind_root_ok(root: &str) -> bool {
     root.starts_with('/') && !root.contains(['\n', '\r', '\0']) && parts.iter().all(|p| !matches!(*p, "" | "." | ".."))
         && !matches!(parts.as_slice(), ["root"] | ["home"] | ["home", _])
 }
-/// node.gc_docker_reclaim_image: the image that reclaim runs `chown -R` in, pinned by digest (a tag can move under
-/// it); used only when present on the node, never pulled.
+/// node.gc_docker_reclaim_image: the image that reclaim changes the folders' owner in, pinned by digest (a tag can move under it);
+/// a node without it pulls that digest once, when a dead dir first needs it.
 pub const DEFAULT_GC_DOCKER_RECLAIM_IMAGE: &str = "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
 
 /// A node.gc_docker_reclaim_image value: an image pinned by digest, `NAME@sha256:<64 lowercase hex>`, NAME of letters,
@@ -585,7 +585,6 @@ impl NodeGcBook {
         }
     }
 
-    pub fn path(&self) -> &Path { &self.path }
     pub fn policy(&self) -> &NodeGcPolicy { &self.policy }
 
     /// Refresh live-readable GC settings (`node.gc_cache_hold`, `node.gc_job_room_*_h`) from `snap.settings`.
@@ -725,8 +724,11 @@ impl NodeGcBook {
         replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: self.file_mode }).map_err(|e| FabError::internal(format!("node-gc taken write: {e}")))
     }
 
+    /// The record of what every pass took, a JSON row each.
+    pub fn taken_path(&self) -> std::path::PathBuf { self.path.with_file_name(NODE_GC_TAKEN_FILE_NAME) }
+
     fn read_taken(&self) -> Vec<Value> {
-        let bytes = read_regular(&self.path.with_file_name(NODE_GC_TAKEN_FILE_NAME)).unwrap_or_default();
+        let bytes = read_regular(&self.taken_path()).unwrap_or_default();
         String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 

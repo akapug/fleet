@@ -49,12 +49,14 @@ pub(super) fn records_in_front(s: &mut unread::Settings, home: &Path) {
     s.families.splice(0..0, front);
 }
 
-/// Opens the book, which keeps a count when the last is a beat old, and says when to look again. A project whose settings
-/// say nothing of reading has no book.
-pub(super) fn count_unread(home: &Path, name: &str) -> Result<u64, Fault> {
+/// Opens the book, which keeps a count when the last is a beat old, and says when to look again.
+pub(super) fn count_unread(home: &Path, name: &str, ended: &dyn Fn(unread_book::Found, Oid, String) -> Result<(), Fault>) -> Result<u64, Fault> {
     let now = Wall.now_ms();
     let Some(s) = reads(home, name)?.1 else { return Ok(now + unread_book::BEAT_MS) };
     let book = Book::open(&s, &desk::log_of(home, name), name, now)?;
+    for (finding, cure, line) in book.cured() {
+        ended(finding, cure, line)?;
+    }
     // With commits of main still to look at no count was kept: look again at once.
     Ok(book.counted_at().map_or(now, |at| now.max(at + unread_book::BEAT_MS)))
 }
@@ -66,6 +68,8 @@ pub(super) fn first_rank_unread(home: &Path, name: &str) -> Result<Option<(usize
     let (count, counted_whole_ms) = unread_book::kept_with_whole(&s, &log, now)?;
     let whole = counted_whole_ms
         .map_or("main was never read whole, so it can be too low".to_owned(), |at| format!("main read whole {} min ago", now.saturating_sub(at) / 60_000));
+    let less = count.unread.iter().filter(|c| c.rank > 0 && !c.dangers.is_empty()).count();
+    let whole = if less > 0 { format!("{less} of a lower rank, {whole}") } else { whole };
     Ok(Some((count.unread.iter().filter(|c| c.rank == 0).count(), whole)))
 }
 
@@ -136,9 +140,20 @@ pub(super) fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &d
             // Read with something found, and no cure committed yet: read, so asked of nobody again, and not clean.
             let found = book.found();
             if !found.is_empty() {
-                let one = |n: usize, (c, by, why): &(unread::Change, String, String)| format!("  {}: {} by {}: {}", n + 1, &c.id.as_str()[..12], by, why.replace('\n', " "));
-                lines.push(format!("found, cure under way: {}", found.len()));
-                lines.extend(found.iter().enumerate().map(|(n, f)| one(n, f)));
+                let (under_way, nobody, why) = cure_split(&found, home);
+                if let Some(why) = why {
+                    lines.push(why);
+                }
+                for (says, these) in [("found, cure under way", under_way), ("found, nobody cures it yet", nobody)] {
+                    if !these.is_empty() {
+                        lines.push(format!("{says}: {}", these.len()));
+                    }
+                    let aged = says.contains("nobody");
+                    lines.extend(these.iter().enumerate().map(|(n, f)| {
+                        let age = if aged { format!(", {} h ago", now.saturating_sub(f.at_ms) / 3_600_000) } else { String::new() };
+                        format!("  {}: {} by {}{age}: {}", n + 1, &f.change.id.as_str()[..12], f.by, f.why.replace('\n', " "))
+                    }));
+                }
                 lines.push("fleet land unread fix CHANGE COMMIT WHY... ends one".into());
             }
             lines.extend(count.unread.iter().filter(|c| c.rank == 0).map(|c| whole(c, false) + &c.held.as_ref().map_or(String::new(), |(who, until)| format!(" [{who} has it until {}]", utc_day(*until)))));
@@ -215,6 +230,35 @@ pub(super) fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &d
 }
 
 pub(super) const UNREAD: &str = "usage: fleet land unread [--line | --in SHA | next [--more] | clean CHANGE | found CHANGE WHY... | fix CHANGE COMMIT WHY...] [--repo DIR]\nWhat is on main owed a reading: the first rank to zero, and a sample of the day's other landings. --in SHA lists flagged changes up to SHA that nobody of another family has read yet (exit 0 if none, exit 1 if any). next gives you one and keeps it for you a while; next --more gives the next change that nobody holds, also when you hold others, so helpers of one agent read side by side; clean says nothing was found, found CHANGE WHY... says something was found and names the lane or seat that cures it, and fix CHANGE COMMIT WHY... ends it with the cure's commit. A finding is a commit of your own.";
+
+/// The sweep reads a finding older than this and nobody cures it yet once a beat ([crate::land::stand_clerk::UNREAD_EVERY_MS]).
+pub(super) const UNREAD_AGED_MS: u64 = 4 * 3_600_000;
+
+pub(super) fn cure_split<'a>(found: &'a [unread_book::Found], home: &Path) -> (Vec<&'a unread_book::Found>, Vec<&'a unread_book::Found>, Option<String>) {
+    let mut named = vec![false; found.len()];
+    let rows = fleetd_tasks::Tasks::open(&home.join("_global")).visit_open_rows(|row| {
+        let id = row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let text = serde_json::to_string(row).unwrap_or_default();
+        // What a row said before the finding is no cure of it: the author's own row says "landed, SHA".
+        let since = |at: Option<&serde_json::Value>, f: &unread_book::Found| at.and_then(serde_json::Value::as_f64).is_some_and(|s| s * 1000.0 >= f.at_ms as f64);
+        for (f, named) in found.iter().zip(&mut named) {
+            let later = || {
+                let next = row.get("next").filter(|_| since(row.get("next_at"), f));
+                let said = row.get("comments").and_then(serde_json::Value::as_array).into_iter().flatten().filter(|c| since(c.get("at"), f));
+                next.into_iter().chain(said).map(ToString::to_string).collect::<String>()
+            };
+            let said = if row.get("created").is_none() || since(row.get("created"), f) { text.clone() } else { later() };
+            let names_commit = std::iter::once(&f.change.id).chain(&f.change.commits).any(|o| said.contains(&o.as_str()[..12]));
+            *named |= names_commit || (!id.is_empty() && f.why.split(|c: char| !c.is_ascii_alphanumeric() && c != '/').any(|w| w == id));
+        }
+    });
+    let why = rows.as_ref().err().map(|e| format!("the tasks could not be read, so which of these nobody cures is not known: {e}"));
+    let (mut under_way, mut nobody) = (Vec::new(), Vec::new());
+    for (f, named) in found.iter().zip(&named) {
+        if *named || rows.is_err() || f.why.contains("lane/") { under_way.push(f); } else { nobody.push(f); }
+    }
+    (under_way, nobody, why)
+}
 
 /// Month, day, hour and minute.
 pub(super) fn utc_day(ms: u64) -> String {

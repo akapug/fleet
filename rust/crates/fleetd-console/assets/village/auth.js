@@ -100,15 +100,3 @@ export async function writeFetch(url, opts) {
   if (await _isStaleWriteToken(r)) { _resetToken(); r = await send(await getToken()); }
   return r;
 }
-
-// POST a raw binary body (e.g. recorded audio to /api/stt) with the write token.
-export async function writeFetchRaw(url, blob) {
-  const send = (tok) => fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': blob.type || 'application/octet-stream', 'X-Commons-Write': tok || '' },
-    body: blob,
-  });
-  let r = await send(await getToken());
-  if (await _isStaleWriteToken(r)) { _resetToken(); r = await send(await getToken()); }
-  return r;
-}

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
@@ -67,9 +67,7 @@ struct StopScan {
     tool_uses: usize,
 }
 
-fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use fleetd_infra::heap::locked as hold;
 
 /// The one self-runnable command that ends a seat's running `/goal` and rests it cleanly:
 /// `fleet seat close` is permitted on self (`may_act_on_seat`), records the rest + session for
@@ -124,7 +122,6 @@ fn is_subagent_handback(text: &str) -> bool {
             && (text.contains("\" finished</summary>") || text.contains("\" completed</summary>")))
 }
 
-// Unlike settle's beacon_timeout_rows, any Monitor can expire, including one without a summary.
 fn is_expired_watch(body: &str) -> bool {
     if body.contains("<task-notification>") || body.contains("<summary>Agent ") {
         return false;

@@ -196,13 +196,6 @@ impl Console {
         }));
     }
 
-    /// Returns once no walk of the unread rooms is on its way, so that the next draw carries what it counted.
-    #[cfg(debug_assertions)]
-    pub fn unread_settled(&self) {
-        let st = self.unread_cache.lock().unwrap_or_else(|p| p.into_inner());
-        let walked = Arc::clone(&st.walked);
-        drop(walked.wait_timeout_while(st, std::time::Duration::from_secs(60), |st| st.filling));
-    }
 }
 
 /// Frees the one walk of the unread rooms when its job ends, or is never run.
@@ -211,7 +204,6 @@ impl Drop for Walking {
     fn drop(&mut self) {
         let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
         st.filling = false;
-        st.walked.notify_all();
     }
 }
 

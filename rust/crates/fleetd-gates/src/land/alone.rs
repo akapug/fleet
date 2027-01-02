@@ -104,15 +104,6 @@ pub(super) fn has_trusted_paths(root: &Path, fleet_home: &Path, fab_home: &Path)
     policy(root, fleet_home, fab_home).ok().flatten().is_some_and(|p| !p.tools.is_empty())
 }
 
-/// Whether `seat` has a standing (non-ended) record in `<global>/.state/seat-archive/<seat>.json`.
-fn is_archived_in_book(global: &Path, seat: &str) -> bool {
-    let path = global.join(".state/seat-archive").join(format!("{}.json", seat.to_lowercase()));
-    // fail-open-allow: a missing or unreadable archive file is not a standing archive
-    let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else { return false };
-    let Ok(serde_json::Value::Object(doc)) = serde_json::from_slice(&raw) else { return false };
-    matches!(doc.get("ended"), None | Some(serde_json::Value::Null))
-}
-
 /// `seat`'s front seat record (`fleetd-front/seats/<seat>.json`), or None when it is not there or does not read.
 pub(super) fn seat_record(global: &Path, seat: &str) -> Option<serde_json::Value> {
     let path = global.join("fleetd-front/seats").join(format!("{seat}.json"));
@@ -126,7 +117,7 @@ pub(super) fn is_seat_active(global: &Path, seat: &str) -> bool {
     if seat.is_empty() || seat.starts_with('.') || seat.contains('/') {
         return false;
     }
-    if is_archived_in_book(global, seat) {
+    if fleetd_land::desk::is_archived(global, seat) {
         return false;
     }
     let path = global.join("fleetd-front/seats").join(format!("{seat}.json"));

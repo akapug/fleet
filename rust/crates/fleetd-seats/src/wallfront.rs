@@ -517,9 +517,7 @@ fn read_headers(reader: &mut BufReader<TcpStream>, start_len: usize, strict_cl: 
     Ok((headers, cl, chunked))
 }
 
-fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use fleetd_infra::heap::locked as lock_unpoison;
 
 /// Accept is fenced, but the kernel still admits connects. Check the whole backlog after the slow
 /// release reads, and close here rather than leaving the sockets open until CLI shutdown.

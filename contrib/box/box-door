@@ -1,0 +1,503 @@
+#!/usr/bin/env node
+// box-door   lets a person look into the box from its project's page: the agents' windows, a shell, the app that runs here,
+//            and the web page an agent has open (agent-browser), which the person can click and type in. In a box with Orca
+//            their own Orca app joins too ("orca"): the site asks here for its link, and that Orca forgets it when it ends.
+//   box-door               opens one line to the box's host (BOX_DOOR, http://HOST/PATH) and answers what comes down it
+//   box-door window NAME   what the terminal page runs: an agent's window, or "shell" beside them. The windows are tmux's,
+//                          herdr's or Orca's (BOX_WINDOWS); the shell is tmux's in every box
+//   box-door ask WORDS     an agent asks a person to do something on its web page (AGENT_BROWSER_SESSION, else "default") and
+//                          waits BOX_ASK_S seconds (540) for "Done, your turn". Ends with 0: done, 1: nobody came, 2: nothing to show.
+//                          It tells the agent's room itself; the same words again only 10 minutes later, or after a Done
+// Nobody opens a connection to a box, so the box opens this one, and again whenever it ends. Who may look is the site's to
+// say. Each line of text is one JSON object; bytes are base64, and each call has an id of its own:
+//   down  {open, door: "terminal" | "app" | "browser" | "orca", method, path, headers, ws, b?}
+//   up    {id, status, headers}, for a websocket {id, status: 101}
+//   both  {id, b, text?, more?}   bytes; of a websocket one message, or with `more` a piece of one that goes on
+//   both  {id, end, code?} it is over; down without a code after a body: the body is whole
+//   down  {id, got}        so many bytes of this call have arrived for good. More than UNREAD on the way, and it waits
+//   up    {id, took}       of an app: so many more of its bytes went on to Orca. The site closes one that sends too far ahead
+const http = require("node:http"), { execFile, spawn, spawnSync } = require("node:child_process");
+const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), net = require("node:net");
+const [TERMINAL, APP, ORCA] = [7681, Number(process.env.BOX_APP_PORT || 3000), Number(process.env.BOX_LOOK_PORT || 6768)];
+const [CHUNK, UNREAD] = [64 << 10, 1 << 20];
+const WINDOWS = process.env.BOX_WINDOWS || "tmux";
+
+if (process.argv[2] === "window") {
+  const name = process.argv[3] ?? "shell";
+  const tmux = (...a) => process.exit(spawnSync("tmux", a, { stdio: "inherit" }).status ?? 1);
+  if (process.argv.length > 4 || !/^[A-Za-z0-9][\w.-]{0,60}$/.test(name)) { console.log("There is no such window."); process.exit(1); }
+  if (name === "shell") tmux("new-session", "-A", "-s", "shell", "-c", process.env.BOX_WORK || process.env.HOME);
+  // A window of tmux has the size of who looks, as with Orca's own app. When the last one leaves, however they leave, it has
+  // again the size it had before the first look. A hook of tmux sees to that, so nothing here has to be alive then.
+  if (WINDOWS === "tmux") {
+    const at = `=seat-${name}:`, attach = ["attach-session", "-t", "=seat-" + name];
+    // The hook and the size are asked in one go, so that no second looker's size gets in between.
+    const asked = spawnSync("tmux", ["show-hooks", "-t", at, "client-detached", ";", "display-message", "-p", "-t", at, "#{window_width} #{window_height}"], { encoding: "utf8" }).stdout ?? "";
+    const size = /(\d+) (\d+)\s*$/.exec(asked);
+    if (!size) tmux(...attach);
+    const back = `resize-window -t '${at}' -x ${size[1]} -y ${size[2]} ; set-option -wu -t '${at}' window-size`;
+    const keep = asked.includes("resize-window") ? [] : ["set-hook", "-t", at, "client-detached", `if-shell -F "#{==:#{session_attached},0}" "${back}"`, ";"];
+    tmux(...keep, "set-option", "-w", "-t", at, "window-size", "latest", ";", ...attach);
+  }
+}
+
+const run = (what, ...a) => within(10_000, what, ...a);
+const within = (timeout, what, ...a) => new Promise((done) => execFile(what, a, { timeout, maxBuffer: 8 << 20 }, (e, out) => done(e ? "" : out)));
+
+// The door "browser". agent-browser gives each of its sessions a stream on a implementation of its own here: pictures of the page come
+// out of it, and mouse, keys and touch go in. Asking a session anything by command waits behind what its agent is doing and
+// makes one that does not exist, so only the list of them is asked for by command; its port stands in a file beside its socket.
+const SESSION = /^[\p{L}\p{N}_-]{1,100}$/u;
+// A session is named NAME, or WORD/NAME: Fleet gives each agent a word of its own (AGENT_BROWSER_NAMESPACE), and agent-browser
+// keeps the sessions of a word in a folder of their own.
+const SOCKETS = process.env.AGENT_BROWSER_SOCKET_DIR || (process.env.XDG_RUNTIME_DIR ? path.join(process.env.XDG_RUNTIME_DIR, "agent-browser") : path.join(os.homedir(), ".agent-browser"));
+const ASKS = path.join(os.homedir(), ".fleet/_global/box-asks");
+const FROM_PERSON = ["input_mouse", "input_keyboard", "input_touch", "config", "ack"], TO_PERSON = ["frame", "status", "tabs", "url"];
+const typeOf = (text) => { try { return JSON.parse(text).type; } catch {} };
+const WORDS = path.join(SOCKETS, "namespaces");
+const folder = (word) => (word ? path.join(WORDS, word, "run") : SOCKETS);
+async function sessionsOf(word) {
+  try {
+    const said = await within(2500, "agent-browser", ...(word ? ["--namespace", word] : []), "session", "list", "--json");
+    return JSON.parse(said).data.sessions.filter((n) => SESSION.test(n)).map((n) => (word ? `${word}/${n}` : n));
+  } catch { return []; }
+}
+async function sessions() {
+  let words = [];
+  try { words = fs.readdirSync(WORDS).filter((w) => SESSION.test(w) && fs.existsSync(folder(w))); } catch {}
+  return (await Promise.all(["", ...words].map(sessionsOf))).flat();
+}
+/** The agent a session's word belongs to: the word is the start of its public key (Fleet's agentbrowser.rs). */
+function whose(session) {
+  const keys = path.join(os.homedir(), ".fleet/_global/keys"), word = session.split("/").at(-2);
+  try {
+    return word && fs.readdirSync(keys).find((f) => { try { return "a" + JSON.parse(fs.readFileSync(path.join(keys, f), "utf8")).public_key_hex.slice(0, 16) === word; } catch {} })?.replace(/\.json$/, "");
+  } catch {}
+}
+/** Where the stream of a session listens; nothing for a name that is not on the list. */
+async function stream(name, listed) {
+  if (!(listed ?? (await sessions())).includes(name)) return;
+  try {
+    const [own, word] = name.split("/").reverse(), port = Number(fs.readFileSync(path.join(folder(word), own + ".stream"), "utf8"));
+    if (port > 0) return `ws://127.0.0.1:${port}/?pacing=ack&maxFps=10`;
+  } catch {}
+}
+/** The address of the page a session shows; nothing when it has no browser open. */
+async function shown(name, listed) {
+  const at = await stream(name, listed);
+  if (!at) return;
+  return new Promise((done) => {
+    const socket = new WebSocket(at);
+    let open, url;
+    const end = () => { clearTimeout(late); socket.close(); done(open ? { session: name, url: url ?? "" } : undefined); };
+    const late = setTimeout(end, 2000);
+    socket.onmessage = ({ data }) => {
+      let said;
+      try { said = JSON.parse(data); } catch { return; }
+      if (said.type === "status") open = said.connected;
+      if (said.type === "tabs") url = said.tabs.find((t) => t.active)?.url ?? "";
+      if (open === false || (open && url !== undefined)) end();
+    };
+    socket.onerror = end;
+  });
+}
+const alive = (pid) => { try { return process.kill(pid, 0); } catch { return false; } };
+/** The agents that wait for a person now, the newest last; what one that is gone left behind is cleared away. */
+function asks() {
+  let names = [];
+  try { names = fs.readdirSync(ASKS).filter((n) => n.endsWith(".json")); } catch {}
+  return names.flatMap((n) => {
+    const file = path.join(ASKS, n);
+    try {
+      const a = JSON.parse(fs.readFileSync(file, "utf8"));
+      // The time too: after a restart of the box a number of a process is soon another's.
+      if (alive(a.pid) && Date.now() < a.until) return [{ ...a, file }];
+      fs.rmSync(file, { force: true });
+    } catch {}
+    return [];
+  }).sort((a, b) => a.at - b.at);
+}
+// The site and the page ask every few seconds: what is open is looked up once for all of them, and held that long.
+let held = { at: 0 };
+async function lookUp() {
+  const listed = await sessions();
+  return (await Promise.all(listed.map((n) => shown(n, listed)))).filter(Boolean).map((p) => ({ ...p, who: whose(p.session) ?? null })).sort((a, b) => a.session.localeCompare(b.session));
+}
+async function pages() {
+  if (Date.now() - held.at > 3000) held = { at: Date.now(), open: lookUp() };
+  const open = await held.open, asked = asks();
+  return open.map((p) => {
+    const a = asked.findLast((q) => q.session === p.session);
+    return { ...p, asks: a ? { who: a.who, words: a.words } : null };
+  });
+}
+
+/** Says in the agent's room, under its own name, that it waits. False: the room was not told, and the agent has to. */
+async function tellRoom(session, words) {
+  const { FLEET_CHAT_NAME: name, FLEET_CHAT_ROOM: room } = process.env, said = path.join(ASKS, `${session.replace("/", ".")}.${name}.said`);
+  // Without either, fleet would post under another name or into another room.
+  if (!name || !room) return false;
+  // An agent asks again when its command's time is up: the room heard that already.
+  try { if (fs.readFileSync(said, "utf8") === words && Date.now() - fs.statSync(said).mtimeMs < 600_000) return true; } catch {}
+  const text = `I need a person on my web page: "${words.replace(/\s+/g, " ")}". Press Files, then "Agent's page".`;
+  // To the people of a hosted project only an answer to one of them goes out, so this is one: to the last who asked this agent.
+  let to = [];
+  for (const l of (await run("fleet", "chat", "read", "--room", room, "--last", "50", "--json")).split("\n")) try {
+    const row = JSON.parse(l);
+    if (row.from === "room-relay" && row.text.startsWith(`@${name} `)) to = ["--reply-to", row.id];
+  } catch {}
+  const told = await new Promise((done) => execFile("fleet", ["chat", "post", "--room", room, ...to, "--", text], { timeout: 10_000 }, (e) => done(!e)));
+  if (told) fs.writeFileSync(said, words);
+  return told;
+}
+async function ask(words) {
+  const word = process.env.AGENT_BROWSER_NAMESPACE, name = process.env.AGENT_BROWSER_SESSION || "default", session = word ? `${word}/${name}` : name, wait = Number(process.env.BOX_ASK_S) || 540;
+  const stop = (code, text) => { console.log(text); process.exit(code); };
+  words = words.slice(0, 500);
+  if (!words) stop(2, 'Say what the person should do:  box-door ask "Please sign in"');
+  if (!(await shown(session))) stop(2, `No web page is open in the browser session "${name}", so a person would see nothing. Open the page first.`);
+  const file = path.join(ASKS, `${session.replace("/", ".")}.${process.pid}.json`);
+  fs.mkdirSync(ASKS, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file + ".new", JSON.stringify({ session, pid: process.pid, at: Date.now(), until: Date.now() + wait * 1000 + 5000, who: process.env.FLEET_CHAT_NAME || process.env.FLEET_SEAT || "an agent", words }));
+  fs.renameSync(file + ".new", file);
+  process.on("exit", () => fs.rmSync(file, { force: true }));
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+  console.log(`Waiting up to ${wait} s for a person at "Agent's page" of the project.`);
+  const end = Date.now() + wait * 1000;
+  const told = await tellRoom(session, words);
+  if (!told) console.log("The room could not be told. Say there yourself that you need them at \"Agent's page\".");
+  for (let n = 1; Date.now() < end; n++) {
+    await new Promise((next) => setTimeout(next, 500));
+    if (!fs.existsSync(file)) {
+      // The next asking is a new need, in the same words or not.
+      fs.rmSync(path.join(ASKS, `${session.replace("/", ".")}.${process.env.FLEET_CHAT_NAME}.said`), { force: true });
+      stop(0, "Done: the person says it is your turn. Look at the page again before you go on.");
+    }
+    if (n % 10 === 0 && !(await sessionsOf(word)).includes(session)) stop(2, "The browser was closed while this waited.");
+  }
+  stop(1, told ? "Nobody came. The room was told; ask again to go on waiting." : "Nobody came. Tell the person in the room that you need them at \"Agent's page\", and ask again.");
+}
+if (process.argv[2] === "ask") return void ask(process.argv.slice(3).join(" ").trim());
+/** Fleet's agents; nothing when it did not answer, which is not the same as none. */
+const seats = async () => { try { return JSON.parse(await run("fleet", "seat", "list", "--json")).seats; } catch {} };
+/** The window Fleet has for an agent in herdr or Orca. One that sleeps still has the name of its last one. */
+const windowOf = (s) => (s.pane_host === WINDOWS && s.state !== "Asleep" ? s.handle : undefined);
+async function windows() {
+  // Of tmux its own list says which windows stand; of the others Fleet does.
+  const [open, known = []] = await Promise.all([WINDOWS === "tmux" ? run("tmux", "list-sessions", "-F", "#{session_name}") : "", seats()]);
+  const states = Object.fromEntries(known.map((s) => [s.seat, s.state]));
+  const agents = WINDOWS === "tmux" ? open.split("\n").filter((n) => n.startsWith("seat-")).map((n) => n.slice(5)) : known.filter(windowOf).map((s) => s.seat);
+  return [...agents.map((name) => ({ name, kind: "agent", state: states[name] ?? null })), { name: "shell", kind: "shell", state: null }];
+}
+
+// The windows of herdr and Orca. Neither can be attached to as tmux can: herdr lets one alone attach, and that one sets the
+// window's size; Orca has no such command. So what stands in the window is drawn here, and what a person types is handed
+// to the program over its socket. Neither way changes the window's size, and no key starts a program.
+/** One question over a socket of a line of JSON each way; nothing when no answer comes. */
+function call(socket, message) {
+  return new Promise((done) => {
+    let rest = "";
+    const c = net.connect(socket), end = (said) => { c.destroy(); done(said); };
+    c.setTimeout(5000, () => end());
+    c.on("error", () => end()).on("close", () => end());
+    c.setEncoding("utf8").on("data", (d) => {
+      const lines = (rest + d).split("\n");
+      rest = lines.pop();
+      for (const l of lines) try { const said = JSON.parse(l); if (said.id === message.id) return end(said.result); } catch {}
+    });
+    c.write(JSON.stringify(message) + "\n");
+  });
+}
+const herdr = (method, params) => call(process.env.HERDR_SOCKET_PATH || path.join(os.homedir(), ".config/herdr/herdr.sock"), { id: "box", method, params });
+function orca(method, params) {
+  try {
+    const at = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/orca/orca-runtime.json"), "utf8"));
+    return call(at.transports.find((t) => t.kind === "unix").endpoint, { id: "box", authToken: at.authToken, method, params });
+  } catch { return Promise.resolve(); }
+}
+const PROGRAMS = {
+  // herdr sends the window as it changes, ready to be written to a terminal.
+  herdr: {
+    type: (pane, text) => herdr("pane.send_text", { pane_id: pane, text }),
+    watch(pane) {
+      let gone = false, child;
+      herdr("pane.get", { pane_id: pane }).then((got) => {
+        if (gone || !got) return void (gone = true);
+        child = spawn("herdr", ["terminal", "session", "observe", got.pane.terminal_id], { stdio: ["ignore", "pipe", "ignore"] });
+        let rest = "";
+        child.stdout.setEncoding("utf8").on("data", (d) => {
+          const lines = (rest + d).split("\n");
+          rest = lines.pop();
+          for (const l of lines) try { const f = JSON.parse(l); if (f.bytes) process.stdout.write(Buffer.from(f.bytes, "base64")); } catch {}
+        });
+        child.on("close", () => (gone = true)).on("error", () => (gone = true));
+      });
+      return { gone: () => gone, stop: () => { gone = true; child?.kill(); } };
+    },
+  },
+  // Orca hands its stream only to its own pages. It is asked for the screen five times a second: the words, no colours.
+  orca: {
+    type: (terminal, text) => orca("terminal.send", { terminal, text }),
+    watch(terminal) {
+      let gone = false, drawn, late;
+      const look = async () => {
+        const got = (await orca("terminal.read", { terminal, screen: true }))?.terminal;
+        if (gone) return;
+        if (!got || got.status === "exited") return void (gone = true);
+        const { columns = 80, rows = 24 } = process.stdout;
+        // Orca's window can be wider than this one: a longer line goes on in the next, so no word is lost at the edge.
+        const now = got.tail.flatMap((l) => l.match(new RegExp(`.{1,${columns}}`, "gu")) ?? [""]).slice(-rows).join("\x1b[K\r\n");
+        if (now + columns + rows !== drawn) { drawn = now + columns + rows; process.stdout.write("\x1b[?25l\x1b[H" + now + "\x1b[K\x1b[J"); }
+        late = setTimeout(look, 200);
+      };
+      look();
+      return { gone: () => gone, stop: () => { gone = true; clearTimeout(late); } };
+    },
+  },
+};
+/** One agent's window of herdr or Orca at the terminal that runs this, until that one is closed. */
+async function follow(name) {
+  const program = PROGRAMS[WINDOWS];
+  // The agent's window, null when it has none; nothing when Fleet did not answer.
+  const find = async () => { const known = await seats(); return known && (windowOf(known.find((s) => s.seat === name) ?? {}) ?? null); };
+  let at = await find(), watch, typed = "", typing = false;
+  // Ended at once, the words can be lost on their way to the page.
+  if (!program || !at) return void (console.log(at === undefined ? "Fleet did not answer, try again." : "There is no such window."), setTimeout(() => process.exit(1), 300));
+  // No folding of long lines: a narrow screen cuts them, as with tmux. A paste is marked as one for the agent's program.
+  const show = () => { watch?.stop(); process.stdout.write("\x1b[2J\x1b[H\x1b[?7l\x1b[?2004h"); watch = at && program.watch(at); };
+  const end = () => { watch?.stop(); process.exit(0); };
+  for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) process.on(sig, end);
+  process.stdin.setRawMode?.(true);
+  process.stdin.setEncoding("utf8").on("end", end).on("data", async (keys) => {
+    typed += keys;
+    if (typing) return;
+    typing = true;
+    // One at a time, so that keys arrive in the order they were pressed.
+    while (typed && at) { const text = typed; typed = ""; await program.type(at, text); }
+    typing = false;
+  });
+  show();
+  // An agent that is started again may get another window, and a window's stream may end.
+  for (;;) {
+    await new Promise((next) => setTimeout(next, 2000));
+    // Only a list that was read takes the window away.
+    const read = await find(), now = read === undefined ? at : read;
+    if (now !== at || (at && watch.gone())) {
+      const was = at;
+      at = now;
+      typed = "";
+      show();
+      if (!at && was) process.stdout.write("This agent has no window right now.");
+    }
+  }
+}
+if (process.argv[2] === "window" && WINDOWS !== "tmux") return void follow(process.argv[3]);
+
+let line = null;
+const calls = new Map();
+const send = (frame) => void (line && !line.destroyed && line.write(JSON.stringify(frame) + "\n"));
+function over(id, frame = {}) {
+  const call = calls.get(id);
+  if (!call) return;
+  calls.delete(id);
+  call.stop();
+  send({ id, end: true, ...frame });
+}
+/** One answer that is here at once. */
+function say(id, status, body) {
+  send({ id, status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  send({ id, b: Buffer.from(JSON.stringify(body)).toString("base64") });
+  over(id);
+}
+/** Bytes of a call on their way up, in pieces the line can carry; those of a websocket's message are told as one. */
+function up(id, call, bytes, message) {
+  let at = 0;
+  do {
+    const b = bytes.subarray(at, at + CHUNK).toString("base64");
+    at += CHUNK;
+    send({ id, b, ...(message?.text ? { text: true } : {}), ...(message && at < bytes.length ? { more: true } : {}) });
+  } while (at < bytes.length);
+  call.sent += bytes.length;
+}
+
+function open({ open: id, door, method = "GET", path = "/", headers = {}, ws, b }) {
+  const call = { sent: 0, got: 0, stop() {}, take() {}, whole() {}, flow() {} };
+  calls.set(id, call);
+  if (door === "browser") return void browser(id, call, { method, path, ws, b }).catch(() => over(id, { code: "refused" }));
+  if (door === "orca") return void orcaApp(id, call, { method, path, ws, b });
+  // A door this box does not know is not the terminal's.
+  if (door !== "terminal" && door !== "app") return say(id, 404, { error: "no_door" });
+  const port = door === "app" ? APP : TERMINAL;
+  if (door === "terminal" && path.split("?")[0] === "/windows") return void windows().then((w) => say(id, 200, { windows: w }));
+  const gone = () => (door === "app" ? say(id, 502, { error: "no_app" }) : say(id, 502, { error: "no_terminal" }));
+  if (ws) {
+    const asked = [...new Set(String(headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim()).filter((p) => /^[\w!#$%&'*+.^|~-]+$/.test(p)))];
+    const kept = Object.fromEntries(Object.entries(headers).filter(([h]) => !/^(sec-websocket-|connection$|upgrade$|host$|content-length$)/i.test(h)));
+    return join(id, call, `ws://127.0.0.1:${port}${path}`, { protocols: asked, headers: kept }, gone);
+  }
+  const asked = http.request({ host: "127.0.0.1", port, method, path, headers: { ...headers, host: `localhost:${port}` }, agent: false }, (got) => {
+    send({ id, status: got.statusCode, headers: got.headers });
+    got.on("data", (bytes) => { up(id, call, bytes); call.flow(); });
+    got.on("end", () => over(id));
+    got.on("error", () => over(id, { code: "broken" }));
+    call.flow = () => (call.sent - call.got > UNREAD ? got.pause() : got.resume());
+  });
+  let answered = false;
+  asked.on("response", () => (answered = true));
+  asked.on("error", () => (answered ? over(id, { code: "broken" }) : calls.has(id) && gone()));
+  call.stop = () => asked.destroy();
+  call.take = (bytes) => asked.write(bytes);
+  call.whole = () => asked.end();
+  if (b) asked.write(Buffer.from(b, "base64"));
+  // As HTTP has it: a call that names no body has none.
+  if (!headers["transfer-encoding"] && Number(headers["content-length"] ?? 0) <= (b ? Buffer.byteLength(b, "base64") : 0)) asked.end();
+}
+
+/** One websocket of a call, joined to one here. `from` and `to` say which messages of the person and to them go on. */
+function join(id, call, url, options, gone, { from = () => true, to = () => true, tell = false } = {}) {
+  const socket = new WebSocket(url, options);
+  socket.binaryType = "arraybuffer";
+  let stands = false;
+  const early = [];
+  let pieces = [];
+  let owed = 0, telling;
+  const took = () => {
+    telling = undefined;
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (socket.bufferedAmount > 0) return void (telling = setTimeout(took, 20));
+    send({ id, took: owed });
+    owed = 0;
+  };
+  const pass = (bytes, text) => {
+    if (!from(bytes, text)) return;
+    socket.send(text ? bytes.toString() : bytes);
+    if (!tell) return;
+    owed += bytes.length;
+    telling ??= setTimeout(took, 20);
+  };
+  call.stop = () => socket.close();
+  call.take = (bytes, text, more) => {
+    pieces.push(bytes);
+    if (pieces.reduce((n, p) => n + p.length, 0) > 4 * UNREAD) return over(id, { code: "too_much" });
+    if (more) return;
+    const whole = Buffer.concat(pieces);
+    pieces = [];
+    if (stands) pass(whole, text);
+    else early.push([whole, text]);
+  };
+  socket.onopen = () => {
+    stands = true;
+    send({ id, status: 101, headers: socket.protocol ? { "sec-websocket-protocol": socket.protocol } : {} });
+    for (const [bytes, text] of early.splice(0)) pass(bytes, text);
+  };
+  socket.onmessage = ({ data }) => {
+    if (!to(data)) return;
+    const text = typeof data === "string", bytes = Buffer.from(data);
+    // A websocket cannot be told to wait. ttyd's page asks for a pause itself long before this, and Orca's app says what it
+    // read of a terminal. One message alone may be longer: Orca's are up to 8 MiB.
+    if (call.sent - call.got > 4 * UNREAD) return over(id, { code: "too_much" });
+    up(id, call, bytes, { text });
+  };
+  socket.onclose = (e) => (stands ? over(id, { code: e.code }) : calls.has(id) && gone());
+  socket.onerror = () => {};
+}
+
+async function browser(id, call, { method, path: asked, ws, b }) {
+  const { pathname, searchParams } = new URL("http://box" + asked);
+  const no = () => calls.has(id) && say(id, 404, { error: "no_page" });
+  const page = (type, body) => {
+    send({ id, status: 200, headers: { "content-type": type, "cache-control": "no-store" } });
+    up(id, call, body);
+    over(id);
+  };
+  if (ws && pathname === "/live") {
+    // What the person sends before the session is looked up waits here.
+    const early = [];
+    call.take = (...piece) => early.push(piece);
+    const at = await stream(searchParams.get("session") ?? "");
+    if (!at || !calls.has(id)) return no();
+    // A socket that closes without the browser's own goodbye has no code a page may send on.
+    join(id, call, at, {}, no, { from: (bytes, text) => text && FROM_PERSON.includes(typeOf(bytes.toString())), to: (data) => TO_PERSON.includes(typeOf(data)) });
+    for (const piece of early) call.take(...piece);
+    return;
+  }
+  if (method === "GET" && pathname === "/") return page("text/html; charset=utf-8", fs.readFileSync(path.join(__dirname, "box-door.html")));
+  if (method === "GET" && pathname === "/pages") return say(id, 200, { pages: await pages() });
+  if (method === "POST" && pathname === "/done") {
+    let session;
+    try { ({ session } = JSON.parse(Buffer.from(b, "base64"))); } catch {}
+    const waiting = asks().filter((a) => a.session === session);
+    for (const a of waiting) fs.rmSync(a.file, { force: true });
+    return say(id, 200, { done: waiting.length > 0 });
+  }
+  no();
+}
+
+/** The door "orca". What an app sends arrives as a socket at "/", let in by the site for one person's address alone; a link
+ *  for such an address, and its end, only the site itself asks, never a request to that address. Asked over Orca's own
+ *  socket, as "orca-ide pair" does: a command's words could be read by everybody in this box. */
+async function orcaApp(id, call, { method, path: asked, ws, b }) {
+  const no = (status, error) => calls.has(id) && say(id, status, { error });
+  if (WINDOWS !== "orca") return no(404, "no_orca");
+  if (ws) return join(id, call, `ws://127.0.0.1:${ORCA}/`, {}, () => no(502, "no_orca"), { tell: true });
+  let said;
+  try { said = JSON.parse(Buffer.from(b, "base64")); } catch {}
+  if (method === "POST" && asked === "/pair" && typeof said?.address === "string") {
+    // "rotate" ends every link nobody has used yet; without it this person would get another one's.
+    const made = await orca("pairing.createOffer", { scope: "runtime", address: said.address, rotate: true });
+    return made?.available ? say(id, 200, { link: made.pairingUrl, device: made.deviceId }) : no(502, "no_link");
+  }
+  if (method === "POST" && asked === "/revoke" && typeof said?.device === "string") {
+    const { status } = (await orca("pairing.revokeDevice", { deviceId: said.device })) ?? {};
+    return status === "revoked" || status === "not_found" ? say(id, 200, { status }) : no(502, "not_ended");
+  }
+  no(404, "no_page");
+}
+
+function heard(text) {
+  let said;
+  try { said = JSON.parse(text); } catch { return; }
+  if (said.open) {
+    // What a browser sent and this program cannot send on ends that call alone.
+    try { return open(said); } catch { return over(said.open, { code: "refused" }); }
+  }
+  const call = calls.get(said.id);
+  if (!call) return;
+  if (said.got !== undefined) { call.got = said.got; call.flow(); }
+  if (said.b !== undefined) call.take(Buffer.from(said.b, "base64"), said.text, said.more);
+  if (said.end) {
+    if (said.code === undefined) call.whole();
+    else { calls.delete(said.id); call.stop(); }
+  }
+}
+
+function dial(tries) {
+  let stood = false, ended = false;
+  const again = () => {
+    if (ended) return;
+    ended = true;
+    line = null;
+    for (const [id, call] of calls) { calls.delete(id); call.stop(); }
+    setTimeout(() => dial(stood ? 0 : tries + 1), Math.min(30_000, 1000 * 2 ** tries));
+  };
+  http.request(process.env.BOX_DOOR, { headers: { connection: "Upgrade", upgrade: "box-door" }, agent: false })
+    .on("upgrade", (_, socket) => {
+      stood = true;
+      line = socket;
+      let rest = "";
+      socket.setKeepAlive(true, 30_000);
+      socket.setEncoding("utf8");
+      socket.on("data", (d) => {
+        const lines = (rest + d).split("\n");
+        rest = lines.pop();
+        lines.forEach(heard);
+      });
+      socket.on("error", () => {}).on("close", again);
+    })
+    .on("response", (r) => { r.resume(); again(); })   // A host from before doors, or one that is just starting.
+    .on("error", again)
+    .end();
+}
+
+if (!process.env.BOX_DOOR) { console.error("box-door: BOX_DOOR says where the box's host listens"); process.exit(2); }
+dial(0);

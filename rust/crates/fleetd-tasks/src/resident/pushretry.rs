@@ -247,7 +247,7 @@ impl Body for Tick {
                             stamped.insert("owner_pushed_ts".into(), json!(ts));
                             stamped.insert(CLAIM.into(), Value::Null);
                             stamped.insert("last_updated".into(), json!(ts));
-                            if card_book.book.append(&stamped) {
+                            if card_book.book.append(&stamped).is_ok() {
                                 self.last_attempt.remove(&(id.to_owned(), rev));
                                 changed = true;
                             }

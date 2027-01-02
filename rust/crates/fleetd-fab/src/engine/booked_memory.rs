@@ -4,18 +4,24 @@ use super::*;
 /// The node record's key for the memory programs outside fab hold there, {cgroup path: bytes}, of the same answer as its
 /// free memory.
 pub(crate) const OUTSIDE_MEM_KEY: &str = "outside_mem";
+/// The node record's key for what a program outside fab can take, of the same answer as `memory_available_bytes`.
+pub(crate) const OUTSIDE_FREE_KEY: &str = "outside_free";
 /// The record's key for the units a booking's programs outside fab run in.
 pub(super) const UNITS_KEY: &str = "units";
 const MAX_UNITS: usize = 16;
 
 /// The memory of one or more bookings on a node.
 #[derive(Debug, Clone, Default)]
-pub(super) struct BookedMemory { pub(super) gb: u64, held: u64, owners: Vec<String> }
+pub(super) struct BookedMemory { pub(super) gb: u64, held: u64, outside: u64, owners: Vec<String> }
 
 impl BookedMemory {
     /// The bytes of it that nothing holds yet: they come off the node's free memory. With no such reading all of it does.
+    /// The part that waits for programs outside fab (`outside`) comes first off what those can take beyond fab's room.
     pub(super) fn unheld(&self, node: &NodeRecord) -> u64 {
-        self.gb.saturating_mul(crate::BYTES_PER_GIB).saturating_sub(if node.memory_available_bytes > 0 { self.held } else { 0 })
+        let whole = self.gb.saturating_mul(crate::BYTES_PER_GIB);
+        if node.memory_available_bytes == 0 { return whole; }
+        let beyond = node.extra.get(OUTSIDE_FREE_KEY).and_then(Value::as_u64).unwrap_or(0).saturating_sub(node.memory_available_bytes);
+        whole.saturating_sub(self.held).saturating_sub(self.outside.min(beyond))
     }
 
     /// Whose they are; None without one.
@@ -74,7 +80,9 @@ impl JobEngine {
             let Some(gb) = booking.booked_mem_gb() else { continue };
             let held = outside(node, booking, &mut counted).saturating_add(if jobs { self.holder_resident_bytes(snap, booking) } else { 0 });
             all.gb = all.gb.saturating_add(gb);
-            all.held = all.held.saturating_add(held.min(gb.saturating_mul(crate::BYTES_PER_GIB)));
+            let (whole, named) = (gb.saturating_mul(crate::BYTES_PER_GIB), booking.extra.get(UNITS_KEY).and_then(Value::as_array).is_some_and(|u| !u.is_empty()));
+            all.held = all.held.saturating_add(held.min(whole));
+            if named { all.outside = all.outside.saturating_add(whole.saturating_sub(held)); }
             all.owners.push(booking.owner.clone());
         }
         all

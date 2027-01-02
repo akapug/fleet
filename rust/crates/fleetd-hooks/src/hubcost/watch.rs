@@ -607,7 +607,7 @@ fn proc_io_bytes(proc_root: &Path, pids: &[i64]) -> Option<(Vec<i64>, u64, u64)>
 }
 
 /// `minflt + majflt` of one pid from `<proc_root>/<pid>/stat`, fields 10 and 12. `comm` may hold spaces and a
-/// parenthesis, so the fields are counted after the LAST `)` (the same reading `watchrenew`'s `proc_starttime` uses).
+/// parenthesis, so the fields are counted after the LAST `)`.
 /// fail-open-allow: an unreadable or short `stat` reads as no faults, which is what the watch already saw before
 /// item 149; a call is never stopped on a reading that did not come.
 fn proc_faults(proc_root: &Path, pid: i64) -> u64 {
@@ -763,15 +763,6 @@ fn arm_stop(cgroup_root: &Path, cgroup: String, grace_s: f64) {
             });
         })
         .ok();
-}
-
-pub fn pass(
-    state_root: &Path,
-    settings: &BTreeMap<String, Value>,
-    now: f64,
-    cgroup_root: &Path,
-) -> WatchReport {
-    pass_with_state(state_root, settings, now, cgroup_root, Path::new(PROC_ROOT), None)
 }
 
 pub(crate) fn pass_with_cache(
@@ -1083,14 +1074,6 @@ impl Handle {
     pub(crate) fn running(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
-
-    /// Standalone callers wait for the current pass. The resident uses its own deadline.
-    pub fn stop(mut self) {
-        self.request_stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 impl Drop for Handle {
@@ -1327,10 +1310,10 @@ mod hardening_tests {
         }
         let settings = BTreeMap::new();
 
-        // Arm A (uncached `pass` x 10 ticks).
+        // Arm A (uncached: `pass_with_state` with no cache x 10 ticks).
         let (a0, as0) = thread_io();
         for k in 0..10 {
-            let rep = pass(&root, &settings, now + k as f64, &cgroup_root);
+            let rep = pass_with_state(&root, &settings, now + k as f64, &cgroup_root, Path::new(PROC_ROOT), None);
             assert_eq!(rep.examined, 100);
         }
         let (a1, as1) = thread_io();

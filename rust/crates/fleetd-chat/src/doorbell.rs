@@ -10,7 +10,7 @@ use crate::error::{ChatError, Result};
 use crate::names::{names_match, one_line, owner_header, backed_header, scrub_cut, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER, UNPROVEN_HEADER};
 use crate::needs_act;
 use crate::render::{launder, py_str, truthy, whole_command, Row};
-use crate::rows::read_checked;
+use crate::rows::read_checked_render;
 use crate::settings::Settings;
 use crate::store::{is_machine, seat_key, ChatStore, DM_PREFIX};
 use fleetd_infra::crypto;
@@ -26,6 +26,8 @@ use std::sync::OnceLock;
 pub const HOUR_S: f64 = 3600.0;
 /// Seconds a running turn's tool-boundary hook has to hand a held row to its seat before the waiter rings anyway.
 pub const BUSY_HOOK_S: f64 = 300.0;
+/// How long a row that only tells ([`crate::look::only_tells`]) waits for a ring to ride along with: the watch's own end wakes the seat, and its hooks or its next watch bring the row.
+pub(crate) const TELLS_S: f64 = 1800.0;
 /// Characters of a lead row's body a doorbell ring carries whole on its one line.
 const LEAD_CHARS: usize = 1200;
 /// Seconds a quiet row or standing-room FYI waits before ringing an idle seat's beacon.
@@ -144,32 +146,73 @@ pub fn to_value(st: &DoorbellState) -> Value {
     })
 }
 
-fn doorbell_cache() -> &'static crate::statkey::StatCache<DoorbellState> {
-    static CACHE: OnceLock<crate::statkey::StatCache<DoorbellState>> = OnceLock::new();
+// A look can be repeated from the journal until chat.rung advances the wake cursor. Keep its
+// working copy beside the cursor, never in the periodic positions snapshot. The old file is
+// still the authority for confirmed rows, including when stepping back to an older front.
+fn draft_path(store: &ChatStore, seat: &str) -> PathBuf {
+    store.state_path("doorbell", &format!("{}.json", seat_key(seat)))
+}
+
+fn base_stamp(path: &std::path::Path) -> std::io::Result<crate::statkey::Stamp> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(crate::statkey::stamp_of(&meta)),
+        Ok(_) => Err(std::io::Error::other("not a regular doorbell file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(crate::statkey::ABSENT),
+        Err(e) => Err(e),
+    }
+}
+
+type Cached = (DoorbellState, Option<crate::statkey::Stamp>);
+fn doorbell_cache() -> &'static crate::statkey::StatCache<Cached> {
+    static CACHE: OnceLock<crate::statkey::StatCache<Cached>> = OnceLock::new();
     CACHE.get_or_init(crate::statkey::StatCache::new)
 }
 
 pub fn load(store: &ChatStore, seat: &str) -> Result<DoorbellState> {
+    Ok(load_for_update(store, seat).unwrap_or_default().0)
+}
+
+/// Missing is a valid empty base. An unreadable base can still hold owed rows: never
+/// persist a fresh state over it. The seat lock spans this read and the matching save.
+pub(crate) fn load_for_update(store: &ChatStore, seat: &str) -> Result<(DoorbellState, crate::statkey::Stamp)> {
     let path = state_path(store, seat);
-    let mut held_key = None;
-    if let Ok(st) = fs::symlink_metadata(&path) {
-        if st.file_type().is_file() {
-            let stamp = crate::statkey::stamp_of(&st);
-            let settled = crate::statkey::is_settled(stamp);
-            if let Some(hit) = doorbell_cache().get(&path, stamp, settled) {
-                return Ok(hit);
+    let base = base_stamp(&path)?;
+    let draft = draft_path(store, seat);
+    if let Ok(stamp) = base_stamp(&draft) {
+        if stamp != crate::statkey::ABSENT {
+            if let Ok((held, Some(from))) = read_state(draft, stamp) {
+                // A confirmation, redaction or an older front can have replaced the base.
+                if from == base { return Ok((held, base)); }
             }
-            held_key = Some((stamp, settled));
         }
     }
-    let val = read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let parsed = parse_state(val.as_ref());
-    if let Some((stamp, true)) = held_key {
-        if val.is_some() {
-            doorbell_cache().put_settled(path, stamp, parsed.clone());
-        }
-    }
+    let st = if base == crate::statkey::ABSENT { DoorbellState::default() } else { read_state(path, base)?.0 };
+    Ok((st, base))
+}
+
+fn read_state(path: PathBuf, stamp: crate::statkey::Stamp) -> Result<Cached> {
+    let settled = crate::statkey::is_settled(stamp);
+    if let Some(hit) = doorbell_cache().get(&path, stamp, settled) { return Ok(hit); }
+    let val: Value = serde_json::from_slice(&read_regular(&path)?)?;
+    if !val.is_object() { return Err(ChatError::UnknownStorage("invalid doorbell state".into())); }
+    let base = val.get("base").and_then(|s| serde_json::from_value(s.clone()).ok());
+    let parsed = (parse_state(Some(&val)), base);
+    if settled { doorbell_cache().put_settled(path, stamp, parsed.clone()); }
     Ok(parsed)
+}
+
+/// A draft never displaces a durable bell. Losing it leaves the wake cursor behind.
+pub(crate) fn save_look(store: &ChatStore, seat: &str, st: &DoorbellState, stamp: crate::statkey::Stamp) -> Result<()> {
+    let dir = store.state_family_dir("doorbell");
+    fleetd_infra::fs::create_private_dirs(&dir)?;
+    let mut draft = to_value(st);
+    draft["base"] = json!(stamp);
+    let path = draft_path(store, seat);
+    let bytes = serde_json::to_vec(&draft)?;
+    let ino = fleetd_infra::fs::replace_unsynced_ino(&path, &bytes, ReplaceOptions { mode: 0o600 })
+        .map_err(|e| ChatError::UnknownStorage(format!("doorbell draft failed: {e}")))?;
+    doorbell_cache().put_written(&path, (st.clone(), Some(stamp)), ino, bytes.len() as u64);
+    Ok(())
 }
 
 /// Persist a seat's doorbell state atomically (0700 dir, 0600 file), writing through on matching inode.
@@ -182,7 +225,9 @@ pub fn save(store: &ChatStore, seat: &str, st: &DoorbellState) -> Result<()> {
     let path = state_path(store, seat);
     let ino = replace_atomic_ino(&path, &bytes, ReplaceOptions { mode: 0o600 })
         .map_err(|e| ChatError::UnknownStorage(format!("doorbell save failed: {e}")))?;
-    doorbell_cache().put_written(&path, st.clone(), ino, bytes.len() as u64);
+    doorbell_cache().put_written(&path, (st.clone(), None), ino, bytes.len() as u64);
+    // Even if stopped before this cleanup the new inode invalidates the previous draft.
+    let _ = fs::remove_file(draft_path(store, seat));
     Ok(())
 }
 
@@ -274,20 +319,27 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
         }
         let quoting = line[head_len..].split_once(": ").map_or("", |(_, after)| backed_header(after));
         let phone = format!("{PHONE_MARK} ");
+        // What the line says around the words, as `wake::render_delivery_to` writes it, is none of them and stays.
+        let shown = crate::render::shown(settings, row);
+        let asked = fleetd_infra::outside::label(row).map_or(String::new(), |who| crate::wake::asked_outside(&who));
+        let back = crate::wake::back_note(row);
+        let note = format!("{back}{}", crate::render::shared_note(row));
         for hdr in ["", PEER_HEADER, UNPROVEN_HEADER, SERVICE_HEADER, phone.as_str(), quoting] {
             let marker = format!(": {hdr}");
             let Some(rel) = line[head_len..].find(&marker) else { continue };
-            let after = &line[head_len + rel + marker.len()..];
+            let Some(after) = line[head_len + rel + marker.len()..].strip_prefix(asked.as_str()) else { continue };
+            let words_at = line.len() - after.len();
             let after_clean = strip_tail(after).trim_end();
+            let after_clean = after_clean.strip_suffix(note.as_str()).unwrap_or(after_clean);
             let spent = if hdr == UNPROVEN_HEADER || !backed_header(hdr).is_empty() { PEER_HEADER.len() } else { hdr.len() };
-            let act_cap = crate::wake::act_row_bytes(settings).saturating_sub(spent).max(1);
-            for source in headline_sources(after_clean, text) {
+            let act_cap = crate::wake::act_row_bytes(settings).saturating_sub(spent + back.len()).max(1);
+            for source in headline_sources(after_clean, &shown) {
                 let whole_rendered = one_line(&source);
                 if whole_rendered.is_empty() { continue; }
                 let act_cut = crate::names::row_text(&source, rid, act_cap);
                 if after_clean == whole_rendered.as_str() || after_clean == act_cut.as_str() {
                     let (body, whole) = body_cut(&source, rid, None);
-                    return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
+                    return (format!("{}{body}{note}", &line[..words_at]), whole);
                 }
             }
         }
@@ -698,17 +750,27 @@ pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool)
 }
 
 /// [`due`] and [`next_check`] of a watch that bundles (`--bundle`): a row whose key is in `at_once` rings now, the others
-/// together once the first was held `every` seconds, or at `flush`, just before the watch ends. A running turn's hook still
-/// hands its rows over first.
-pub fn bundle_due(settings: &Settings, st: &DoorbellState, now: f64, busy: bool, at_once: &BTreeSet<String>, every: f64, flush: Option<f64>)
+/// together once the first was held `every` seconds, or at `flush`, just before the watch ends. One in `tells` only tells
+/// ([`crate::look::only_tells`]): it rides along with the next ring, or rings after half an hour; the watch's own end wakes the
+/// seat, and its hooks or its next watch bring the row. A running turn's hook still hands its rows over first. `idle`: no turn
+/// runs, so a row that asks something rings now: nothing is interrupted, and who asked would only wait.
+#[allow(clippy::too_many_arguments)]
+pub fn bundle_due(settings: &Settings, st: &DoorbellState, now: f64, busy: bool, at_once: &BTreeSet<String>, tells: &BTreeSet<String>, every: f64, flush: Option<f64>, idle: bool)
                   -> (Option<&'static str>, Option<f64>) {
     let w = waking(&st.unrung);
     if w.is_empty() { return (due(settings, st, now, false, busy), next_check(settings, st, now, busy)); }
-    let first = |urgent: bool| w.iter().filter(|e| (truthy(e.get("asks")) || mstr(e, "key").is_some_and(|k| at_once.contains(k))) == urgent)
-        .map(|e| held_at(st, e, now)).reduce(f64::min);
+    let of = |e: &Map<String, Value>, keys: &BTreeSet<String>| mstr(e, "key").is_some_and(|k| keys.contains(k));
+    let first = |urgent: bool, at: &dyn Fn(&Map<String, Value>) -> f64| w.iter()
+        .filter(|e| (truthy(e.get("asks")) || of(e, at_once)) == urgent).map(|e| at(e)).reduce(f64::min);
     let hook = if busy { BUSY_HOOK_S } else { 0.0 };
-    let urgent = first(true).map(|t| t + hook);
-    let rest = first(false).map(|t| flush.map_or(t + every, |end| end.min(t + every)));
+    let urgent = first(true, &|e| held_at(st, e, now) + hook);
+    let rest = first(false, &|e| {
+        let held = held_at(st, e, now);
+        if idle && !of(e, tells) { return held; }
+        // An answer this seat waits for is no mere telling.
+        if every > 0.0 && of(e, tells) && !truthy(e.get("nowait")) { return held + every.max(TELLS_S); }
+        flush.map_or(held + every, |end| end.min(held + every))
+    });
     let why = if urgent.is_some_and(|t| t <= now) { Some(if busy { "hook-missed" } else { "direct" }) }
         else { rest.is_some_and(|t| t <= now).then_some("debounce") };
     (why, urgent.into_iter().chain(rest).reduce(f64::min))
@@ -758,7 +820,7 @@ fn pull_start(store: &ChatStore, room: &str, ids: &BTreeSet<String>) -> Option<S
     if let Ok(Some(ans)) = crate::span_index::pull_start_for_ids_path(&store.room_path(room), ids) {
         return ans;
     }
-    let checked = read_checked(store, room);
+    let checked = read_checked_render(store, room);
     let k = checked.rows.iter().position(|r| mstr(r, "id").is_some_and(|id| ids.contains(id)))?;
     if k > 0 {
         if let Some(prev) = mstr(&checked.rows[k - 1], "id").filter(|p| delivery::row_id_ok(p)) { return Some(format!("--after {prev}")); }
@@ -887,6 +949,22 @@ pub fn rung(_settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) -
         (if is_u { &mut st.unrung[idx] } else { &mut st.owed[idx] }).insert("shown".into(), json!(true));
     }
     st.unrung.extend(waiting);
+    move_owed(st, &keys, now);
+    true
+}
+
+/// An earlier event finished these rooms. Keep only their offered keys before their
+/// cursors move. The last event still spends the offer and counts the one ring.
+pub(crate) fn rung_rooms(st: &mut DoorbellState, rid: &str, rooms: &BTreeSet<&str>, now: f64) -> bool {
+    let Some((_, rec)) = st.offers.iter().find(|(id, _)| id == rid) else { return false };
+    let offered: BTreeSet<_> = rec.get("keys").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let keys = st.unrung.iter().filter(|e| rooms.contains(mstr_or(e, "room", "")))
+        .filter_map(|e| mstr(e, "key")).filter(|key| offered.contains(key)).map(str::to_owned).collect();
+    move_owed(st, &keys, now);
+    true
+}
+
+fn move_owed(st: &mut DoorbellState, keys: &BTreeSet<String>, now: f64) {
     let window = PAIR_FYI_WAKE_WINDOW_S;
     st.fyi_rung.retain(|_, &mut t| now - t < window);
     for e in &st.unrung {
@@ -899,7 +977,6 @@ pub fn rung(_settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) -
     trim_front(&mut st.owed, DOORBELL_KEEP);
     st.unrung = remaining;
     if st.unrung.is_empty() { st.since = None; }
-    true
 }
 
 pub fn settle_uncarried(store: &ChatStore, _settings: &Settings, st: &mut DoorbellState, carried: &BTreeSet<String>, whole: bool) -> bool {
@@ -934,15 +1011,15 @@ pub fn redact_room(
     store: &ChatStore, settings: &Settings, room: &str, row_id: &str, tomb_row: &Row,
     tomb_line: &str, old_ident: (u64, u64), start_map: impl Fn(u64) -> u64, end_map: impl Fn(u64) -> u64,
 ) {
-    let dir = state_dir(store);
-    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let dirs = [state_dir(store), store.state_family_dir("doorbell")];
+    let entries = dirs.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten();
     let (new_dev, new_ino) = file_stat(store, room).0.unwrap_or(old_ident);
     let (new_lead, new_whole) = headline(settings, tomb_line, std::slice::from_ref(tomb_row));
     for item in entries.flatten() {
         let fname = item.file_name().to_string_lossy().into_owned();
         let Some(skey) = fname.strip_suffix(".json").filter(|_| !fname.starts_with('.')) else { continue };
         let Ok(_lock) = store.named_lock(&format!("seat.{skey}.lock")) else { continue };
-        let path = dir.join(&fname);
+        let path = item.path();
         let Ok(bytes) = read_regular(&path) else { continue };
         let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else { continue };
         if !raw.is_object() { continue; }
@@ -974,7 +1051,9 @@ pub fn redact_room(
             }
         }
         if changed {
-            if let Ok(mut out) = serde_json::to_vec(&to_value(&st)) {
+            let mut value = to_value(&st);
+            if let Some(base) = raw.get("base") { value["base"] = base.clone(); }
+            if let Ok(mut out) = serde_json::to_vec(&value) {
                 out.push(b'\n');
                 let _ = replace_atomic(&path, &out, ReplaceOptions { mode: 0o600 });
             }

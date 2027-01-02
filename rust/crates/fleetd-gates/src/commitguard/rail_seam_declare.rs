@@ -1,4 +1,5 @@
 
+use super::git::staged::Index;
 use super::git::{merging_parents, show, Repo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -26,26 +27,9 @@ enum State {
 
 type Paths = BTreeSet<Vec<u8>>;
 
-fn read(repo: &Repo, args: &[&str], limit: usize) -> Option<Vec<u8>> {
-    let mut cmd = vec![
-        "--no-pager",
-        "--no-replace-objects",
-        "--no-lazy-fetch",
-        "--no-optional-locks",
-        "--literal-pathspecs",
-    ];
-    cmd.extend_from_slice(args);
-    let got = repo.git_read(&cmd, None, &[], limit);
-    // A capped child can exit zero even if only a prefix of stdout was read.
-    (got.ok() && got.out.len() < limit).then_some(got.out)
-}
-
 fn paths(raw: &[u8]) -> Option<Paths> {
-    if !raw.is_empty() && !raw.ends_with(b"\0") {
-        return None;
-    }
     Some(
-        raw.split(|b| *b == 0)
+        Index::records(raw)?
             .filter(|p| p.starts_with(b"fab/") && p.ends_with(b".py"))
             .map(<[u8]>::to_vec)
             .collect(),
@@ -53,20 +37,16 @@ fn paths(raw: &[u8]) -> Option<Paths> {
 }
 
 fn index_entries(raw: &[u8]) -> Option<(Paths, Option<&str>)> {
-    let records = raw
-        .strip_suffix(b"\0")
-        .or_else(|| raw.is_empty().then_some(raw))?;
     let mut paths = Paths::new();
     let mut catalogue_oid = None;
-    for record in records.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let tab = record.iter().position(|b| *b == b'\t')?;
-        let path = &record[tab + 1..];
+    for record in Index::records(raw)?.filter(|r| !r.is_empty()) {
+        let (meta, path) = Index::row(record)?;
         if !path.starts_with(b"fab/") || !path.ends_with(b".py") {
             continue;
         }
         paths.insert(path.to_vec());
         if path == b"fab/modules.py" {
-            let mut fields = record[..tab].split(|b| *b == b' ');
+            let mut fields = meta.split(|b| *b == b' ');
             let (mode, oid, stage) = (fields.next()?, fields.next()?, fields.next()?);
             if matches!(mode, b"100644" | b"100755") && stage == b"0" {
                 if !matches!(oid.len(), 40 | 64) || !oid.iter().all(u8::is_ascii_hexdigit) {
@@ -79,21 +59,9 @@ fn index_entries(raw: &[u8]) -> Option<(Paths, Option<&str>)> {
     Some((paths, catalogue_oid))
 }
 
-fn staged_state(repo: &Repo) -> State {
-    let index = read(
-        repo,
-        &[
-            "ls-files",
-            "--cached",
-            "--stage",
-            "-z",
-            "--full-name",
-            "--",
-            "fab",
-        ],
-        PATH_BYTES,
-    );
-    let (paths_in_index, catalogue_oid) = index
+fn staged_state(index: &Index) -> State {
+    let listed = index.entries(&["fab"], &[], PATH_BYTES);
+    let (paths_in_index, catalogue_oid) = listed
         .as_deref()
         .and_then(index_entries)
         .map_or((None, None), |(paths, oid)| (Some(paths), oid));
@@ -104,22 +72,24 @@ fn staged_state(repo: &Repo) -> State {
     if paths_in_index
         .as_ref()
         .is_some_and(|paths| !paths.contains(&b"fab/modules.py".to_vec()))
-        && proven_no_parent_has_catalogue(repo)
+        && proven_no_parent_has_catalogue(index)
     {
         return State::Ok;
     }
     staged(
         paths_in_index,
         || {
-            read(
-                repo,
-                &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "fab"],
-                PATH_BYTES,
-            )
-            .and_then(|raw| paths(&raw))
+            index
+                .read(
+                    &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "fab"],
+                    None,
+                    &[],
+                    PATH_BYTES,
+                )
+                .and_then(|raw| paths(&raw))
         },
         // Bind the source to the same index observation as the path set; no symlink or checkout read.
-        || read(repo, &["cat-file", "blob", catalogue_oid?], SOURCE_BYTES),
+        || index.read(&["cat-file", "blob", catalogue_oid?], None, &[], SOURCE_BYTES),
     )
 }
 
@@ -128,12 +98,11 @@ fn staged_state(repo: &Repo) -> State {
 /// in the environment before it writes MERGE_HEAD). An unborn HEAD names no tree at all, so it proves
 /// nothing either: the answer is then false, and the caller keeps the reading that warns. A failed read
 /// proves nothing and is not absence: the answer is then false too.
-fn proven_no_parent_has_catalogue(repo: &Repo) -> bool {
-    let parents = merging_parents(repo);
+fn proven_no_parent_has_catalogue(index: &Index) -> bool {
+    let parents = merging_parents(index.repo());
     !parents.is_empty()
         && parents.iter().all(|parent| {
-            match read(
-                repo,
+            match index.read(
                 &[
                     "ls-tree",
                     "-z",
@@ -142,6 +111,8 @@ fn proven_no_parent_has_catalogue(repo: &Repo) -> bool {
                     "--",
                     "fab/modules.py",
                 ],
+                None,
+                &[],
                 PATH_BYTES,
             ) {
                 Some(raw) => raw.is_empty(),
@@ -199,7 +170,7 @@ fn warning(err: &mut dyn Write, why: &str) {
 
 /// Native rung entry, not an installer or a profile switch.
 pub(super) fn run_staged(repo: &Repo, err: &mut dyn Write) -> i32 {
-    match staged_state(repo) {
+    match staged_state(&Index::open(repo)) {
         State::Ok => 0,
         State::Unknown(why) => {
             warning(err, &why);

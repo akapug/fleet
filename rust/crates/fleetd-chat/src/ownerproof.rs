@@ -433,7 +433,7 @@ pub(crate) fn typed_at(settings: &Settings, place: &str, text: &str, room: Optio
     let path = record_file(settings);
     let (prompts, id) = (owner_prompts(&path).ok()?, record_id(place));
     let his = prompts.named(&id).into_iter().map(|n| &prompts.at(n).row)
-        .any(|p| p.console.as_deref().is_some_and(|there| room.is_none_or(|room| room == there)) && p.place == place && p.not_his.is_none() && p.text == text);
+        .any(|p| p.there.is_none() && p.console.as_deref().is_some_and(|there| room.is_none_or(|room| room == there)) && p.place == place && p.not_his.is_none() && p.text == text);
     (his && !withdrawn(&path).ok()?(&id)).then(|| id.chars().take(ID_SHOWN).collect())
 }
 
@@ -488,7 +488,7 @@ pub(crate) fn card_header(settings: &Settings, row: &Row, reader: &[String]) -> 
     let find = |path: &Path, proves: &dyn Fn(&OwnerRow, &str) -> Option<String>| {
         let (prompts, gone) = (owner_prompts(path).ok()?, withdrawn(path).ok()?);
         prompts.named(place).into_iter().map(|n| &prompts.at(n).row)
-            .filter(|p| p.place == place && p.not_his.is_none() && his_alone(p, &owners) && !gone(&p.id))
+            .filter(|p| p.place == place && p.there.is_none() && p.not_his.is_none() && his_alone(p, &owners) && !gone(&p.id))
             .filter(|p| reader.is_empty() || p.to.as_deref().is_some_and(|to| crate::names::names_match(to, reader)))
             .find_map(|p| proves(p, p.console.as_deref()?))
     };
@@ -555,7 +555,7 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
         .named(short_id)
         .into_iter()
         .map(|n| &prompts.at(n).row)
-        .filter(|p| p.console.is_some() && p.not_his.is_none() && !gone(&p.id));
+        .filter(|p| p.console.is_some() && p.there.is_none() && p.not_his.is_none() && !gone(&p.id));
     let row = hits.next()?;
     if hits.any(|other| other.id != row.id) {
         return None;
@@ -617,7 +617,7 @@ pub fn keep_typed(store: &ChatStore, settings: &Settings, row: &ChatRow, room: &
                      "speaker_by": "console", "device": typed.from.from.word(), "device_name": typed.from.name,
                      "place": {"room": room, "record": place}, "text": text}), &typed.from);
     let kept = keep_row(&crate::ackop::owner_record_path(store, settings), &row)?;
-    if kept && typed.from.is_his() { tell_his_lead(store, &row); }
+    if kept && typed.from.is_his() { he_wrote(store, &row); }
     Ok(kept)
 }
 
@@ -626,20 +626,52 @@ pub fn keep_window(store: &ChatStore, settings: &Settings, to: &str, owner: &str
     let id = record_id(&format!("window/{to}/{ts}/{text}"));
     let row = signed(json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
                      "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": id}, "text": text}), from);
-    if keep_row(&crate::ackop::owner_record_path(store, settings), &row)? { tell_his_lead(store, &row); }
+    if keep_row(&crate::ackop::owner_record_path(store, settings), &row)? { he_wrote(store, &row); }
     Ok(())
 }
 
-/// Write one console row of the record, another person's into the file beside it; false when its id stands there.
+/// What he typed at a joined home, which said so once more after the turn it opened had begun (`outside::prove`).
+pub struct TypedThere<'a> {
+    /// The home as its address names it, its project, and his account there, message and way (`page` or `discord`).
+    pub home: &'a str,
+    pub project: &'a str,
+    pub account: &'a str,
+    pub event: &'a str,
+    pub way: &'a str,
+    /// The second he asked, the room here with the row that asks for him, and the agent it asks.
+    pub since: i64,
+    pub room: &'a str,
+    pub row: &'a str,
+    pub to: &'a str,
+    pub text: &'a str,
+}
+
+/// Keep it as [`keep_typed`] keeps what he typed here, once for one row, with where he typed it
+/// (`fleetd_infra::ownerwords::typed_there`). The row itself stays another home's words.
+pub fn keep_typed_there(store: &ChatStore, said: &TypedThere<'_>) -> Result<bool, String> {
+    let settings = store.settings();
+    let owner = owner_label(&settings).to_lowercase();
+    let row = json!({"id": record_id(said.row), "at": fleetd_infra::time::epoch_ts(said.since), "session": null, "seat": null, "to": said.to,
+                     "speaker": if owner == "the owner" { "owner" } else { &owner }, "speaker_by": "linked", "person": {"id": said.account, "name": owner, "role": "owner", "by": "linked"},
+                     "there": {"home": said.home, "project": said.project, "account": said.account, "way": said.way, "event": said.event},
+                     "place": {"room": said.room, "record": said.row}, "text": said.text});
+    if row.as_object().and_then(fleetd_infra::ownerwords::typed_there).is_none() { return Err("the home did not say all of where he typed it".into()); }
+    let kept = keep_row(&crate::ackop::owner_record_path(store, &settings), &row)?;
+    if kept { he_wrote(store, &row); }
+    Ok(kept)
+}
+
+/// Write one row of the record, another person's into the file beside it; false when its id stands there.
 pub fn keep_row(record: &Path, kept: &Value) -> Result<bool, String> {
-    let another = kept.as_object().is_none_or(fleetd_infra::ownerwords::of_another);
+    let another = kept.as_object().is_none_or(|row| fleetd_infra::ownerwords::of_another(row) && fleetd_infra::ownerwords::typed_there(row).is_none());
     let people = another.then(|| people_path(record));
     let record = people.as_deref().unwrap_or(record);
     let id = kept["id"].as_str().unwrap_or_default();
     let dir = record.parent().ok_or("the record has no folder")?;
     fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let guard = LockGuard::dir_until(dir, Instant::now() + LOCK_WAIT, LOCK_STEP).map_err(|e| format!("{} stayed locked: {e}", dir.display()))?;
-    if record.exists() && !owner_matches(record, id, None)?.is_empty() {
+    if record.try_exists().map_err(|e| format!("{}: {e}", record.display()))? && !owner_matches(record, id, None)?.is_empty() {
+        fleetd_infra::ownerwords::sync_existing(record)?;
         return Ok(false);
     }
     fleetd_infra::ownerwords::append_rows(record, std::slice::from_ref(kept))?;
@@ -647,10 +679,10 @@ pub fn keep_row(record: &Path, kept: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The lead of the seat he wrote to hears of it, after the words are kept.
-fn tell_his_lead(store: &ChatStore, kept: &Value) {
-    if let Some(Err(why)) = kept.as_object().map(|row| crate::ownerrelay::tell_lead(store, row, fleetd_infra::time::now_epoch())) {
-        eprintln!("chat: the lead was not told he wrote to an agent: {why}");
+/// What follows from a word of his, after it is kept (`ownerrelay::he_wrote`).
+fn he_wrote(store: &ChatStore, kept: &Value) {
+    if let Some(Err(why)) = kept.as_object().map(|row| crate::ownerrelay::he_wrote(store, row, fleetd_infra::time::now_epoch())) {
+        eprintln!("chat: {why}");
     }
 }
 
@@ -679,7 +711,7 @@ pub(crate) fn dm_with_did(store: &ChatStore, to: &str, owner: &str, text: &str, 
     let row = json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
                      "device": from.from.word(), "device_name": from.name, "place": {"room": room, "record": place}, "text": what});
     let kept = keep_row(&record, &row)?;
-    if kept && matches!(did, Did::Typed(_)) { tell_his_lead(store, &row); }
+    if kept && matches!(did, Did::Typed(_)) { he_wrote(store, &row); }
     let opts = crate::post::PostOptions { ts_override: Some(ts), row_key: Some(id.clone()), ..Default::default() };
     let sent = crate::post::dm_before(store, to, owner, &text, &opts, |row| {
         if row.id.as_deref() != Some(&place) {
@@ -919,7 +951,8 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
         }
         if let Some(to) = &p.row.console {
             let to = p.row.to.as_ref().map_or_else(|| format!("in {to}"), |seat| format!("to {seat}"));
-            let how = if p.row.phoned { "said by phone" } else { "typed in the signed-in console" };
+            let at = p.row.there.as_ref().map(|home| format!("typed at {home}, signed in there"));
+            let how = if p.row.phoned { "said by phone" } else { at.as_deref().unwrap_or("typed in the signed-in console") };
             lines.push(launder(&format!("    {how}, {to}: fleet chat read --id {}", p.row.place)));
         }
         if let Some(session) = &p.row.session {

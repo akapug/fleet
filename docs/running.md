@@ -9,7 +9,7 @@ Fleet doesn't look for new releases by itself. `fleet --version` says which one 
 1. Run `fleet-upgrade` for the newest release. You can leave `fleetd` and Fab running. If the shell can't find it, paste the three `export` lines of the installer first. A Fleet built from source has no `fleet-upgrade`: in your clone, run `git pull` and `sh scripts/install` instead, then go on with step 2, and in step 4 run `sh scripts/install` again.
 2. Restart the server. Press Ctrl-C in its terminal and start it again with the same command as before. If you use the login service, run `systemctl --user restart fleet-fleetd-current.service`, on a Mac `launchctl kickstart -k gui/$(id -u)/fleet-fleetd-current`.
 3. Restart Fab once its jobs have ended. Stop its process as [Stop or remove Fleet](remove.md) shows, then run `fab init-local` in your project.
-4. Run `fleet-upgrade` once more. It changes nothing now, and it names the server or Fab if one still runs the old release.
+4. Run `fleet-upgrade` once more. It changes nothing now, and on Linux it names the server or Fab if one still runs the old release.
 
 Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and later prints the process numbers for steps 2 and 3. If a setting of yours no longer exists in the new version, `fleetd` says so when it starts and `fleet settings diff` names it.
 
@@ -25,6 +25,8 @@ Releases are not signed yet. `fleet-upgrade` compares the files with the checksu
 
 Keep the disk, not a copy of it, and push often. We copied `~/.fleet` and `~/.fab` to an empty Linux computer with 0.1.11, the same user and paths. Stop Fleet before you copy, and don't start it again on the old computer: two copies that both go on are two Fleets with one name.
 
+After a power cut, the newest chat messages between agents can be missing.
+
 - **Came back:** chat messages, what agents had said and done, the agents' records, projects, teams, settings, keys and Fab's job history.
 - **Came back after one command:** tasks, open questions, seat check-ins, the lane order and dispatches, from 0.1.12 on. Run it once, before Fleet starts for the first time on the new computer:
 
@@ -36,7 +38,7 @@ Keep the disk, not a copy of it, and push often. We copied `~/.fleet` and `~/.fa
 - **Not taken over:** a project whose tasks Fleet keeps in a file of their own under `~/.fab` (a ledger route), because that file is not part of the Fleet's folder.
 - **Did not:** your project folders and lane folders, and any commit or change you hadn't pushed.
 
-There, install the same Fleet and your agent program, and clone your project. Run `fab work claim NAME` for each lane; it starts at main, so `git merge origin/lane/NAME` brings what you pushed. Put back key files you keep outside those two folders. No agent starts until you run `fleet seat resume NAME`.
+There, install the same Fleet and your agent program, and clone your project. Run `fab work claim NAME` for each lane; it starts at main, so `git merge origin/lane/NAME` brings what you pushed. Put back key files you keep outside those two folders. After a restart Fleet may bring agents back by itself, and it takes a new computer for a restarted one. So that none starts before its folders are there, run `fleet settings set seats.seat_wake false --because "moving"` before you stop the old computer. Once the lanes are there, start each agent with `fleet seat resume NAME`, then run the same setting line with `true`.
 
 ## A repository gets a new name
 
@@ -50,7 +52,7 @@ Then rename the repository and change the address in your checkout (`git remote 
 
 ## Start at login
 
-`sh install --service` writes the login service and doesn't start it. On Linux it writes two systemd user units; on a Mac it writes two LaunchAgents, `fleet-fleetd-current.plist` and `fleet-fabd.plist` in `~/Library/LaunchAgents`, named for the units they mirror. To start them, press Ctrl-C where `fleetd` runs, then run the command the installer printed (`systemctl` on Linux, `launchctl bootstrap gui/$(id -u)...` on a Mac). On a Mac the agents also load at your next login by themselves. To run `fleetd` in a terminal again, first stop the service: `systemctl --user stop` and the unit name the installer printed on Linux, `launchctl bootout gui/$(id -u)/fleet-fleetd-current` on a Mac.
+`sh install --service` writes the login service and doesn't start it (`sh install` is the downloaded installer; with the one-line install, end that line in `sh -s -- --service`). On Linux it writes two systemd user units; on a Mac it writes two LaunchAgents, `fleet-fleetd-current.plist` and `fleet-fabd.plist` in `~/Library/LaunchAgents`, named for the units they mirror. To start them, press Ctrl-C where `fleetd` runs, then run the command the installer printed (`systemctl` on Linux, `launchctl bootstrap gui/$(id -u)...` on a Mac). On a Mac the agents also load at your next login by themselves. To run `fleetd` in a terminal again, first stop the service: `systemctl --user stop` and the unit name the installer printed on Linux, `launchctl bootout gui/$(id -u)/fleet-fleetd-current` on a Mac.
 
 With one registered project the service needs no edit. After `fleet projects add`, `fleet land enter` works there at once, without a restart.
 
@@ -74,7 +76,7 @@ In your own terminal the commands find your key by themselves. Elsewhere, for ex
 
 If port 7433 is busy, the first line says `fleetd: console not served`, and the server runs without its web page. Choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`, and restart `fleetd`. To choose the port before the very first start, when `fleet settings` can't answer yet, write it into the settings file yourself: `mkdir -p ~/.fleet/_global && [ ! -e ~/.fleet/_global/settings.json ] && echo '{"console.port": 7434}' > ~/.fleet/_global/settings.json`.
 
-Every other line of the server goes to its log, `~/.fleet/_global/fleetd-front/fleetd.log`. The log of the run before is kept beside it.
+Every other line of a server you started in a terminal goes to its log, `~/.fleet/_global/fleetd-front/fleetd.log`. The log of the run before is kept beside it. Under the login service the lines are in the journal on Linux (`journalctl --user -u fleet-fleetd-current.service`), and in `fleetd.err.log` in that same folder on a Mac.
 
 ## Old sessions: more about cv
 
@@ -97,7 +99,7 @@ fabd --state-root "$HOME/.local/share/fabd" init --if-absent
 fabd --state-root "$HOME/.local/share/fabd" serve
 ```
 
-In another terminal, inside the registered `demo` checkout, use the socket and administrator token only for setup. `me` is the identity (principal) for your client key. `*` grants it all capabilities on this repository. Unset both variables before testing with that key.
+In another terminal, inside the registered `demo` checkout, use the socket and administrator token only for setup. `me` is the identity (principal) for your client key. `*` grants it the everyday capabilities on this repository; some, such as running a job outside the sandbox, are granted by name only. Unset both variables before testing with that key.
 
 ```sh
 export FABD_SOCKET="$HOME/.local/share/fabd/run/fabd.sock"

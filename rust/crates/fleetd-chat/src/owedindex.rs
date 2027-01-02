@@ -569,7 +569,9 @@ impl FoldRow {
             // Legacy and control rows may have no declared target.
             if let Some(dm) = declared.as_deref() {
                 if !ctx.policy.dm_allowed(dm, declared_canon.as_deref(), room, target) {
-                    return None;
+                    // The agent's words to the person of this lane: he has no roster row that could owe them, and they answer him.
+                    let its_own = crate::store::is_person_lane(room) && self.from.as_deref().is_some_and(|from| dm_room(from) == agent_lane(room));
+                    return its_own.then(BTreeSet::new);
                 }
             }
         }
@@ -1890,7 +1892,8 @@ fn room_meld_closed(store: &ChatStore, idx: &mut OwedIndex, room: &str) -> bool 
 /// in-memory [`OweMeta`] without disk span reads or JSON decoding for standard rows. With `comms_mode`,
 /// also resolves closed minted meld rooms (cached per room generation on [`RoomState`]) and loads full
 /// row JSON for open explicit asks (`[ACT]`/`[MELD-INVITE]`); `need_row_text` loads it for every owed row,
-/// which is the one caller that shows the rows and not only counts them.
+/// which is the one caller that shows the rows and not only counts them. With `comms_mode`, a general `Query::To` leaves
+/// out the rows the comms counts never owe (a meld outcome, a closed meld's row, FYI only): their acks are not read.
 pub(crate) fn query_batch_meta_with(
     store: &ChatStore,
     queries: &[Query<'_>],
@@ -1905,25 +1908,36 @@ pub(crate) fn query_batch_meta_with(
     let idx = &mut *idx;
     let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
     let mut files: OpenFiles = HashMap::new();
+    let mut closed_rooms: HashMap<u32, bool> = HashMap::new();
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
         let extra_from = match q {
             Query::From(names) | Query::AsksFrom(names) | Query::FromRid { names, .. } => Some(names),
             Query::To { .. } | Query::LaneAsks(_) => None,
         };
+        let comms_to = comms_mode && matches!(q, Query::To { only_from_fold: None, .. });
         let to_filter = match q {
             Query::To { names, .. } => Some(names),
             _ => None,
         };
         let mut out = Vec::new();
         for s in idx.collect_slots(q) {
+            if comms_to {
+                let (room, never) = (idx.slots[s].room, idx.slots[s].closed_meld_outcome() || idx.slots[s].declared_fyi_only());
+                if never || *closed_rooms.entry(room).or_insert_with(|| {
+                    let name = idx.strings.resolve(room).to_string();
+                    room_meld_closed(store, idx, &name)
+                }) {
+                    continue;
+                }
+            }
             let to = match q {
                 Query::LaneAsks(_) => Some(BTreeSet::new()),
                 _ => resolve_slot_to(store, idx, s, extra_from, &mut acks_by_room, faults),
             };
             let Some(to) = to else { continue };
             let mut owe = idx.meta(s, to);
-            owe.room_meld_closed = comms_mode && !owe.closed_meld_outcome && room_meld_closed(store, idx, &owe.room);
+            owe.room_meld_closed = comms_mode && !comms_to && !owe.closed_meld_outcome && room_meld_closed(store, idx, &owe.room);
             let multi_alias = !owe.room.starts_with(DM_PREFIX)
                 && !owe.has_dm
                 && to_filter.is_some_and(|names| owe.to.iter().filter(|t| names.contains(*t)).count() > 1);
@@ -2017,7 +2031,7 @@ mod tests {
         let verdict = row("100000000003", "bob", &late, agreed(), "meld-178-one-judge", None);
         // One store per case: its rooms hold that case's rows alone, so each case stands on its own.
         let mk = |n: u32| -> ChatStore {
-            let root = std::env::temp_dir().join(format!("chat-one-judge-{}-{}-{n}", std::process::id(), crate::cursor::now_ns()));
+            let root = std::env::temp_dir().join(format!("chat-one-judge-{}-{}-{n}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap()));
             let store = ChatStore::new(root.join("chat"), root.join("global"));
             store.ensure_dirs().unwrap();
             crate::testkit::write_roster(&store, json!({"alice": {}, "bob": {}}));
@@ -2026,7 +2040,7 @@ mod tests {
                 let room = a["room"].as_str().unwrap_or("main").to_string();
                 let typed: crate::types::ChatRow = serde_json::from_value(a.clone()).unwrap();
                 store.append_row(&room, &typed).unwrap();
-                let _ = crate::rows::read_checked(&store, &room);
+                let _ = crate::rows::read_checked_render(&store, &room);
             }
             let mut asks_map = serde_json::Map::new();
             for a in &asks {
@@ -2049,7 +2063,7 @@ mod tests {
                 let room = r.get("room").and_then(Value::as_str).unwrap_or("main").to_string();
                 let typed: crate::types::ChatRow = serde_json::from_value(r.clone()).unwrap();
                 store.append_row(&room, &typed).unwrap();
-                let _ = crate::rows::read_checked(store, &room);
+                let _ = crate::rows::read_checked_render(store, &room);
             }
             let mut faults = Vec::new();
             store_index(&store.chat_dir).lock().unwrap_or_else(|e| e.into_inner()).catch_up(store, &mut faults);
@@ -2101,7 +2115,7 @@ mod tests {
     #[test]
     fn explicit_answer_cannot_settle_another_id_by_naming_its_sender() {
         use serde_json::json;
-        let root = std::env::temp_dir().join(format!("chat-explicit-{}-{}", std::process::id(), crate::cursor::now_ns()));
+        let root = std::env::temp_dir().join(format!("chat-explicit-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap()));
         let store = ChatStore::new(root.join("chat"), root.join("global"));
         store.ensure_dirs().unwrap();
         {
@@ -2126,7 +2140,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-parity-tooth-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2210,7 +2224,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-dm-privacy-v3-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dm")).unwrap();
@@ -2284,7 +2298,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-7df0ea0fc148-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("rooms")).unwrap();
@@ -2342,7 +2356,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-ackmap-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("rooms")).unwrap();
@@ -2389,7 +2403,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "fleetd-owedindex-dm-cross-{sender}-{recip}-{}-{}",
                 std::process::id(),
-                crate::cursor::now_ns()
+                fleetd_infra::time::unix_now_ns().unwrap()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let store = ChatStore::new(&dir, &dir);
@@ -2458,7 +2472,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-t948-prose-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("rooms")).unwrap();
@@ -2493,14 +2507,14 @@ mod tests {
         assert_eq!(res[0][0].to, BTreeSet::from(["worker-a".to_string()]));
     }
 
-    /// danger: stuck: a .reborn window retention cut on one active room caused OwedIndex to clear_all and rescan the entire chat store from byte 0
+    /// danger: revert: a .reborn window retention cut on one active room caused OwedIndex to clear_all and rescan the entire chat store from byte 0
     #[test]
     fn reborn_window_cut_rebases_owed_index_without_full_store_rescan() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-reborn-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("rooms")).unwrap();

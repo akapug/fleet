@@ -1,5 +1,5 @@
 
-use super::{pyrepr, repr, Halt};
+use super::{repr, Halt};
 use crate::clock;
 use crate::record::{self, Record, Row};
 use crate::settings::Settings;
@@ -10,29 +10,24 @@ use fleetd_infra::plural::plural;
 use crate::Tasks;
 use serde_json::{Map, Value};
 use std::fs;
-use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const AWAY_USAGE: &str = concat!(
     "usage: fleet away [off|status]   (or: fleet back)\n",
-    "Tells every agent that the owner is away: they go on by themselves. off ends it, status only reads it.\n",
+    "Notes that the owner is gone, for the rows that wait for his return. off ends it, status only reads it.\n",
     "example: fleet away",
 );
 pub(crate) const BACK_USAGE: &str = concat!(
     "usage: fleet back\n",
-    "Ends away and prints the report of that time: what landed, what is open, who stayed quiet.\n",
+    "Ends away and prints the report of that time: what landed and what is open.\n",
     "example: fleet back",
 );
 pub(crate) const WHOAMI_USAGE: &str =
     "usage: fleet whoami\n       fleet whoami note <text...> [--topic T] [--supersedes <note-name>]";
 const NOTE_USAGE: &str =
     "usage: fleet whoami note <text...> [--topic T] [--supersedes <note-name>]";
-pub(crate) const CENSUS_MOVED: &str = "fleet away census: retired; its census is the morning report's quiet line, printed by `fleet back` on your return and any time by `fab goal report --since 12h`";
-const LOUD_NAMED: usize = 5;
-const UNREAD_NAMED: usize = 3;
-const SESSION_CHARS: usize = 8;
-
 /// One posture verb: `verb` is `fleet away`, `fleet back` or `fleet whoami`, already past its help and flag gates.
 pub(crate) fn command(t: &Tasks, verb: &str, args: &[String], seat: Option<&str>) -> Say {
     let st = match Settings::load(t.root()) {
@@ -75,32 +70,12 @@ struct Posture<'a> {
     st: &'a Settings,
 }
 
-enum Notice {
-    Set {
-        text: String,
-        by: String,
-        door: String,
-        ts: Option<String>,
-    },
-    None,
-    Unknown(String),
-    Ignored(String),
-}
-
 impl Posture<'_> {
     fn marker(&self) -> PathBuf {
         owneraway::path(&self.chat)
     }
 
-    fn notice_path(&self) -> PathBuf {
-        self.chat.join(&self.st.notice_file)
-    }
-
     fn away(&self, say: &mut Say, args: &[String], seat: Option<&str>, t: &Tasks) -> i32 {
-        if args.first().is_some_and(|a| a == "census") {
-            say.err(CENSUS_MOVED);
-            return 2;
-        }
         if args.len() > 1
             || args
                 .first()
@@ -110,9 +85,7 @@ impl Posture<'_> {
             return 2;
         }
         if args.first().is_some_and(|a| a == "status") {
-            for line in self.status_lines() {
-                say.out(&line);
-            }
+            say.out(&self.status_line());
             return 0;
         }
         if !args.is_empty() {
@@ -134,12 +107,6 @@ impl Posture<'_> {
             } else {
                 say.out(&said("fleet back", "back (no away flag was set)"));
             }
-            if let Notice::Set { text, .. } = self.read_notice() {
-                say.out(&format!(
-                    "your fleet notice is still showing to agents: {} — clear it from the web console",
-                    quote(&text)
-                ));
-            }
             return 0;
         }
         match self.declare(seat) {
@@ -155,7 +122,7 @@ impl Posture<'_> {
                 0
             }
             Ok(None) => {
-                say.out("away — the progress chart will show on agent stops while you are out");
+                say.out("noted: gone. Rows that wait for your return wake when you write again.");
                 say.out("say `fleet back` when you return");
                 0
             }
@@ -173,65 +140,6 @@ impl Posture<'_> {
         })
     }
 
-    fn read_notice(&self) -> Notice {
-        let path = self.notice_path();
-        let file = match open_unfollowed(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Notice::None,
-            Err(e) => {
-                return Notice::Unknown(format!(
-                    "cannot read the notice at {}: {}",
-                    path.display(),
-                    strerror(&e)
-                ))
-            }
-        };
-        let mut raw = Vec::new();
-        let unreadable = |class: &str| {
-            Notice::Unknown(format!(
-                "the notice at {} is unreadable ({class})",
-                path.display()
-            ))
-        };
-        if file
-            .take(self.st.notice_read_bytes as u64)
-            .read_to_end(&mut raw)
-            .is_err()
-        {
-            return unreadable("OSError");
-        }
-        let Ok(text) = String::from_utf8(raw) else {
-            return unreadable("UnicodeDecodeError");
-        };
-        let rec: Value = match fleetd_infra::json::decode(text.as_bytes()) {
-            Ok(rec) => rec,
-            Err(_) => return unreadable("JSONDecodeError"),
-        };
-        let words = rec.get("text").and_then(Value::as_str).unwrap_or("");
-        if words.trim().is_empty() || words.chars().count() > self.st.notice_max {
-            return Notice::Unknown(
-                "the notice file does not hold a notice this console wrote".into(),
-            );
-        }
-        let door = rec.get("door");
-        let Some(door) = door.and_then(Value::as_str).filter(|d| self.owner_rail(d)) else {
-            return Notice::Ignored(format!(
-                "the file names door {}, which is not one of the owner's doors",
-                pyrepr(door)
-            ));
-        };
-        Notice::Set {
-            text: words.to_owned(),
-            by: rec
-                .get("by")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            door: door.to_owned(),
-            ts: rec.get("ts").and_then(Value::as_str).map(str::to_owned),
-        }
-    }
-
     fn owner_rail(&self, door: &str) -> bool {
         owneraway::is_owner_rail(door, &self.st.prompt_door_prefix)
     }
@@ -242,8 +150,8 @@ impl Posture<'_> {
             .filter(|s| !prefix.is_empty() && !s.is_empty())
     }
 
-    fn status_lines(&self) -> [String; 2] {
-        let first = match owneraway::read(&self.chat) {
+    fn status_line(&self) -> String {
+        match owneraway::read(&self.chat) {
             owneraway::Flag::Away { by, via, since } => {
                 let ts = since.map(clock::iso);
                 let where_ = match via.as_deref() {
@@ -259,265 +167,20 @@ impl Posture<'_> {
                     by.as_deref().unwrap_or("an unnamed process")
                 )
             }
-            owneraway::Flag::Present => "away:   not marked away".into(),
+            owneraway::Flag::Present => {
+                let store = fleetd_chat::store::resolve_chat_store(self.root, Some((&self.chat, self.root)));
+                let read = fleetd_chat::whereheis::read(&store, fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64()) as i64);
+                format!("away:   not marked away; where: {} ({})", read.place.word(), read.why)
+            }
             owneraway::Flag::Unknown(why) => {
                 format!("away:   UNKNOWN ({why}); this is not the same as present")
             }
-        };
-        let second = match self.read_notice() {
-            Notice::Set { text, by, door, ts } => format!(
-                "notice: {}, set {} by {} from {}",
-                quote(&text),
-                ts.as_deref()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or("at an unknown time"),
-                if by.is_empty() { "the owner" } else { &by },
-                match self.prompt_seat(&door) {
-                    Some(seat) => format!("owner prompt in {seat}"),
-                    None => format!("the {door} console"),
-                }
-            ),
-            Notice::None => "notice: none".into(),
-            Notice::Ignored(why) => format!("notice: IGNORED ({why}); agents are not shown it"),
-            Notice::Unknown(why) => {
-                format!("notice: UNKNOWN ({why}); this is not the same as none")
-            }
-        };
-        [first, second]
+        }
     }
 
     fn morning(&self, t: &Tasks, since: f64) -> Vec<String> {
         report_lines(t, self.st, since)
             .unwrap_or_else(|why| vec![format!("goals and tasks: UNKNOWN — {why}")])
-    }
-
-    fn quiet_roots(&self) -> Result<Vec<PathBuf>, &'static str> {
-        let bound: Vec<PathBuf> = self
-            .st
-            .quiet_roots
-            .iter()
-            .filter(|r| r.starts_with('/'))
-            .map(PathBuf::from)
-            .collect();
-        if !bound.is_empty() {
-            return Ok(bound);
-        }
-        if self.st.hook_homes.is_empty() {
-            return Err("no transcript root is bound (follow.quiet_roots) and door.hook_homes names no config home");
-        }
-        let fleet_home = self.root.parent().unwrap_or(self.root);
-        let mut out: Vec<PathBuf> = Vec::new();
-        for home in fleetd_seats::home::config_homes(&self.st.hook_homes, fleet_home) {
-            if let Ok(real) = fs::canonicalize(home.join("projects")) {
-                if real.is_dir() && !out.contains(&real) {
-                    out.push(real);
-                }
-            }
-        }
-        if out.is_empty() {
-            return Err("no config home door.hook_homes names holds a projects directory");
-        }
-        Ok(out)
-    }
-
-    fn quiet_line(&self, since: f64, until: f64) -> String {
-        let roots = match self.quiet_roots() {
-            Ok(roots) => roots,
-            Err(why) => return format!("seats quiet while you were away: UNKNOWN — {why}"),
-        };
-        let (mut sessions, mut loud, mut unknown, mut unread) = (
-            0usize,
-            Vec::<(String, usize)>::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        for root in &roots {
-            if !root.is_dir() {
-                unread.push(root.display().to_string());
-                continue;
-            }
-            let Ok(paths) = transcripts(root) else {
-                unread.push(root.display().to_string());
-                continue;
-            };
-            for path in paths {
-                let name: String = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().chars().take(SESSION_CHARS).collect())
-                    .unwrap_or_default();
-                let meta = match fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        unknown.push(name);
-                        continue;
-                    }
-                };
-                if mtime(&meta) < since {
-                    continue;
-                }
-                match self.narration(&path, since, until) {
-                    None => unknown.push(name),
-                    Some(n) => {
-                        sessions += 1;
-                        if n > 0 {
-                            match loud.iter_mut().find(|(k, _)| *k == name) {
-                                Some(slot) => slot.1 = n,
-                                None => loud.push((name, n)),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut tail = String::new();
-        if !unknown.is_empty() {
-            tail = format!(
-                " ({} session{} UNKNOWN: {})",
-                unknown.len(),
-                plural(unknown.len()),
-                unknown
-                    .iter()
-                    .take(LOUD_NAMED)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        if !unread.is_empty() {
-            tail += &format!(
-                " ({} transcript root{} unreadable: {})",
-                unread.len(),
-                plural(unread.len()),
-                unread
-                    .iter()
-                    .take(UNREAD_NAMED)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        let roots_said = format!(
-            " across {} transcript root{}",
-            roots.len(),
-            plural(roots.len())
-        );
-        if !loud.is_empty() {
-            let total: usize = loud.iter().map(|(_, n)| n).sum();
-            let mut top = loud.clone();
-            top.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let top: Vec<String> = top
-                .iter()
-                .take(LOUD_NAMED)
-                .map(|(k, n)| format!("{k} {n}"))
-                .collect();
-            return format!(
-                "seats quiet while you were away: NO — {total} narrating text block{} in {} of {sessions} sessions ({}){roots_said}{tail}",
-                plural(total),
-                loud.len(),
-                top.join(", ")
-            );
-        }
-        if (!unknown.is_empty() || !unread.is_empty()) && sessions == 0 {
-            return format!("seats quiet while you were away: UNKNOWN{tail}");
-        }
-        if !unknown.is_empty() || !unread.is_empty() {
-            return format!(
-                "seats quiet while you were away: UNKNOWN — no narration in the {sessions} session{} read{roots_said}; the rest unread{tail}",
-                plural(sessions)
-            );
-        }
-        format!("seats quiet while you were away: yes — no narration in {sessions} session{}{roots_said}", plural(sessions))
-    }
-
-    fn narration(&self, path: &Path, since: f64, until: f64) -> Option<usize> {
-        let mut file = fleetd_infra::transcript::open_own(path).ok()?;
-        let size = file.metadata().ok()?.len();
-        let start = self.window_start(&mut file, size, since).ok()?;
-        if size.saturating_sub(start) > self.st.census_max_scan_bytes {
-            return None;
-        }
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let marker = self.st.turn_marker.trim();
-        let mut reader = io::BufReader::new(file.take(self.st.census_max_scan_bytes.saturating_add(1)));
-        let (mut n, mut raw, mut scanned) = (0, Vec::new(), 0u64);
-        loop {
-            raw.clear();
-            let got = reader.read_until(b'\n', &mut raw).ok()?;
-            if got == 0 {
-                break;
-            }
-            scanned = scanned.saturating_add(got as u64);
-            if scanned > self.st.census_max_scan_bytes {
-                return None;
-            }
-            if !contains(&raw, b"\"assistant\"") {
-                continue;
-            }
-            let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(&raw) else {
-                continue;
-            };
-            if rec.get("type").and_then(Value::as_str) != Some("assistant") {
-                continue;
-            }
-            match record_epoch(rec.get("timestamp")) {
-                Some(at) if since <= at && at <= until => {}
-                _ => continue,
-            }
-            let content = rec
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array);
-            for block in content.into_iter().flatten() {
-                if block.get("type").and_then(Value::as_str) != Some("text") {
-                    continue;
-                }
-                let text = match block.get("text") {
-                    Some(Value::String(s)) => s.trim().to_owned(),
-                    None | Some(Value::Null) => String::new(),
-                    Some(other) => super::py(Some(other)).trim().to_owned(),
-                };
-                if text.is_empty()
-                    || text == marker
-                    || (!text.contains('\n') && text.chars().count() <= self.st.ending_max_chars)
-                {
-                    continue;
-                }
-                n += 1;
-            }
-        }
-        Some(n)
-    }
-
-    fn window_start(&self, file: &mut fs::File, size: u64, since: f64) -> io::Result<u64> {
-        let (mut lo, mut hi) = (0u64, size);
-        while hi - lo > self.st.quiet_probe_bytes {
-            let mid = lo + (hi - lo) / 2;
-            file.seek(SeekFrom::Start(mid))?;
-            let mut reader = io::BufReader::new(&mut *file);
-            let mut raw = Vec::new();
-            reader.read_until(b'\n', &mut raw)?;
-            let mut at = None;
-            for _ in 0..self.st.quiet_probe_lines {
-                raw.clear();
-                if reader.read_until(b'\n', &mut raw)? == 0 {
-                    break;
-                }
-                at = match fleetd_infra::json::decode::<Value>(&raw) {
-                    Ok(Value::Object(rec)) => record_epoch(rec.get("timestamp")),
-                    _ => None,
-                };
-                if at.is_some() {
-                    break;
-                }
-            }
-            if at.is_none_or(|at| at >= since) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        Ok(lo)
     }
 
     fn whoami(&self, say: &mut Say, args: &[String]) -> Result<i32, Halt> {
@@ -642,7 +305,6 @@ impl Posture<'_> {
         }
     }
 
-    // writes: fleet's own
     fn add_note(&self, text: &str, topic: &str, supersedes: &str) -> Result<String, Halt> {
         if let Some(same) = self
             .notes()
@@ -802,12 +464,10 @@ struct Note {
 
 pub(crate) fn report_lines(t: &Tasks, st: &Settings, since: f64) -> Result<Vec<String>, String> {
     let until = clock::now();
-    let mut lines = t.with_record(|r| {
+    t.with_record(|r| {
         r.refresh()?;
         report(r, st, since, until)
-    })?;
-    lines.push(Posture { root: t.root(), chat: t.chat_dir(), st }.quiet_line(since, until));
-    Ok(lines)
+    })
 }
 
 fn report(r: &Record, st: &Settings, since: f64, until: f64) -> Result<Vec<String>, String> {
@@ -957,55 +617,6 @@ fn open_unfollowed(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn transcripts(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut top: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-    let mut subdirs = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = fleetd_infra::transcript::stem(&name) {
-                let path = entry.path();
-                if !fleetd_infra::transcript::is_packed(&path) || !top.contains_key(stem) {
-                    top.insert(stem.to_owned(), path);
-                }
-            }
-        } else if kind.is_dir() {
-            subdirs.push(entry.path());
-        }
-    }
-    let mut out: Vec<PathBuf> = top.into_values().collect();
-    for dir in subdirs {
-        let mut inner: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-        for sub in fs::read_dir(dir)? {
-            let sub = sub?;
-            if !sub.file_type()?.is_file() {
-                continue;
-            }
-            let name = sub.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = fleetd_infra::transcript::stem(&name) {
-                let path = sub.path();
-                if !fleetd_infra::transcript::is_packed(&path) || !inner.contains_key(stem) {
-                    inner.insert(stem.to_owned(), path);
-                }
-            }
-        }
-        out.extend(inner.into_values());
-    }
-    Ok(out)
-}
-
-fn record_epoch(ts: Option<&Value>) -> Option<f64> {
-    let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts?.as_str()?)?;
-    let (secs, nanos) = at.unix_parts();
-    Some(secs as f64 + f64::from(nanos) / 1e9)
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 fn take_flag(args: &mut Vec<String>, flag: &str) -> String {
     let Some(i) = args.iter().position(|a| a == flag) else {
         return String::new();
@@ -1043,10 +654,6 @@ fn slug(s: &str) -> String {
     } else {
         out
     }
-}
-
-fn quote(text: &str) -> String {
-    format!("“{text}”")
 }
 
 fn or_dash<'a>(s: &'a str, dash: &'a str) -> &'a str {
@@ -1105,25 +712,13 @@ mod hardening_w3_tests {
     use super::*;
 
     #[test]
-    fn narration_profile_and_notes_refuse_symlinks() {
+    fn profile_and_notes_refuse_symlinks() {
         let dir = std::env::temp_dir().join(format!("g5-w3-posture-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let notes_dir = dir.join("know-your-user").join("notes");
         std::fs::create_dir_all(&notes_dir).unwrap();
         let st = Settings::from_values(&Map::new()).unwrap();
         let posture = Posture { root: &dir, chat: dir.join("chat"), st: &st };
-
-        let real_tx = dir.join("tx.jsonl");
-        let link_tx = dir.join("tx-link.jsonl");
-        let row = serde_json::json!({
-            "type": "assistant",
-            "timestamp": "2026-11-30T00:53:20Z",
-            "message": {"content": [{"type": "text", "text": "line one\nline two"}]},
-        });
-        std::fs::write(&real_tx, format!("{row}\n")).unwrap();
-        std::os::unix::fs::symlink(&real_tx, &link_tx).unwrap();
-        assert_eq!(posture.narration(&real_tx, 0.0, 2e9), Some(1));
-        assert!(posture.narration(&link_tx, 0.0, 2e9).is_none());
 
         let real_prof = dir.join("secret-profile.json");
         std::fs::write(
@@ -1139,43 +734,6 @@ mod hardening_w3_tests {
         std::os::unix::fs::symlink(&real_note, notes_dir.join("note-001.md")).unwrap();
         assert!(posture.notes().is_empty());
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_packed_transcript_is_scanned_by_quiet_line() {
-        use fleetd_infra::transcript::stored_frame;
-
-        let dir = std::env::temp_dir().join(format!("g5-posture-packed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let proj = dir.join("proj-a");
-        std::fs::create_dir_all(&proj).unwrap();
-        let st = Settings::from_values(&Map::new()).unwrap();
-        let posture = Posture { root: &dir, chat: dir.join("chat"), st: &st };
-
-        let row = serde_json::json!({
-            "type": "assistant",
-            "timestamp": "2026-11-30T00:53:20Z",
-            "message": {"content": [{"type": "text", "text": "line one\nline two"}]},
-        });
-        let plain = format!("{row}\n");
-        let packed = proj.join("sess-1.jsonl.zst");
-        std::fs::write(&packed, stored_frame(plain.as_bytes())).unwrap();
-
-        let listed = transcripts(&dir).unwrap();
-        assert_eq!(listed, vec![packed.clone()], "transcripts() must list packed .jsonl.zst: {listed:?}");
-        assert_eq!(posture.narration(&packed, 0.0, 2e9), Some(1), "narration() must count packed narrating block");
-
-        // When plain sibling also exists, transcripts() deduplicates to the plain path (open_own joins both).
-        let plain_path = proj.join("sess-1.jsonl");
-        std::fs::write(&plain_path, &plain).unwrap();
-        let deduped = transcripts(&dir).unwrap();
-        assert_eq!(deduped, vec![plain_path.clone()], "transcripts() must dedup plain over packed: {deduped:?}");
-
-        // Corrupt zst must return None (UNKNOWN).
-        std::fs::remove_file(&plain_path).unwrap();
-        std::fs::write(&packed, b"corrupt-zst").unwrap();
-        assert_eq!(posture.narration(&packed, 0.0, 2e9), None, "corrupt zst must return None");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

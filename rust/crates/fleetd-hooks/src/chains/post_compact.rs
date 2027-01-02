@@ -34,6 +34,7 @@ impl ProductionRuleHost {
         {
             return Ok(());
         }
+        let stamp = crate::settle::prompt::context_stamp(&seen_dir, sid);
         if !crate::settle::prompt::claim_post_compact_tool(&seen_dir, sid) {
             return Ok(());
         }
@@ -46,7 +47,7 @@ impl ProductionRuleHost {
             return Err(err);
         }
         if let Some(digest) = rendered.pinned_block {
-            after.extend(crate::settle::prompt::session_pinned_effect(sid, &digest));
+            after.extend(crate::settle::prompt::session_pinned_effect_at(sid, &digest, Some(stamp)));
         }
         Ok(())
     }
@@ -76,6 +77,53 @@ impl ProductionRuleHost {
             staged_notes.push(text);
         } else {
             staged_notes.extend(parts);
+        }
+    }
+
+    pub(super) fn post_compact_seen_digest(
+        &self,
+        call: &Call,
+        lane: &crate::pinned::PinnedLane,
+        pinned_cfg: &crate::pinned::PinnedConfig,
+        prompt_budget: usize,
+        seat: Option<&str>,
+        fallback: &str,
+    ) -> String {
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        let cwd = call.payload().get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let is_agy = call
+            .payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let live = self.live_settings();
+        let loaded = crate::static_notes::StaticLoaded::load(
+            &self.config.global_dir,
+            self.config.front_state_root(),
+            &live,
+            environ,
+            seat,
+            cwd,
+            is_agy,
+        );
+        let mut filtered = lane.clone();
+        filtered
+            .always
+            .retain(|entry| !loaded.covers(&entry.id, &entry.gloss, &entry.statement));
+        if filtered.always.is_empty() {
+            return fallback.to_owned();
+        }
+        let Ok(mut admitted) = pinned_admission(&filtered, &[], pinned_cfg) else {
+            return fallback.to_owned();
+        };
+        if prompt_budget > 0 {
+            admitted.by_prompt = true;
+        }
+        let lines = render_pinned(&admitted, pinned_cfg);
+        if lines.is_empty() {
+            fallback.to_owned()
+        } else {
+            crate::settle::prompt::pinned_digest(&lines.join("\n"))
         }
     }
 
@@ -136,6 +184,7 @@ impl ProductionRuleHost {
         let Some(mut lane) = self.lane.build_pinned_lane(project) else {
             return Ok(());
         };
+        let canonical_lane = lane.clone();
         if prompt_budget > 0 {
             crate::pinned::order_by_prompt(&mut lane.always, prompt);
             pinned_cfg.pinned_budget = crate::inject_format::prompt_pinned_budget(
@@ -163,13 +212,16 @@ impl ProductionRuleHost {
         }
         let text = lines.join("\n");
         let digest = crate::settle::prompt::pinned_digest(&text);
-        // If `first-turn.txt` already delivered every pinned line, stamp `seen.pinned` so later
-        // prompts in the same context do not duplicate the 18 standing rules.
+        let seen_digest = self.post_compact_seen_digest(
+            call,
+            &canonical_lane,
+            &pinned_cfg,
+            prompt_budget,
+            rendered.seat.as_deref(),
+            &digest,
+        );
         if !restored.is_empty() && crate::answer_limit::unsaid(&text, &restored).is_empty() {
-            rendered.pinned = text.len();
-            rendered.pinned_block = Some(digest);
-            rendered.fired_pinned = delivered_ids.clone();
-            rendered.fired.extend(delivered_ids);
+            rendered.pinned_block = Some(seen_digest);
             return Ok(());
         }
         if !compact_pending {
@@ -185,10 +237,21 @@ impl ProductionRuleHost {
             crate::answer_limit::unsaid(&text, &restored)
         };
         rendered.pinned = remainder.len();
-        rendered.pinned_block = Some(digest);
-        rendered.fired_pinned = delivered_ids.clone();
-        rendered.fired.extend(delivered_ids);
+        rendered.pinned_block = Some(seen_digest);
         if !remainder.is_empty() {
+            let fired_ids = if restored.is_empty() {
+                delivered_ids
+            } else {
+                delivered_ids
+                    .into_iter()
+                    .filter(|id| {
+                        let slug = id.split_once(':').map_or(id.as_str(), |(_, s)| s);
+                        remainder.contains(slug)
+                    })
+                    .collect()
+            };
+            rendered.fired_pinned = fired_ids.clone();
+            rendered.fired.extend(fired_ids);
             self.push_first_turn_notes(call, remainder, judgment, staged_notes);
         }
         Ok(())

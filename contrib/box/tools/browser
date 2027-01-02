@@ -1,0 +1,28 @@
+#!/bin/bash
+# a browser for agents, without a window: Chromium, driven by the command agent-browser
+set -euo pipefail
+check() { local a c; a=$(agent-browser --version); c=$(chromium --version); echo "$a, $c"; }
+[ "${1:-}" != --check ] || { check; exit; }
+# Its version is two: agent-browser's, and after a slash that of Playwright, which brings its own Chromium.
+v=${BOX_TOOL_VERSION:-latest/latest}
+npm install -g --no-fund --no-audit "agent-browser@${v%/*}"
+PLAYWRIGHT_BROWSERS_PATH=/opt/browser npx -y "playwright@${v#*/}" install --with-deps --only-shell chromium
+useradd --system --no-create-home --shell /usr/sbin/nologin browser 2>/dev/null || id browser >/dev/null
+# In a plain container Chromium cannot build its own wall between a page and the machine. So it runs as a user of its own,
+# who can read nothing of the agents': their keys and their work are theirs alone. The agents may act as that user, and as no other.
+echo 'agent ALL=(browser) NOPASSWD: ALL' >/etc/sudoers.d/browser && chmod 440 /etc/sudoers.d/browser
+cat >/usr/local/bin/chromium <<'E'
+#!/bin/bash
+exe=$(ls /opt/browser/chromium_headless_shell-*/*/*headless*shell | tail -1)
+if [ "$(id -u)" = 0 ]; then as=(setpriv --reuid browser --regid browser --clear-groups)
+# A box started with no-new-privileges lets nobody become another user. The box is the wall then: start it so only with its keys outside.
+elif grep -q '^NoNewPrivs:.*1' /proc/self/status; then as=()
+else as=(sudo -nu browser); fi
+as+=(env HOME=/tmp/browser)
+for a; do case $a in --user-data-dir=*) mkdir -p "${a#*=}" && chmod 1777 "${a#*=}" ;; esac; done
+"${as[@]}" mkdir -p /tmp/browser
+"${as[@]}" unshare -Ur true 2>/dev/null || set -- --no-sandbox "$@"
+exec "${as[@]}" "$exe" "$@"
+E
+chmod 755 /usr/local/bin/chromium
+check

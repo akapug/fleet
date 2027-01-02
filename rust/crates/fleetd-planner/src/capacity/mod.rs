@@ -584,6 +584,10 @@ impl Inputs {
         self.credit.gate(seat, self.seat_family(seat).ok().as_deref())
     }
 
+    pub fn ask_gate(&self, seat: &str) -> Option<String> {
+        ask_gate_of(&self.credit, seat, self.seat_family(seat).ok().as_deref())
+    }
+
     /// These inputs with `activity` read: a budget concentrates on the split seats spending it.
     pub fn with_activity(mut self, activity: Activity) -> Inputs {
         self.activity = Some(activity);
@@ -1415,6 +1419,54 @@ fn bind_share(limit: Limit, source: String, share: Option<&Share>) -> (Limit, St
     }
 }
 
+pub const MIN_ASK_CREDIT: f64 = 5.;
+
+/// The arm the ask gate last said no under, per seat ("gate": [`crate::apicredit::Credit::gate`] spoke; "thin": under [`MIN_ASK_CREDIT`] prepaid left).
+static ASK_GATE_SAID: OnceLock<Mutex<BTreeMap<String, &'static str>>> = OnceLock::new();
+
+fn ask_gate_said() -> &'static Mutex<BTreeMap<String, &'static str>> {
+    ASK_GATE_SAID.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Whether the ask gate's no for `seat` under `arm` is said now: once per arm, again when the arm
+/// changed or the seat was let go ([`ask_gate_of`] forgets it then). A lock that will not read says
+/// rather than silences: the skip must stay observable.
+fn ask_gate_say(seat: &str, arm: &'static str) -> bool {
+    let Ok(mut said) = ask_gate_said().lock() else { return true };
+    if said.get(seat) == Some(&arm) {
+        return false;
+    }
+    said.insert(seat.to_owned(), arm);
+    true
+}
+
+/// The seat is let go (no key names it, or it reads room again): a later shut is said again.
+fn ask_gate_unsay(seat: &str) {
+    if let Ok(mut said) = ask_gate_said().lock() {
+        said.remove(seat);
+    }
+}
+
+/// [`Inputs::ask_gate`]'s check over a [`crate::apicredit::Credit`] already read and the seat's family — for a reader that loaded the credit itself and holds no `Inputs` (the landing door's seat pick, `fleetd-front`'s `seat_reads`).
+pub fn ask_gate_of(credit: &crate::apicredit::Credit, seat: &str, family: Option<&str>) -> Option<String> {
+    let (arm, why) = match credit.gate(seat, family) {
+        Some(why) => ("gate", why),
+        None => match credit.remaining(seat, family) {
+            Some(left) if left < MIN_ASK_CREDIT => {
+                ("thin", format!("api credit {seat}: {left:.2} dollars of its prepaid credit left"))
+            }
+            _ => {
+                ask_gate_unsay(seat);
+                return None;
+            }
+        },
+    };
+    if ask_gate_say(seat, arm) {
+        eprintln!("ask-gate: {seat} may not be asked now: {why}");
+    }
+    Some(why)
+}
+
 /// The register the capacity reading uses ([`register_dir`]).
 pub fn read_register_with_front(root: &Path, s: &Settings) -> Result<BTreeMap<String, Seat>, String> {
     read_register(&register_dir(root, s), s)
@@ -2177,6 +2229,16 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert!(!register_file_cache().lock().unwrap().contains_key(&gone_path));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ask_gate_says_its_no_once_per_arm_and_again_after_release() {
+        assert!(ask_gate_say("ask-say-seat", "thin"));
+        assert!(!ask_gate_say("ask-say-seat", "thin"), "the same no is not said twice");
+        assert!(ask_gate_say("ask-say-seat", "gate"), "another arm is another no");
+        assert!(!ask_gate_say("ask-say-seat", "gate"));
+        ask_gate_unsay("ask-say-seat");
+        assert!(ask_gate_say("ask-say-seat", "thin"), "let go and shut again is said again");
     }
 }
 

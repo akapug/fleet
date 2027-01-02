@@ -11,7 +11,7 @@
 //!
 //! A fenced unit (gc.protected_paths, or a release-owned subtree, `RELEASE_OWNED`) is refused when the pass selects
 //! candidates, so the dry preview and its manifest never propose what an apply would refuse, and refused again at
-//! delete(). Each root (the configured one, then every registered per-mount trash, or only the roots --root names) writes
+//! delete_unchanged(). Each root (the configured one, then every registered per-mount trash, or only the roots --root names) writes
 //! its own manifest; the report carries each root's manifest and totals (`roots`) and their sum (`roots_totals`) beside
 //! the first root's fields.
 //!
@@ -456,13 +456,9 @@ pub fn fenced(unit: &Unit, fences: &[PathBuf]) -> Option<String> {
     crate::prune::is_protected(&unit.path, fences).then(|| format!("PROTECTED {} (gc.protected_paths)", unit.path.display()))
 }
 
-/// Remove one scanned unit via strict `root_fd`-first no-follow descent and fd-pinned traversal. -> bytes freed.
-pub fn delete(unit: &Unit, root: &str, fences: &[PathBuf]) -> Result<u64, Why> {
-    delete_unchanged(unit, root, fences, None)
-}
-
-/// `delete`, refusing at the first node (read on descent, before it is unlinked) whose ctime is later than
-/// `changed_after`, the read time of the dry pass a reviewer approved.
+/// Remove one scanned unit via strict `root_fd`-first no-follow descent and fd-pinned traversal. -> bytes freed,
+/// refusing at the first node (read on descent, before it is unlinked) whose ctime is later than `changed_after`, the
+/// read time of the dry pass a reviewer approved.
 pub fn delete_unchanged(unit: &Unit, root: &str, fences: &[PathBuf], changed_after: Option<i128>) -> Result<u64, Why> {
     delete_with_hooks(unit, root, fences, changed_after, &mut |_| {}, &mut |_, st| (st.dev(), st.mnt_id()))
 }
@@ -904,40 +900,6 @@ fn mount_roots(settings: &Settings, root: &str, table: &[(String, String)]) -> V
     }).collect()
 }
 
-pub fn witness(settings: &Settings) -> Value {
-    let root = match root_of(settings) {
-        Ok((_, root)) => root,
-        Err(e) => return json!(["refused", e]),
-    };
-    let mut parts: Vec<Value> = Vec::new();
-    match fs::read_dir(&root) {
-        Ok(rd) => {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                match fs::symlink_metadata(e.path()) {
-                    Ok(md) => parts.push(json!([name, md.mode(), identity(&md).4 as i64, md.size()])),
-                    Err(_) => parts.push(json!([name, "unreadable"])),
-                }
-            }
-        }
-        Err(e) => return json!(["unreadable", err_name(&e)]),
-    }
-    for extra in mount_roots(settings, &root, &mounts().unwrap_or_default()) {
-        let names = sorted_names(Path::new(&extra)).map(|n| json!(n)).unwrap_or_else(|e| json!(["unreadable", err_name(&e)]));
-        parts.push(json!([extra, names]));
-    }
-    parts.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
-    match fleetd_infra::fs::statvfs(Path::new(&root)) {
-        Ok(space) => {
-            let got = percent(space.total, space.avail);
-            let low = got.is_some_and(|g| g < settings.number("trash.alarm_free_pct"));
-            parts.push(json!(["free_pct", if low { json!(got.unwrap_or(0.0) as i64) } else { json!("over-bar") }]));
-        }
-        Err(_) => parts.push(json!(["free_pct", null])),
-    }
-    Value::Array(parts)
-}
-
 #[derive(Debug, Default)]
 pub struct Report {
     pub lines: Vec<String>,
@@ -1217,7 +1179,7 @@ fn record_row(manifest: &mut Option<Manifest>, rep: &mut Report, row: Value, dur
     true
 }
 
-/// Persist durable pre-delete intent (`delete_intent` + `sync_data`) before calling `delete()`; returns `None` on manifest failure.
+/// Persist durable pre-delete intent (`delete_intent` + `sync_data`) before calling `delete_unchanged()`; returns `None` on manifest failure.
 /// `measured` is the unit's (allocated bytes, nodes), as `measure` reads them.
 fn apply_unit(manifest: &mut Option<Manifest>, rep: &mut Report, u: &Unit, root: &str, fences: &[PathBuf], measured: (u64, u64), changed_after: Option<i128>) -> Option<Result<u64, Why>> {
     let (size, nodes) = measured;
@@ -1646,7 +1608,6 @@ mod tests {
         Opts { manifest: Some(approved), ..Opts::default() }
     }
 
-    // danger: stuck: a walk that recurses overflows its stack on a deep tree and ends the whole front. The cost grows with the
     // square of the depth and more, so the stack is small, not the tree deep: a frame a level would need under 400 bytes.
     #[test]
     fn red_green_deep_delete_tree() {
@@ -2121,14 +2082,14 @@ mod tests {
         let aliased_unit_path = alias.join("20250101T000000Z");
         let u = unit(aliased_unit_path, "20250101T000000Z", &alias, "alias/20250101T000000Z".into()).unwrap();
 
-        let res = delete(&u, trash.to_str().unwrap(), &[]);
+        let res = delete_unchanged(&u, trash.to_str().unwrap(), &[], None);
         assert!(res.is_err(), "delete must refuse symlinked intermediate component between root and unit.parent: {res:?}");
         assert!(
             door_victim.join("release.bin").exists(),
             "delete must NEVER follow a symlinked intermediate component to delete another subtree under root"
         );
 
-        // Also test swapping a real intermediate component to a symlink pointing outside `trash` before delete().
+        // Also test swapping a real intermediate component to a symlink pointing outside `trash` before delete_unchanged().
         let pass = trash.join("gcloop");
         let pass_unit = pass.join("20250101T000000Z");
         let outside = tmp.0.join("outside-target");
@@ -2140,7 +2101,7 @@ mod tests {
         let parked = tmp.0.join("parked-gcloop");
         fs::rename(&pass, &parked).unwrap();
         symlink(&outside, &pass).unwrap();
-        let res2 = delete(&u2, trash.to_str().unwrap(), &[]);
+        let res2 = delete_unchanged(&u2, trash.to_str().unwrap(), &[], None);
         assert!(res2.is_err(), "delete must refuse swapped intermediate symlink to outside: {res2:?}");
         assert!(outside.join("20250101T000000Z/live.bin").exists(), "outside target must survive untouched");
     }
@@ -2264,8 +2225,8 @@ mod tests {
             let trash = PathBuf::from(&bind_trash);
             let (units, _) = scan(&trash).unwrap();
             let u = units.iter().find(|x| x.rel == "20250101T000000Z").expect("bound trash unit");
-            let res = delete(u, trash.to_str().unwrap(), &[]);
-            assert!(res.is_err(), "delete() must refuse across a real kernel bind mount: {res:?}");
+            let res = delete_unchanged(u, trash.to_str().unwrap(), &[], None);
+            assert!(res.is_err(), "delete_unchanged() must refuse across a real kernel bind mount: {res:?}");
             return;
         }
 
@@ -2329,7 +2290,7 @@ mod tests {
                 "mismatched mnt_id must unlink nothing"
             );
 
-            // (c) Direct delete() descent hitting an INTERIOR same-dev bind mount (different mnt_id) AND
+            // (c) Direct delete_unchanged() descent hitting an INTERIOR same-dev bind mount (different mnt_id) AND
             // an interior missing mnt_id (None) MUST refuse before descending and preserve the mounted file!
             let trash_int = tmp.0.join("trash-interior-bind");
             let u_dir = trash_int.join("20250101T000000Z");
@@ -2343,24 +2304,24 @@ mod tests {
             let res_int = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], None, &mut |_| {}, &mut |p, st| {
                 if p == bind_sub_t { (st.dev(), proc_mnt) } else { (st.dev(), st.mnt_id()) }
             });
-            assert!(res_int.is_err(), "delete() must refuse interior same-dev bind mount: {res_int:?}");
+            assert!(res_int.is_err(), "delete_unchanged() must refuse interior same-dev bind mount: {res_int:?}");
             assert_eq!(
                 fs::read(bind_sub.join("protected.txt")).unwrap(),
                 b"mounted-data-must-survive",
-                "delete() must never unlink inside an interior bind mount"
+                "delete_unchanged() must never unlink inside an interior bind mount"
             );
             let bind_sub_n = bind_sub.clone();
             let res_int_none = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], None, &mut |_| {}, &mut |p, st| {
                 if p == bind_sub_n { (st.dev(), None) } else { (st.dev(), st.mnt_id()) }
             });
-            assert!(res_int_none.is_err(), "delete() must fail closed on interior missing mnt_id: {res_int_none:?}");
+            assert!(res_int_none.is_err(), "delete_unchanged() must fail closed on interior missing mnt_id: {res_int_none:?}");
             assert_eq!(
                 fs::read(bind_sub.join("protected.txt")).unwrap(),
                 b"mounted-data-must-survive",
-                "delete() must never unlink when interior mnt_id is None"
+                "delete_unchanged() must never unlink when interior mnt_id is None"
             );
 
-            // (d) Live kernel same-device `unshare -Ur -m` + `mount --bind` delete() test when userns is permitted.
+            // (d) Live kernel same-device `unshare -Ur -m` + `mount --bind` delete_unchanged() test when userns is permitted.
             if std::process::Command::new("unshare").args(["-Ur", "-m", "true"]).status().is_ok_and(|s| s.success()) {
                 let ns_trash = tmp.0.join("ns-trash");
                 let ns_unit = ns_trash.join("20250101T000000Z");
@@ -2380,7 +2341,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     out.status.success(),
-                    "live kernel bind-mount delete() child failed: stdout={} stderr={}",
+                    "live kernel bind-mount delete_unchanged() child failed: stdout={} stderr={}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -2405,7 +2366,7 @@ mod tests {
         let (units, _) = scan(&trash_ww).unwrap();
         let u = units.iter().find(|x| x.rel == "20250101T000000Z").unwrap().clone();
         fs::set_permissions(&trash_ww, fs::Permissions::from_mode(0o777)).unwrap();
-        let res_root = delete(&u, trash_ww.to_str().unwrap(), &[]);
+        let res_root = delete_unchanged(&u, trash_ww.to_str().unwrap(), &[], None);
         fs::set_permissions(&trash_ww, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(res_root, Err(Why::Refused(_))), "world-writable trash root must refuse: {res_root:?}");
         assert_eq!(fs::read(unit_ww.join("keep.txt")).unwrap(), b"root-world-writable");
@@ -2419,7 +2380,7 @@ mod tests {
         let (units2, _) = scan(&trash_sub).unwrap();
         let u2 = units2.iter().find(|x| x.rel == "gcloop/20250101T000000Z").unwrap().clone();
         fs::set_permissions(&pass_dir, fs::Permissions::from_mode(0o777)).unwrap();
-        let res_sub = delete(&u2, trash_sub.to_str().unwrap(), &[]);
+        let res_sub = delete_unchanged(&u2, trash_sub.to_str().unwrap(), &[], None);
         fs::set_permissions(&pass_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(res_sub, Err(Why::Refused(_))), "world-writable pass container must refuse: {res_sub:?}");
         assert_eq!(fs::read(pass_unit.join("keep.txt")).unwrap(), b"sub-world-writable");
@@ -2433,7 +2394,7 @@ mod tests {
         let (units_int, _) = scan(&trash_int).unwrap();
         let u_int = units_int.iter().find(|x| x.rel == "20250101T000000Z").unwrap().clone();
         fs::set_permissions(&int_sub, fs::Permissions::from_mode(0o777)).unwrap();
-        let res_int = delete(&u_int, trash_int.to_str().unwrap(), &[]);
+        let res_int = delete_unchanged(&u_int, trash_int.to_str().unwrap(), &[], None);
         fs::set_permissions(&int_sub, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(res_int, Err(Why::Refused(_))), "pre-existing world-writable interior dir must refuse: {res_int:?}");
         assert_eq!(fs::read(int_sub.join("keep.txt")).unwrap(), b"pre-existing-world-writable");
@@ -2491,7 +2452,7 @@ mod tests {
 
         // Part B2: pre-delete durability fail-closed!
         // On /dev/null, write() and flush() SUCCEED, while sync_data() (fdatasync) FAILS with EINVAL on Linux:
-        // apply_unit MUST fail closed BEFORE calling delete() so ZERO files are unlinked!
+        // apply_unit MUST fail closed BEFORE calling delete_unchanged() so ZERO files are unlinked!
         let trash_sync = tmp.0.join("trash-sync-fail");
         let sync_unit = trash_sync.join("20250101T000000Z");
         fs::create_dir_all(&sync_unit).unwrap();
@@ -2504,7 +2465,7 @@ mod tests {
             let mut m_null = Some(Manifest { file: devnull, hash: fleetd_infra::crypto::Sha256Running::new() });
             let mut rep_null = Report::default();
             let res_null = apply_unit(&mut m_null, &mut rep_null, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None);
-            assert!(res_null.is_none(), "sync_data failure on /dev/null must abort BEFORE delete()");
+            assert!(res_null.is_none(), "sync_data failure on /dev/null must abort BEFORE delete_unchanged()");
             assert!(rep_null.errors > 0 && m_null.is_none(), "failed durable intent must record error and close manifest");
             assert_eq!(
                 fs::read(sync_unit.join("precious.bin")).unwrap(),
@@ -2512,7 +2473,7 @@ mod tests {
                 "failed pre-delete sync_data MUST leave every file untouched"
             );
         }
-        // Read-only fd (EBADF on write) AND None manifest must also abort before delete().
+        // Read-only fd (EBADF on write) AND None manifest must also abort before delete_unchanged().
         let ro_path = tmp.0.join("ro-intent.jsonl");
         fs::write(&ro_path, b"").unwrap();
         let mut m_ro = Some(Manifest { file: fs::File::open(&ro_path).unwrap(), hash: fleetd_infra::crypto::Sha256Running::new() });

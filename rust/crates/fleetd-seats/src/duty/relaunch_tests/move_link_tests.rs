@@ -77,6 +77,11 @@ fn vendor_cli_move_links_old_to_new_and_keeps_one_worktree_entry() {
     assert!(said.contains("untouched") && fs::read_link(&other_link).unwrap() == elsewhere, "{said}");
     let rec = r.record();
     assert!(rec["moved_at"]["at"].is_f64() && rec["moved_at"]["to"] == json!(r.new), "{rec}");
+    // The link the move left does not stop the move back.
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.old, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(fs::symlink_metadata(&r.old).unwrap().is_dir(), "{text}");
+    assert_eq!(fs::read_link(&r.new).unwrap(), PathBuf::from(&r.old));
 }
 
 // danger: lost-data: a Claude seat leaving a link at OLD or overwriting an occupied OLD breaks home invariants.
@@ -126,6 +131,6 @@ fn pane_folder_gone_reads_on_status_and_typing_stamps_moved_at() {
     let r = MoveEnv::stopped("mtyped", false);
     assert_eq!(r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]).0, 0);
     assert!(r.record()["moved_at"].get("typed_at").is_none());
-    assert!(matches!(crate::duty::seat_type_as(&r.env.duty, "me", "fleet-demomc", "wake"), crate::duty::TypeAs::Sent(_)));
+    assert!(matches!(crate::duty::seat_type_as(&r.env.duty, "me", "fleet-demonc", "wake"), crate::duty::TypeAs::Sent(_)));
     assert!(r.record()["moved_at"]["typed_at"].is_f64(), "{}", r.record());
 }

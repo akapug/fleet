@@ -66,15 +66,31 @@ pub(crate) struct Share {
 }
 
 /// Three eighths of the memory for the agents' shells; five sixteenths, 10 GB at most, stay; the jobs have what is
-/// left, five twelfths at most. With 32 GB: 12, 10 and 10; with 48 the jobs have 20, enough for that project's
-/// whole suite of 18.3. Half the threads, a job for each four of them.
+/// left, five twelfths at most. With 32 GB: 12, 10 and 10; with 48 the jobs have 20. A four-thread share can fit
+/// two jobs of two threads when each still has 10 GB. Other shares keep one job per four threads.
 pub(crate) fn share(memory_gb: f64, threads: u32) -> Share {
     let all = (memory_gb.max(0.0) / 4.0).ceil() as u64 * 4;   // as sold: 31.2 is 32
     let (shells_gb, rest_gb) = (all * 3 / 8, (all * 5 / 16).min(10));
     let most_gb = all - shells_gb - rest_gb;
     let (threads, memory_gb) = ((threads / 2).max(1), (all * 5 / 12).min(most_gb).max(1));
-    let at_once = (threads / 4).min(u32::try_from(memory_gb / 10).unwrap_or(u32::MAX)).max(1);
+    let at_once = slots_for(threads, memory_gb);
     Share { memory_gb: all, shells_gb, call_gb: (shells_gb * 2 / 3).clamp(1, 12), rest_gb, most_gb, jobs: Jobs { at_once, threads, memory_gb, free_gb: (all / 4).clamp(3, 8) } }
+}
+
+fn slots_for(threads: u32, memory_gb: u64) -> u32 {
+    let slots = if threads == 4 { 2 } else { threads / 4 };
+    slots.min(u32::try_from(memory_gb / 10).unwrap_or(u32::MAX)).max(1)
+}
+
+impl Jobs {
+    pub(crate) fn set_budget(&mut self, gb: u64) {
+        self.memory_gb = gb;
+        // Only the new second slot depends on the override. Never turn an existing single
+        // slot into two just because the user asked for more memory for that job.
+        if self.threads == 4 {
+            self.at_once = self.at_once.min(slots_for(self.threads, gb));
+        }
+    }
 }
 
 impl Share {
@@ -103,7 +119,7 @@ pub(crate) fn takes_none(c: &Choice, project: &str, pinned: bool) -> Option<Stri
 /// Why a job that names this much memory can never start here.
 pub(crate) fn too_big(j: &Jobs, asked: u64, project: &str) -> Option<String> {
     (asked > j.each_gb() * crate::BYTES_PER_GIB).then(|| format!(
-        "This job asks for {} GB of memory, and a job on this computer has {} at most, so that the agents keep theirs. Give jobs more: fab init-local --as both --jobs-memory GB (it says how much can be given). Or {}.",
+        "This job asks for {} GB of memory, and a job on this computer has {} at most, so that the agents keep theirs. To change the total shared by all jobs: fab init-local --as both --jobs-memory GB (it says how much can be given). Or {}.",
         gb(asked), j.each_gb(), elsewhere(project)))
 }
 
@@ -147,7 +163,7 @@ pub(crate) fn ran_out(group: &Path) -> Option<String> {
     let ended: u64 = read("memory.events")?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())?;
     (ended > 0).then(|| {
         let held = read("memory.max").and_then(|m| m.trim().parse().ok()).map_or_else(String::new, |m: u64| format!(" It is held to {} GB here, so that nothing else suffers.", gb(m)));
-        format!("fab: this job ran out of memory, and the system ended {ended} of its programs.{held} Give jobs more: fab init-local --as both --jobs-memory GB. Or {}.", elsewhere(""))
+        format!("fab: this job ran out of memory, and the system ended {ended} of its programs.{held} To change the total shared by all jobs: fab init-local --as both --jobs-memory GB. Or {}.", elsewhere(""))
     })
 }
 
@@ -272,8 +288,12 @@ mod tests {
     fn the_rule_leaves_every_part_something_on_every_size() {
         let of = |gb: f64, threads| { let s = share(gb, threads); (s.memory_gb, s.shells_gb, s.rest_gb, s.jobs) };
         assert_eq!(of(31.2, 8), (32, 12, 10, Jobs { at_once: 1, threads: 4, memory_gb: 10, free_gb: 8 }));
-        assert_eq!(of(46.9, 8), (48, 18, 10, Jobs { at_once: 1, threads: 4, memory_gb: 20, free_gb: 8 }));
-        assert_eq!(of(62.7, 8), (64, 24, 10, Jobs { at_once: 1, threads: 4, memory_gb: 26, free_gb: 8 }));
+        assert_eq!(share(28.0, 8).jobs.at_once, 1);
+        assert_eq!(share(44.0, 8).jobs.at_once, 1);
+        assert_eq!(share(48.0, 6).jobs.at_once, 1);
+        assert_eq!(share(48.0, 12).jobs.at_once, 1);
+        assert_eq!(of(46.9, 8), (48, 18, 10, Jobs { at_once: 2, threads: 4, memory_gb: 20, free_gb: 8 }));
+        assert_eq!(of(62.7, 8), (64, 24, 10, Jobs { at_once: 2, threads: 4, memory_gb: 26, free_gb: 8 }));
         assert_eq!(of(15.5, 4), (16, 6, 5, Jobs { at_once: 1, threads: 2, memory_gb: 5, free_gb: 4 }));
         assert_eq!(share(125.6, 48).jobs, Jobs { at_once: 5, threads: 24, memory_gb: 53, free_gb: 8 });
         assert_eq!([31.2, 46.9, 62.7].map(|gb| share(gb, 8).call_gb), [8, 12, 12]);

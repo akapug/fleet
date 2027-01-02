@@ -71,9 +71,6 @@ pub fn deadline_sha() -> String {
     .clone()
 }
 
-/// One recorded call inside the window: (at epoch s, op, answered handler_deadline).
-pub type DeadlineCall = (f64, String, bool);
-
 type CallBuckets = BTreeMap<i64, BTreeMap<String, (u64, u64)>>;
 type VerbBuckets = BTreeMap<i64, BTreeMap<(String, String), u64>>;
 
@@ -139,23 +136,6 @@ pub(super) fn hour_of(epoch: f64) -> String {
     let (y, m, d) = fleetd_infra::time::civil_from_days(days);
     let hh = (secs / 3600.0) as u64;
     format!("{y:04}{m:02}{d:02}T{hh:02}")
-}
-
-/// What `read` answers: the window's new calls and the cursor the next look resumes each file at.
-pub type ReadOut = (Vec<DeadlineCall>, BTreeMap<String, (u64, u64)>);
-
-pub fn read(
-    folder: &Path,
-    cursor: &BTreeMap<String, (u64, u64)>,
-    now: f64,
-    window_s: f64,
-    read_max: u64,
-) -> Option<ReadOut> {
-    let mut rows = Vec::new();
-    let kept = scan_journal(folder, cursor, now, window_s, read_max, |at, op, late, _verb| {
-        rows.push((at, op.to_owned(), late));
-    })?;
-    Some((rows, kept))
 }
 
 #[derive(serde::Deserialize)]
@@ -499,6 +479,62 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
+    /// The read the teeth reach: `scan_journal` with its calls collected (the crate's public door is `derive`).
+    fn read(
+        folder: &Path,
+        cursor: &BTreeMap<String, (u64, u64)>,
+        now: f64,
+        window_s: f64,
+        read_max: u64,
+    ) -> Option<(Vec<(f64, String, bool)>, BTreeMap<String, (u64, u64)>)> {
+        let mut rows = Vec::new();
+        let kept = scan_journal(folder, cursor, now, window_s, read_max, |at, op, late, _verb| {
+            rows.push((at, op.to_owned(), late));
+        })?;
+        Some((rows, kept))
+    }
+
+    #[test]
+    fn a_first_look_inside_a_file_skips_the_partial_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_796_523_045.0;
+        let file = dir.join(format!("{}.jsonl", hour_of(now)));
+        let sha = deadline_sha();
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&file).unwrap());
+            writeln!(w, "{}", serde_json::json!({"header": {"v": 1, "started": now, "first_seq": 1}})).unwrap();
+            for i in 0..300usize {
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                        "seq": i + 1,
+                        "at": now - 590.0 + 590.0 * i as f64 / 299.0,
+                        "op": "cli.run",
+                        "fields": {},
+                        "write": false,
+                        "answer_bytes": 39,
+                        "answer_sha256": if i < 10 { sha.clone() } else { "other".to_string() },
+                    })
+                )
+                .unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let (rows, _cursor) = read(&dir, &BTreeMap::new(), now, 600.0, 5000).unwrap();
+        assert!(!rows.is_empty() && rows.len() < 300, "{}", rows.len());
+        assert!(rows.iter().all(|(_, op, _)| op.as_str() == "cli.run"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "linux")]
     fn thread_rchar() -> u64 {
         std::fs::read_to_string("/proc/thread-self/io")
@@ -508,7 +544,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Phase 6 tooth: `deadlines::read` must seek to the file cursor and read only newly appended
+    /// Phase 6 tooth: the journal read must seek to the file cursor and read only newly appended
     /// bytes, never calling `std::fs::read` on the entire multi-MB frontrecord hour file every 30s.
     #[test]
     fn incremental_read_seeks_cursor_instead_of_rereading_full_hour_file() {
@@ -648,7 +684,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: storing one row per hook call leaks +1.9 MiB/30s in fleetd-front heap under steady load
     #[test]
     fn derive_aggregates_12000_calls_into_half_minute_buckets_preserving_verdicts() {
         let dir = std::env::temp_dir().join(format!(

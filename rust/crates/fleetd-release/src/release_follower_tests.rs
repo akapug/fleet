@@ -40,7 +40,7 @@
                 return (0, if has(NEXT) { "5600\n" } else { "1000\n" }.to_owned());
             }
             if has("hook-certify") {
-                let deny = argv.last().is_some_and(|e| e.contains("find /"));
+                let deny = argv.last().is_some_and(|e| e.contains("hook-probe-x"));
                 return (0, if deny { "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}".to_owned() } else { String::new() });
             }
             (1, format!("unexpected {argv:?}"))
@@ -972,7 +972,10 @@
         assert!(!due(NOW - 3600, WatchOutcome::Passed, NOW - 700), "one ran whole an hour ago");
         assert!(due(NOW - 21_600, WatchOutcome::Passed, NOW - 700), "the last whole one is six hours old");
         assert!(due(NOW - 3600, WatchOutcome::Stood, NOW - 700), "one replaced early is no whole one");
-        assert!(!due(NOW - 21_600, WatchOutcome::Passed, NOW - 1500), "the window is over");
+        // The window over by a second, the watch still open: it keeps holding for its own verdict, one tick past the clock.
+        assert!(due(NOW - 21_600, WatchOutcome::Passed, NOW - 1501), "the window is over by a second, the watch is not closed");
+        // Past the one-tick grace the hold ends with the clock, so a stretched watch never holds for ever.
+        assert!(!due(NOW - 21_600, WatchOutcome::Passed, NOW - 1500 - crate::release_follower::TICK_S), "one tick past the window");
     }
 
     /// The record of ended watches outlives the flips after them (the proofs pass reads it). A flip inside an open watch
@@ -1150,6 +1153,22 @@
             assert!(on_disk.watch.is_some_and(|w| w.sha == LIVE), "a tick that dies in the flip judges again");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// A build begun right after a flip would go live as old as the whole interval: it begins PREBUILD_LEAD_S before the flip may.
+    #[test]
+    fn a_held_candidates_build_begins_shortly_before_the_flip_may_come() {
+        let root = test_dir();
+        let s = ReleaseFollowerSettings { min_interval_s: 1200, ..watched(&root) };
+        let mut host = PrebuildHost::new(SETTLED);
+        run_tick(&s, &mut host, NOW).expect("a hold");
+        assert_eq!(host.submits().len(), 0, "400 s after the flip");
+        let mut state = load_state(&s.estate_root.join("follow-state.json")).expect("state");
+        state.wake_at = None;
+        assert_eq!(next_wake_deadline(&s, &state, LIVE, TIP, None, NOW), Some((201, NOW + 201)), "woken to begin it");
+        run_tick(&s, &mut host, NOW + 201).expect("a hold");
+        assert_eq!(host.submits().len(), 1, "601 s after the flip");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Release lag from serialized waits: the follow held for the whole watch and only then started its 610-1057 s
@@ -1410,7 +1429,8 @@
         }
     }
 
-    /// The front that stands cannot. danger: stuck: landings and every timed duty stop, and nobody hears of it.
+    /// The front that stands cannot. danger: reached-people: landings and every timed duty stop, and nobody hears of
+    /// it.
     #[test]
     fn a_standing_look_loop_is_told_to_the_land_lead_once_until_it_moves_again() {
         let root = test_dir();

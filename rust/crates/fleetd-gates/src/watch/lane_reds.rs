@@ -6,7 +6,7 @@
 //! So every ten minutes the newest page or two are read (0.3 s each), the day is kept in the file, and all of it is
 //! judged again, for main's own answer often comes after the job's. One look costs about 1.5 s of a core.
 
-use super::{fab_cli, stand::git_in_store};
+use super::{fab_cli, fab_cli_name, stand::git_in_store};
 use crate::land::own_red::{named, of_main, red_on_main, Test};
 use fleetd_land::heads::{OpenRed, OverRed};
 use fleetd_land::kinds::TestId;
@@ -87,9 +87,10 @@ impl LaneReds {
         // A page goes by when jobs began: one that ran for long ends far down in it.
         let since = kept.read_ms.max(now_ms.saturating_sub(DAY_MS)).saturating_sub(HOUR_MS);
         let (mut reached, mut row) = (now_ms, String::new());
+        let name = fab_cli_name(&fleet_home.join("_global"));
         for _ in 0..PAGES {
             let words = ["job", "list", "--failed", "--json", "--before", &row];
-            let page = fab_cli(repo, &words[..if row.is_empty() { 4 } else { 6 }]).and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
+            let page = fab_cli(&name, repo, &words[..if row.is_empty() { 4 } else { 6 }]).and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
             let jobs = page["jobs"].as_array().ok_or("fab's list of failed jobs did not answer")?;
             kept.jobs.extend(jobs.iter().filter_map(job_of));
             reached = jobs.iter().filter_map(|j| j["created_ms"].as_u64()).fold(reached, u64::min);
@@ -110,6 +111,10 @@ impl LaneReds {
         kept.read_ms = now_ms;
         kept.jobs.retain(|_, j| j.done_ms >= kept.from_ms);
         let bytes = serde_json::to_vec(kept).unwrap_or_default();
+        let folder = file.parent().map(fleetd_infra::fs::create_private_dirs);
+        if let Err(why) = folder.unwrap_or(Ok(())) {
+            eprintln!("{}: folder not made: {why}", file.display());
+        }
         if let Err(why) = fleetd_infra::fs::replace_atomic(&file, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
             eprintln!("{}: not kept, the next start begins anew: {why}", file.display());
         }
@@ -237,5 +242,26 @@ mod tests {
         let count = judge(&kept, &walk, &over, &[], &[]).unwrap();
         assert_eq!((count.failed, count.only, count.unnamed), (5, 1, 1));
         assert!(judge(&kept, &|_| None, &over, &[], &[]).is_none(), "git that did not answer counts nothing");
+    }
+
+    // danger: lost-data: the day of failed lane jobs is kept over a start, and no one made its folder, so every look
+    // said "not kept, the next start begins anew" and every start read fab's list of failed jobs from the beginning.
+    #[test]
+    fn an_empty_home_one_look_and_the_day_is_there() {
+        let home = crate::testhome::Home::new("lane-reds");
+        // One page of an empty list, named in the settings, so the look waits on no real list of failed jobs.
+        let fake = home.write("bin/fab", "#!/bin/sh\nprintf '%s\\n' '{\"jobs\": []}'\n: > \"$0.ran\"\n");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        home.write("_global/settings.json", &json!({"forge.fab_cli": fake}).to_string());
+        let repo = home.join(fleetd_land::desk::DIR);
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut looker = LaneReds::default();
+        let said = looker.look(home.path(), "toy", &repo, 1, &[], &[], &[]);
+        let file = home.join(FILES).join("toy.json");
+        let kept = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Kept>(&b).ok());
+        assert!(home.join("bin/fab.ran").is_file(), "the client the estate's settings name was not run: {said:?}");
+        assert!(file.is_file(), "the day is not kept at {}: {said:?}", file.display());
+        assert_eq!(kept.map(|k| (k.read_ms, k.from_ms)), Some((1, 0)));
     }
 }

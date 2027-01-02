@@ -151,6 +151,9 @@ pub struct Project {
     pub rules: RuleSet,
     #[serde(default)]
     pub work: BTreeMap<String, Work>,
+    /// Imported questions with no proven follower yet. Not work and confer no access.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, Waiting>,
     #[serde(default)]
     pub cards: BTreeMap<String, Card>,
     /// Something was said in a room, or carried in: no move comes in any more.
@@ -291,6 +294,18 @@ pub struct Audience {
     /// They read and write nothing.
     #[serde(default)]
     pub viewers: Vec<String>,
+}
+
+/// A question held until a roster proves the Fleet that owes it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub n: u64,
+    pub message: String,
+    pub room_id: String,
+    pub agent_id: String,
+    /// Only the question's own agent author, never an address from the pending row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<String>,
 }
 
 /// One piece of work an agent owes, from row `n` on, until its Fleet replies or closes it.
@@ -869,6 +884,8 @@ pub struct Change {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub work: BTreeMap<String, Option<Work>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, Option<Waiting>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cards: BTreeMap<String, Option<Card>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: BTreeMap<String, Option<Vec<(u64, u64)>>>,
@@ -1083,6 +1100,9 @@ pub struct CardAt {
 /// and then `reason` is owed. A move to another team puts the guests out.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct NewSetup {
+    /// The home's current follower Fleet ids, attested only alongside this agent roster.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follower_fleets: Vec<String>,
     pub audience: Option<(Audience, TeamChange)>,
     pub rooms: Option<Part<Vec<Room>>>,
     pub agents: Option<Part<Vec<Agent>>>,

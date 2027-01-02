@@ -944,7 +944,7 @@ fn pool_routing(out: &mut YamlMap, s: &Settings<'_>, named: &[String]) -> Result
     if named.iter().any(|family| SESSION_AFFINITY_FAMILIES.contains(&family.as_str())) {
         map_set(&mut block, AFFINITY, YamlVal::Bool(true));
         map_set(&mut block, REBIND, YamlVal::Str(REBIND_ON.to_owned()));
-        map_set(&mut block, SUBAGENTS, YamlVal::Bool(s.bool("proxy.session_affinity_subagents")?));
+        map_set(&mut block, SUBAGENTS, YamlVal::Bool(false));
         map_set(&mut block, STRATEGY, YamlVal::Str(QUOTA_WEIGHTED.to_owned()));
         let weights = [
             kv("pro", YamlVal::Int(12)),

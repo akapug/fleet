@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-const LINE_CAP: &str = "door.line_bytes";
+/// Door note display width.
+const LINE_CAP: usize = 250;
 const READ_ONLY_FLAGS: &[&str] = &["--help", "--dry-run"];
 const BRIEF_HEAD_WORDS: usize = 12;
 const BRIEF_KINDS: &str = "doors.brief_kinds";
@@ -36,7 +37,8 @@ const CMD_OPTION_VALUES: &[&str] = &[
     "timeout:-k|--kill-after|-s|--signal",
     "make:-C|-f|--file|-j|--jobs|-I",
 ];
-const SHELL_DEPTH: &str = "judge.max_depth";
+/// Shell parse depth for a route's commands.
+const SHELL_DEPTH: usize = 4;
 
 type Route = (String, String);
 type Cells<'a> = BTreeMap<String, Vec<&'a StoreEntry>>;
@@ -72,12 +74,11 @@ pub(crate) fn stands(
             } else {
                 raw_command
             };
-            let found = settings.resolve_many(&[SHELL_DEPTH], None, now)?;
             let Some(detected) = shell_routes(
                 command,
                 cells,
                 CMD_DEPTH_DEFAULT,
-                size(&found[SHELL_DEPTH].value),
+                SHELL_DEPTH,
             ) else {
                 return Ok(None);
             };
@@ -117,7 +118,7 @@ pub(crate) fn act_cell(
         }
     }
     let runners: BTreeSet<String> = CMD_RUNNERS.iter().map(|s| s.to_lowercase()).collect();
-    let depth = settings.resolve(SHELL_DEPTH, None, now).ok().and_then(|r| r.value.as_u64()).unwrap_or(4) as usize;
+    let depth = SHELL_DEPTH;
     let values = parse_option_values(CMD_OPTION_VALUES);
     let read = read_local_shell(command, depth)?;
     for c in read.commands.iter().filter(|c| c.host.is_none() && matches!(c.origin, "top" | "shell-c")) {
@@ -226,7 +227,7 @@ pub(crate) fn explain(
         .map(|(route, _)| route.as_str())
         .collect::<Vec<_>>();
     let mut out = format!("routes: {}\n", names.join(", "));
-    let cap = size(&settings.resolve(LINE_CAP, None, now)?.value);
+    let cap = LINE_CAP;
     let mut seen = BTreeSet::new();
     // The route header shows detection order; a brief's own rules speak before
     // the bare spawn's. Sort only the bound rows actually reached.
@@ -311,10 +312,6 @@ pub(crate) fn fallback_prompt_line(e: &StoreEntry) -> String {
     fit(&rule_line(&cleared), DEFAULT_LINE_CAP)
 }
 
-fn size(value: &Value) -> usize {
-    // The settings catalog validates types and bounds before readback.
-    value.as_u64().expect("act integer setting") as usize
-}
 
 fn words(value: &Value) -> impl Iterator<Item = &str> {
     value

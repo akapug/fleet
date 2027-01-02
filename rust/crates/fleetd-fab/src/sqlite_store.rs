@@ -3044,7 +3044,7 @@ mod red_hold_rows_tests {
     fn ask(svc: &crate::FabService, op: &str, params: Value) -> Value { svc.dispatch("root", op, params).unwrap_or_else(|e| panic!("{op}: {e:?}")) }
 
     /// Every record of a booking that ran out while no fabd ran: in force, still draining, and displaced.
-    // danger: stuck: a booking that ran out while fabd was down has no end on record, and its holder is never told.
+    // danger: reached-people: a booking that ran out while fabd was down has no end on record, and its holder is never told.
     #[test]
     fn a_booking_that_ran_out_while_no_fabd_ran_is_ended_and_told() {
         let r = root("lapsed");
@@ -3055,7 +3055,9 @@ mod red_hold_rows_tests {
             conn.execute(&format!("INSERT INTO {table} VALUES ('nodes',?,?,'book',?)"), params![host, until, book]).unwrap();
         }
         let svc = service(&r);
-        svc.engine().tick().unwrap();
+        let now_s = now_ms() as f64 / 1000.0;
+        svc.engine().run_grant_release_round(now_s, now_s).unwrap();
+        svc.engine().dispatch_queued().unwrap();
         let mut ended: Vec<String> = svc.store().lock().unwrap().snapshot().booking_ends.iter().map(|e| e.book_id.clone()).collect();
         ended.sort();
         assert_eq!(ended, ["bk_n1", "bk_n2", "bk_n3"], "a booking that ran out has its end on record");
@@ -3063,7 +3065,6 @@ mod red_hold_rows_tests {
         assert_eq!(left, 0, "its row goes with it");
     }
 
-    // danger: stuck: after a restart a holder can no longer end the booking made under its own name.
     #[test]
     fn a_bookings_holder_is_the_same_after_a_restart() {
         let r = root("holder");

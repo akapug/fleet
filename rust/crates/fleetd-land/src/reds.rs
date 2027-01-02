@@ -346,14 +346,13 @@ mod tests {
         assert_eq!((suspects, news), (vec!["c1".into(), "c2".into()], 0));
     }
 
-    /// danger: stuck: each flicker starts a search, and none of them ends
     #[test]
     fn a_red_that_flickers_between_two_texts_is_new_once() {
         let (_, _, news) = told_apart(&[(2, SEATS), (3, GATES), (4, SEATS), (5, GATES), (6, SEATS)]);
         assert_eq!(news, 1);
     }
 
-    /// danger: stuck: a red of a head older than the one that passed answers late, and the cured test is searched a second time
+    /// danger: reached-people: a red of a head older than the one that passed answers late, and the cured test is searched a second time
     #[test]
     fn a_late_red_of_a_head_older_than_the_cure_is_not_red_again() {
         let test = serde_json::from_value::<TestId>(serde_json::json!(["app", "suite", "bad"])).unwrap();

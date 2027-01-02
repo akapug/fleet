@@ -245,10 +245,17 @@ fn commit_word_tail(head: &str) -> Option<usize> {
 }
 
 fn strip_chat_citations(note: &str) -> String {
+    strip_matches(note, |bytes, i| end_chat_hash(bytes, i).or_else(|| end_chat_word(bytes, i)))
+}
+
+/// Each span `end_at` finds in `note` replaced by one space; every byte outside a match is kept as `note` had it, so the
+/// result is a plain ASCII-space substitution. All patterns are ASCII, so the walk is over `note`'s own bytes (a
+/// non-ASCII byte never matches an ASCII pattern).
+fn strip_matches(note: &str, end_at: impl Fn(&[u8], usize) -> Option<usize>) -> String {
     let bytes = note.as_bytes();
     let (mut out, mut i) = (String::with_capacity(note.len()), 0);
     while i < bytes.len() {
-        if let Some(end) = end_chat_hash(bytes, i).or_else(|| end_chat_word(bytes, i)) {
+        if let Some(end) = end_at(bytes, i) {
             out.push(' ');
             i = end;
             continue;
@@ -328,19 +335,7 @@ fn end_driver_log(bytes: &[u8], at: usize) -> Option<usize> {
 /// Each driver transcript filename in `note` replaced by one space, every byte outside a match kept as `note` had it —
 /// the same substitution `strip_chat_citations` makes, so a log reference never leaves a commit-shaped token behind.
 fn strip_driver_logs(note: &str) -> String {
-    let bytes = note.as_bytes();
-    let (mut out, mut i) = (String::with_capacity(note.len()), 0);
-    while i < bytes.len() {
-        if let Some(end) = end_driver_log(bytes, i) {
-            out.push(' ');
-            i = end;
-            continue;
-        }
-        let ch_len = note[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&note[i..i + ch_len]);
-        i += ch_len;
-    }
-    out
+    strip_matches(note, end_driver_log)
 }
 
 /// End byte past a release/version sha reference (`release <sha>`, `live release <sha>`, `version <sha>`, `release:<sha>`, `version:<sha>`, case-insensitive) at `at`, or None.
@@ -374,19 +369,7 @@ fn end_release_ref(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// Replace each release/version sha reference in `note` with one space, leaving every other byte unchanged.
 fn strip_release_refs(note: &str) -> String {
-    let bytes = note.as_bytes();
-    let (mut out, mut i) = (String::with_capacity(note.len()), 0);
-    while i < bytes.len() {
-        if let Some(end) = end_release_ref(bytes, i) {
-            out.push(' ');
-            i = end;
-            continue;
-        }
-        let ch_len = note[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&note[i..i + ch_len]);
-        i += ch_len;
-    }
-    out
+    strip_matches(note, end_release_ref)
 }
 
 /// The commit-shape checks both arms share: a run of 7 to 64 hex digits, not followed by `-` (a trailing `-` makes it a

@@ -1476,8 +1476,6 @@ pub fn draft_counts(agent: Option<&str>) -> bool {
     }
 }
 
-pub const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
-
 /// First by its terminal's session leader (`leader`, the session field of `/proc/<pid>/stat`), which a host row names:
 /// that binding survives a host that reissues its handles, as Orca does when it reattaches an orphaned terminal. Two
 /// live rows led by one session bind nothing. Else by the handle the process's environ carries (`handle`), the one its
@@ -2531,11 +2529,6 @@ pub mod orca {
                 None => self.host_timeout_s,
                 Some(t) => t.max(0.0).min(self.host_timeout_s),
             }
-        }
-
-        /// [`Orca::cap`] for a test that pins the timeout guard's value (the NAMED UNBOUNDED tooth).
-        pub fn cap_for_test(&self, timeout: Option<f64>) -> f64 {
-            self.cap(timeout)
         }
 
         /// With no user-data dir configured it is the metadata Orca's own CLI reads ([`Orca::metadata_path`]).
@@ -3974,11 +3967,8 @@ pub mod orca {
 
     /// Expand a leading `~` against `$HOME` (a setting may spell the pane folder with `~`).
     pub fn expand_home(path: &str) -> String {
-        if let Some(rest) = path.strip_prefix("~/") {
-            let home = std::env::var("HOME").unwrap_or_default();
-            return format!("{home}/{rest}");
-        }
-        path.to_owned()
+        let home = std::env::var("HOME").unwrap_or_default();
+        fleetd_infra::fs::configwrite::tilde_path(path, Some(std::path::Path::new(&home)), fleetd_infra::fs::configwrite::TILDE_SLASH_NO_BARE).to_string_lossy().into_owned()
     }
 
     fn normalize(path: &str) -> String {
@@ -4740,6 +4730,43 @@ pub mod orca {
             assert_total_deadline_across_non_reply_frames("blank", b"\n".to_vec());
         }
     }
+
+    #[cfg(test)]
+    mod cap_tests {
+        use super::*;
+
+        /// A settings double answering only what [`Orca::new`] reads.
+        struct CapKeys(f64);
+        impl Settings for CapKeys {
+            fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+                match key {
+                    "seats.orca_exe" => Ok(serde_json::json!("orca")),
+                    "seats.host_timeout_s" => Ok(serde_json::json!(self.0)),
+                    "seats.orca_place_order" => Ok(serde_json::json!(["home", "folder"])),
+                    "seats.orca_pane_folder" => Ok(serde_json::json!("~/.fleet/orca-panes")),
+                    "seats.orca_user_data" => Ok(serde_json::json!("")),
+                    _ => Err(format!("{key} is not set")),
+                }
+            }
+        }
+
+        /// THE GUARD (NAMED UNBOUNDED): `Orca::cap` is the one timeout guard. `None` resolves to the
+        /// configured cap, a supplied timeout clamps into `[0, cap]`, and a negative floors at zero.
+        /// Moved here from tests/host_transport_teeth.rs when `cap_for_test` went: `cap` is private,
+        /// visible in this module.
+        #[test]
+        fn the_timeout_guard_names_its_bound_and_never_waits_forever() {
+            let orca = Orca::new(&CapKeys(12.0)).unwrap();
+            // None is the configured cap, not infinity and not zero.
+            assert_eq!(orca.cap(None), 12.0, "None did not resolve to the configured cap");
+            // A larger supplied timeout clamps DOWN to the cap.
+            assert_eq!(orca.cap(Some(99.0)), 12.0, "a larger timeout escaped the cap");
+            // A smaller one is honoured.
+            assert_eq!(orca.cap(Some(3.0)), 3.0);
+            // A negative one floors at zero (a non-negative duration, never a wrap).
+            assert_eq!(orca.cap(Some(-5.0)), 0.0);
+        }
+    }
 }
 
 pub mod tmux {
@@ -4883,12 +4910,6 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
             }
         }
 
-        /// The same adapter reading quiet times against `clock` instead of the process clock.
-        pub fn with_clock(mut self, clock: SharedClock) -> Self {
-            self.clock = clock;
-            self
-        }
-
         pub fn session_name(&self, seat: &str) -> String {
             let mut out = String::with_capacity(self.prefix.len() + seat.len());
             out.push_str(&self.prefix);
@@ -4907,11 +4928,6 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
                 None => bound,
                 Some(t) => t.max(0.0).min(bound),
             }
-        }
-
-        /// [`Tmux::cap`] for a test that pins the timeout guard's value (the NAMED UNBOUNDED tooth).
-        pub fn cap_for_test(&self, timeout: Option<f64>) -> f64 {
-            self.cap(timeout)
         }
 
         fn seat_of(start: &Start) -> Result<String, HostError> {
@@ -5680,6 +5696,36 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
         slots.submits.insert("tmux", vec![]);
         slots
     }
+
+    #[cfg(test)]
+    mod cap_tests {
+        use super::*;
+
+        /// A settings double answering only what [`Tmux::new`] reads.
+        struct CapKeys(f64);
+        impl Settings for CapKeys {
+            fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+                match key {
+                    "seats.tmux_exe" => Ok(serde_json::json!("tmux")),
+                    "seats.host_timeout_s" => Ok(serde_json::json!(self.0)),
+                    _ => Err(format!("{key} is not set")),
+                }
+            }
+        }
+
+        /// THE GUARD (NAMED UNBOUNDED): `Tmux::cap` is the one timeout guard. `None` resolves to the
+        /// configured cap, a supplied timeout clamps into `[0, cap]`, and a negative floors at zero.
+        /// Moved here from tests/tmux_parity.rs when `cap_for_test` went: `cap` is private, visible
+        /// in this module.
+        #[test]
+        fn the_timeout_guard_names_its_bound_and_never_waits_forever() {
+            let host = Tmux::new(&CapKeys(12.0), None).unwrap();
+            assert_eq!(host.cap(None), 12.0, "None did not resolve to the configured cap");
+            assert_eq!(host.cap(Some(99.0)), 12.0, "a larger timeout escaped the cap");
+            assert_eq!(host.cap(Some(3.0)), 3.0);
+            assert_eq!(host.cap(Some(-5.0)), 0.0, "a negative cap wrapped");
+        }
+    }
 }
 
 pub mod headless {
@@ -6028,10 +6074,6 @@ pub mod headless {
             Ok(Some((pid, born)))
         }
 
-        /// The folder the pane records live in.
-        pub fn panes(&self) -> &std::path::Path {
-            &self.panes
-        }
 
         fn starttime(&self, pid: i64) -> Result<Option<i64>, String> {
             use crate::lifecycle::{StatRead, StatSource};
@@ -6503,7 +6545,7 @@ mod typing_tests {
         }
     }
 
-    // danger: false-green: a start said "started" of an agent whose window had already closed (0.1.6, a stranger's walk).
+    // danger: reached-people: a start said "started" of an agent whose window had already closed (0.1.6, a stranger's walk).
     #[test]
     fn a_window_that_closes_at_once_is_not_a_start() {
         let dir = std::env::temp_dir().join(format!("tmux-closed-{}", std::process::id()));
@@ -6553,7 +6595,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demonc"), "agents-fleet_demonc.slice");
+        assert_eq!(headless::headless_slice("fleet-demopc"), "agents-fleet_demopc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6561,7 +6603,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demonc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demopc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6634,10 +6676,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demonc helper task/24093".into(),
+                title: "fleet-demopc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demonc".into(),
+                seat: "fleet-demopc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6645,15 +6687,16 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demonc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demopc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
             assert!(line.contains("-p KillMode=control-group"), "{line}");
             assert!(line.contains("-p OOMPolicy=continue"), "{line}");
-            assert!(line.contains(&format!("StandardOutput=append:{}", host.panes().join(format!("{handle}.log")).display())), "{line}");
+            let panes = dir.join("hl").join("panes");
+            assert!(line.contains(&format!("StandardOutput=append:{}", panes.join(format!("{handle}.log")).display())), "{line}");
             let rec: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(host.panes().join(format!("{handle}.json"))).unwrap(),
+                &std::fs::read(panes.join(format!("{handle}.json"))).unwrap(),
             )
             .unwrap();
             let pid = rec["pid"].as_i64().unwrap();
@@ -7401,7 +7444,6 @@ mod typing_tests {
         .unwrap()
     }
 
-    /// danger: stuck: Headless::list and headless_helper_alive previously scanned and JSON-decoded every
     /// historical pane record on every call (~473 files x 40 calls/tick in lane-fill-nudge); settled pane
     /// records must serve from a stamp-keyed cache and single-handle liveness checks must not scan the dir.
     #[cfg(target_os = "linux")]
@@ -7410,10 +7452,10 @@ mod typing_tests {
         let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-cache");
         let pad = "x".repeat(320);
         for i in 0..200usize {
-            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demovc-qwen-2 helper task/{} {pad}", 10000 + i));
+            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demoxc-qwen-2 helper task/{} {pad}", 10000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20000");
-        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20001");
+        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demoxc-qwen-2 helper task/20000");
+        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demoxc-qwen-2 helper task/20001");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7443,13 +7485,13 @@ mod typing_tests {
         assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
 
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demovc-qwen-2 helper task/20099");
+        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demoxc-qwen-2 helper task/20099");
         assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: Headless::list re-reads /proc/<pid>/stat on every call for hundreds of historical dead
+    /// danger: reached-people: Headless::list re-reads /proc/<pid>/stat on every call for hundreds of historical dead
     /// panes whose PID was recycled by another process (burning rchar on width-note, plan-lead-tick, lane-fill-nudge).
     #[cfg(target_os = "linux")]
     #[test]
@@ -7459,9 +7501,9 @@ mod typing_tests {
         assert_ne!(stale_start, self_start);
         // 60 settled panes whose PID is live (recycled) with a mismatched start time -> proven dead forever.
         for i in 0..60usize {
-            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demovc-qwen-2 helper task/{}", 30000 + i));
+            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demoxc-qwen-2 helper task/{}", 30000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demovc-qwen-2 helper task/39999");
+        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demoxc-qwen-2 helper task/39999");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7483,7 +7525,7 @@ mod typing_tests {
 
         // Rewriting a dead pane record with live (pid, start) must invalidate proven_dead immediately.
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demovc-qwen-2 helper task/30000");
+        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demoxc-qwen-2 helper task/30000");
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }

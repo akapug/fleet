@@ -281,14 +281,15 @@ fn committed_inner(env: &record::Env<'_>, s: &Settlement, check_closed: bool) {
     }
 }
 
-pub fn after(env: &record::Env<'_>, s: &Settlement) {
+pub fn after(env: &record::Env<'_>, s: &Settlement) -> bool {
     let global_dir = env.global_dir;
     let subagent = s.payload.get("agent_id").is_some_and(truthy);
     if let (false, Some(canonical), Some(runtime)) = (subagent, s.canonical.as_deref(), s.payload.get("session_id").and_then(Value::as_str)) {
         runtime_session::note(global_dir, canonical, runtime);
     }
     // A turn ended between two tool calls gets no Stop of its own, so this is its end.
-    if s.event == Event::PostToolUse && blocks(&s.action, s.exit) && !stop_blocks(&s.action, s.exit) {
+    let post_tool_ends = s.event == Event::PostToolUse && blocks(&s.action, s.exit) && !stop_blocks(&s.action, s.exit);
+    if post_tool_ends {
         let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
         turn_close(global_dir, session, None, s.at);
         clear_tools(global_dir, session, s.at);
@@ -327,11 +328,12 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
             _ => {}
         }
     }
+    !subagent && (post_tool_ends || ends)
 }
 
 pub fn records(env: &record::Env<'_>, s: &Settlement) {
     committed_inner(env, s, true);
-    after(env, s);
+    let _ = after(env, s);
 }
 
 const RUNG_WRITES: &[&str] = &["record", "firelog.followed", "fabbind.observe"];
@@ -406,7 +408,7 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
         }
     }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::SCORE && delivered) {
-        crate::powercompact::settle_score(env.state_root, effect, fold_wait, env.settings);
+        crate::powercompact::settle_score(env, s.chat_dir.as_deref(), effect, fold_wait);
     }
 }
 
@@ -429,7 +431,7 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     if s.event == Event::UserPromptSubmit {
         prompt::record(env, s);
         if !blocks(&s.action, s.exit) && !s.denied {
-            ownerwords::record(env, s);
+            ownerwords::record(env, s, true)?;
             ownerask::publish(env, s, s.chat_name.as_deref());
             directives::bind_prompt(env, s);
             if fallback_bound(env) {

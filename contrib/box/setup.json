@@ -1,0 +1,106 @@
+{
+  "what": "The one description of an agents' environment: 'up' sets a container up from it, 'box-setup compare' says of any computer what differs from it. Never in it: a sign-in, a key, an address, a name, anybody's talk.",
+  "way": "arc",
+  "from": {
+    "base": "docker.io/cloudflare/sandbox:0.8.11@sha256:d46539c35a5f7da3f70a8bbb09c7a64a088e928a5fc7ea9c6cb036e463379d95",
+    "git_day": "20261229T000000Z",
+    "node": "v24.24.0",
+    "fleet": "0.1.15",
+    "opencode": "2.5.1"
+  },
+  "tools": {
+    "basics": "3.10.12",
+    "browser": "0.45.1/1.66.1",
+    "claude": "2.1.358",
+    "codex": "0.180.0",
+    "cv": "0.19.3",
+    "gh": "2.108.0",
+    "terminal": "1.7.7"
+  },
+  "guide": {
+    "because": "an agent reads its guide in every request, and these lines speak of what a box does not have: other makers' accounts, a hub many share, a way in that lands, melds, a duty to look round for work. Each names a line by its beginning, or a part of one, FROM…TO",
+    "leaves_out": [
+      "- **Read `fleet chat read --dm` and your room at the start",
+      "- **Start helpers with `subagent`**",
+      "- **PM-first at top level**",
+      "- **Ideas before caveats**",
+      "- **Triage caveats**",
+      "- **Own an idea end to end**",
+      "- **Read your own width line",
+      "- **Flag rule clashes and keep moving**",
+      "- **Say your scope once**",
+      "- **Agree in a meld, not in rows**",
+      "- **Take the next row**",
+      " A PROVIDER refusal instead",
+      "- **Parallelize BUILD as well as reads**",
+      "- **Answer the mood ask when it lands**",
+      ": LAND FIRST, READ AFTER, for every change…**. The way in",
+      " The way in, for a project in land.next.projects… {{land_by_lander}}",
+      " For any other: {{land_by_self}}… LANDING IS NOT DOING",
+      " Add no extra legs or lanes",
+      ", a whole crate or package only when…. No whole gate",
+      " No whole gate, no `./checks/run`",
+      "{{tool_guide}}Report every limit, refusal, missing ability",
+      " each tool call starts about a dozen hooks on the shared hub.",
+      "- **One process per batch, never per item.**",
+      "- **Heavy work leaves the hub.**",
+      "- **Leave nothing running.**",
+      "- **A burst you need is a burst you name.**"
+    ]
+  },
+  "team": "team.json",
+  "needs": {
+    "cpus": 2,
+    "memory_gb": 4,
+    "disk_gb": 5
+  },
+  "with_room": {
+    "rust": {
+      "version": "1.101.0",
+      "room": "942 MB of disk; for a project in Rust"
+    },
+    "go": {
+      "version": "1.27.5",
+      "room": "233 MB of disk; for a project in Go"
+    },
+    "orca": {
+      "room": "297 MB of disk, about 500 MB of memory; windows a person opens in a browser, in place of tmux (BOX_WINDOWS=orca)"
+    },
+    "one agent more": {
+      "room": "up to 1 GB of memory while it works"
+    }
+  },
+  "settings": {
+    "inject.enabled": {
+      "value": true,
+      "because": "the rules and lessons of the way of working reach an agent when it needs them"
+    },
+    "inject.max_bytes": {
+      "value": 65536,
+      "because": "200, as shipped, holds one sentence"
+    },
+    "judge.rungs": {
+      "add": [
+        "skill-cue",
+        "owed-asks"
+      ],
+      "because": "an agent hears which skill fits, and which question it still owes"
+    },
+    "land.words_by_lander": {
+      "value": "In your lane's folder, change committed: `fleet land enter` puts it on main; a refusal names the next step, and \"no answer yet\" means that the answer comes by itself. Never push to main by hand.",
+      "because": "a box has one way to main and no hub, no other room and no lander to hand a change to"
+    },
+    "carry.prompts_max": {
+      "value": 10,
+      "because": "OpenCode's agents keep a person's last ten messages over a summary, not four"
+    },
+    "fold.lean_lookback_hours": {
+      "value": 336,
+      "because": "a person's messages of two weeks stay whole, not of one day"
+    },
+    "compaction.helper_lead_chars": {
+      "value": 12000,
+      "because": "a helper reads all its lead wrote; at 6000 it lost 3 messages of 17"
+    }
+  }
+}

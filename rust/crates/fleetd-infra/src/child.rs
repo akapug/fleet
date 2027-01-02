@@ -1502,7 +1502,7 @@ mod tests {
     }
 
     /// A reap that comes past 2 s is still waited for: `dead` waits the reap itself, never a wall clock of its own.
-    /// danger: false-green: with a wall clock of its own it answers "not dead" at 2 s on a busy node, and the test that
+    /// danger: reached-people: with a wall clock of its own it answers "not dead" at 2 s on a busy node, and the test that
     /// calls it reads a grandchild still running as one it killed.
     #[test]
     fn a_reap_that_comes_past_two_seconds_is_still_waited_for() {
@@ -1625,7 +1625,6 @@ mod tests {
         assert_eq!(cgroup.trim_end(), std::fs::read_to_string("/proc/self/cgroup").unwrap().trim_end(), "the child left its caller's cgroup");
     }
 
-    // danger: stuck: raising 1024->8192 on the Linux hub must not reintroduce 20-57ms fork() into child::capped on 230 git/min.
     #[test]
     fn bounded_child_stays_fork_free_after_linux_1024_nofile_raise() {
         const CHILD_ENV: &str = "FLEETD_INFRA_NOFILE_1024_NOFORK";

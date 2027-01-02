@@ -1,4 +1,5 @@
 
+use super::git::staged::Index;
 use super::git::{self, batch_step, BatchStep, Repo};
 use fleetd_infra::crypto::{sha1_hex, sha256_hex};
 use serde_json::{Map, Value};
@@ -45,13 +46,8 @@ pub enum StagedState {
 /// Check the repository at its worktree root. No touched runner path or no
 /// staged manifest is a silent pass; unreadable inputs are not a clean check.
 pub fn staged_state(repo: &Repo) -> StagedState {
-    let mut repo = repo.original_objects();
     // A missing object in a partial clone is unreadable, not a fetch ticket.
-    repo.env.extend([
-        ("GIT_NO_LAZY_FETCH".into(), "1".into()),
-        ("GIT_ALLOW_PROTOCOL".into(), String::new()),
-    ]);
-    match inspect(&repo) {
+    match inspect(&Index::open(repo)) {
         Ok(found) if found.is_empty() => StagedState::Clean,
         Ok(found) => StagedState::Refused(found),
         Err(why) => StagedState::Unreadable(why),
@@ -90,39 +86,41 @@ struct Entry {
 
 type Closure = BTreeMap<String, Entry>;
 
-fn inspect(repo: &Repo) -> Result<Vec<Finding>, String> {
-    let paths = read(
-        repo,
-        &[
-            "--literal-pathspecs",
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "--",
-            CLOSURE[0],
-            CLOSURE[1],
-            MANIFEST,
-        ],
-        None,
-        INDEX_CAP,
-        "the index of this repository cannot be read",
-    )?;
-    if records(&paths)?.next().is_none() {
+fn inspect(index: &Index) -> Result<Vec<Finding>, String> {
+    let paths = index
+        .read(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--",
+                CLOSURE[0],
+                CLOSURE[1],
+                MANIFEST,
+            ],
+            None,
+            &[],
+            INDEX_CAP,
+        )
+        .ok_or_else(|| "the index of this repository cannot be read".to_owned())?;
+    if Index::records(&paths)
+        .ok_or_else(|| "incomplete staged path list".to_owned())?
+        .next()
+        .is_none()
+    {
         return Ok(Vec::new());
     }
 
-    let rows = read_index(
-        repo,
-        &[MANIFEST],
-        "the staged manifest entry cannot be listed",
-    )?;
+    let rows = index
+        .entries(&[MANIFEST], &[], INDEX_CAP)
+        .ok_or_else(|| "the staged manifest entry cannot be listed".to_owned())?;
     let mut manifest = None;
-    for row in records(&rows)? {
+    for row in Index::records(&rows).ok_or_else(|| "incomplete staged path list".to_owned())? {
         let (meta, path) = split_entry(row)?;
         if path != MANIFEST {
             continue;
@@ -135,13 +133,9 @@ fn inspect(repo: &Repo) -> Result<Vec<Finding>, String> {
     let Some(entry) = manifest else {
         return Ok(Vec::new());
     };
-    let text = read(
-        repo,
-        &["cat-file", "blob", &entry.oid],
-        None,
-        MANIFEST_CAP,
-        "cannot read the staged runner.manifest.json",
-    )?;
+    let text = index
+        .read(&["cat-file", "blob", &entry.oid], None, &[], MANIFEST_CAP)
+        .ok_or_else(|| "cannot read the staged runner.manifest.json".to_owned())?;
     let manifest: Value =
         serde_json::from_slice(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text))
             .map_err(|err| format!("the staged {MANIFEST} is not JSON ({err})"))?;
@@ -149,9 +143,11 @@ fn inspect(repo: &Repo) -> Result<Vec<Finding>, String> {
         return Err(format!("the staged {MANIFEST} is not schema {SCHEMA}"));
     }
 
-    let rows = read_index(repo, &CLOSURE, "the staged runner closure cannot be listed")?;
+    let rows = index
+        .entries(&CLOSURE, &[], INDEX_CAP)
+        .ok_or_else(|| "the staged runner closure cannot be listed".to_owned())?;
     let mut held = Closure::new();
-    for row in records(&rows)? {
+    for row in Index::records(&rows).ok_or_else(|| "incomplete staged path list".to_owned())? {
         let (meta, path) = split_entry(row)?;
         let (entry, stage) = index_entry(meta)?;
         if stage != "0" || held.insert(path.to_owned(), entry).is_some() {
@@ -184,13 +180,16 @@ fn inspect(repo: &Repo) -> Result<Vec<Finding>, String> {
     let mut batch = Vec::new();
     if !want.is_empty() {
         let input: String = want.iter().map(|oid| format!("{oid}\n")).collect();
-        batch = read(
-            repo,
-            &["cat-file", "--batch"],
-            Some(input.as_bytes()),
-            BATCH_CAP,
-            "cannot read the staged runner blobs within the read bound",
-        )?;
+        batch = index
+            .read(
+                &["cat-file", "--batch"],
+                Some(input.as_bytes()),
+                &[],
+                BATCH_CAP,
+            )
+            .ok_or_else(|| {
+                "cannot read the staged runner blobs within the read bound".to_owned()
+            })?;
     }
     let blobs = batch_blobs(&batch, want)?;
     findings(named, &held, |path| {
@@ -201,52 +200,6 @@ fn inspect(repo: &Repo) -> Result<Vec<Finding>, String> {
             )
         })
     })
-}
-
-fn read(
-    repo: &Repo,
-    args: &[&str],
-    input: Option<&[u8]>,
-    cap: usize,
-    why: &str,
-) -> Result<Vec<u8>, String> {
-    let mut argv = vec![
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ];
-    argv.extend_from_slice(args);
-    let out = repo.git_read(&argv, input, &[], cap);
-    // The capped primitive can return a successful command with a full buffer.
-    // Never recognize a prefix of a Git reply as the whole index or blob.
-    if !out.ok() || out.out.len() >= cap || out.err.len() >= cap {
-        return Err(why.to_owned());
-    }
-    Ok(out.out)
-}
-
-fn read_index(repo: &Repo, paths: &[&str], why: &str) -> Result<Vec<u8>, String> {
-    let mut args = vec![
-        "--literal-pathspecs",
-        "ls-files",
-        "--full-name",
-        "--stage",
-        "-z",
-        "--",
-    ];
-    args.extend_from_slice(paths);
-    read(repo, &args, None, INDEX_CAP, why)
-}
-
-fn records(bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>, String> {
-    if !bytes.is_empty() && !bytes.ends_with(b"\0") {
-        return Err("incomplete staged path list".into());
-    }
-    Ok(bytes
-        .split_inclusive(|byte| *byte == 0)
-        .map(|row| &row[..row.len() - 1]))
 }
 
 fn split_entry(row: &[u8]) -> Result<(&str, &str), String> {
@@ -775,12 +728,13 @@ mod tests {
         let f = Fixture::new("sha1");
         let oid = f.object(SOURCE);
         let argv = ["cat-file", "blob", oid.as_str()];
-        assert!(read(&f.0, &argv, None, SOURCE.len(), "read bound").is_err());
+        let index = Index::open(&f.0);
+        assert!(index.read(&argv, None, &[], SOURCE.len()).is_none());
         assert_eq!(
-            read(&f.0, &argv, None, SOURCE.len() + 1, "read bound").unwrap(),
+            index.read(&argv, None, &[], SOURCE.len() + 1).unwrap(),
             SOURCE
         );
-        assert!(records(b"runner/bin/item").is_err());
+        assert!(Index::records(b"runner/bin/item").is_none());
         let truncated = format!("{oid} blob 3\nab");
         assert!(batch_blobs(truncated.as_bytes(), [oid.as_str()].into()).is_err());
         let no_delimiter = format!("{oid} blob 3\nabc");

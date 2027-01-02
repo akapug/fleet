@@ -26,6 +26,8 @@ const LATCH_MAX_BYTES: u64 = 1 << 20;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pending {
     pub rows: Vec<(String, Row)>,
+    /// Of `rows`, those whose addressees are another seat's (`pending::foreign`, the test `fleet chat ack` refuses by): id to the names the row shows.
+    pub foreign: BTreeMap<String, String>,
     /// What this read could not read (a rooms listing, a room, a cursor, the roster), each named.
     pub unread: Vec<String>,
     /// Rooms whose unread tail was too long to count and whose owed record — the one `fleet chat pending` reads —
@@ -292,6 +294,24 @@ fn holds(law: &needs_act::Law<'_>, row: &Row, names: &[String], done: &BTreeMap<
     !recips.is_empty() && !pending::foreign(&recips, names)
 }
 
+/// Whether no ack of this seat could clear the row (`AckGate::check` in `ackop.rs`): either it directly asks someone and none of them is one of `names` (`pending::foreign`, returning the addressee label), or it is unaddressed in a non-DM room (`recips.is_empty()` outside `DM_PREFIX`, returning `""`, where `AckGate::check` answers `AckAccess::Unaddressed`).
+fn unackable_addressees(room: &str, row: &Row, names: &[String], keys: &BTreeMap<String, String>) -> Option<String> {
+    let recips = pending::recipients(row, keys, false);
+    if pending::foreign(&recips, names) {
+        return Some(
+            recips
+                .iter()
+                .map(|(_, shown)| crate::names::seat_label(shown))
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    if recips.is_empty() && !room.starts_with(DM_PREFIX) {
+        return Some(String::new());
+    }
+    None
+}
+
 /// `_pending(seat, session, primary)`: [(room, row)] of the rows that hold this Stop, in `_order`. A room that will not
 /// read holds nothing; a conversation with no chat session holds nothing.
 pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &str) -> Pending {
@@ -410,7 +430,19 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         }
         out.extend(held.into_iter().map(|row| (room.clone(), row)));
     }
-    Pending { rows: out, unread, advance }
+    // What a wait brought into the session is shown, as a row this hold printed whole is (1-1: two rows held a turn's end
+    // five minutes after the session's inbox had brought them and one was answered). The owner's own row still holds: some
+    // waits only name it, and his words are never passed over on a wait's say.
+    let handed = delivery::handed_ids(store, seat);
+    out.retain(|(_, row)| needs_act::owner_message(row, &settings) || !row.get("id").and_then(Value::as_str).is_some_and(|id| handed.contains(id)));
+    let mut foreign = BTreeMap::new();
+    for (room, row) in &out {
+        let rid = row.get("id").map(crate::render::py_str).unwrap_or_default();
+        if let Some(label) = unackable_addressees(room, row, &names, &keys) {
+            foreign.insert(rid, label);
+        }
+    }
+    Pending { rows: out, unread, advance, foreign }
 }
 
 /// The hold-line row an owed-index row stands as: the id `fleet chat ack` ends it by, the sender and stamp the comms
@@ -885,7 +917,6 @@ mod incremental_parity_tests {
         assert_eq!(ids, vec!["dd0000000003"]);
     }
 
-    /// danger: stuck: unrelated settings.json writes bust stopread seen_memo for every room on Stop hooks, re-reading every room log
     #[test]
     fn seen_memo_survives_unrelated_settings_write_and_invalidates_on_relevant() {
         let scratch = Scratch::new("settings-key-memo");

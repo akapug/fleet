@@ -60,7 +60,7 @@ impl CatalogCushion {
             }
         }
         if path.contains("{node}") { path = path.replace("{node}", self.node.as_deref()?); }
-        let path = crate::route_read::expand_tilde(&path);
+        let path = fleetd_infra::fs::configwrite::expand_path(&path, None);
         path.is_absolute().then_some(path)
     }
 }
@@ -82,9 +82,6 @@ impl StorageManager {
         Self { events_path, fab_home, disk_probe: Mutex::new(disk_probe), disk_device: Mutex::new(disk_device),
             work_warn_latched: Mutex::new(false), catalog_levels: Mutex::new(BTreeMap::new()) }
     }
-
-    #[cfg(debug_assertions)]
-    pub fn work_warn_latched(&self) -> bool { self.work_warn_latched.lock().map(|g| *g).unwrap_or(false) }
 
     fn check_catalog_cushion(&self, probe: impl Fn(&Path) -> Option<(u64, u64)>) -> Result<(), FabError> {
         let mut volumes = BTreeMap::new();

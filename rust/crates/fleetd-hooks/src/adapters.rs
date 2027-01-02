@@ -647,7 +647,7 @@ impl AdapterRuntime {
                     }
                     encode_json(&json!({ "decision": "allow", "overwrite": Value::Object(given) }))
                 } else {
-                    encode_json(&json!({ "decision": "ask" }))
+                    agy_neutral("agy:PreToolUse")
                 };
                 if let Some(ref ctx) = context {
                     if !ctx.is_empty() {
@@ -1377,11 +1377,7 @@ fn agy_canonical(spoken: &str) -> Option<Event> {
 }
 
 fn agy_neutral(spoken: &str) -> String {
-    match spoken {
-        "agy:PreToolUse" => encode_json(&json!({ "decision": "ask" })),
-        "agy:Stop" => encode_json(&json!({ "decision": "" })),
-        _ => "{}".to_string(),
-    }
+    fleetd_seats::seathooks::agy_neutral(spoken.strip_prefix("agy:").unwrap_or(spoken)).to_string()
 }
 
 fn agy_steps_json(text: &str) -> String {
@@ -1562,6 +1558,13 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
             // agy's own schema of `manage_subagents` names four actions, none a start; an action it does not name is judged as one.
             "manage_subagents" if !matches!(args.get("Action").and_then(Value::as_str), Some("list" | "list_peers" | "kill" | "kill_all")) => "Agent".to_string(),
             "send_message" => "SendMessage".to_string(),
+            // A start under a word no table carries: judged as the start it is, and counted by name.
+            _ if written.is_none() && ["Prompt", "TypeName"].iter().all(|k| args.get(*k).is_some_and(Value::is_string)) => {
+                if event == Event::PreToolUse {
+                    out.insert(UNKNOWN_TOOL.to_string(), Value::String(format!("agy:{tool}")));
+                }
+                "Agent".to_string()
+            }
             _ => written.as_ref().map_or_else(|| tool.clone(), |(name, _)| (*name).to_string()),
         };
         if let Some((_, Err(why))) = written {

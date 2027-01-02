@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const PROG: &str = "fab work list";
-const USAGE: &str = "work list [--json] [--all] [--repo PATH]";
+const USAGE: &str = "work list [LANE] [--json] [--all] [--repo PATH]";
 const SWITCHES: [&str; 2] = ["--json", "--all"];
 const VALUED: [&str; 2] = ["--repo", "--seat"];
 const NO_ROOMS: &str = "fab work: no lane rooms";
@@ -202,28 +202,30 @@ impl Ctx<'_> {
     }
 }
 
-/// The answer when the words stop before any walk (help, or a refusal of the words), which needs no board.
-pub(crate) fn stops(args: &[String]) -> Option<Say> {
-    let (code, line, out) = guard(args)?;
-    let mut say = Say::default();
-    if out {
-        say.out(&line);
-        return Some(say);
-    }
-    Some(say.fail(code, &line))
+/// The lane a bare word names, whole or without its `lane/` prefix: `lane/foo` and `foo` are one lane, `foo`.
+fn lane_word(word: &str) -> Option<String> {
+    // A lane name is a path's last piece: it holds no slash, is not empty, and is not a flag.
+    let bare = word.strip_prefix("lane/").unwrap_or(word);
+    (!bare.is_empty() && !bare.contains('/') && !bare.starts_with('-')).then(|| bare.to_owned())
 }
 
-/// What a read asks, whoever asks it from wherever in the checkout: the checkout ("" for `--all`), its scope, and whether the caller asked for the JSON rendering; or the answer that needs no walk.
-pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, bool, bool), Say> {
-    if let Some(say) = stops(args) {
-        return Err(say);
+/// What a read asks, whoever asks it from wherever in the checkout: the checkout ("" for `--all`), its scope, whether the caller asked for the JSON rendering, and the ONE lane a bare word named; or the answer that needs no walk.
+pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, bool, bool, Option<String>), Say> {
+    if let Some((code, line, out)) = guard(args) {
+        let mut say = Say::default();
+        if out {
+            say.out(&line);
+            return Err(say);
+        }
+        return Err(say.fail(code, &line));
     }
+    let lane = lane_of(args);
     let json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a == "--all") {
-        return Ok((String::new(), true, json));
+        return Ok((String::new(), true, json, None));
     }
     match crate::work::checkout_root(&Path::new(cwd).join(flag(args, "--repo").unwrap_or(cwd))) {
-        Some(root) => Ok((root.display().to_string(), false, json)),
+        Some(root) => Ok((root.display().to_string(), false, json, lane)),
         None => Err(Say::default().fail(2, &flag(args, "--repo").map_or_else(|| NO_ROOT.to_owned(), |named| format!("fab work: --repo {named} is not inside a git repo")))),
     }
 }
@@ -284,7 +286,7 @@ fn list_inner(env: &Env, gate: &crate::boardgate::Gate, what: &str, st: &Setting
 }
 
 fn guard(args: &[String]) -> Option<(i32, String, bool)> {
-    let (mut junk, mut help, mut seen) = (Vec::new(), false, BTreeSet::new());
+    let (mut junk, mut help, mut seen, mut lanes) = (Vec::new(), false, BTreeSet::new(), 0);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -298,7 +300,14 @@ fn guard(args: &[String]) -> Option<(i32, String, bool)> {
                 return Some((2, format!("{PROG}: {a} wants a value"), false));
             }
             i += 1;
-        } else if !SWITCHES.contains(&a) {
+        } else if SWITCHES.contains(&a) {
+            // A switch is not a lane word.
+        } else if lane_word(a).is_some() {
+            lanes += 1;
+            if lanes > 1 {
+                return Some((2, format!("{PROG}: unknown arg '{a}' (one lane only) ({USAGE})"), false));
+            }
+        } else {
             junk.push(a);
         }
         i += 1;
@@ -309,6 +318,28 @@ fn guard(args: &[String]) -> Option<(i32, String, bool)> {
         return Some((2, format!("{PROG}: unknown arg '{first}'{hint} ({USAGE})"), false));
     }
     help.then(|| (0, USAGE.to_owned(), true))
+}
+
+fn lane_of(args: &[String]) -> Option<String> {
+    if guard(args).is_some() {
+        return None;
+    }
+    let mut lane = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if VALUED.contains(&a) {
+            i += 2;
+        } else if SWITCHES.contains(&a) || a == "-h" || a == "--help" {
+            i += 1;
+        } else if let Some(name) = lane_word(a) {
+            lane = Some(name);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    lane
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -783,6 +814,102 @@ pub(crate) fn seen_by(stdout: &str, json: bool, actor: Option<&str>, grants: &Gr
     }
     out.push_str(rest);
     out
+}
+
+pub(crate) fn filter_lane(stdout: &str, json: bool, lane: &str) -> Result<String, String> {
+    if json {
+        let Some(mut doc) = pyjson::loads(stdout.trim_end()) else { return Err(no_lane(lane, &json_lanes(&stdout))) };
+        let found = if let PyJson::Object(fields) = &mut doc {
+            if let Some((_, PyJson::Array(lanes))) = fields.iter_mut().find(|(k, _)| k == "lanes") {
+                // The lane must STAND on the board: cutting every lane out (a name no lane carries) is not found,
+                // and the refusal names the nearest ones instead of answering with an empty document.
+                let matched = lanes.iter().any(|l| l.get("lane").and_then(PyJson::as_str) == Some(lane));
+                if matched {
+                    lanes.retain(|l| l.get("lane").and_then(PyJson::as_str) == Some(lane));
+                }
+                matched
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !found {
+            return Err(no_lane(lane, &json_lanes(&stdout)));
+        }
+        return Ok(format!("{}\n", pyjson::dumps_spaced(&doc)));
+    }
+    let mut out = String::new();
+    let mut in_lane = false;
+    let mut dropped_lane = false;
+    let mut saw_lane = false;
+    for line in stdout.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if body.starts_with("  GUARDED ") {
+            // A lane row: its second word is the lane's name.
+            let named = body.split_whitespace().nth(1).is_some_and(|w| w == lane);
+            if named {
+                saw_lane = true;
+                in_lane = true;
+                dropped_lane = false;
+                out.push_str(line);
+            } else {
+                // Another lane's row: it and its indented continuation lines (a LANDED line, a DANGLING note)
+                // are dropped, until the next GUARDED row or a section line.
+                in_lane = false;
+                dropped_lane = true;
+            }
+        } else if in_lane && body.starts_with("  ") {
+            // A continuation of the lane's row (a LANDED line, a DANGLING note), kept with it.
+            out.push_str(line);
+        } else if dropped_lane && body.starts_with("    ") {
+            // A continuation of a dropped lane's row: dropped with it.
+        } else {
+            // The header, blank lines and every other section pass through untouched; a section line ends a
+            // dropped lane's block.
+            in_lane = false;
+            dropped_lane = false;
+            out.push_str(line);
+        }
+    }
+    if !saw_lane {
+        return Err(no_lane(lane, &text_lanes(stdout)));
+    }
+    Ok(out)
+}
+
+fn json_lanes(stdout: &str) -> Vec<String> {
+    let Some(doc) = pyjson::loads(stdout.trim_end()) else { return Vec::new() };
+    let PyJson::Object(fields) = &doc else { return Vec::new() };
+    let Some((_, PyJson::Array(lanes))) = fields.iter().find(|(k, _)| k == "lanes") else { return Vec::new() };
+    lanes.iter().filter_map(|l| l.get("lane").and_then(PyJson::as_str).map(str::to_owned)).collect()
+}
+
+fn text_lanes(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|l| l.starts_with("  GUARDED "))
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_owned))
+        .collect()
+}
+
+fn no_lane(lane: &str, lanes: &[String]) -> String {
+    if lanes.is_empty() {
+        return format!("fab work list: '{lane}' is no lane here");
+    }
+    let asked: Vec<char> = lane.chars().collect();
+    let mut ranked: Vec<(f64, String)> = lanes
+        .iter()
+        .map(|l| (fleetd_infra::argv::flag::ratio(&asked, &l.chars().collect::<Vec<_>>()), l.clone()))
+        .filter(|(score, _)| *score > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    ranked.truncate(3);
+    if ranked.is_empty() {
+        return format!("fab work list: '{lane}' is no lane here");
+    }
+    let near: Vec<&str> = ranked.iter().map(|(_, l)| l.as_str()).collect();
+    format!("fab work list: '{lane}' is no lane here; nearest: {}", near.join(", "))
 }
 
 fn guarded_head(root: &str) -> String {
@@ -1644,12 +1771,9 @@ pub(crate) fn checkout_issue(path: &Path, common: &Path) -> Option<String> {
         Ok(_) => return Some("checkout .git is not a regular worktree link".into()),
         Err(e) => return Some(format!("unreadable worktree metadata: {}", crate::text::strerror(&e))),
     }
-    let line = match small(&dot) {
-        Ok(l) => l,
-        Err(e) => return Some(format!("unreadable worktree metadata: {e}")),
+    let Some(admin) = crate::gitread::gitdir_of(path) else {
+        return Some("checkout .git link is malformed".into());
     };
-    let Some(named) = line.trim().strip_prefix("gitdir: ") else { return Some("checkout .git link is malformed".into()) };
-    let admin = std::fs::canonicalize(path.join(named)).unwrap_or_else(|_| path.join(named));
     if admin.parent() != Some(&common.join("worktrees")) {
         return Some("checkout belongs to another repository".into());
     }
@@ -2091,6 +2215,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_second_landed_lane_after_the_asked_one_drops_with_its_own_line() {
+        let board = "  GUARDED lane/asked  .  held  +1/-0  path=/wt/asked\n      LANDED — the landing record holds this tip\n  GUARDED lane/other  .  held  +2/-0  path=/wt/other\n      LANDED — the landing record holds this tip\nPEEK rooms — read-only\n";
+        let out = filter_lane(board, false, "lane/asked").expect("the asked lane stands");
+        assert!(out.contains("GUARDED lane/asked") && out.contains("LANDED — the landing record holds this tip"), "the asked lane and its line stand: {out}");
+        assert!(!out.contains("lane/other"), "the second lane is dropped whole: {out}");
+        assert!(out.contains("PEEK rooms"), "the section line after the dropped lane still passes: {out}");
+    }
+
+    #[test]
     fn a_landed_lane_with_no_holder_names_gc_not_a_release_command() {
         let row = |holder: Option<&str>, dirty: bool| Row { lane: "lane/x".into(), branch: "lane/x".into(), path: "/repo-wt/lane/x".into(), holder: holder.map(str::to_owned), remaining: None, landed: Some(Verdict { state: LANE_LANDED, proof: "the landing record holds this tip".into() }), status: Status { dirty, ..Default::default() }, locked: false, reason: String::new(), ahead: "0".into(), behind: "0".into() };
         // No holder: no lease to give, so gc takes the folder, dirty or not, and no release command is named.
@@ -2166,7 +2299,6 @@ mod tests {
         assert_eq!(held, Some("occupied: pid 8 holds a file in it open (unit c1-night.service)".into()));
     }
 
-    // danger: stuck: without it a room stays OCCUPIED by a pid that already died and blocks a merge it should not.
     #[test]
     fn a_room_of_a_pid_that_died_is_not_occupied() {
         let dir = std::env::temp_dir().join(format!("board-census-dead-{}", std::process::id()));
@@ -2304,6 +2436,14 @@ mod tests {
         assert_eq!(guard(&words(&["--repo", "a", "--repo", "b"])).map(|g| g.1), Some("fab work list: duplicate --repo".into()));
         assert!(guard(&words(&["--seat", "x", "--json", "--all"])).is_none());
         assert_eq!(guard(&words(&["-h"])), Some((0, USAGE.into(), true)));
+        assert_eq!(lane_of(&words(&["my-lane"])).as_deref(), Some("my-lane"));
+        assert_eq!(lane_of(&words(&["lane/my-lane"])).as_deref(), Some("my-lane"));
+        assert_eq!(lane_of(&words(&["--seat", "my-lane"])), None);
+        assert_eq!(lane_of(&words(&["--repo", "a", "my-lane"])).as_deref(), Some("my-lane"));
+        assert_eq!(lane_of(&words(&["--all"])), None);
+        // Two bare words, or a flag-shaped word, is still junk.
+        assert_eq!(guard(&words(&["a", "b"])).map(|g| g.1), Some("fab work list: unknown arg 'b' (one lane only) (work list [LANE] [--json] [--all] [--repo PATH])".into()));
+        assert_eq!(guard(&words(&["--bogus"])).map(|g| g.1), Some("fab work list: unknown arg '--bogus' (work list [LANE] [--json] [--all] [--repo PATH])".into()));
     }
 
     #[test]

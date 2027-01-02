@@ -311,7 +311,6 @@ mod tests {
 
     /// A run whose door never ends is a finished job that stays RUNNING with its cores: _own_end waits for it. The door's
     /// first line is cut by a timeout two bytes in; a later read that finds nothing is an end that was lost.
-    // danger: stuck: a finished job stays running for good and keeps its cores, memory and warm slot.
     #[test]
     fn the_door_ends_when_its_read_timed_out_inside_a_line() {
         let root = std::env::temp_dir().join(format!("fleetd-fab-own-door-{}", std::process::id()));

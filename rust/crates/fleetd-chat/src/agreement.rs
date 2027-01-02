@@ -681,7 +681,7 @@ mod room_holds_rchar_tests {
         let (chat_dir, global_dir) = (root.join("chat"), root.join("global"));
         std::fs::create_dir_all(&chat_dir).unwrap();
         std::fs::create_dir_all(&global_dir).unwrap();
-        // Cap rows::read_checked at 256 KiB so the 3 MiB fixture mirrors an oversized live room.
+        // Cap rows::read_checked_render at 256 KiB so the 3 MiB fixture mirrors an oversized live room.
         std::fs::write(global_dir.join("settings.json"), r#"{"chat.rows_hold_bytes":262144}"#).unwrap();
         let store = ChatStore::new(&chat_dir, &global_dir);
         let room_path = store.room_path("work-room");

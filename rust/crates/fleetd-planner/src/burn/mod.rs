@@ -389,13 +389,7 @@ fn fmt_tokens(n: Option<f64>) -> String {
 }
 
 
-fn fmt_g(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
-}
+use fleetd_infra::pyjson::num_word as fmt_g;
 
 
 #[derive(Default)]

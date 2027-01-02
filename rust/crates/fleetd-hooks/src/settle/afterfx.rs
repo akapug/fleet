@@ -454,20 +454,6 @@ fn append_serialized_nosync(path: &Path, line: &[u8]) -> Option<(JournalStamp, J
     Some((before, JournalStamp::from_meta(&meta)))
 }
 
-fn append_row_nosync(path: &Path, row: &Value) -> Option<u64> {
-    let line = serialize_row(row)?;
-    append_serialized_nosync(path, &line)?;
-    Some(line.len() as u64)
-}
-
-fn append_row(path: &Path, row: &Value) -> bool {
-    if append_row_nosync(path, row).is_none() {
-        return false;
-    }
-    let _ = default_sync_file(path);
-    true
-}
-
 /// Receipt of a self-appended row written through [`journal_queued_indexed`],
 /// [`mark_queued_indexed`], or [`fail_queued_indexed`].
 pub struct AppendedRow {
@@ -574,31 +560,6 @@ pub fn fail_queued_indexed(
         "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": at,
     });
     append_row_indexed_inner(&path(state_root), &row, at, syncer, write_mu, on_written)
-}
-
-/// Journal one staged settlement as `pending`, keyed, carrying the front's settle token.
-/// Fail-open: false when the row could not be written (the in-memory staging still settles it).
-pub fn journal(state_root: &Path, key: &str, token: &str, s: &Settlement) -> bool {
-    let row = serde_json::json!({
-        "op": "pending", "k": key, "t": token, "s": to_wire(s), "at": now(),
-    });
-    append_row(&path(state_root), &row)
-}
-
-/// Mark a journaled key `done`, `drop` or `conflict` (terminal).
-pub fn mark(state_root: &Path, key: &str, token: &str, op: &str, why: Option<&str>) -> bool {
-    let mut row = serde_json::json!({"op": op, "k": key, "t": token, "at": now()});
-    if let Some(why) = why {
-        row["why"] = Value::from(why);
-    }
-    append_row(&path(state_root), &row)
-}
-
-pub fn fail(state_root: &Path, key: &str, token: &str, n: u64, why: &str, s: &Settlement) -> bool {
-    let row = serde_json::json!({
-        "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": now(),
-    });
-    append_row(&path(state_root), &row)
 }
 
 /// What the journal says of one key once every row is folded in order.
@@ -995,26 +956,6 @@ impl CompactIndex {
         let slot = self.entries.len();
         self.entries.push(IndexedRow::default());
         self.set_open_row(key, slot, line_no_nl);
-    }
-
-    /// Approximate heap bytes owned by this index.
-    pub fn approx_bytes(&self) -> usize {
-        let chunks_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
-        let open_bytes: usize = self
-            .open_keys
-            .iter()
-            .map(|(k, v)| {
-                k.capacity()
-                    .saturating_add(v.line.as_ref().map_or(0, Vec::capacity))
-                    .saturating_add(std::mem::size_of::<(String, OpenRow)>())
-            })
-            .sum();
-        chunks_cap
-            .saturating_add(self.chunks.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()))
-            .saturating_add(self.escaped_keys.capacity())
-            .saturating_add(self.entries.capacity().saturating_mul(std::mem::size_of::<IndexedRow>()))
-            .saturating_add(self.table.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(open_bytes)
     }
 
     fn set_tail_probe_from_slice(&mut self, bytes: &[u8]) {
@@ -1709,6 +1650,46 @@ pub fn compact_due_with_policy(
 mod tests {
     use super::*;
 
+    /// Test doors over the queued, indexed writers production uses: a fresh syncer per row and no
+    /// index to update.
+    fn journal(state_root: &Path, key: &str, token: &str, s: &Settlement) -> bool {
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        journal_queued_indexed(state_root, key, token, s, &syncer, &write_mu, |_| {}).is_some()
+    }
+
+    fn mark(state_root: &Path, key: &str, token: &str, op: &str, why: Option<&str>) -> bool {
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        mark_queued_indexed(state_root, key, token, op, why, &syncer, &write_mu, |_| {}).is_some()
+    }
+
+    fn fail(state_root: &Path, key: &str, token: &str, n: u64, why: &str, s: &Settlement) -> bool {
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        fail_queued_indexed(state_root, key, token, n, why, s, &syncer, &write_mu, |_| {}).is_some()
+    }
+
+    /// Approximate heap bytes owned by a [`CompactIndex`] (the index's fields are private).
+    fn approx_bytes(index: &CompactIndex) -> usize {
+        let chunks_cap: usize = index.chunks.iter().map(Vec::capacity).sum();
+        let open_bytes: usize = index
+            .open_keys
+            .iter()
+            .map(|(k, v)| {
+                k.capacity()
+                    .saturating_add(v.line.as_ref().map_or(0, Vec::capacity))
+                    .saturating_add(std::mem::size_of::<(String, OpenRow)>())
+            })
+            .sum();
+        chunks_cap
+            .saturating_add(index.chunks.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()))
+            .saturating_add(index.escaped_keys.capacity())
+            .saturating_add(index.entries.capacity().saturating_mul(std::mem::size_of::<IndexedRow>()))
+            .saturating_add(index.table.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(open_bytes)
+    }
+
     #[test]
     fn a_key_is_terminal_once_and_later_pending_rows_are_ignored() {
         let dir = std::env::temp_dir().join(format!("afterfx-{}", std::process::id()));
@@ -1746,7 +1727,7 @@ mod tests {
         assert!(journal(&dir, "k_conf", "t1", &sample()));
         assert!(mark(&dir, "k_conf", "t1", "conflict", Some("exhausted")));
         assert!(journal(&dir, "k_conf", "t2", &sample()));
-        assert!(compact(&dir, 3600.0, now()));
+        assert!(compact_with_stats(&dir, 3600.0, now()).is_some());
         let sc = scan(&dir);
         assert_eq!(sc.keys["k_done"].terminal.as_deref(), Some("done"));
         assert_eq!(sc.keys["k_conf"].terminal.as_deref(), Some("conflict"));
@@ -1763,7 +1744,7 @@ mod tests {
         assert!(journal(&dir, "k_drop", "t3", &sample()));
         assert!(mark(&dir, "k_drop", "t3", "drop", None));
         assert!(journal(&dir, "k_drop", "t4", &sample()));
-        assert!(compact(&dir, 3600.0, now()));
+        assert!(compact_with_stats(&dir, 3600.0, now()).is_some());
         let sc = scan(&dir);
         assert!(sc.open.iter().any(|k| k == "k_retry"), "compacted fail row must remain open: {:?}", sc.open);
         assert_eq!(sc.keys["k_retry"].attempts, 2);
@@ -1796,7 +1777,7 @@ mod tests {
             "{\"op\":\"pending\",\"k\":\"plain_key\",\"t\":\"t3\",\"at\":999.0}\n"
         );
         std::fs::write(&file, raw).unwrap();
-        assert!(compact(&dir, 600.0, 1000.0));
+        assert!(compact_with_stats(&dir, 600.0, 1000.0).is_some());
         let sc = scan(&dir);
         assert!(!sc.keys.contains_key("expired"), "expired terminal row must be pruned");
         assert!(!sc.keys.contains_key("torn_line"), "torn JSON line must be skipped");
@@ -2322,9 +2303,9 @@ mod tests {
         }
         assert!(index.open_keys.is_empty());
         assert!(
-            index.approx_bytes() < 3 * 1024 * 1024,
+            approx_bytes(&index) < 3 * 1024 * 1024,
             "12,000 steady pending+done rows should stay well under 3 MiB in CompactIndex, got {} B",
-            index.approx_bytes()
+            approx_bytes(&index)
         );
 
         let res = compact_with_index(&dir, 3600.0, base_at + 10.0, &mut index).expect("fast compact");

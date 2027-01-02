@@ -83,9 +83,9 @@ struct Followed {
 }
 
 /// Snapshot schema version: bumped whenever `Lands` gains fields or folds new event kinds
-/// (v3: `words::No` inside `Event::Beat`; v4: `Land::danger_where` from `Touched::danger_where`; v5: `Land::out_at_ms`; v6: `Land::cured`)
+/// (v3: `words::No` inside `Event::Beat`; v4: `Land::danger_where` from `Touched::danger_where`; v5: `Land::out_at_ms`; v6: `Land::cured`; v7: `Land::cured_by_author`; v8: `Land::retracted` from `words::Retract`)
 /// that old snapshots would have skipped, so the next start reads the log cold once and backfills them.
-const SNAP_VERSION: u8 = 6;
+const SNAP_VERSION: u8 = 8;
 
 impl Followed {
     /// The state a snapshot left for this log, or a cold one: a missing, torn, older-version or foreign snapshot is no state and the next look reads the log whole, as before.
@@ -181,7 +181,7 @@ fn follow(log: &Followed, path: &Path) {
             | Event::TakenOut { .. }
             | Event::Read { .. }
             | Event::ReadAfter { .. } => true,
-            Event::Beat { did, .. } => fleetd_land::words::no(did).is_some(),
+            Event::Beat { did, .. } => fleetd_land::words::no(did).is_some() || fleetd_land::words::retract(did).is_some(),
             _ => false,
         };
         if keep {

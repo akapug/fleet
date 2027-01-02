@@ -25,7 +25,6 @@ impl ProductionRuleHost {
     pub(super) fn filter_posture_notice(
         &self,
         call: &Call,
-        prompt: &str,
         notice: Option<crate::prompt_lanes::PostureRender>,
         wish_only: bool,
         rendered: &mut crate::settle::prompt::Rendered,
@@ -36,19 +35,11 @@ impl ProductionRuleHost {
         let session = call.payload().get("session_id").and_then(Value::as_str).unwrap_or("");
         let home = self.config.environ.get("HOME").map(String::as_str);
         let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
-        // An away notice stands until his next words after it. The minute's grace is the record of the very message
-        // that wrote it.
-        let standing = notice.as_ref().and_then(|n| n.noticed).filter(|&at| {
-            let raw = self.config.settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str);
-            let record = fleetd_infra::ownerwords::record_path(&self.config.global_dir, raw, None);
-            let newest = crate::facts::ownerwords::newest_word(&record, &self.config.settings);
-            !newest.is_some_and(|said| said > (at + 60) as f64)
-        });
-        // A team's wish that no standing notice is newer than is said in the notice's place: at a context's first prompt,
-        // whatever its start said, and once per change. A helper is told neither.
+        // A team's wish is said at a context's first prompt, whatever its start said, and once per change. A helper is
+        // told neither.
         let helper = ["fleet_helper_agent", "agent_id"].iter().any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy));
         let wish = rendered.seat.as_deref().filter(|_| !helper).and_then(|seat| {
-            fleetd_seats::duty::wish_of_seat_after(&self.config.global_dir, seat, standing.unwrap_or(i64::MIN))
+            fleetd_seats::duty::wish_of_seat(&self.config.global_dir, seat)
         });
         if let Some(wish) = wish {
             let line = format!("[fleet posture] {wish}");
@@ -59,20 +50,10 @@ impl ProductionRuleHost {
             rendered.posture_notice = Some(digest);
             return Some(line);
         }
-        let notice = notice.filter(|n| !wish_only && (n.noticed.is_none() || standing.is_some()))?;
-        let digest = crate::settle::prompt::pinned_digest(&notice.canonical);
-        let (once_per_context, cadence) = self.pinned_delivery_policy();
-        if once_per_context && !session.is_empty() {
-            let is_notice = crate::settle::owner_provenance::opens_a_machine_envelope(prompt);
-            if crate::settle::prompt::heard_posture_notice(&seen_dir, session, &digest, cadence, is_notice) {
-                return None;
-            }
-        }
-        rendered.posture_notice = Some(digest);
-        Some(notice.block)
+        None
     }
 
-    /// The passive ending's own room (2400 B by default), beside the posture notice's 640 B room.
+    /// The room of the line on how turns end (2400 B by default).
     pub(super) fn ending_budget(&self) -> usize {
         const DEFAULT_ENDING_BUDGET: usize = 2400;
         self.config.ending_budget.unwrap_or(DEFAULT_ENDING_BUDGET)
@@ -204,6 +185,38 @@ impl ProductionRuleHost {
         }
     }
 
+    /// What teaches the end command to this prompt's program; None where it has none (crate::turnend).
+    pub(super) fn by_command(&self, call: &Call) -> Option<String> {
+        let settings = self.live_settings();
+        // Any other mode lets an agent run one plain command of its list, and refuses two joined by `&&`.
+        let free = call.payload().get("permission_mode").and_then(Value::as_str).is_none_or(|mode| mode == "bypassPermissions");
+        if call.adapter().is_some() || !free || !crate::turnend::on(&settings) {
+            return None;
+        }
+        let goal = call.payload().get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .is_some_and(|session| crate::turnend::has_goal(&self.config.global_dir, &settings, call.payload(), session));
+        Some(format!("{}{}", crate::turnend::TAUGHT, if goal { crate::turnend::WITH_A_GOAL } else { "" }))
+    }
+
+    /// The line on how turns end for this prompt ([`crate::prompt_lanes::ending_lane`]).
+    pub(super) fn ending(&self, call: &Call, prompt: &str, rendered: &mut crate::settle::prompt::Rendered) -> Option<String> {
+        let session = call.payload().get("session_id").and_then(Value::as_str);
+        let home = self.config.environ.get("HOME").map(String::as_str);
+        let ending = crate::prompt_lanes::ending_lane(
+            fleetd_chat::owneraway::goodbye(prompt),
+            self.by_command(call),
+            &self.config.settings,
+            call.peer_environ().unwrap_or(&self.config.environ),
+            session,
+            || crate::settle::owner_provenance::hook_prompt(call.payload(), prompt, &self.config.global_dir, &self.config.settings),
+            || crate::settle::prompt::heard_ending(&crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home), session.unwrap_or_default()),
+            self.ending_budget(),
+        );
+        rendered.posture_ending = ending.memo;
+        rendered.posture_over_budget = ending.over_budget;
+        ending.block
+    }
+
     pub(super) fn outside_turn_ends(&self, call: &Call) {
         let Some(seat) = self.outside_seat(call) else { return };
         let untold = crate::outside_turn::helpers_untold(call.adapter());
@@ -212,21 +225,12 @@ impl ProductionRuleHost {
         }
     }
 
-    /// A command of a marked turn goes on in the background: the turn that its end opens stands under the same marks.
-    pub(super) fn outside_left_running(&self, call: &Call) {
-        let Some(answer) = call.payload().get("tool_response").and_then(Value::as_object) else { return };
-        let ids: Vec<&str> = crate::settle::workingset::BG_KEYS.iter().filter_map(|key| answer.get(*key)?.as_str()).filter(|id| !id.trim().is_empty()).collect();
-        if ids.is_empty() || crate::outside_turn::waits_for_our_chat(call.payload()) { return; }
-        let Some(seat) = self.outside_seat(call) else { return };
-        for id in ids { crate::outside_turn::hand_on(&self.config.global_dir, &seat, id.trim(), false); }
-    }
-
     /// A helper of a marked turn starts: the marks are its own for its life. Or it is over.
     pub(super) fn outside_helper(&self, call: &Call, starts: bool) {
         let Some(helper) = call.payload().get("agent_id").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()) else { return };
         if crate::outside_turn::kinds(&self.config.global_dir, &self.live_settings()).is_none() { return; }
         let Some(seat) = self.judged_seat(call) else { return };
-        if starts { crate::outside_turn::hand_on(&self.config.global_dir, &seat, helper, true); }
+        if starts { crate::outside_turn::hand_on(&self.config.global_dir, &seat, helper); }
         else if let Err(why) = fleetd_infra::outside::helper_over(&self.config.global_dir, &seat, helper) { eprintln!("fleetd: a helper of {seat} ended, and its mark still says it works ({why})"); }
     }
 
@@ -528,10 +532,7 @@ pub(super) fn load_rules_dir(
     };
     let provider = Arc::new(move |call: &Call| -> Box<dyn FactHost> { Box::new(base.host_for(call)) });
 
-    let mut qjs_cfg = config.quickjs_config.clone();
-    qjs_cfg.limits = qjs_cfg
-        .limits
-        .with_settings(&|key| config.settings.get(key).cloned());
+    let qjs_cfg = config.quickjs_config.clone();
     let apart_limits = ApartLimits::from(qjs_cfg.limits);
     let qjs = Arc::new(QuickJsEngine::new(qjs_cfg));
     let apart = Arc::new(ApartEngine::with_pool(qjs, apart_limits, Arc::new(ApartTracker::new()), config.rulehost_pool_size).with_fact_provider(provider));
@@ -761,7 +762,7 @@ pub(super) fn check_max_command_chars(scalars: &Scalars, limit: usize) -> Option
         return None;
     }
     let count = scalars.command_chars()?;
-    (count > limit).then(|| format!("command is {count} chars, over judge.max_command_chars ({limit}): split or shorten it."))
+    (count > limit).then(|| format!("command is {count} chars, over the command length limit ({limit}): split or shorten it."))
 }
 
 impl ProductionRuleHost {

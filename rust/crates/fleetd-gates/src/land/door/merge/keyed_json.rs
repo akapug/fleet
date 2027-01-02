@@ -171,7 +171,10 @@ mod tests {
         let theirs = r#"{"keys":{"kept":{"doc":"café\nline"},"gone":null,"edit":{"default":[2,1]},"other":true},"schema":1}"#;
         let policy = MergePolicy::default_policy();
         let merged = policy.merge(SHIPPED_FLEET_PATH, base, ours, theirs);
-        let output = merged.merged().expect("independent settings compose");
+        let output = match merged {
+            MergeOutcome::Merged(content) => content,
+            other => panic!("independent settings compose: {other:?}"),
+        };
         assert_eq!(
             output,
             concat!(
@@ -218,7 +221,10 @@ mod tests {
             (base, deleted, deleted, deleted),
         ] {
             let outcome = policy.merge(SHIPPED_FLEET_PATH, base, ours, theirs);
-            let out = outcome.merged().expect("identical changes collapse once");
+            let out = match outcome {
+                MergeOutcome::Merged(content) => content,
+                other => panic!("identical changes collapse once: {other:?}"),
+            };
             assert_eq!(
                 json::decode_strict(out.as_bytes()).unwrap(),
                 json::decode_strict(expected.as_bytes()).unwrap()
@@ -233,7 +239,7 @@ mod tests {
                 .unwrap();
         let good = r#"{"key":null}"#;
         let merged = policy.merge("test.json", good, good, good);
-        assert_eq!(merged.merged(), Some("{\n  \"key\": null\n}\n"));
+        assert_eq!(merged, MergeOutcome::Merged("{\n  \"key\": null\n}\n".to_string()));
         for bad in [
             "",
             "[]",
@@ -278,7 +284,10 @@ mod tests {
         let theirs = add(r#""land.theirs_new": {"type":"int","default":2,"doc":"theirs"}"#);
         assert_ne!(ours, shipped_fab(), "the fixture added a setting");
         let merged = policy.merge(SHIPPED_FAB_PATH, shipped_fab(), &ours, &theirs);
-        let out = merged.merged().expect("two lanes adding different settings compose");
+        let out = match merged {
+            MergeOutcome::Merged(content) => content,
+            other => panic!("two lanes adding different settings compose: {other:?}"),
+        };
         let doc = json::decode_strict(out.as_bytes()).unwrap();
         assert_eq!(doc["keys"]["land.ours_new"]["default"], json!(1));
         assert_eq!(doc["keys"]["land.theirs_new"]["default"], json!(2));

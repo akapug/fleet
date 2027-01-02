@@ -22,17 +22,18 @@ mod wire;
 
 pub use cards::Stands;
 pub use far::Joined;
-pub use follow::replaces_self;
+pub use follow::{replaces_self, JoinChange};
 pub use line::Line;
-pub use look::{shown_to, Looks, Picture};
+pub use look::{look_missing, shown_to, Looks, Picture};
 pub use named::{names, offered, said, Agents};
 pub use notes::{Headline, MorningRead, MorningSource};
 pub use open::open_questions;
 pub use own_talk::{OwnTalks, OWN_TALK_KEY};
+pub use rows::plain as plain_name;
 pub use say::say;
 pub use wire::{Curl, Home, Posted};
 
-pub use state::{has_read, left_out, opened, standing_cards, Disk};
+pub use state::{has_read, left_out, opened, standing_cards, writes_as, vouched, Disk};
 
 use fleetd_room::ActorSort;
 use std::collections::BTreeMap;
@@ -156,6 +157,18 @@ const QUESTIONS: &str = "-questions";
 /// The setting of his Yes to "Show this Fleet": one word of [`Join::pair`] for each project whose home gets the picture ([`Looks`])
 /// and his own open cards. Only the owner's press writes it.
 pub const LOOK_KEY: &str = "chat.home_look";
+/// The setting of his Yes to "What I write there counts as typed here": exact keys, explicit home accounts and project exceptions.
+pub use fleetd_infra::outside::OWNER_WRITES_THERE;
+
+/// A malformed list might hide a refusal. Do not inherit by falling back to a shipped empty list.
+fn site_words(said: &fleetd_chat::settings::Settings, key: &str) -> Option<serde_json::Value> {
+    if let Some(raw) = said.try_foreign(key).ok()? {
+        if !raw.as_array().is_some_and(|words| words.iter().all(serde_json::Value::is_string))
+            && fleetd_infra::settings_keyed::parse_delta(&raw).is_none() { return None; }
+    }
+    said.lookup(key)
+}
+
 
 /// The home that is this Fleet itself: its address and key are asked of [`Ground::own`], for both are new at each start.
 pub const SELF: &str = "self";
@@ -219,6 +232,13 @@ impl Join {
     /// home's own for the project its key opened, letter for letter, so a key for another one there does not stand for it.
     pub fn pair(&self, id: &str) -> String {
         format!("{}={}#{id}", self.project, self.url)
+    }
+
+    /// [`Join::pair`], the account there that he said is his, and the mark of the key that this account made for our line
+    /// ([`Home::key_mark`]), even under a home-wide Yes: another key or account always needs its own proof. None where one of them is no single word.
+    pub fn writes_there(&self, id: &str, account: &str, key: &str) -> Option<String> {
+        let one = |word: &str| !word.is_empty() && !word.contains(|c: char| c.is_whitespace() || c.is_control());
+        [id, account, key].into_iter().all(one).then(|| format!("{} person={account} key={key}", self.pair(id)))
     }
 
     /// The home as the records name it: its address without the scheme.
@@ -322,7 +342,7 @@ pub type Console = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub type Keep = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// Gives the word of a line in `chat.join_rooms` the new address of its room ([`Join::rejoined`]); done already is done.
-pub type Rejoin = Arc<dyn Fn(&Join, &str, &BTreeMap<String, String>) -> Result<(), String> + Send + Sync>;
+pub type Rejoin = Arc<dyn Fn(&Join, &str, JoinChange<'_>) -> Result<(), String> + Send + Sync>;
 
 /// Where this Fleet keeps its things.
 #[derive(Clone)]

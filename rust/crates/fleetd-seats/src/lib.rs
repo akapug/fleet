@@ -14,10 +14,8 @@ pub mod agentbrowser;
 pub mod agentmint;
 pub mod bodies;
 pub mod bootproof;
-pub mod boxnet;
 pub mod carry;
 pub mod carryoptin;
-pub mod now;
 pub mod oldcopy;
 pub mod openrows;
 pub mod census;
@@ -39,7 +37,7 @@ pub mod duty;
 pub mod enrolstamp;
 pub mod exemptions;
 pub mod expert_fork;
-pub mod expert_demotb;
+pub mod expert_demovb;
 mod expert_sources;
 pub mod experts;
 pub mod facemirror;
@@ -83,6 +81,7 @@ pub mod kaomoji_id;
 pub mod keycheck;
 pub mod lead;
 pub mod lifecycle;
+pub mod nested;
 pub mod nodedrain;
 pub mod notes;
 pub mod optional_programs;
@@ -103,6 +102,7 @@ pub mod rename;
 pub mod seatdots;
 pub mod seatevents;
 pub mod seatmem;
+pub mod seatreaders;
 pub mod seatwords;
 pub mod seathooks;
 pub mod realms;
@@ -325,13 +325,6 @@ impl SeatRecord {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         fleetd_infra::json::decode::<SeatRecord>(bytes)
             .map_err(|err| Error::unreadable(err.to_string()))
-    }
-
-    /// Serialize a record for its on-disk write, carrying [`rest`] (the unknown fields) unchanged.
-    ///
-    /// [`rest`]: SeatRecord::rest
-    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
-        fleetd_infra::json::encode(self).map_err(|err| Error::unreadable(err.to_string()))
     }
 }
 

@@ -704,8 +704,9 @@ fn credited_past(ctx: &LiveFactContext, at: &str, target: Option<&str>, publishe
     let Some(seconds) = budget.remaining_secs() else { return false; };
     let revs = attribution_clean::source_commits(ctx, at, target, budget).unwrap_or_else(|| vec!["HEAD".to_string()]);
     let setting = |key: &str| ctx.settings.get(key).cloned().unwrap_or(Value::Null);
+    const MAX_COMMITS: i64 = 200;
     let ask = json!({
-        "at": at, "revs": revs, "excluded": published, "seconds": seconds, "cap": setting("judge.attribution_max_commits"),
+        "at": at, "revs": revs, "excluded": published, "seconds": seconds, "cap": MAX_COMMITS,
         "marks": setting("judge.attribution_marks"), "models": setting("judge.attribution_models"),
     });
     read_git_scan_commits(Some(ctx), &ask).is_ok_and(|scan| scan.get("hit").is_some_and(|hit| !hit.is_null()))

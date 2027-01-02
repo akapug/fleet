@@ -452,9 +452,11 @@ fn py_str_or_empty(v: Option<&PyJson>) -> String {
     }
 }
 
-/// `promises._opens_turn`: a main-chain user record that is not meta and carries no tool result.
+/// `promises._opens_turn`: a main-chain user record that is not meta, or is of the inbox, and carries no tool result.
 fn opens_turn(d: &PyJson) -> bool {
-    if !type_is(d, "user") || truthy(d.get("isSidechain")) || truthy(d.get("isMeta")) { return false; }
+    if !type_is(d, "user") || truthy(d.get("isSidechain")) { return false; }
+    // A message of the session's inbox is stamped meta too, and opens a turn.
+    if truthy(d.get("isMeta")) && !d.get("origin").and_then(|o| o.get("kind")).is_some_and(|k| matches!(k, PyJson::Str(kind) if kind == "peer")) { return false; }
     let content = d.get("message").and_then(|m| m.get("content"));
     if let Some(PyJson::Array(items)) = content {
         if items.iter().any(|p| matches!(p, PyJson::Object(_)) && type_is(p, "tool_result")) { return false; }
@@ -691,7 +693,7 @@ mod tests {
         fleetd_infra::proc::thread_read_bytes().unwrap_or(0)
     }
 
-    // danger: stuck: read_state_doc re-reads the seat's whole said-done state file on every Stop (fact eval and the
+    // danger: reached-people: read_state_doc re-reads the seat's whole said-done state file on every Stop (fact eval and the
     // settle write's py_eq) instead of hitting the record cache — the gate-2 read-rate regression this lane cures.
     #[test]
     fn repeat_state_doc_reads_hit_the_record_cache() {

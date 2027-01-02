@@ -204,7 +204,7 @@ impl Console {
     fn shared_answer(&self, shared: &Shared, request: &HttpRequest, words: &str, who: Who, caller: &Caller) -> Result<Dispatch, String> {
         if request.method == "GET" && request.target == "/v1/fleet/move" {
             let Who::Fleet(fleet) = &who else { return Ok(refuse(Refusal::NotFound)) };
-            return Ok(match shared.move_word(fleet)? {
+            return Ok(match shared.move_poll(fleet, request.header("fleet-follow"))? {
                 Some(body) => answer(Http { status: 200, body }),
                 None => refuse(Refusal::NotFound),
             });

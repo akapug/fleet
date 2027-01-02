@@ -88,6 +88,8 @@ pub struct Readings {
     /// [`busy_hook`] (duty 09 + roster + duty 2's hook record): whether the seat is in a turn inside the live-turn window.
     /// Unknown where the caller does not bind it; the post door and the meld invite bind it (`Poster::wake_verdict`).
     pub busy: Reading<bool>,
+    /// The post is not among the rows the last wait offered.
+    pub unoffered_post: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -221,7 +223,7 @@ fn partition_seat_rows(
     });
     for row in rows.iter().cloned() {
         let age = knobs.now - row.mtime;
-        if pid_running(row.pid, knobs.proc) || age <= knobs.history {
+        if age <= knobs.history || pid_running(row.pid, knobs.proc) {
             kept.push(row);
         } else {
             dropped.push(row);
@@ -924,7 +926,7 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
         let item = terminal_state(&body, now, settings);
         let rearm = item.get("rearm_age").map(|v| !v.is_null()).unwrap_or(false);
         terminal.push(item.clone());
-        if rearm {
+        if rearm && !(readings.unoffered_post && body.get("ended_how").and_then(serde_json::Value::as_str) == Some("once")) {
             waking.push(item);
         }
     }
@@ -1412,10 +1414,10 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let readings = Readings::default();
         let _ = fs::create_dir_all(store.chat_dir.join(".roster.json"));
-        let unreadable = wake_path("demomd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
+        let unreadable = wake_path("demopd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
         assert_ne!(unreadable, NOT_BEGUN, "an unreadable roster claims nothing: {unreadable}");
         let _ = fs::remove_dir_all(store.chat_dir.join(".roster.json"));
-        let (verdict, why) = wake_path("demomd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
+        let (verdict, why) = wake_path("demopd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF, "a roster that reads empty knows no seat yet: {why}");
         let mut rows = serde_json::Map::new();
         rows.insert("alice".to_string(), serde_json::json!({}));
@@ -1588,7 +1590,7 @@ mod tests {
         let _ = fs::remove_dir_all(&global);
     }
 
-    /// danger: stuck: uncached row_body re-reads every beacon registry file on every beacon pass
+    /// danger: revert: uncached row_body re-reads every beacon registry file on every beacon pass
     #[test]
     fn row_body_caches_settled_beacon_rows() {
         let global = tmpdir("row-body-cache");
@@ -1618,7 +1620,6 @@ mod tests {
         let _ = fs::remove_dir_all(&global);
     }
 
-    /// danger: stuck: enrich_roster calling listens per seat scanned the entire .state/beacons directory once per unsettled seat (~27,720 dir entries per /seats build).
     #[test]
     fn listen_snapshot_matches_listens_and_scans_registry_once() {
         let global = tmpdir("listen-snapshot");

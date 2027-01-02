@@ -430,16 +430,21 @@ fn own_from_facts(said: &Said, facts: &Facts, cfg: Option<&crate::FabConfig>, st
     Ok(plan(&computer, true).doc())
 }
 
-/// The word for this computer (crate::this_computer): what it sets, and with --apply sets it.
-fn choose(said: &Said, word: Option<Word>, cfg: Option<&crate::FabConfig>, was: Option<Choice>, c: &Computer) -> Result<Value, String> {
-    let share = this_computer::share(c.memory_gb, c.threads);
+fn jobs_for(share: &this_computer::Share, word: Option<Word>, jobs_gb: Option<u64>) -> Result<Option<this_computer::Jobs>, String> {
     let mut jobs = (word == Some(Word::Both)).then(|| share.jobs.clone());
-    match (&mut jobs, said.jobs_gb) {
-        (Some(j), Some(gb)) if (1..=share.most_gb).contains(&gb) => j.memory_gb = gb,
+    match (&mut jobs, jobs_gb) {
+        (Some(j), Some(gb)) if (1..=share.most_gb).contains(&gb) => j.set_budget(gb),
         (Some(_), Some(gb)) => return Err(format!("jobs cannot have {gb} GB here: of {} GB, {} are for what the agents start and {} stay for Fleet, the agents and Linux, so 1 to {} can go to jobs. Nothing changed.", share.memory_gb, share.shells_gb, share.rest_gb, share.most_gb)),
         (None, Some(_)) => return Err("--jobs-memory goes with --as both: under another word no job runs here. Nothing changed.".to_owned()),
         _ => {}
     }
+    Ok(jobs)
+}
+
+/// The word for this computer (crate::this_computer): what it sets, and with --apply sets it.
+fn choose(said: &Said, word: Option<Word>, cfg: Option<&crate::FabConfig>, was: Option<Choice>, c: &Computer) -> Result<Value, String> {
+    let share = this_computer::share(c.memory_gb, c.threads);
+    let jobs = jobs_for(&share, word, said.jobs_gb)?;
     let holds = fleetd_infra::child::systemd_run_for_slice(this_computer::JOBS_SLICE).is_ok();
     if word == Some(Word::Both) && !holds {
         return Err("your user has no systemd here (or no session of it), and without it nothing holds a job to its part. Sign in as this user, not through su or sudo, and say it again; in a container choose --as hub. Nothing changed.".to_owned());
@@ -493,6 +498,23 @@ fn set(cfg: &crate::FabConfig, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_slots_follow_the_final_jobs_memory_budget() {
+        let share = this_computer::share(48.0, 8);
+        let jobs = |gb| jobs_for(&share, Some(Word::Both), Some(gb)).unwrap().unwrap();
+        for gb in [1, 10, 11, 18, 19, 20] {
+            let j = jobs(gb);
+            assert_eq!(j.at_once, if gb < 20 { 1 } else { 2 }, "{j:?}");
+            assert_eq!((j.memory_gb, j.free_gb, j.threads), (gb, 8, 4));
+            assert!(u64::from(j.at_once) * j.each_gb() <= gb);
+        }
+        let ask = 18 * crate::BYTES_PER_GIB;
+        assert!(this_computer::too_big(&jobs(18), ask, "demo").is_none());
+        assert!(this_computer::too_big(&jobs(20), ask, "demo").is_some());
+        assert!(jobs_for(&share, Some(Word::Both), Some(21)).is_err());
+        assert!(jobs_for(&share, Some(Word::Hub), Some(10)).is_err());
+    }
 
     /// A machine nobody sits at, with an SSD that writes well.
     fn machine(cores: u32, threads: u32, memory_gb: f64, others: f64) -> Computer {

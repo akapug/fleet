@@ -335,8 +335,8 @@ pub fn sweep() {
     }
 }
 
-/// Lock `m`, waiting, a poisoned lock read as it stands: only for a lock no request or run takes (the list of sweeps). A
-/// structure's lock goes through [`free`], which never waits.
+/// Lock `m`, waiting, a poisoned lock read as it stands: for every lock that may be waited for. A structure's lock in a
+/// pass goes through [`free`], which never waits.
 pub fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

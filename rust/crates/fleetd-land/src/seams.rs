@@ -63,6 +63,11 @@ pub trait Run: Send + Sync {
     fn run_solo(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
         if not_on.is_empty() { self.run(asks) } else { self.run_but(asks, not_on) }
     }
+    /// Solo proof stream. Each mapped repeat is wanted off the box of the earlier slot.
+    /// Non-batching runners may already spread them; the proof checks the actual job and box.
+    fn run_parents(&self, asks: &[Ask], _split: &std::collections::BTreeMap<usize, usize>, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        self.run_each(asks, &BTreeSet::new(), true, said);
+    }
     /// The same until `off`: then the answer has come from elsewhere, what was sent for this call is called off, and nothing else.
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
         if not_on.is_empty() { self.run(asks) } else { self.run_but(asks, not_on) }
@@ -132,6 +137,8 @@ pub struct Since {
 /// What a take-out for a test is held against at its push: the head its test was last seen red on, and whether what main has
 /// taken from there to the head it goes onto stops it.
 pub struct Cure<'a> {
+    /// Persist the winning proof on the undo; this does not alter the push check.
+    pub by_heads: bool,
     pub red_on: &'a Oid,
     pub stops: &'a (dyn Fn(&Oid, &[Since]) -> bool + Sync),
 }
@@ -562,18 +569,6 @@ pub struct Red {
     pub between: Vec<Landed>,
 }
 
-/// D. What asking that one test on all suspects at once came to. The guilty change goes out through `Enter::undo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Out(ChangeId),
-    /// The same commit answers red and green: the test is at fault, no change is.
-    Unsteady,
-    /// Red already at the last green, or no change flips it: the box or the test, with the proofs.
-    NoChange(Vec<Proof>),
-    /// Not enough answers yet. The red stays open and is asked again.
-    Open(String),
-}
-
 // A part that is only lent is the same part.
 impl<T: Run + ?Sized> Run for &T {
     fn run(&self, asks: &[Ask]) -> Vec<Proof> {
@@ -584,6 +579,9 @@ impl<T: Run + ?Sized> Run for &T {
     }
     fn run_solo(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
         (**self).run_solo(asks, not_on)
+    }
+    fn run_parents(&self, asks: &[Ask], split: &std::collections::BTreeMap<usize, usize>, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        (**self).run_parents(asks, split, said);
     }
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
         (**self).run_until(asks, not_on, off)

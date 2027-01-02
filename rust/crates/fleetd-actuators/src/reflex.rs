@@ -3,21 +3,21 @@ use crate::atomic_write;
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::fs::read_regular;
+use fleetd_infra::fs::plain_file_name as safe_component;
 use fleetd_infra::regex::python as compile_python_regex;
-use fleetd_infra::time::{strict_ts_epoch, UtcTimestamp};
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
 
 type SettingReader = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
 const USAGE: &str = "usage: fleet reflex list [--all] | add <id> | <steer> [--signal prompt|act] [--pattern RE] \
-[--verb \"<fleet verb> [--flag]\"] [--project P] | retire <id> | smoke [--session S] [--project P] \
-| audit [--all] [--project P] | tune [--dry] [--history N]";
+[--verb \"<fleet verb> [--flag]\"] [--project P] | retire <id> \
+| audit [--all] [--project P] | tune [--dry]";
 
 const ADD_USAGE: &str = "usage: fleet reflex add <id> | <steer> [--signal prompt|act] [--pattern RE] \
 [--verb \"<fleet verb> [--flag]\"] [--project P]";
@@ -36,21 +36,14 @@ const ADD_CUT_FLAGS: &[&str] = &[
 ];
 const ADD_SIGNALS: &[&str] = &["prompt", "act"];
 const ADD_FLAGS: &[&str] = &["--signal", "--pattern", "--verb", "--project"];
-const TUNE_CUT: &[&str] = &["--json", "--apply", "--revert", "--install-timer"];
+const TUNE_CUT: &[&str] = &["--json", "--apply", "--revert", "--install-timer", "--history"];
 const PROGRAMS: &[&str] = &["fleet", "fab", "arc", "legacy-cli", "meld"];
 const CLI_NAMES: &[&str] = &["fab", "fleet"];
-const OBSERVATIONS: &[&str] = &["zero-result", "silenced-error", "mechanism-claim-unbound"];
-const SPAWN_SIGNAL: &str = "nested-spawn";
 const STEER_CAP: usize = 280;
 const REFUSAL_STREAK_THRESHOLD: i64 = 5;
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 
 const COUNTER_SIGNALS: &[(&str, Option<&str>, i64, i64)] = &[
-    ("counter", None, 0, 0),
-    ("stalled", Some("stalled-turns"), 6, 0),
-    ("thrash", Some("loop-streak"), 3, 0),
-    ("drift", Some("dirty-streak"), 8, 0),
-    ("stuck", Some("stuck-streak"), 3, 3),
     ("refused", Some("refusal-streak"), REFUSAL_STREAK_THRESHOLD, 0),
 ];
 
@@ -210,7 +203,7 @@ impl Default for ReflexEntry {
     }
 }
 
-fn serve(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>, now: UtcTimestamp) -> ReflexAnswer {
+fn serve(global: &Path, args: &[&str], _setting: &dyn Fn(&str) -> Option<Value>, now: UtcTimestamp) -> ReflexAnswer {
     if asks_help(args) {
         let usage = if args.first().copied() == Some("add") { ADD_USAGE } else { USAGE };
         return ReflexAnswer::out(0, vec![usage.to_owned()]);
@@ -225,13 +218,18 @@ fn serve(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>, 
             format!("fleet reflex rescope is {CUT_WHY}; a reflex records its project at `add --project P`"),
         );
     }
+    if sub == "smoke" {
+        return ReflexAnswer::refuse(
+            2,
+            "fleet reflex smoke is retired: prompt_lanes fires only prompt, act, and refused".to_owned(),
+        );
+    }
     match sub {
         "list" => cmd_list(global, rest),
         "add" => cmd_add(global, rest, now),
         "retire" => cmd_retire(global, rest),
-        "smoke" => cmd_smoke(global, rest, now),
         "audit" => cmd_audit(global, rest, now),
-        "tune" => cmd_tune(global, rest, setting),
+        "tune" => cmd_tune(global, rest),
         other => ReflexAnswer::refuse(2, format!("fleet reflex: unknown subcommand '{other}'")),
     }
 }
@@ -252,15 +250,6 @@ fn cut_marked(text: &str, keep: usize) -> String {
     }
     let head: String = text.chars().take(keep).collect();
     format!("{head} \u{2026} [cut: {keep} of {total} chars]")
-}
-
-fn safe_component(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
 }
 
 fn flag_value<'a>(args: &[&'a str], flag: &str) -> Option<&'a str> {
@@ -299,10 +288,6 @@ fn csv_tokens(raw: &str) -> Vec<String> {
 fn signals(e: &ReflexEntry) -> Vec<String> {
     let out = csv_tokens(&e.signal);
     if out.is_empty() { vec!["prompt".to_owned()] } else { out }
-}
-
-fn observations(e: &ReflexEntry) -> Vec<String> {
-    csv_tokens(&e.observation)
 }
 
 fn truthy_field(v: &str) -> bool {
@@ -714,17 +699,11 @@ fn py_re_escape(s: &str) -> String {
     out
 }
 
+/// Trigger reachability matching `fleetd-hooks::prompt_lanes`: only `prompt` (or empty), `act`, and `refused`
+/// become live triggers; every other signal kind is ignored by `prompt_lanes` and reported unreachable.
 fn signal_reach(e: &ReflexEntry, sig: &str) -> (bool, String) {
-    let is_counter = COUNTER_SIGNALS.iter().any(|(k, _, _, _)| *k == sig);
-    let known = matches!(sig, "every-turn" | "prompt" | "marker-file" | "tool-result" | "act")
-        || sig == SPAWN_SIGNAL
-        || is_counter;
-    if !known {
-        return (false, "unknown signal kind — fire() has no branch for it".to_owned());
-    }
     match sig {
-        "every-turn" => (true, "constant, budget-capped".to_owned()),
-        "prompt" => {
+        "" | "prompt" => {
             if e.pattern.is_empty() {
                 return (false, "prompt signal with no pattern".to_owned());
             }
@@ -733,37 +712,6 @@ fn signal_reach(e: &ReflexEntry, sig: &str) -> (bool, String) {
                 Err(err) => (false, format!("pattern does not compile ({err})")),
             }
         }
-        "marker-file" => {
-            if e.marker.is_empty() {
-                (false, "marker-file signal with no marker path".to_owned())
-            } else {
-                (true, "a filesystem marker".to_owned())
-            }
-        }
-        "tool-result" => {
-            let names = observations(e);
-            if names.is_empty() {
-                return (false, "tool-result signal with no observation named".to_owned());
-            }
-            let unknown: Vec<&str> = names
-                .iter()
-                .map(String::as_str)
-                .filter(|n| !OBSERVATIONS.contains(n))
-                .collect();
-            if !unknown.is_empty() {
-                let s = if unknown.len() == 1 { "" } else { "s" };
-                return (
-                    false,
-                    format!(
-                        "observation{s} {} outside the emitted vocabulary ({})",
-                        unknown.join(", "),
-                        OBSERVATIONS.join(", ")
-                    ),
-                );
-            }
-            (true, "the agent's own tool result".to_owned())
-        }
-        SPAWN_SIGNAL => (true, "the SubagentStart door".to_owned()),
         "act" => {
             if act_routes(e).is_empty() {
                 (false, "act signal with no route named".to_owned())
@@ -771,13 +719,17 @@ fn signal_reach(e: &ReflexEntry, sig: &str) -> (bool, String) {
                 (true, "the routed act door".to_owned())
             }
         }
-        _ => {
+        "refused" => {
             if counter_spec(e).is_none() {
-                (false, format!("{sig} signal with no counter/threshold"))
+                (false, "refused signal with no counter/threshold".to_owned())
             } else {
-                (true, "a recorder counter".to_owned())
+                (true, "the refusal-streak counter".to_owned())
             }
         }
+        _ => (
+            false,
+            format!("signal '{sig}' is not injected by prompt_lanes (only prompt, act, and refused fire)"),
+        ),
     }
 }
 
@@ -982,174 +934,6 @@ fn cmd_retire(global: &Path, args: &[&str]) -> ReflexAnswer {
         return ReflexAnswer::refuse(1, format!("fleet reflex retire: write {}: {err}", entry.path.display()));
     }
     ReflexAnswer::out(0, vec![format!("fleet reflex: RETIRED '{target}' (file kept as the record)")])
-}
-
-// ---------------------------------------------------------------------------
-// smoke (read-only counter evaluation)
-// ---------------------------------------------------------------------------
-
-fn session_key(sid: &str) -> String {
-    sid.chars()
-        .take(80)
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect()
-}
-
-fn read_json_map(path: &Path) -> Map<String, Value> {
-    let Ok(bytes) = read_regular(path) else {
-        return Map::new();
-    };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(m)) => m,
-        _ => Map::new(),
-    }
-}
-
-fn json_int(val: Option<&Value>, default: i64) -> i64 {
-    match val {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(default),
-        Some(Value::String(s)) => parse_int(s, default),
-        Some(Value::Bool(b)) => i64::from(*b),
-        _ => default,
-    }
-}
-
-fn recent_sessions(global: &Path) -> Vec<(String, PathBuf)> {
-    let root = global.join(".state").join("reflex-state");
-    let Ok(rd) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(String, PathBuf, f64)> = Vec::new();
-    for ent in rd.filter_map(Result::ok) {
-        let Ok(name) = ent.file_name().into_string() else {
-            continue;
-        };
-        let p = root.join(&name).join("counters.json");
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0.0, |d| d.as_secs_f64());
-        rows.push((name, p, mtime));
-    }
-    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-    rows.into_iter().take(5).map(|(k, p, _)| (k, p)).collect()
-}
-
-fn counter_fires_readonly(
-    e: &ReflexEntry,
-    spec: &(String, i64, i64),
-    counters: &Map<String, Value>,
-    latch: &Map<String, Value>,
-    now_s: f64,
-) -> bool {
-    let (cn, th, esc) = spec;
-    if !e.pattern.is_empty() {
-        let Ok(rx) = compile_python_regex(&format!("(?i){}", e.pattern)) else {
-            return false;
-        };
-        if !rx.is_match("") {
-            return false;
-        }
-    }
-    let win = parse_int(&e.window, 0);
-    if win > 0
-        && counters
-            .get("ts")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(strict_ts_epoch)
-            .is_some_and(|epoch| (now_s - epoch) > win as f64)
-    {
-        return false;
-    }
-    let val = json_int(counters.get(cn), 0);
-    if val < *th {
-        return false;
-    }
-    if !truthy_field(&e.latch) {
-        return true;
-    }
-    let rid = fleetd_infra::text::pk_slug(&e.id, 60);
-    let last = json_int(latch.get(&rid), -1);
-    last < 0 || (*esc > 0 && val >= last + *esc)
-}
-
-fn cmd_smoke(global: &Path, args: &[&str], now: UtcTimestamp) -> ReflexAnswer {
-    if let Some(why) = unknown_arg("smoke", args, &[], &["--session", "--project"], true) {
-        return ReflexAnswer::refuse(2, why);
-    }
-    let project = flag_value(args, "--project");
-    if let Some(proj) = project.filter(|p| !safe_component(p)) {
-        return ReflexAnswer::refuse(2, format!("fleet reflex smoke: invalid project name '{proj}'"));
-    }
-    let session = flag_value(args, "--session");
-    let reflexes: Vec<_> = load_all(global, project, false, false)
-        .into_iter()
-        .filter_map(|e| {
-            let spec = counter_spec(&e)?;
-            Some((e, spec))
-        })
-        .collect();
-    if reflexes.is_empty() {
-        return ReflexAnswer::out(0, vec!["fleet reflex smoke: no counter reflexes live — `fleet reflex list`".to_owned()]);
-    }
-    let state_root = global.join(".state").join("reflex-state");
-    let sessions: Vec<_> = if let Some(sid) = session {
-        let dir = state_root.join(session_key(sid));
-        vec![(
-            sid.to_owned(),
-            read_json_map(&dir.join("counters.json")),
-            read_json_map(&dir.join("latch.json")),
-        )]
-    } else {
-        recent_sessions(global)
-            .into_iter()
-            .map(|(k, p)| {
-                let latch = p
-                    .parent()
-                    .map(|d| read_json_map(&d.join("latch.json")))
-                    .unwrap_or_default();
-                (k, read_json_map(&p), latch)
-            })
-            .collect()
-    };
-    if sessions.is_empty() {
-        return ReflexAnswer::out(
-            0,
-            vec!["fleet reflex smoke: no recorded sessions yet (`fleet record status`)".to_owned()],
-        );
-    }
-    let now_s = now.as_unix_f64();
-    let mut out = Vec::new();
-    for (sid, counters, latch) in &sessions {
-        let label = if sid.is_empty() { "(none)" } else { sid.as_str() };
-        out.push(format!("session {label}:"));
-        for (e, spec) in &reflexes {
-            let (cn, th, _) = spec;
-            let val = json_int(counters.get(cn), 0);
-            let fires = injects_into(e, project, true) && counter_fires_readonly(e, spec, counters, latch, now_s);
-            let state = if fires {
-                "FIRE"
-            } else if val >= *th {
-                "armed"
-            } else {
-                "idle"
-            };
-            out.push(format!(
-                "  {state:<5} {:<20} {cn}={val}/{th} : {}",
-                e.id,
-                chars_take(&e.steer, 60)
-            ));
-        }
-    }
-    ReflexAnswer::out(0, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,164 +1143,25 @@ fn cmd_audit(global: &Path, args: &[&str], now: UtcTimestamp) -> ReflexAnswer {
 }
 
 // ---------------------------------------------------------------------------
-// tune (read-only over-cap + history)
+// tune (read-only over-cap)
 // ---------------------------------------------------------------------------
 
-const TUNE_HISTORY_FILE: &str = "steer-tune-history.jsonl";
-const TUNE_TREND_POINTS: usize = 12;
-
-fn history_path(global: &Path) -> PathBuf {
-    global.join(".state").join(TUNE_HISTORY_FILE)
-}
-
-fn read_jsonl_tail(path: &Path, cap: usize) -> Vec<Map<String, Value>> {
-    let Ok(bytes) = read_regular(path) else {
-        return Vec::new();
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for line in text.split_inclusive('\n') {
-        if !line.ends_with('\n') || line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
-            rows.push(map);
-        }
-    }
-    if cap > 0 && rows.len() > cap {
-        rows.split_off(rows.len() - cap)
-    } else {
-        rows
-    }
-}
-
-fn val_str(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_owned(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(other) => other.to_string(),
-    }
-}
-
-fn pair_line(pair: &Map<String, Value>) -> Option<String> {
-    let fired = pair.get("fired")?.as_object()?;
-    let delivered = pair.get("delivered")?.as_object()?;
-    let compare = pair.get("compare")?.as_object()?;
-    let interval = pair.get("interval")?.as_object()?;
-    let mut verdict = val_str(compare.get("verdict"));
-    if verdict == "UNKNOWN" {
-        let why: Vec<String> = compare
-            .get("why")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(|v| val_str(Some(v))).collect())
-            .unwrap_or_default();
-        verdict.push_str(" — ");
-        verdict.push_str(&why.join("; "));
-        let pair_complete = pair.get("complete").and_then(Value::as_bool) == Some(true);
-        let fired_complete = fired.get("complete").and_then(Value::as_bool) == Some(true);
-        let fired_n = json_int(fired.get("fires"), 0);
-        if pair_complete && fired_complete && fired_n != 0 {
-            let _ = write!(
-                verdict,
-                "; {}/{} fires lack scores",
-                val_str(fired.get("unknown")),
-                val_str(fired.get("fires"))
-            );
-        }
-    }
-    let pred = pair
-        .get("predecessor")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("no predecessor");
-    Some(format!(
-        "    pair {} {} to {}: {} of {} contextual JIT/reflex fires off-topic, {} scored, {} UNKNOWN; \
-         {} of {} deliveries byte-sampled, over-cap {}; {verdict} vs {pred}",
-        val_str(pair.get("id")),
-        val_str(interval.get("start")),
-        val_str(interval.get("end")),
-        val_str(fired.get("dropped")),
-        val_str(fired.get("fires")),
-        val_str(fired.get("scored")),
-        val_str(fired.get("unknown")),
-        val_str(delivered.get("samples")),
-        val_str(delivered.get("deliveries")),
-        val_str(delivered.get("over_cap")),
-    ))
-}
-
-fn history_lines(global: &Path, _setting: &dyn Fn(&str) -> Option<Value>, limit: Option<usize>) -> Vec<String> {
-    let path = history_path(global);
-    let cap = limit.unwrap_or(TUNE_TREND_POINTS);
-    let rows = read_jsonl_tail(&path, cap);
-    if rows.is_empty() {
-        return vec![format!(
-            "fleet reflex tune --history: no pass has recorded a measurement yet ({})",
-            path.display()
-        )];
-    }
-    let plural = if rows.len() == 1 { "" } else { "es" };
-    let mut out = vec![format!(
-        "fleet reflex tune — the off-topic share over the last {} pass{plural}",
-        rows.len()
-    )];
-    for row in &rows {
-        let share = row.get("share").and_then(Value::as_f64);
-        let share_s = match share {
-            Some(f) => format!("{:6.2}%", 100.0 * f),
-            None => "unmeasured".to_owned(),
-        };
-        let stale = if fleetd_infra::json::truthy_opt(row.get("stale")) {
-            "  [stale]"
-        } else {
-            ""
-        };
-        out.push(format!(
-            "  {}  {share_s}  {:4}/{:4} measured fires  cut {}  over-cap {}{stale}",
-            val_str(row.get("ts")),
-            json_int(row.get("dropped"), 0),
-            json_int(row.get("scored"), 0),
-            json_int(row.get("cut_applied"), 0),
-            json_int(row.get("over_cap"), 0),
-        ));
-        if let Some(pair) = row.get("pair").and_then(Value::as_object).and_then(pair_line) {
-            out.push(pair);
-        }
-    }
-    if let (Some(first), Some(last)) = (
-        rows.first().and_then(|r| r.get("share")).and_then(Value::as_f64),
-        rows.last().and_then(|r| r.get("share")).and_then(Value::as_f64),
-    ) {
-        out.push(format!("  {:+.2} points across the series", 100.0 * (last - first)));
-    }
-    out
-}
-
-fn cmd_tune(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>) -> ReflexAnswer {
+fn cmd_tune(global: &Path, args: &[&str]) -> ReflexAnswer {
     for &a in args {
         if TUNE_CUT.contains(&a) {
+            let why = if a == "--history" {
+                "retired: no pass writes steer-tune-history.jsonl"
+            } else {
+                CUT_WHY
+            };
             return ReflexAnswer::refuse(
                 2,
-                format!("fleet reflex tune: {a} is {CUT_WHY}; automatic keyword calibration is retired"),
+                format!("fleet reflex tune: {a} is {why}; automatic keyword calibration is retired"),
             );
         }
     }
-    if let Some(why) = unknown_arg("tune", args, &["--dry"], &["--history"], false) {
+    if let Some(why) = unknown_arg("tune", args, &["--dry"], &[], false) {
         return ReflexAnswer::refuse(2, why);
-    }
-    if let Some(pos) = args.iter().position(|a| *a == "--history") {
-        let limit = match args.get(pos + 1) {
-            Some(raw) => match raw.parse::<i64>() {
-                Ok(n) if n >= 0 => Some(n as usize),
-                _ => return ReflexAnswer::refuse(2, "reflex tune: --history takes a count".to_owned()),
-            },
-            None => None,
-        };
-        return ReflexAnswer::out(0, history_lines(global, setting, limit));
     }
     let mut rows: Vec<(String, usize, usize)> = load_all(global, None, false, false)
         .into_iter()
@@ -1530,7 +1175,7 @@ fn cmd_tune(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value
         })
         .collect();
     rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    let mut out = vec!["fleet reflex tune — read only: over-cap rules and retained history".to_owned()];
+    let mut out = vec!["fleet reflex tune — read only: over-cap rules".to_owned()];
     if rows.is_empty() {
         out.push("  OVER-CAP 0 live steers — the store's over-cap count is clear.".to_owned());
     } else {
@@ -1564,5 +1209,26 @@ mod tests {
         assert!(push_actions(mixed, false) == BTreeSet::from([Push::Public]));
         assert!(push_actions(mixed, true) == BTreeSet::from([Push::Main]));
         assert!(push_actions("Push a lane, then git push origin HEAD:main", false).contains(&Push::Main));
+    }
+
+    #[test]
+    fn signal_reach_matches_prompt_lanes_and_dead_verbs_refuse() {
+        let mut e = ReflexEntry::default();
+        e.pattern = "foo".to_owned();
+        assert!(signal_reach(&e, "prompt").0);
+        assert!(signal_reach(&e, "").0);
+        e.route = "act.fleet.task.add".to_owned();
+        assert!(signal_reach(&e, "act").0);
+        e.signal = "refused".to_owned();
+        assert!(signal_reach(&e, "refused").0);
+        for dead in ["marker-file", "nested-spawn", "every-turn", "tool-result", "stalled", "thrash", "drift", "stuck"] {
+            assert!(!signal_reach(&e, dead).0, "{dead} must report unreachable");
+        }
+        let now = UtcTimestamp::from_unix_parts(0, 0).unwrap();
+        let none = |_: &str| None;
+        let tmp = std::env::temp_dir();
+        assert_eq!(serve(&tmp, &["smoke"], &none, now).cli.rc, 2);
+        assert_eq!(serve(&tmp, &["tune", "--history"], &none, now).cli.rc, 2);
+        assert_eq!(serve(&tmp, &["tune"], &none, now).cli.rc, 0);
     }
 }

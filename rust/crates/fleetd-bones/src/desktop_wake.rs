@@ -134,7 +134,7 @@ pub struct ProbeSnapshot {
     pub last: Option<ProbeResult>,
 }
 
-/// Handle returned by [`mount`] / [`mount_with`] for observing probe completions.
+/// Handle returned by [`mount`] / [`mount_with_launcher`] for observing probe completions.
 pub type Held = Arc<Mutex<ProbeSnapshot>>;
 
 struct WorkerFlags {
@@ -1585,12 +1585,6 @@ impl Body for Tick {
 /// and fails closed if placement fails.
 pub fn mount(bones: &Bones, roots: Roots, base_dir: Option<&Path>) -> Result<Held, String> {
     mount_with_launcher(bones, roots, base_dir, Launcher::Placed(PlacedLauncher::default()))
-}
-
-/// Mount the `desktop-wake` timer on `bones` with explicit proc/sys roots and optional base directory for relative receipt paths
-/// (in-process mode for unit tests with planted `/proc` and `/sys` trees).
-pub fn mount_with(bones: &Bones, roots: Roots, base_dir: Option<&Path>) -> Result<Held, String> {
-    mount_with_launcher(bones, roots, base_dir, Launcher::InProcess)
 }
 
 /// Mount the `desktop-wake` timer on `bones` with an explicit execution launcher (`Placed` or `InProcess`).

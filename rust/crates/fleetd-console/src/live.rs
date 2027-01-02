@@ -1042,11 +1042,11 @@ fn compact_later_why(s: &Value) -> &str {
         return "asleep (once woken)";
     }
     let Some(raw) = str_at(s, "effective_why").map(str::trim).filter(|w| !w.is_empty()) else {
-        return "0 free lanes now";
+        return "no free place now";
     };
     let head = raw.split_once(": ").map_or(raw, |(h, _)| h);
     let head = head.split_once(" (").map_or(head, |(h, _)| h).trim();
-    if head.is_empty() { "0 free lanes now" } else { head }
+    if head.is_empty() { "no free place now" } else { head }
 }
 
 /// Enrich `/plan` with live free lanes and per-project `now`/`later` seats from `fleet capacity board --json --all`.
@@ -1085,7 +1085,7 @@ pub fn plan(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache,
             let Some(seat) = str_at(s, "seat").filter(|x| !x.is_empty()) else { continue };
             match s.get("available").and_then(Value::as_i64) {
                 Some(avail) if avail > 0 => {
-                    entry.0.push(json!({"seat": seat, "why": format!("{avail} free lane{}", if avail == 1 { "" } else { "s" }), "wake": false}));
+                    entry.0.push(json!({"seat": seat, "why": format!("{avail} free place{}", if avail == 1 { "" } else { "s" }), "wake": false}));
                 }
                 _ => {
                     entry.1.push(json!({"seat": seat, "until": compact_later_why(s)}));
@@ -1136,7 +1136,7 @@ mod free_beside_cache_tests {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    // danger: stuck: uncached 4 MiB lane-capacity.jsonl re-parse stalls warm /capacity draws past hub bar
+    // danger: reached-people: uncached 4 MiB lane-capacity.jsonl re-parse stalls warm /capacity draws past hub bar
     #[test]
     fn free_beside_facts_caches_warm_draws_and_handles_incremental_appends_and_rotation() {
         let rchar = || {

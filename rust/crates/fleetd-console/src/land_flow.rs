@@ -125,10 +125,9 @@ fn cut(global: &Path, project: &Project, now_ms: u64) -> Value {
     let landed_24h = landed.iter().filter(|l| l.at_ms >= day).count();
     let out_24h = landed.iter().filter(|l| l.out.is_some() && l.out_at_ms >= day).count();
     let back_24h = project.said.back.iter().filter(|b| b.at_ms >= day).count();
-    let mut waits_24h: Vec<u64> = landed.iter().filter(|l| l.at_ms >= day).filter_map(|l| wait_s(l)).collect();
-    waits_24h.sort_unstable();
+    let waits_24h: Vec<u64> = landed.iter().filter(|l| l.at_ms >= day).filter_map(|l| wait_s(l)).collect();
 
-    // 14-day UTC daily landing rate, taken-out, sent-back, and wait p50/p90 (replaces land-next.html & engines.html).
+    // 14-day UTC daily landing rate, taken-out, sent-back, and waits (replaces land-next.html & engines.html).
     let today_day = (now_ms / DAY_MS) as i64;
     let first_day = today_day - (DAILY_DAYS as i64 - 1);
     let mut by_day: BTreeMap<String, (u64, u64, u64, Vec<u64>)> = (first_day..=today_day)
@@ -150,9 +149,8 @@ fn cut(global: &Path, project: &Project, now_ms: u64) -> Value {
     for b in project.said.back.iter().filter(|b| b.at_ms >= min_ms) {
         if let Some(slot) = by_day.get_mut(&utc_day(b.at_ms)) { slot.2 += 1; }
     }
-    let daily: Vec<Value> = by_day.into_iter().map(|(d, (landed_n, out_n, back_n, mut ws))| {
-        ws.sort_unstable();
-        json!({"day": d, "landed": landed_n, "taken_out": out_n, "sent_back": back_n, "wait_p50_s": percentile(&ws, 50), "wait_p90_s": percentile(&ws, 90)})
+    let daily: Vec<Value> = by_day.into_iter().map(|(d, (landed_n, out_n, back_n, ws))| {
+        json!({"day": d, "landed": landed_n, "taken_out": out_n, "sent_back": back_n, "waits_s": ws})
     }).collect();
 
     // Recent sent-back verdicts (newest first).
@@ -168,7 +166,8 @@ fn cut(global: &Path, project: &Project, now_ms: u64) -> Value {
         "waits_all": waits_all,
         "stats": {
             "landed_1h": landed_1h, "landed_24h": landed_24h, "out_24h": out_24h, "back_24h": back_24h,
-            "wait_p50_24h_s": percentile(&waits_24h, 50), "wait_p90_24h_s": percentile(&waits_24h, 90),
+            // The waits themselves: a percentile of several projects is one of all their waits, not of their percentiles.
+            "waits_24h_s": waits_24h,
         },
         "daily": daily,
         "back_recent": back_recent,
@@ -344,10 +343,10 @@ pub(crate) fn draw_facts(facts: &Map<String, Value>, rows: &[Value], sel: &str, 
 fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
     if cuts.is_empty() { return String::new(); }
     let (mut l1h, mut l24h, mut out24, mut back24) = (0u64, 0u64, 0u64, 0u64);
-    let (mut p50s, mut p90s) = (Vec::new(), Vec::new());
+    let mut waited: Vec<u64> = Vec::new();
     let mut waits: Vec<(u64, &str, &str, Option<&str>)> = Vec::new();
     let mut backs: Vec<(u64, &str, &str, &str)> = Vec::new();
-    let mut daily: BTreeMap<String, (u64, u64, u64, Option<u64>, Option<u64>)> = BTreeMap::new();
+    let mut daily: BTreeMap<String, (u64, u64, u64, Vec<u64>)> = BTreeMap::new();
 
     for c in cuts {
         let proj = c["project"].as_str().unwrap_or("");
@@ -356,8 +355,7 @@ fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
         l24h += st["landed_24h"].as_u64().unwrap_or(0);
         out24 += st["out_24h"].as_u64().unwrap_or(0);
         back24 += st["back_24h"].as_u64().unwrap_or(0);
-        if let Some(v) = st["wait_p50_24h_s"].as_u64() { p50s.push(v); }
-        if let Some(v) = st["wait_p90_24h_s"].as_u64() { p90s.push(v); }
+        waited.extend(st["waits_24h_s"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         for w in c["waits_all"].as_array().into_iter().flatten() {
             waits.push((w["age_s"].as_u64().unwrap_or(0), proj, w["lane"].as_str().unwrap_or(""), w["title"].as_str()));
         }
@@ -370,15 +368,12 @@ fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
             slot.0 += d["landed"].as_u64().unwrap_or(0);
             slot.1 += d["taken_out"].as_u64().unwrap_or(0);
             slot.2 += d["sent_back"].as_u64().unwrap_or(0);
-            if let Some(v) = d["wait_p50_s"].as_u64() { slot.3 = Some(slot.3.map_or(v, |prev| prev.max(v))); }
-            if let Some(v) = d["wait_p90_s"].as_u64() { slot.4 = Some(slot.4.map_or(v, |prev| prev.max(v))); }
+            slot.3.extend(d["waits_s"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         }
     }
-    p50s.sort_unstable();
-    p90s.sort_unstable();
-    let wait_txt = match (percentile(&p50s, 50), percentile(&p90s, 50)) {
+    waited.sort_unstable();
+    let wait_txt = match (percentile(&waited, 50), percentile(&waited, 90)) {
         (Some(p50), Some(p90)) => format!("24 h wait p50 {} / p90 {}", fmt_wait(p50), fmt_wait(p90)),
-        (Some(p50), None) => format!("24 h wait p50 {}", fmt_wait(p50)),
         _ => "24 h wait not read".to_owned(),
     };
     let mut html = format!(
@@ -408,7 +403,8 @@ fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
         let max_l = daily.values().map(|v| v.0).max().unwrap_or(1).max(1);
         let mut bars = String::new();
         let mut rows = String::new();
-        for (i, (day, (l, o, b, p50, p90))) in daily.iter().enumerate() {
+        for (i, (day, (l, o, b, ws))) in daily.iter_mut().enumerate() {
+            ws.sort_unstable();
             let x = 6 + i * 28;
             let h = ((*l as f64 / max_l as f64) * 56.0).round() as usize;
             let y = 62usize.saturating_sub(h);
@@ -417,8 +413,8 @@ fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
                 let oh = ((*o as f64 / max_l as f64) * 56.0).ceil().min(h as f64) as usize;
                 let _ = write!(bars, r#"<rect x="{x}" y="{}" width="20" height="{oh}" style="fill:var(--bad)"/>"#, 62usize.saturating_sub(oh));
             }
-            let p50_s = p50.map_or_else(|| "&mdash;".to_owned(), fmt_wait);
-            let p90_s = p90.map_or_else(|| "&mdash;".to_owned(), fmt_wait);
+            let p50_s = percentile(ws, 50).map_or_else(|| "&mdash;".to_owned(), fmt_wait);
+            let p90_s = percentile(ws, 90).map_or_else(|| "&mdash;".to_owned(), fmt_wait);
             let _ = write!(rows, "<tr><td><code>{day}</code></td><td><b>{l}</b></td><td>{o}</td><td>{b}</td><td>{p50_s}</td><td>{p90_s}</td></tr>");
         }
         let w = (12 + daily.len() * 28).max(280);

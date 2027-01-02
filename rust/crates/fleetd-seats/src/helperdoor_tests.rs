@@ -194,7 +194,7 @@ fn an_earlier_process_leaves_no_ghost_and_a_helpers_own_helper_is_continued_by_i
     assert!(!path(&s.root, "s").exists(), "a reading writes nothing");
 }
 
-// danger: stuck: a seat's restart waits for helpers that ended days ago
+// danger: reached-people: a seat's restart waits for helpers that ended days ago
 #[test]
 fn a_helper_that_was_interrupted_has_ended_wherever_its_transcript_was_left() {
     let s = Seat::new();
@@ -315,7 +315,6 @@ fn carried_cut_helper_survives_an_abandoned_intervening_wait_ask() {
     assert_eq!(d3.helpers.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [HELPER]);
 }
 
-// danger: stuck: a finished workflow child from an earlier stop must be let go, not re-named on every later restart.
 #[test]
 fn finished_workflow_child_from_earlier_stop_is_let_go() {
     let s = Seat::new();
@@ -496,7 +495,7 @@ fn the_folders_are_the_sessions_own_and_the_one_this_process_left() {
     assert_eq!(named(T0 - 1.0), ["new"], "left by an earlier process, whose helpers were counted then");
 }
 
-/// danger: stuck: helperdoor::living re-reads all .meta.json and 256 KiB transcript tails uncached on every call (4.4 GB / 733 MB per call in lane-fill-nudge)
+/// danger: revert: helperdoor::living re-reads all .meta.json and 256 KiB transcript tails uncached on every call (4.4 GB / 733 MB per call in lane-fill-nudge)
 #[test]
 fn living_caches_settled_helper_metas_and_tails_across_calls() {
     use std::io::Write;
@@ -624,7 +623,7 @@ fn a_transcript_that_did_not_read_is_said_so_and_never_read_as_no_call() {
     assert!(said.contains("Your transcript did not read, so what you were running is not known"), "{said}");
 }
 
-/// danger: stuck: helperdoor::in_pane and seat-wake/census count callers read 8 MiB CALLS_BYTES per active helper on every poll
+/// danger: reached-people: helperdoor::in_pane and seat-wake/census count callers read 8 MiB CALLS_BYTES per active helper on every poll
 #[test]
 fn in_pane_counts_active_large_helpers_without_reading_calls_window() {
     let s = Seat::new();
@@ -663,7 +662,6 @@ fn in_pane_counts_active_large_helpers_without_reading_calls_window() {
     assert!(delta < 4 * 1024 * 1024, "5 active count polls over 5x 9.7 MiB helpers must not read 8 MiB CALLS_BYTES (< 4 MiB, got {delta} B)");
 }
 
-/// danger: false-green: living_summary and living_brief must agree with living on counts, unread, brief, folder, and lane without reading CALLS_BYTES
 #[test]
 fn living_summary_and_brief_match_living_without_calls_window() {
     let s = Seat::new();
@@ -698,7 +696,7 @@ fn living_summary_and_brief_match_living_without_calls_window() {
     assert!(full.helpers[0].calls.iter().any(|c| c.contains("long-job")), "full keeps CALLS_BYTES open calls: {:?}", full.helpers[0].calls);
 }
 
-// danger: stuck: a helper stopped by TaskStop holds its row and blocks new starts until it ages out; a stopped helper messaged again must count as living.
+// danger: reached-people: a helper stopped by TaskStop holds its row and blocks new starts until it ages out; a stopped helper messaged again must count as living.
 #[test]
 fn living_table_covers_stopped_revived_quiet_and_unreadable_claude_helpers() {
     use std::io::Write as _;
@@ -793,7 +791,6 @@ fn living_table_covers_stopped_revived_quiet_and_unreadable_claude_helpers() {
     assert!(living_brief(std::slice::from_ref(&sub), since, None).unknown().is_some(), "unreadable helper must stay UNKNOWN");
 }
 
-// danger: stuck: parent stop scan deadline holds instead of blocking or dropping, and stop settings (stop_statuses, waiting_marker, interrupt_marker) invalidate cache and steer verdicts.
 #[test]
 fn taskstop_deadline_holds_and_stop_settings_steer_verdicts() {
     use std::time::{Duration, Instant};
@@ -850,7 +847,7 @@ fn taskstop_deadline_holds_and_stop_settings_steer_verdicts() {
     assert_eq!(claude_helper_running_with(&sub, "h3", &p3, &flipped, future), Some(true));
 }
 
-// danger: stuck: a helper waiting on its own background command must not count as gone on end_turn, and >window appends stay bounded.
+// danger: reached-people: a helper waiting on its own background command must not count as gone on end_turn, and >window appends stay bounded.
 #[test]
 fn taskstop_bg_wait_holds_and_parent_store_bounds_large_appends() {
     use std::io::Write as _;
@@ -904,7 +901,7 @@ fn taskstop_bg_wait_holds_and_parent_store_bounds_large_appends() {
     assert!(read < 200 * 1024, "append > window read {read} B");
 }
 
-// danger: stuck: a helper whose background start lies >64 KiB back must hold across end_turn via incremental BgStartStore, release on append/truncate, and agree with living_brief_with.
+// danger: lost-data: a helper whose background start lies >64 KiB back must hold across end_turn via incremental BgStartStore, release on append/truncate, and agree with living_brief_with.
 #[test]
 fn bg_start_beyond_64k_holds_incrementally_and_releases_on_append_or_truncate() {
     use std::io::Write as _;
@@ -966,7 +963,7 @@ fn bg_start_beyond_64k_holds_incrementally_and_releases_on_append_or_truncate() 
     assert_eq!(claude_helper_running_with(&sub, "far_mod", &p_mod, &defaults, future), Some(true));
 }
 
-// danger: stuck: Claude Code writes `finished: true` at a pause too, so a helper waiting on its own background command lost its row; it must hold until the parent is told it ended, and never past live_max_age_s.
+// danger: reached-people: Claude Code writes `finished: true` at a pause too, so a helper waiting on its own background command lost its row; it must hold until the parent is told it ended, and never past live_max_age_s.
 #[test]
 fn a_finished_flag_at_a_pause_holds_until_the_parent_hears_the_end() {
     use std::time::{Duration, Instant};
@@ -1024,7 +1021,7 @@ fn a_seat_that_was_stopped_holds_no_restart_and_one_stopped_by_a_restart_does() 
     write("b-ended", "the end of its process");
     let ahead = || lead_ahead(&s.root, "me", &|_| true, 1800.0, T0 + 60.0).unwrap();
     assert_eq!(ahead(), None);
-    write("c-relaunched", "fleet-demomc");
+    write("c-relaunched", "fleet-demonc");
     assert_eq!(ahead().as_deref(), Some("c-relaunched"));
 }
 

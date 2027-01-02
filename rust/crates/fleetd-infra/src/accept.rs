@@ -865,7 +865,6 @@ mod tests {
     }
 
     /// A thread whose connection ended serves a later one, and a connection never waits behind one that still runs.
-    /// danger: stuck: without it a call can stand in line behind a held one with no thread to take it.
     #[test]
     fn a_kept_thread_serves_the_next_connection_and_never_makes_one_wait() {
         let dir = std::env::temp_dir().join(format!("g5kept-{}", std::process::id()));

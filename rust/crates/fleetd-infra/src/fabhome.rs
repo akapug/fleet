@@ -4,6 +4,7 @@
 //!    realpath): `<HOME>/.fab`.
 //! 3. Else a named non-default fleet home: that fleet home, so a sandboxed fleet keeps fab inside it.
 //! 4. Else `<HOME>/.fab`; None when HOME is unset or empty.
+use crate::fs::realpath_lossy;
 use std::path::{Component, Path, PathBuf};
 
 /// The name that pins fab's home outright.
@@ -171,10 +172,6 @@ pub fn process_env(key: &str) -> Option<String> {
 /// compares as spelled).
 pub fn same(a: &Path, b: &Path) -> bool {
     a == b || realpath_lossy(a) == realpath_lossy(b)
-}
-
-fn realpath_lossy(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// posixpath.abspath(expanduser(value)): "~" and "~/..." through `home` (no HOME keeps the literal), then joined to

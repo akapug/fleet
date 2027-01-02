@@ -18,7 +18,7 @@ mod red;
 pub(crate) mod test_failure;
 mod unfilter;
 mod heard;
-mod whose_red;
+pub(crate) mod whose_red;
 
 /// `judge.pa_equivalents` default: none — a team ships its own `SHAPE=TEXT` rows (an overlay's
 /// `judge.pa_equivalents` carries the texts that name its assistant tool's calls).

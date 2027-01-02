@@ -18,7 +18,7 @@ impl Door<'_> {
         if at.is_some() || !agreement::is_valid_room(&room_name) {
             return Err(refused(format!("fleet chat {}: status --json judges a whole room, named without an epoch: {reference:?}", self.via)));
         }
-        let got = read_checked(self.store, &room_name);
+        let got = read_checked_render(self.store, &room_name);
         let room = Room::of(got.rows.clone());
         let mut why: Vec<String> = Vec::new();
         if let Some(fault) = &got.fault {

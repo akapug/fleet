@@ -221,9 +221,7 @@ pub(super) const MAX_FILE_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on subprocess stdout/stderr capture (32 MiB).
 pub(super) const MAX_PROC_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
-pub(super) fn relock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+pub(super) use fleetd_infra::heap::locked as relock;
 
 pub(super) fn kind_of(source: &str) -> &'static str {
     match source {
@@ -497,6 +495,9 @@ pub struct MapIndex {
     /// Test seam: the next refresh thread spawn fails, as `thread::Builder::spawn` does when the process is out of threads.
     #[cfg(test)]
     fail_next_spawn: AtomicBool,
+    /// Test seam: override `MAP_COMMITS_MAX_INDEX` so cap-truncation tests need not create 20,001 git commits.
+    #[cfg(test)]
+    commits_cap: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for MapIndex {
@@ -552,6 +553,8 @@ impl MapIndex {
             stop: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             fail_next_spawn: AtomicBool::new(false),
+            #[cfg(test)]
+            commits_cap: std::sync::atomic::AtomicUsize::new(MAP_COMMITS_MAX_INDEX),
         }
     }
 
@@ -731,6 +734,9 @@ impl MapIndex {
         /// Days of git commit history indexed by the map.
         const MAP_COMMITS_DAYS: f64 = 14.0;
         let days = MAP_COMMITS_DAYS;
+        #[cfg(test)]
+        let cap = self.commits_cap.load(Ordering::Relaxed);
+        #[cfg(not(test))]
         let cap = MAP_COMMITS_MAX_INDEX;
         if let Err(e) = self.commits.refresh(&crepos, days, cap) {
             faults.insert("commits".to_string(), e);
@@ -755,11 +761,6 @@ impl MapIndex {
         let _state = relock(&self.refresh_state);
         self.stop.store(true, Ordering::Relaxed);
         self.refresh_cv.notify_all();
-    }
-
-    /// The first build, on the caller's thread: what `map-warm` runs.
-    pub fn warm(&self) {
-        self.refresh();
     }
 
     /// Source bodies every fold has read since this index was made: journal and doc files, chat rooms (whole or from a

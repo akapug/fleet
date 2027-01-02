@@ -59,6 +59,21 @@
       "example": "only bringing the shared copy up to date was refused"
     },
     {
+      "id": "shared-checkout/rooms",
+      "purpose": "Stops taking away all agents' work folders at once",
+      "lost": "unsaved work of every agent can be deleted for good"
+    },
+    {
+      "id": "shared-checkout/forced-room",
+      "purpose": "Stops a new work folder taking over another one's branch",
+      "lost": "saved work that stands nowhere else can be dropped"
+    },
+    {
+      "id": "shared-checkout/address",
+      "purpose": "Stops pointing the shared copy at another address",
+      "lost": "private code can be sent to the wrong place"
+    },
+    {
       "id": "stop-clean/stop-inbox",
       "purpose": "Makes an agent read its messages before stopping",
       "lost": "your messages can sit unread"
@@ -598,6 +613,16 @@
       "id": "file-write/edit-past-cap",
       "purpose": "Stops an edit that makes a file too long",
       "lost": "files can grow without limit"
+    },
+    {
+      "id": "file-write/unread-disk",
+      "purpose": "Stops writing straight onto a disk Fleet cannot name",
+      "lost": "a whole disk can be overwritten"
+    },
+    {
+      "id": "file-write/unread-delete",
+      "purpose": "Stops deleting in a folder Fleet cannot tell",
+      "lost": "files of the wrong folder can be deleted"
     },
     {
       "id": "file-write/staging-dump",

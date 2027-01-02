@@ -285,14 +285,15 @@ fn with_session_respects_expired_read_deadline() {
         scalars,
         payload,
         BTreeMap::new(),
-        BTreeMap::from([("state_claim.read_budget_ms".to_string(), json!(0))]),
+        BTreeMap::new(),
         super::super::FactCaps::default(),
         None,
     );
-    *ctx_budget.state_read_first.lock().unwrap() = Some(expired);
+    let spent = Instant::now().checked_sub(Duration::from_millis(500)).unwrap_or_else(Instant::now);
+    *ctx_budget.state_read_first.lock().unwrap() = Some(spent);
     assert!(
         with_session(&ctx_budget, unread(), "0e55cf876", &[]).get("session").is_none(),
-        "spent state_claim.read_budget_ms must skip transcript scan in with_session"
+        "spent state.read budget must skip transcript scan in with_session"
     );
     let _ = fs::remove_dir_all(&home);
 }

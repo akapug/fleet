@@ -109,6 +109,10 @@ func main() {
 		runProjectMap(os.Args[2:])
 		return
 	}
+	if verb == "agents" {
+		runAgentBridge(os.Args[2:])
+		return
+	}
 	if verb == "cli" {
 		runCLIVerb(os.Args[2:])
 		return
@@ -181,6 +185,7 @@ func main() {
 	helloMs := fs.Int("hello", 0, "hook: connect and hello deadline ms (default: --timeout)")
 	event := fs.String("event", "", "hook event name override")
 	pinsDir := fs.String("pins", "", "hook: per-seat pin links directory (default: estate front-seats)")
+	wait := fs.Bool("wait", false, "hook: wait beside the session for the seat's messages (hook_wait.go); ends with 75 when one is there")
 	lost := fs.String("lost", "", "hook: fleetc-hook sent this call and got no answer it could use; judge it by this code, ask nothing")
 	fs.Parse(os.Args[2:])
 
@@ -208,6 +213,10 @@ func main() {
 		}
 		fmt.Printf("%s server=%s\n", version, c.ServerVersion())
 	case "hook":
+		if *wait {
+			runHookWait(*sockPath)
+			return
+		}
 		sockResolved, timeout, hello, stopWait := resolveHookDefaults(*sockPath, *timeoutMs, *helloMs, *event)
 		followHookPin(*pinsDir, sockResolved, timeout, hello, stopWait, *event, *lost, fs.Args())
 		runHook(sockResolved, timeout, hello, stopWait, *event, *lost, fs.Args())
@@ -358,15 +367,22 @@ func runHook(path string, timeout, hello, stopWait time.Duration, eventOverride,
 	// fleetc-hook sent this call and got no ok (rust/crates/fleetc-hook): it may have been evaluated, so it is judged
 	// here as a call of this client's own would be, holds and rows included, and never asked again.
 	if lost != "" {
+		detail := "asked by fleetc-hook"
+		if word := os.Getenv(hookLostEnv); word != "" {
+			detail += ": " + word
+		}
+		if waited, ok := hookWaitedMs(); ok {
+			hookcount.Begin(time.Now().Add(-waited))
+		}
 		// The harness stopped the small client while it waited: the row its own kill handler would have written.
 		if lost == "killed" {
-			hookcount.AppendFromFront(path, event, "killed", "the caller stopped the call; asked by fleetc-hook", nil)
+			hookcount.AppendFromFront(path, event, "killed", "the caller stopped the call; "+detail, nil)
 			exitMiss(event)
 		}
 		if coldNoAnswer[lost] || lost == "call_failed" {
-			unreadHook(lost, "asked by fleetc-hook")
+			unreadHook(lost, detail)
 		}
-		miss(lost, "asked by fleetc-hook", lost, false)
+		miss(lost, detail, lost, false)
 	}
 	patience := restartWait()
 	if timeout < patience {
@@ -697,6 +713,7 @@ func runHook(path string, timeout, hello, stopWait time.Duration, eventOverride,
 	if unreadyWaited > 0 && (resp.Exit == nil || *resp.Exit == 0) {
 		fmt.Fprintf(os.Stderr, "fleetc: answered after %dms waiting for the Python front's restart\n", unreadyWaited.Milliseconds())
 	}
+	tellOrca(payload, resp.Action)
 	if resp.Exit != nil {
 		os.Exit(*resp.Exit)
 	}
@@ -822,7 +839,24 @@ const (
 	// killArmEnv is the delay before a hook starts watching for caller signals.
 	killArmEnv     = "FLEET_HOOK_KILL_ARM_MS"
 	killArmDefault = 250 * time.Millisecond
+
+	hookLostEnv   = "FLEETC_HOOK_LOST"
+	hookWaitedEnv = "FLEETC_HOOK_WAITED_MS"
 )
+
+// hookWaitedMs is how long the call waited in fleetc-hook before it lost it, or false where the environment says
+// nothing (an older fleetc-hook, or a loss that never reached the wire).
+func hookWaitedMs() (time.Duration, bool) {
+	raw := os.Getenv(hookWaitedEnv)
+	if raw == "" {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms < 0 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
 
 func envMs(name string, def time.Duration) time.Duration {
 	if raw := os.Getenv(name); raw != "" {
@@ -1659,7 +1693,10 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
 		return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read takes at most one seat name, not %q", positional)
 	}
 	if len(positional) == 1 {
-		if _, taken := fields["seat"]; taken {
+		// A row id is the row to read, whatever else is said: a seat's name is never one.
+		if _, hasID := fields["id"]; !hasID && rowID(positional[0]) {
+			fields["id"] = positional[0]
+		} else if _, taken := fields["seat"]; taken {
 			fields["positional"] = positional[0]
 		} else if dmSeen {
 			fields["seat"] = positional[0]
@@ -2038,8 +2075,7 @@ func runChatSend(args []string) {
 	if commandUsage("fleet chat send", args) {
 		return
 	}
-	valued := map[string]bool{"--room": true, "--dm": true, "--reply-to": true, "--seat": true, "--idempotency-key": true,
-		"--foreign-service": true, "--foreign-channel": true, "--foreign-author": true, "--foreign-id": true, "--hold-why": true}
+	valued := chatPostValueFlags
 	t := chatScan(args, valued, false)
 	rest := t.rest
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !slices.Contains(rest, "--room") {
@@ -2064,12 +2100,34 @@ func runChatSend(args []string) {
 	runChatPost("post", append(passed, rest...))
 }
 
+var chatPostValueFlags = map[string]bool{
+	"--room": true, "--dm": true, "--reply-to": true, "--seat": true, "--idempotency-key": true, "--hold-why": true,
+	"--foreign-service": true, "--foreign-channel": true, "--foreign-author": true, "--foreign-id": true, "--foreign-owner": true,
+}
+
+// chatPostFields is what a post asks chat.post_prepare, its row id or key apart: the one shape fleetd reads, for the typed
+// command and for a post made without one (agentbridge.go). `args` are the words typed after the verb (a dm's are the agent
+// alone when `body` holds the text: fleetd refuses a second text beside it).
+func chatPostFields(verb string, args []string, body *string) map[string]any {
+	fields := map[string]any{"verb": verb, "args": args, "client": chatClientFacts()}
+	if v := os.Getenv("FLEET_CHAT_ROOM"); v != "" {
+		fields["room"] = v
+	}
+	if session := chatSession(); session != "" {
+		fields["session"] = session
+	}
+	if body != nil {
+		fields["body"] = *body
+	}
+	chatMeasureShas(fields, args)
+	return fields
+}
+
 func runChatPost(verb string, args []string) {
 	if commandUsage("fleet chat "+verb, args) {
 		return
 	}
-	valued := map[string]bool{"--room": true, "--dm": true, "--reply-to": true, "--seat": true, "--idempotency-key": true,
-		"--foreign-service": true, "--foreign-channel": true, "--foreign-author": true, "--foreign-id": true, "--hold-why": true}
+	valued := chatPostValueFlags
 	t := chatStdinAfterOperand(chatScan(args, valued, false), verb)
 	if len(t.rest) > 0 && t.rest[0] == "--read" || verb == "dm" && slices.Contains(t.rest, "--read") {
 		passed := []string{"--sock", t.sock, "--key-file", t.keyFile, "--dm"}
@@ -2103,6 +2161,11 @@ func runChatPost(verb string, args []string) {
 		runChatRead(chatDropEmpty(passed))
 		return
 	}
+	t, bodyFileErr := chatBodyFileOperand(t, verb)
+	if bodyFileErr != nil {
+		fmt.Fprintf(os.Stderr, "fleet chat %s: %v\n", verb, bodyFileErr)
+		os.Exit(2)
+	}
 	var operationKey string
 	var keyErr error
 	t.rest, operationKey, keyErr = chatPostKey(t.rest, valued)
@@ -2110,20 +2173,13 @@ func runChatPost(verb string, args []string) {
 		fmt.Fprintln(os.Stderr, keyErr)
 		os.Exit(2)
 	}
-	fields := map[string]any{"verb": verb, "args": t.rest, "client": chatClientFacts()}
-	if operationKey != "" {
-		fields["key"] = operationKey
-	}
-	if v := os.Getenv("FLEET_CHAT_ROOM"); v != "" {
-		fields["room"] = v
-	}
-	if session := chatSession(); session != "" {
-		fields["session"] = session
-	}
 	var bodyText *string
 	if body, given := chatBodyOrExit(t, verb); given {
-		fields["body"] = body
 		bodyText = &body
+	}
+	fields := chatPostFields(verb, t.rest, bodyText)
+	if operationKey != "" {
+		fields["key"] = operationKey
 	}
 	// The row id is minted once per LOGICAL post, not per process: a rerun of the same command after a timeout, an
 	// UNKNOWN or a NOT STORED that had in fact stored carries the same id, and the front dedupes it. A keyed post's id
@@ -2151,7 +2207,6 @@ func runChatPost(verb string, args []string) {
 		}
 		fields["id"] = hex.EncodeToString(idBytes)
 	}
-	chatMeasureShas(fields, t.rest)
 	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post_prepare"), chatPatience, proto.Request{Op: "chat.post_prepare", Fields: fields})
 	if err != nil {
 		chatNotStored("nothing was sent: "+err.Error(), 2)
@@ -2325,6 +2380,34 @@ func chatStdinAfterOperand(t chatTransport, verb string) chatTransport {
 	return t
 }
 
+func chatBodyFileOperand(t chatTransport, verb string) (chatTransport, error) {
+	if verb == "post" {
+		return t, nil
+	}
+	for i := 0; i < len(t.rest); i++ {
+		word := t.rest[i]
+		if word == "--" {
+			return t, nil // the options ended: every word after it is the body's own, as chatScan left them
+		}
+		if word != "--body-file" {
+			continue
+		}
+		textBefore := !chatNoText(t.rest[:i], verb)
+		textAfter := i+2 < len(t.rest) && !chatNoText(t.rest[i+2:], "post")
+		switch {
+		case textBefore && textAfter:
+			return t, nil // the word sits in the middle of a message: that message, sent as typed
+		case textBefore || textAfter:
+			return t, fmt.Errorf("REFUSING — both a message and --body-file are present, and choosing either silently discards the other. Send ONE body: drop the text to read the file, or drop --body-file to send the text")
+		case i+1 >= len(t.rest):
+			return t, fmt.Errorf("--body-file wants a value")
+		}
+		t.bodyFile, t.rest = t.rest[i+1], append(append([]string{}, t.rest[:i]...), t.rest[i+2:]...)
+		return t, nil
+	}
+	return t, nil
+}
+
 // chatNoText says the line ends before a body starts: only flags, and the operand a reply or dm opens with.
 func chatNoText(rest []string, verb string) bool {
 	skip := 0
@@ -2333,11 +2416,11 @@ func chatNoText(rest []string, verb string) bool {
 	}
 	words := 0
 	for i := 0; i < len(rest); i++ {
-		switch rest[i] {
-		case "--room", "--dm", "--reply-to", "--seat", "--hold-why", "--relay-owner", "--idempotency-key",
-			"--foreign-service", "--foreign-channel", "--foreign-author", "--foreign-id":
+		if chatPostValueFlags[rest[i]] || rest[i] == "--relay-owner" {
 			i++
 			continue
+		}
+		switch rest[i] {
 		case "--measured", "--inferred", "--unverified", "--to-integrator", "--require-recipient", "--clear":
 			continue
 		}
@@ -2604,11 +2687,13 @@ func runChatWait(args []string) {
 	ambient := fs.Bool("ambient", false, "wake on home-room chatter too, not only rows addressed to this seat")
 	follow := fs.Bool("follow", false, "keep waiting after each ring")
 	once := fs.Bool("once", false, "with --follow: end after one ring")
-	bundle := fs.Int("bundle", 0, "hold plain rows and name them together in one line this many seconds after the first; the owner's rows, DMs (not an [FYI] or a [NO REPLY]), asks and [P0] still come at once (default: hold none)")
+	bundle := fs.Int("bundle", 0, "hold plain rows and name them together in one line this many seconds after the first; the owner's rows, DMs (not an [FYI] or a [NO REPLY]), asks, answers and [P0] still come at once (default: hold none)")
 	replace := fs.Bool("replace", false, "rotate the last wait: your own seat's, which the newest wait always does, or, when --seat names another seat, take that seat's waits down (needs seats.manage) and arm nothing")
 	down := fs.Bool("down", false, "retire this seat's wait and arm nothing")
 	caughtUp := fs.Bool("caught-up", false, "advance this seat's delivery and wake cursors to the room end and exit")
+	hook := fs.Bool("hook", false, "fleet's own hook holds this wait (fleetc hook --wait): its line goes to stderr, and it ends with 75 when it rang")
 	waiter := fs.String("waiter", "", "with --down: PID:START, one waiter as a census record names it; only the wait of that exact process incarnation is retired, and nothing when it is not parked")
+	idle := fs.String("idle", "", "wait until SEAT's current turn ends (or return immediately if already idle); ends by itself after 12 hours")
 	// The folded spellings refuse by name before Go's own "flag provided but not defined": each names the one live path
 	// (chatWaitFolded), and the refusal never depends on the flags a seat happened to type around it.
 	if folded := chatWaitFoldText(args); folded != "" {
@@ -2616,18 +2701,31 @@ func runChatWait(args []string) {
 		os.Exit(2)
 	}
 	chatRefuseUnknownFlag("fleet chat wait", transportFlags().with(chatFlags{
-		"timeout": true, "hold-ms": true, "bundle": true, "room": true, "seat": true, "waiter": true,
-		"ambient": false, "follow": false, "once": false, "replace": false, "down": false, "caught-up": false,
+		"timeout": true, "hold-ms": true, "bundle": true, "room": true, "seat": true, "waiter": true, "idle": true,
+		"ambient": false, "follow": false, "once": false, "replace": false, "down": false, "caught-up": false, "hook": false,
 	}), args)
 	fs.Parse(args)
-	noPositional(fs, "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--bundle SECONDS] [--replace] [--down [--waiter PID:START]]")
+	wake := os.Stdout
+	var inbox *hookInbox
+	if *hook {
+		wake, inbox = hookWaitQuiet(), hookInboxOf()
+	}
+	noPositional(fs, "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--bundle SECONDS] [--replace] [--down [--waiter PID:START]] [--idle SEAT]")
 	if refusal := chatWaitRefusal(setFlags(fs), *seat, *waiter); refusal != "" {
 		fmt.Fprintln(os.Stderr, refusal)
+		os.Exit(2)
+	}
+	if setFlags(fs)["idle"] && strings.TrimSpace(*idle) == "" {
+		fmt.Fprintln(os.Stderr, "fleet chat wait: --idle requires a seat name")
 		os.Exit(2)
 	}
 	if why := chatWaitUnreachable(*sockPath, *keyFile); why != "" {
 		fmt.Fprintln(os.Stderr, why)
 		os.Exit(2)
+	}
+	if *idle != "" {
+		runChatWaitIdle(*sockPath, *keyFile, strings.TrimSpace(*idle), *timeoutS, *hold)
+		return
 	}
 	if *caughtUp {
 		up := map[string]any{}
@@ -2644,7 +2742,9 @@ func runChatWait(args []string) {
 	if *timeoutS > 0 {
 		deadline = time.Now().Add(time.Duration(*timeoutS * float64(time.Second)))
 	}
-	if *down || *replace {
+	if *hook {
+		deadline = hookWaitEnd()
+	} else if *down || *replace {
 		other, err := chatOtherSeat(*sockPath, *keyFile, *seat, deadline)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "fleetc: whose key this is:", err)
@@ -2657,10 +2757,13 @@ func runChatWait(args []string) {
 		}
 	}
 	// A wait that arms, whose ring could reach no one, refuses before it takes one: its rows stay unread for a wait that is read (fleet/446).
-	if why := chatWaitNoReader(); why != "" {
+	noReader := func(why string) {
 		resp, err := callOp(*sockPath, *keyFile, 10*time.Second, chatNoReaderRequest(why, *follow, chatSession()))
 		fmt.Fprintln(os.Stderr, chatNoReaderText(*seat, why, resp, err))
 		os.Exit(2)
+	}
+	if why := chatWaitNoReader(); why != "" {
+		noReader(why)
 	}
 	client := chatClientFacts()
 	// The release this wait runs: a seat moved onto another is answered `moved`, and the wait carries over in place (waitcarry.go).
@@ -2675,6 +2778,9 @@ func runChatWait(args []string) {
 	}
 	if *bundle > 0 {
 		client["bundle"] = *bundle
+	}
+	if *hook {
+		client["hook"], client["inbox"], client["carries"] = true, inbox != nil, true
 	}
 	fields := map[string]any{"client": client}
 	if *hold > 0 {
@@ -2717,6 +2823,9 @@ func runChatWait(args []string) {
 		if !until.IsZero() && !now.Before(until) {
 			break
 		}
+		if *hook && chatWaitNoReader() != "" {
+			return // the session is gone
+		}
 		if carryRelease != "" && !carryAgain.IsZero() && !now.Before(carryAgain) {
 			client["release"] = carryRelease
 			carryAgain = time.Time{}
@@ -2742,7 +2851,10 @@ func runChatWait(args []string) {
 			if !carryUntil.IsZero() && time.Until(until) <= 0 {
 				break
 			}
-			if err == nil && resp.Error == "no_roster" && !joined {
+			if *hook && err == nil && hookWaitRefused(resp) {
+				return
+			}
+			if err == nil && resp.Error == "no_roster" && !joined && !*hook {
 				// A seat a harness started can arm before anything wrote its chat roster row (a vendor-CLI seat runs no
 				// SessionStart hook): fleetd answers no_roster. The wait sends the join `fleet chat join` sends, once, and
 				// arms again; a failed join prints its refusal and ends the wait as that verb would.
@@ -2759,7 +2871,7 @@ func runChatWait(args []string) {
 					continue
 				}
 			}
-			if err == nil && resp.Error != "" && !chatWaitRearmsResponse(resp) {
+			if err == nil && resp.Error != "" && !chatWaitRearmsResponse(resp) && !*hook {
 				if !chatWaitTransientRefusal(resp) {
 					fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
 					os.Exit(2)
@@ -2783,8 +2895,12 @@ func runChatWait(args []string) {
 				sleep = min(sleep, time.Until(attemptUntil))
 			}
 			time.Sleep(jittered(sleep))
-			if backoff *= 2; backoff > 2*time.Second {
-				backoff = 2 * time.Second
+			most := 2 * time.Second
+			if *hook && err == nil {
+				most = hookWaitAgain // refused, by a rest or a roster not yet written: the agent's wait outlasts it
+			}
+			if backoff *= 2; backoff > most {
+				backoff = most
 			}
 			continue
 		}
@@ -2812,10 +2928,10 @@ func runChatWait(args []string) {
 			// token it has and asks again; past the window it ends NOT ARMED.
 			carryTarget, carryWhy = data.Moved, chatWaitCarry(*seat, data.Moved)
 			now = time.Now()
-			if carryUntil.IsZero() {
+			if carryUntil.IsZero() && !*hook { // fleet's own wait stands on as it is and asks again, however long
 				carryUntil = now.Add(envMs("FLEET_CHAT_WAIT_CARRY_WINDOW_MS", 30*time.Minute))
 			}
-			if !now.Before(carryUntil) || (!deadline.IsZero() && !now.Before(deadline)) {
+			if (!carryUntil.IsZero() && !now.Before(carryUntil)) || (!deadline.IsZero() && !now.Before(deadline)) {
 				break
 			}
 			if !carrySaid[carryWhy] {
@@ -2840,7 +2956,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demobc-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-democc-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {
@@ -2857,8 +2973,40 @@ func runChatWait(args []string) {
 					continue
 				}
 			}
-			fmt.Println(data.Line)
-			os.Stdout.Sync()
+			if *hook {
+				if chatWaitNoReader() != "" {
+					return // nobody would read it: unrecorded, it rings in the session's next wait
+				}
+				if inbox != nil {
+					shown := inbox.put(data.Line) == nil && inbox.waitShown(func() bool {
+						resp, err := callOp(*sockPath, *keyFile, hookInboxAsk, proto.Request{Op: "chat.rung",
+							Fields: map[string]any{"ring": *data.Ring, "session": fields["session"], "sent": true}})
+						var at struct {
+							Runs bool `json:"turn_runs"`
+						}
+						return err == nil && resp.OK && json.Unmarshal(resp.Data, &at) == nil && at.Runs
+					})
+					if chatWaitNoReader() != "" {
+						return
+					}
+					if !shown {
+						inbox = nil
+					}
+					ackUntil = time.Now().Add(chatPatience)
+				}
+			}
+			if inbox == nil {
+				// The reader check covers stdout, not the hook's stderr. Either can fail after the offer.
+				if _, err := fmt.Fprintln(wake, data.Line); err != nil {
+					noReader(err.Error())
+				}
+				// Only files can report a delayed write failure here; pipes do not support Sync.
+				if st, err := wake.Stat(); err == nil && st.Mode().IsRegular() {
+					if err := wake.Sync(); err != nil {
+						noReader(err.Error())
+					}
+				}
+			}
 			// Told only after it printed: a wait killed between the two rings again, which is a repeat and never a loss.
 			acked, err := chatRetryUntil(*sockPath, *keyFile, 5*time.Second, ackUntil, bounded, rung)
 			if err != nil || !acked.OK {
@@ -2869,16 +3017,81 @@ func runChatWait(args []string) {
 				chatKeepPrintedRing(printedPath, "")
 				printed = ""
 			}
-			if *follow && !*once {
+			if *follow && !*once || inbox != nil {
 				continue
+			}
+			if *hook {
+				os.Exit(hookWaitRang)
 			}
 			return
 		}
+	}
+	if *hook {
+		// Its time is over, or it could not go over to another release: a wait that ended in silence would leave the agent deaf.
+		fmt.Fprintf(wake, "[fleet chat → %s] No message. Fleet's wait for you ended and starts again with this turn; there is nothing to do.\n", *seat)
+		os.Exit(hookWaitRang)
 	}
 	if !carryUntil.IsZero() {
 		fmt.Fprintln(os.Stderr, "fleet chat wait: NOT ARMED, re-arm: fleetd named release "+carryTarget+
 			" for this seat and the carry is still refused ("+carryWhy+")")
 		os.Exit(2)
+	}
+	os.Exit(1)
+}
+
+func runChatWaitIdle(sockPath, keyFile, target string, timeoutS float64, hold int) {
+	const defaultIdleMax = 12 * time.Hour
+	limit := defaultIdleMax
+	if timeoutS > 0 {
+		if want := time.Duration(timeoutS * float64(time.Second)); want < limit {
+			limit = want
+		}
+	}
+	deadline := time.Now().Add(limit)
+	fields := map[string]any{"idle": target}
+	if hold > 0 {
+		fields["hold_ms"] = hold
+	}
+	callTimeout := chatWaitCall
+	if hold > 0 {
+		callTimeout = time.Duration(hold)*time.Millisecond + 10*time.Second
+	}
+	backoff := 100 * time.Millisecond
+	for time.Now().Before(deadline) {
+		req := proto.Request{Op: "chat.wait", Fields: maps.Clone(fields)}
+		if rem := time.Until(deadline); rem < callTimeout {
+			req.Fields["hold_ms"] = int(max(rem, 0) / time.Millisecond)
+		}
+		resp, err := callOp(sockPath, keyFile, callTimeout, req)
+		if err != nil || !resp.OK {
+			if err == nil && resp.Error != "" && !chatWaitRearmsResponse(resp) && !chatWaitTransientRefusal(resp) {
+				fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
+				os.Exit(2)
+			}
+			sleep := min(backoff, time.Until(deadline))
+			if sleep > 0 {
+				time.Sleep(jittered(sleep))
+			}
+			if backoff *= 2; backoff > 2*time.Second {
+				backoff = 2 * time.Second
+			}
+			continue
+		}
+		backoff = 100 * time.Millisecond
+		var data struct {
+			Idle bool   `json:"idle"`
+			Line string `json:"line"`
+		}
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			fmt.Fprintln(os.Stderr, "fleetc: chat.wait --idle answer:", err)
+			os.Exit(2)
+		}
+		if data.Idle {
+			if data.Line != "" {
+				fmt.Println(data.Line)
+			}
+			return
+		}
 	}
 	os.Exit(1)
 }

@@ -210,13 +210,12 @@ impl Keys {
 
     fn memo(&self, seat: &str, now: f64) -> Option<Memo> {
         let path = crate::lane_census::slots_memo_file(&self.slots_dir, seat);
-        let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, 65_536, false).ok()?;
-        let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-        if !fleetd_infra::json::py_eq_int(doc.get("v"), 1) || doc["seat"].as_str().map(str::to_lowercase) != Some(seat.to_lowercase()) {
+        let crate::lane_census::SlotsMemoRead::Named { doc, v_ok: true, at: Some(at), .. } =
+            crate::lane_census::read_slots_memo(&path, seat, 65_536).ok()?
+        else {
             return None;
-        }
-        let at = doc["at"].as_f64()?;
-        if !(0.0..self.memo_s).contains(&(now - at)) {
+        };
+        if !(at >= 0.0 && crate::lane_census::memo_fresh(now - at, self.memo_s)) {
             return None;
         }
         Some(Memo {
@@ -692,7 +691,7 @@ fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
     let dir = std::env::temp_dir().join(format!("laneboard-devin-7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (now, seat) = (1_800_003_000.0, "demofc");
+    let (now, seat) = (1_800_003_000.0, "demogc");
     let doc = json!({"v": 1, "seat": seat, "at": now - 5.0, "alive": 7, "running": 7, "effective": 7, "subagents": {"session_id": "devin:live"}});
     std::fs::write(crate::lane_census::slots_memo_file(&dir, seat), doc.to_string()).unwrap();
     let keys = Keys { slots_dir: dir.clone(), memo_s: 300.0, first_commit_min: 20.0 };
@@ -704,6 +703,6 @@ fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
     assert!(head.contains("7 of 7 running") && !head.contains("0 running") && !head.contains("21 stale"), "{head}");
     assert_eq!((&out["running"], &out["why"], &out["readers"]["lanes"], &out["readers"]["memo"]), (&json!(7), &Value::Null, &json!(7), &json!(7)));
     let hooked = Some(Memo { running: Some(3), effective: Some(4), at: now - 5.0, transcript: Some("/t.jsonl".into()) });
-    let (h_head, h_out) = render_with_hookless("fleet-demowb-claude", &got, &hooked, now, &keys, None);
+    let (h_head, h_out) = render_with_hookless("fleet-demoxb-claude", &got, &hooked, now, &keys, None);
     assert!(h_head.contains("UNKNOWN") && h_out["running"].is_null(), "{h_head} {h_out}");
 }

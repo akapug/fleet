@@ -16,15 +16,22 @@ pub fn landed_lane_note(row: &str, landed: &[LandedLane]) -> Option<String> {
     ))
 }
 
+pub struct OnMainNote {
+    /// The instruction the helper is launched with.
+    pub words: String,
+    /// Whether the words ask the helper to look at the criterion first, not to build the missing piece a step named.
+    pub look: bool,
+}
+
 /// What the next helper on `row` is told when commits on main name it: which, and to run the criterion's check
 /// first, with the words that end the row. It takes the place of [`landed_lane_note`].
-pub fn on_main_note(global: &Path, row: &Map<String, Value>) -> Option<String> {
+pub fn on_main_note(global: &Path, row: &Map<String, Value>) -> Option<OnMainNote> {
     const SHOWN: usize = 3;
     // A project whose git does not read leaves the helper with what the lanes say.
     let mut commits = crate::resident::rowclock::on_trunk(global, row).ok()?;
     // The door's own undo of some lane names the row too, and is no work on it.
     commits.retain(|(_, _, said)| !said.starts_with("take out "));
-    let newest = &commits.first()?.0;
+    let (newest, newest_at, _) = commits.first()?;
     let id = row.get("id").and_then(Value::as_str)?;
     let mut named: Vec<String> = commits.iter().take(SHOWN)
         .map(|(sha, at, said)| format!("{} \"{}\" ({})", crate::resident::short12(sha), said.lines().next().unwrap_or(""), crate::clock::iso(*at)))
@@ -34,15 +41,35 @@ pub fn on_main_note(global: &Path, row: &Map<String, Value>) -> Option<String> {
     }
     let close = commits.iter().find(|(sha, ..)| crate::verbs::selfclose::unfit(global, row, None, &[sha]).is_none())
         .map_or_else(|| format!("FULL-SHA ({})", crate::verbs::selfclose::NO_COMMIT), |(sha, ..)| crate::resident::short12(sha).to_string());
-    Some(format!(
-        "Already on main for {id}: {}. FIRST, before you read further or build, run the check its criterion names, once. \
-         MET: say what you saw, fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"', then end the row now with the commit that meets it: \
-         fab task close {id} {close} (the door prints the criteria itself), and stop. The answer that it is a proposal its lead confirms is an end too. No second proof, and no test taken apart to see it red. \
-         THE CLOSE SAYS IT IS NOT YET IN THE LIVE VERSION: fab task update {id} --after live:{newest}, and stop. \
-         ONLY TIME CAN SHOW THE REST (a day live, a later count): fab task update {id} --after at:YYYY-MM-DDTHH:MM:SSZ, and stop. \
-         NOT MET: name it, fleet step {id} --act 'path:line, what is missing' --recheck 6h, and do only that.",
-        named.join(", "),
-    ))
+    let missing = row.get("next").and_then(Value::as_str).filter(|next| !next.trim().is_empty());
+    let stepped_at = row.get("next_at").and_then(Value::as_f64).filter(|at| at.is_finite());
+    if let (Some(missing), Some(stepped_at)) = (missing, stepped_at) {
+        if stepped_at > *newest_at {
+            return Some(OnMainNote {
+                words: format!(
+                    "Already on main for {id}: {}, a part of the work. What is missing was named after it: {missing}. \
+                     Build that now, one landing, and read the newest comments for its brief. Landed and more is left: \
+                     fleet step {id} --act 'path:line, what is missing' --recheck 6h. Nothing left: run your \
+                     check once, on exactly the thing the criterion names, then fab task close {id} {close}.",
+                    named.join(", "),
+                ),
+                look: false,
+            });
+        }
+    }
+    Some(OnMainNote {
+        words: format!(
+            "Already on main for {id}: {}. FIRST, before you read further or build: copy its criterion, underline the thing it names (whose record, which app, which crate, all or one), \
+             and run your check on exactly that thing, once. OUT OF YOUR REACH: fab task comment {id} 'NOT SEEN: <why>', and stop; that is a good end too. \
+             MET: say what you saw, fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"', then end the row now with the commit that meets it: \
+             fab task close {id} {close}, and stop. The answer that it is a proposal its lead confirms is an end too. No second proof, and no test taken apart to see it red. \
+             THE CLOSE SAYS IT IS NOT YET IN THE LIVE VERSION: fab task update {id} --after live:{newest}, and stop. \
+             ONLY TIME CAN SHOW THE REST (a day live, a later count): fab task update {id} --after at:YYYY-MM-DDTHH:MM:SSZ, and stop. \
+             NOT MET: name it, fleet step {id} --act 'path:line, what is missing' --recheck 6h, and do only that.",
+            named.join(", "),
+        ),
+        look: true,
+    })
 }
 
 /// What `row` asks of its next helper, as one digest: its next step, its criteria, its wait, and the last word anybody but

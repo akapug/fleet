@@ -29,6 +29,8 @@ const LOG_MOST: u64 = 256 * 1024;
 const LOOK_CALL: Duration = Duration::from_secs(5);
 const LOOK_IDLE: Duration = Duration::from_secs(30);
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How long a press on Call waits for the call it announces.
+const NEXT: Duration = Duration::from_secs(60);
 
 /// What the Voice page is told of the line.
 #[derive(Clone, Default)]
@@ -117,6 +119,8 @@ pub(super) struct Calls {
     told: Mutex<Told>,
     hang_up: AtomicBool,
     stop: AtomicBool,
+    /// Whom the next call of this device is for, and since when ([`Calls::next_is_for`]).
+    next: Mutex<Option<(String, String, Instant)>>,
 }
 
 impl Calls {
@@ -131,6 +135,17 @@ impl Calls {
     pub(super) fn end(&self) {
         self.hang_up.store(true, Ordering::SeqCst);
         self.ring();
+    }
+
+    /// He pressed Call in `seat`'s own chat on the device `binding`: its next call is with that agent, once and within
+    /// [`NEXT`]. No seat: with the voice.
+    pub(super) fn next_is_for(&self, binding: &str, seat: &str) {
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = (!seat.is_empty()).then(|| (binding.to_owned(), seat.to_owned(), Instant::now()));
+    }
+
+    fn take_next(&self, binding: &str) -> Option<String> {
+        let next = self.next.lock().unwrap_or_else(|e| e.into_inner()).take();
+        next.filter(|(of, _, at)| of == binding && at.elapsed() < NEXT).map(|(_, seat, _)| seat)
     }
 
     /// Look once for the release's own program. -> its words; else why is kept for the page.
@@ -356,9 +371,11 @@ impl Line {
             _ => None,
         };
         let Some(window) = standing else { return self.calls.tell(|t| t.refused += 1) };
-        let Some(front) = self.chat.upgrade().and_then(|chat| chat.front_seat()) else { return };
+        let Some(chat) = self.chat.upgrade() else { return };
+        let Some(front) = chat.front_seat() else { return };
         // The call before goes first, while its key still tells the console that it is over.
         self.end_call();
+        chat.call_is_for(&window.id, self.calls.take_next(&window.binding));
         let _ = self.start(line, peer, window.id, &front);
     }
 

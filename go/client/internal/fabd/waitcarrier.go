@@ -166,6 +166,8 @@ var runCarrier = func(path, exe string, spec carrierSpec) {
 	}()
 }
 
+// What carries close-on-exec was opened by this process, since exec closes those. It is Go's own, the poller's above all:
+// closing that ends the program with "epollwait on fd 3 failed with 9" as soon as it polls.
 func closeInherited() {
 	held, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
@@ -173,7 +175,11 @@ func closeInherited() {
 	}
 	for _, one := range held {
 		fd, err := strconv.Atoi(one.Name())
-		if err == nil && fd > 2 {
+		if err != nil || fd <= 2 {
+			continue
+		}
+		flags, _, no := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+		if no == 0 && flags&syscall.FD_CLOEXEC == 0 {
 			syscall.Close(fd)
 		}
 	}

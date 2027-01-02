@@ -145,6 +145,13 @@ struct WatchHeads {
     behind_due_streak: u64,
     #[serde(default)]
     behind_parts_incomplete: Option<PartsIncomplete>,
+    /// Which resident the `behind` rounds count in: bumped each time a `behind` beat's round falls below
+    /// the last one seen, because the counter begins at 0 with each resident (behind.rs `Standing::new`).
+    #[serde(default)]
+    behind_epoch: u64,
+    /// The round of the last `behind` beat folded; a smaller one marks a new resident's start.
+    #[serde(default)]
+    behind_last_round: Option<u64>,
     behind_wait: Option<String>,
     behind_own: bool,
     lints: crate::lints::Lints,
@@ -167,6 +174,11 @@ struct PartsIncomplete {
     /// The `behind` round the newest beat came from. A beat of another round is the next round of the spell;
     /// one of this same round read again only restates it.
     round: u64,
+    /// The resident the round counts in: a smaller round than the last one seen is a new start
+    /// (the counter begins at 0 with each resident, behind.rs `Standing::new`), so a round number of
+    /// an old resident never matches the new one's — the spell's `round` means a round of ITS resident.
+    #[serde(default)]
+    epoch: u64,
 }
 
 /// Whether the commit a beat names is the commit `commit`: the beat says `parts listing incomplete on COMMIT (`.
@@ -196,6 +208,8 @@ impl Default for WatchHeads {
             behind_round: None,
             behind_due_streak: 0,
             behind_parts_incomplete: None,
+            behind_epoch: 0,
+            behind_last_round: None,
             behind_wait: None,
             behind_own: false,
             lints: crate::lints::Lints::default(),
@@ -249,6 +263,13 @@ impl WatchHeads {
         self.last_at_ms = Some(entry.at_ms);
         if let Event::Beat { part, round, did, ended, tally, .. } = &entry.event {
             if part == behind::PART {
+                // A round smaller than the last one seen is a new resident's start: the counter begins
+                // at 0 with each one, so the spell's `round` of an old resident never matches the new
+                // resident's round of the same number.
+                if self.behind_last_round.is_some_and(|last| *round < last) {
+                    self.behind_epoch += 1;
+                }
+                self.behind_last_round = Some(*round);
                 if did == behind::OWN || did == behind::OWN_BEFORE {
                     self.behind_own = true;
                 } else if !did.starts_with("begins") {
@@ -264,7 +285,7 @@ impl WatchHeads {
                         self.behind_due_streak = if ended.answered < ended.asked { self.behind_due_streak.saturating_add(1) } else { 0 };
                         let whole = t.whole();
                         self.behind_round = Some((entry.at_ms, t, ended));
-                        if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| *round != held.round) {
+                        if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| held.epoch != self.behind_epoch || held.round != *round) {
                             self.behind_parts_incomplete = None;
                         }
                     }
@@ -277,11 +298,12 @@ impl WatchHeads {
                 if did.starts_with(behind::INCOMPLETE) {
                     let held = self.behind_parts_incomplete.take();
                     self.behind_parts_incomplete = Some(match held {
-                        // The same round read again is no new round, whatever commit it names; a newer one is the
-                        // next round of the spell.
-                        Some(held) if held.round == *round => held,
-                        Some(held) => PartsIncomplete { at_ms: held.at_ms, rounds: held.rounds + 1, words: did.clone(), round: *round },
-                        None => PartsIncomplete { at_ms: entry.at_ms, rounds: 1, words: did.clone(), round: *round },
+                        // The same round of the same resident read again is no new round, whatever commit it
+                        // names; a round of another resident that lands on the same number is the next round
+                        // of the spell, and a newer one is the next round of the spell.
+                        Some(held) if held.round == *round && held.epoch == self.behind_epoch => held,
+                        Some(held) => PartsIncomplete { at_ms: held.at_ms, rounds: held.rounds + 1, words: did.clone(), round: *round, epoch: self.behind_epoch },
+                        None => PartsIncomplete { at_ms: entry.at_ms, rounds: 1, words: did.clone(), round: *round, epoch: self.behind_epoch },
                     });
                 }
             }
@@ -610,19 +632,34 @@ struct WatchCkptHead {
 
 const WATCH_CKPT_MIN: u64 = 16 << 20;
 
+/// The state line of a watch checkpoint, out of its zstd frame, whole in memory: the tests read it to see
+/// what the checkpoint wrote.
+#[cfg(test)]
+fn unpacked(packed: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut plain = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(packed).ok()?.read_to_end(&mut plain).ok()?;
+    Some(plain)
+}
+
+fn unpacked_state<'a, T: for<'de> serde::Deserialize<'de>>(packed: &'a [u8]) -> Option<T> {
+    let plain = std::io::BufReader::new(ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(packed)).ok()?);
+    log::names_once(|| serde_json::from_reader(plain)).ok()
+}
+
 /// The folded watch state `path`'s checkpoint beside it holds for a cold start, when the checkpoint's cursor still names the file and its probes still prove the prefix the state was folded through — the same proof [`IncrementalCache`] demands of its own cursor.
 fn load_watch_ckpt(path: &Path, file: &mut File) -> Option<(u64, WatchHeads)> {
     let (offset, payload) = log::scan_ckpt_at(&log::watch_checkpoint(path), path, file, &log::fold_stamp("heads::watch"))?;
     let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
     let head: WatchCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
-    if head.v != 1 {
+    if head.v != 2 {
         return None;
     }
     let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
     if head.head != probes_head || head.tail != probes_tail {
         return None;
     }
-    let mut state: WatchHeads = log::landings_once(|| serde_json::from_slice(rest)).ok()?;
+    let mut state: WatchHeads = unpacked_state(rest)?;
     if !state.passed.is_empty() || state.next_seq == 0 {
         return None;
     }
@@ -642,8 +679,11 @@ fn save_watch_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut Watch
     state.ckpt_to = read_to;
     let written = (|| -> Result<(), String> {
         let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
-        let head = WatchCkptHead { v: 1, head: probes_head, tail: probes_tail };
-        let payload = log::landings_once(|| log::scan_ckpt_payload(&head, std::slice::from_ref(state)))?;
+        let head = WatchCkptHead { v: 2, head: probes_head, tail: probes_tail };
+        let plain = log::names_once(|| log::scan_ckpt_payload(&head, std::slice::from_ref(state)))?;
+        let line = plain.iter().position(|b| *b == b'\n').map_or(plain.len(), |i| i + 1);
+        let mut payload = plain[..line].to_vec();
+        payload.extend(ruzstd::encoding::compress_to_vec(&plain[line..], ruzstd::encoding::CompressionLevel::Fastest));
         log::save_scan_ckpt_at(&log::watch_checkpoint(path), path, file, read_to, &log::fold_stamp("heads::watch"), &payload)
     })();
     if let Err(why) = written {
@@ -897,6 +937,8 @@ pub struct WatchShown {
     generation: u64,
     next_seq: u64,
     reads: log::IncrementalCache<WatchHeads>,
+    /// The log this watch holds in [`watch_cache`], kept out of its eviction while the watch lives.
+    held: Option<PathBuf>,
 }
 
 impl Default for WatchShown {
@@ -924,7 +966,16 @@ impl Default for WatchShown {
             speed: Default::default(),
             generation: 0,
             next_seq: 0,
-            reads: log::IncrementalCache::owned(1),
+            reads: watch_cache().clone(),
+            held: None,
+        }
+    }
+}
+
+impl Drop for WatchShown {
+    fn drop(&mut self) {
+        if let Some(log) = self.held.take() {
+            watch_cache().release(&log);
         }
     }
 }
@@ -942,6 +993,13 @@ pub fn show_watch(
     red_lies_ms: u64,
     left_after_ms: Option<u64>,
 ) -> Result<Option<(Vec<String>, Vec<watch::Silent>)>, Fault> {
+    if shown.held.as_deref() != Some(log) {
+        if let Some(old) = shown.held.take() {
+            watch_cache().release(&old);
+        }
+        watch_cache().hold(log);
+        shown.held = Some(log.to_path_buf());
+    }
     let reads = shown.reads.clone();
     reads.read(
         log,
@@ -1239,7 +1297,7 @@ pub fn behind(log: &Path, commits: &[Oid]) -> Result<(Vec<OpenRed>, bool), Fault
 fn wanted_unread(event: &Event) -> bool {
     match event {
         Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Reread { .. } | Event::Landed(_) => true,
-        Event::Beat { did, .. } => crate::words::no(did).is_some(),
+        Event::Beat { did, .. } => crate::words::no(did).is_some() || crate::words::retract(did).is_some(),
         _ => false,
     }
 }
@@ -1804,33 +1862,6 @@ pub struct Verdict {
     pub at_ms: u64,
     pub commit: Oid,
     pub red: usize,
-}
-
-/// Every verdict on main that a log holds, the oldest first.
-pub fn verdicts(rows: &[Entry]) -> Vec<Verdict> {
-    let (mut reds, mut landed) = (Reds::default(), BTreeMap::new());
-    let mut head: Option<(u64, &Oid)> = None;
-    let mut out: Vec<Verdict> = Vec::new();
-    for e in rows {
-        reds.read(std::slice::from_ref(e));
-        let of = match &e.event {
-            Event::Landed(l) => {
-                landed.insert(&l.place.commit, e.seq);
-                &l.place.commit
-            }
-            Event::Answered(proof) => &proof.place.commit,
-            Event::PassedBatch(batch) => &batch.place.commit,
-            _ => continue,
-        };
-        if reds.judged(of) {
-            head = head.max(landed.get(of).map(|seq| (*seq, of)));
-        }
-        let Some((_, commit)) = head else { continue };
-        if out.last().is_none_or(|v| v.commit != *commit || v.red != reds.red.len()) {
-            out.push(Verdict { at_ms: e.at_ms, commit: commit.clone(), red: reds.red.len() });
-        }
-    }
-    out
 }
 
 /// A bad change is out of main, or its red is cured, within this time. After it a person hears of it.
@@ -2400,16 +2431,25 @@ mod tests {
         let rows = log::read(&log_path).expect("full read");
         let mut expected_lands = crate::lands::Lands::default();
         expected_lands.add(rows.clone());
-        let expected_verdicts = verdicts(&rows);
         let snap = main_snapshot(&log_path).expect("final snapshot");
         assert_eq!(snap.last_at_ms, rows.last().map(|e| e.at_ms));
-        assert_eq!(snap.verdicts, expected_verdicts);
+        // One verdict per head a test answered on: the first pass, then each later head — red on the failed
+        // one, green again on the last.
+        let oid = |s: &str| Oid::try_from(s.to_owned()).unwrap();
+        assert_eq!(
+            snap.verdicts,
+            vec![
+                Verdict { at_ms: 1_798_003_001_000, commit: oid("1111111111111111111111111111111111111111"), red: 0 },
+                Verdict { at_ms: 1_798_003_011_000, commit: oid("000000000000000000000000000000000000000b"), red: 0 },
+                Verdict { at_ms: 1_798_003_021_000, commit: oid("000000000000000000000000000000000000000c"), red: 1 },
+                Verdict { at_ms: 1_798_003_031_000, commit: oid("000000000000000000000000000000000000000d"), red: 0 },
+            ]
+        );
         assert_eq!(snap.landed, expected_lands.landed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: false-green: verdicts() and main_snapshot() miss a head turning judged when its passing tests arrive in PassedBatch
     #[test]
     fn verdicts_and_main_snapshot_advance_on_passed_batch_in_mixed_log() {
         use crate::kinds::{ChangeId, Landed, Place};
@@ -2470,15 +2510,12 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&log_path).unwrap().contains("\"passed_batch\""));
 
-        let rows = log::read(&log_path).unwrap();
-        let vs = verdicts(&rows);
-        assert_eq!(vs.len(), 2, "head 2 must produce a verdict on PassedBatch: {vs:?}");
-        assert_eq!(vs[0].commit, oid(c1));
-        assert_eq!(vs[1].commit, oid(c2));
-        assert_eq!(vs[1].red, 0);
-
         let snap = main_snapshot(&log_path).unwrap();
-        assert_eq!(snap.verdicts, vs, "main_snapshot must match verdicts() on mixed long+short log");
+        // head 2 must produce a verdict on PassedBatch
+        assert_eq!(snap.verdicts.len(), 2, "head 2 must produce a verdict on PassedBatch: {:?}", snap.verdicts);
+        assert_eq!(snap.verdicts[0].commit, oid(c1));
+        assert_eq!(snap.verdicts[1].commit, oid(c2));
+        assert_eq!(snap.verdicts[1].red, 0);
         assert_eq!(snap.landed.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2559,7 +2596,6 @@ mod tests {
         assert_eq!(named_by(&rw.line, &rw.diff, &n_refs, &n_trees, 6), vec![2]);
     }
 
-    /// danger: stuck: warming heads::say then reading pace::Reader must share one incremental log scan instead of rescanning the entire multi-MB landing log twice.
     #[test]
     #[cfg(target_os = "linux")]
     fn shared_heads_cache_serves_pace_without_rescanning_log() {
@@ -2682,7 +2718,7 @@ mod tests {
             .unwrap()
     }
 
-    // danger: stuck: one count decoded every list and answer of a 509 MB log, held the reading the whole fleet shares for
+    // danger: reached-people: one count decoded every list and answer of a 509 MB log, held the reading the whole fleet shares for
     // half a minute, and the pages, the alarms' look and the door stood behind it
     #[test]
     fn a_count_decodes_only_the_rows_it_counts() {
@@ -2696,7 +2732,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: land-watch shared one reading with whoever filled it, and its look stood still with a count
     #[test]
     fn the_watch_waits_for_no_reader() {
         let (dir, path) = scratch("watch");
@@ -2712,7 +2747,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: hundreds of reds of one job each read the whole log and fetch that job's output anew, and the round waits
+    /// danger: reached-people: hundreds of reds of one job each read the whole log and fetch that job's output anew, and the round waits
     #[test]
     fn the_green_run_of_many_tests_is_read_once_and_holds_no_red() {
         let log = log::Rows::default();
@@ -2807,7 +2842,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: told() cloning and sorting all lifecycle+failed entries on every Beat append burns clock CPU every minute even when no red or lifecycle row changed.
     #[test]
     fn told_skips_recompute_when_only_non_red_beats_are_appended() {
         let dir = std::env::temp_dir().join(format!("told-beats-{}", std::process::id()));
@@ -3117,7 +3151,10 @@ mod tests {
         let ckpt = log::watch_checkpoint(&log_path);
         let (offset, mut payload) = log::scan_ckpt_at(&ckpt, &log_path, &mut file, &log::fold_stamp("heads::watch")).unwrap();
         let row: &[u8] = br#""event":{"landed":{"change":"lane/a""#;
-        assert_eq!(payload.windows(row.len()).filter(|w| *w == row).count(), 1, "a landing's row is written once");
+        let line = payload.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let plain = unpacked(&payload[line..]).expect("the state is a zstd frame");
+        assert_eq!(plain.windows(row.len()).filter(|w| *w == row).count(), 1, "a landing's row is written once");
+        assert!(payload.len() - line < plain.len() / 2, "the state is kept unpacked");
         payload.resize(payload.len() + (4 << 20), b' ');
         log::save_scan_ckpt_at(&ckpt, &log_path, &mut file, offset, "fleetd-land::heads::watch 0123456789abcdef", &payload).unwrap();
         assert!(std::fs::metadata(&ckpt).unwrap().len() > 4 << 20);
@@ -3199,6 +3236,55 @@ mod tests {
         let mut shown = WatchShown::default();
         show_watch(&path, &mut shown, 5, false, 1, None).unwrap();
         assert_eq!(shown.round_parts_incomplete, Some((1, 2, bad)), "two rounds in a row, each round's beat read twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_round_on_the_old_round_number_of_a_new_resident_ends_the_spell() {
+        use crate::log::Log as _;
+        let dir = std::env::temp_dir().join(format!("g5-heads-epoch-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        let log = crate::log::Rows::open(&path).unwrap();
+        let head = "b".repeat(40);
+        let bad = format!("{}{head} (job ended early); falling back", behind::INCOMPLETE);
+        // The spell's round is kept in the checkpoint across a restart while the resident's rounds
+        // count from 0 again (behind.rs `Standing::new`): a smaller round is a new start, so the new
+        // resident's round that lands on the old number is never the round that wrote the beat.
+        log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 500, did: bad, ended: None }).unwrap();
+        log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 1, did: format!("{} 3", behind::WAIT), ended: None }).unwrap();
+        let did = format!("head {head}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red");
+        log.append(3, Event::Beat { tally: None, part: behind::PART.into(), round: 500, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) }).unwrap();
+        drop(log);
+        let mut shown = WatchShown::default();
+        show_watch(&path, &mut shown, 4, false, 1, None).unwrap();
+        assert!(shown.round.is_some(), "the whole round was read");
+        assert_eq!(shown.round_parts_incomplete, None, "a whole round of the new resident ends the spell even on the old round's number");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incomplete_beat_on_the_old_round_number_of_a_new_resident_counts_a_round() {
+        use crate::log::Log as _;
+        let dir = std::env::temp_dir().join(format!("g5-heads-epoch-incomplete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.jsonl");
+        let log = crate::log::Rows::open(&path).unwrap();
+        let head = "b".repeat(40);
+        let bad = format!("{}{head} (job ended early); falling back", behind::INCOMPLETE);
+        log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 500, did: bad, ended: None }).unwrap();
+        // Restarted: the counter began again, so round 500 of the new resident is not the round that
+        // wrote the held beat — its incomplete beat is the spell's next round, not a restatement.
+        log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 1, did: format!("{} 3", behind::WAIT), ended: None }).unwrap();
+        let newer = "e".repeat(40);
+        let bad = format!("{}{newer} (job ended early); falling back", behind::INCOMPLETE);
+        log.append(3, Event::Beat { tally: None, part: behind::PART.into(), round: 500, did: bad.clone(), ended: None }).unwrap();
+        drop(log);
+        let mut shown = WatchShown::default();
+        show_watch(&path, &mut shown, 4, false, 1, None).unwrap();
+        assert_eq!(shown.round_parts_incomplete, Some((1, 2, bad)), "the new resident's round on the old number counts as the spell's next round");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3344,5 +3430,19 @@ mod tests {
         assert!(landings(&log_path).is_err(), "rewritten corrupt log must fail closed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: money: a number read as another test's name would take the wrong change out of main; two names in a mixed order come back as they were, and a number that names nothing is no checkpoint.
+    #[test]
+    fn a_name_number_in_a_checkpoint_is_that_test_or_no_checkpoint() {
+        let t = |name: &str| TestId::try_from(["part".to_owned(), "prog".into(), name.into()]).unwrap();
+        let (a, b) = (t("one"), t("two"));
+        let held = vec![(b.clone(), vec![a.clone(), b.clone()]), (a.clone(), vec![t("three"), b, a])];
+        let written = log::names_once(|| serde_json::to_vec(&held)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&written).matches("two").count(), 1);
+        let read = |bytes: &[u8]| log::names_once(|| serde_json::from_slice::<Vec<(TestId, Vec<TestId>)>>(bytes));
+        assert_eq!(read(&written).unwrap(), held);
+        assert!(read(br#"[[["part","prog","one"],[7]]]"#).is_err());
+        assert!(serde_json::from_slice::<Vec<(TestId, Vec<TestId>)>>(&written).is_err(), "numbers read outside a checkpoint");
     }
 }

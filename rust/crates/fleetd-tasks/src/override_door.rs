@@ -12,8 +12,6 @@ pub const ROLES: [&str; 3] = ["owner", "lead", "manage"];
 
 pub const DEFAULT: [&str; 2] = ["owner", "lead"];
 
-pub const USAGE: &str = "--force --reason TEXT";
-
 #[derive(Clone, Debug)]
 pub struct Force {
     /// The proved caller's seat name.

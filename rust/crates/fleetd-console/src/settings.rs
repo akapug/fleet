@@ -155,7 +155,7 @@ settings_struct! {
         user_mode: String = "vibecoder".into(),
         max_connections: usize = 32,
         max_header_bytes: usize = 8_192,
-        max_request_bytes: usize = 8_192,
+        max_request_bytes: usize = 262_144,
         request_timeout_s: f64 = 5.0,
         read_timeout_s: f64 = 35.0,
         refresh_s: u64 = 15,
@@ -223,8 +223,6 @@ settings_struct! {
         ledger_projects: Vec<String> = owned(DEFAULT_LEDGER_PROJECTS),
         readonly_ledgers: Vec<String> = owned(DEFAULT_READONLY_LEDGERS),
         max_json_document_bytes: usize = 1_048_576,
-        /// `console.decisions_read_bytes`: the owner-decision and owner-ask ledgers read whole up to this, else UNKNOWN.
-        decisions_read_bytes: usize = 4_194_304,
         /// The label that marks a task row as one of the owner's asks, read from the records.
         owner_ask_label: String = fleetd_infra::owner_wait::OWNER_ASK_LABEL.into(),
         work_default: String = "probe".into(),

@@ -326,12 +326,6 @@ impl PinnedManifest {
         &self.rules
     }
 
-    /// The pinned ids in pinned order. This is what the adapter compares against the request's
-    /// expected membership; it is the manifest's own view, never the host's `chain()`.
-    pub fn ids(&self) -> Vec<&str> {
-        self.rules.iter().map(|rule| rule.id.as_str()).collect()
-    }
-
     /// The expected digest for a pinned id, if the manifest names it.
     pub fn digest(&self, id: &str) -> Option<&str> {
         self.rules

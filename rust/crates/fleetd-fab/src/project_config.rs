@@ -149,6 +149,12 @@ pub(crate) fn repo_origin(o: &str) -> Result<(), FabError> {
     ok.then_some(()).ok_or_else(|| FabError::bad_request("origin must be an https, ssh or git address, user@host:path or an absolute path, with no password or token in it"))
 }
 
+/// The address a project's first test may bring (op_member_onboard): a seat wrote it, not an admin, so fabd goes by it to no
+/// folder of its own machine and over no open line.
+pub(crate) fn first_test_origin(o: &str) -> bool {
+    repo_origin(o).is_ok() && !o.starts_with('/') && !o.starts_with("http://") && !o.starts_with("git://")
+}
+
 impl SharedBase {
     pub(crate) fn on(&self, host: &str) -> bool { self.nodes.as_ref().is_none_or(|n| n.iter().any(|n| n == host)) }
 

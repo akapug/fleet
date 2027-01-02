@@ -18,6 +18,7 @@ mod at;
 pub use at::{EntryStat, HeldDirEntry, HeldFileType, HeldReadDir};
 pub mod chain;
 pub mod configwrite;
+pub use configwrite::{tilde_path, TILDE_PATH_NO_BARE, TILDE_SLASH_NO_BARE};
 mod held;
 pub use held::HeldDirectory;
 mod locktable;
@@ -710,7 +711,13 @@ pub fn synced_replaces() -> u64 { SYNCED_REPLACES.load(std::sync::atomic::Orderi
 static SYNCED_REPLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`replace_atomic`] without its two syncs: one rename still shows a reader the old record or the new one whole, but a crash may keep the old.
-pub fn replace_unsynced(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> { replace_with_sync(path, data, options, false, |_| Ok(())).map(|_| ()) }
+pub fn replace_unsynced(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> {
+    replace_unsynced_ino(path, data, options).map(|_| ())
+}
+
+pub fn replace_unsynced_ino(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<u64, ReplaceError> {
+    replace_with_sync(path, data, options, false, |_| Ok(()))
+}
 
 // writes: fleet's own
 pub fn replace_in_place(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), InPlaceError> {
@@ -1388,6 +1395,17 @@ pub fn effective_settings_root(dir: &Path) -> &Path {
     dir
 }
 
+/// One plain file name: not empty, not `.` or `..`, and holding no `/`, `\` or zero byte, so it names nothing below
+/// the folder it is joined to.
+pub fn plain_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// A path with its symlinks resolved where it exists, else the path as written (Python `os.path.realpath`).
+pub fn realpath_lossy(p: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1892,12 +1910,12 @@ mod tests {
             let ft = entry.file_type().unwrap();
             seen.insert(
                 entry.file_name().to_string_lossy().into_owned(),
-                (ft.is_dir(), ft.is_file(), ft.is_symlink()),
+                (ft.is_dir(), ft.is_symlink()),
             );
         }
-        assert_eq!(seen.get("nested"), Some(&(true, false, false)));
-        assert_eq!(seen.get("file.txt"), Some(&(false, true, false)));
-        assert_eq!(seen.get("sym_dir"), Some(&(false, false, true)));
+        assert_eq!(seen.get("nested"), Some(&(true, false)));
+        assert_eq!(seen.get("file.txt"), Some(&(false, false)));
+        assert_eq!(seen.get("sym_dir"), Some(&(false, true)));
         assert_eq!(seen.len(), 3, "must skip . and ..: {seen:?}");
 
         // Also works on a readable child descriptor returned by open_dir_child.

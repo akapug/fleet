@@ -593,7 +593,6 @@ impl Bookings {
         self.0.iter().flat_map(|(host, list)| list.iter().skip(1).map(move |b| format!("{host} {} of {}", b.key(), b.owner))).collect()
     }
     pub fn by_node(&self) -> &BTreeMap<String, Vec<NodeBooking>> { &self.0 }
-    pub fn contains_key(&self, host: &str) -> bool { self.0.contains_key(host) }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
     pub fn add(&mut self, booking: NodeBooking) { self.0.entry(booking.host.clone()).or_default().push(booking); }
     pub fn remove(&mut self, host: &str, key: &str) -> Option<NodeBooking> {
@@ -707,7 +706,8 @@ impl Receipt {
 }
 
 #[derive(Debug, Clone)]
-pub enum ReceiptMatch { New, Replay(Value), Conflict { expected_hash: String, actual_hash: String } }
+/// `of`: the job the key already names, where what it answered was a job.
+pub enum ReceiptMatch { New, Replay(Value), Conflict { expected_hash: String, actual_hash: String, of: Option<String> } }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -1095,7 +1095,8 @@ pub trait FabStore: Send {
         Ok(match held {
             None => ReceiptMatch::New,
             Some(r) if r.payload_hash == payload_hash => ReceiptMatch::Replay(r.response.clone()),
-            Some(r) => ReceiptMatch::Conflict { expected_hash: r.payload_hash.clone(), actual_hash: payload_hash.to_owned() },
+            Some(r) => ReceiptMatch::Conflict { expected_hash: r.payload_hash.clone(), actual_hash: payload_hash.to_owned(),
+                of: r.response.get("job").and_then(Value::as_str).map(str::to_owned) },
         })
     }
 

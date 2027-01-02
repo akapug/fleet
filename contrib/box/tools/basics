@@ -1,0 +1,9 @@
+#!/bin/bash
+# what agents reach for all day and the base image lacks: python3, ripgrep, a C compiler with make, sqlite3, pnpm, rsync, less
+set -euo pipefail
+check() { python3 --version && rg --version >/dev/null && gcc -dumpversion >/dev/null && make --version >/dev/null && sqlite3 --version >/dev/null && pnpm --version >/dev/null; }
+[ "${1:-}" != --check ] || { check; exit; }
+apt-get update -q && apt-get install -yq --no-install-recommends python3 python3-venv ripgrep gcc libc6-dev make sqlite3 rsync less file
+# The newest pnpm wants a newer node than the base has.
+npm install -g --no-fund --no-audit pnpm@10.34.10
+check

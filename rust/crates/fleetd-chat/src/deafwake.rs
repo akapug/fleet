@@ -420,16 +420,18 @@ pub fn held_text(due: &HeldDue, lead: Option<&str>) -> String {
             if due.unrouted > 0 { format!(" {} of them found no route to a lead.", due.unrouted) } else { String::new() })
 }
 
-/// The wake line (the door adds `[from beacons]`).
+/// The wake line (the door adds `[from beacons]`). An empty `arm`: this line starts fleet's own wait again.
 pub fn wake_text(due: &Due, arm: &str) -> String {
-    format!("you are DEAF ({} with no live beacon) and {} {} addressed to you wait unread: re-arm {arm}, then `fleet chat read` to read the waiting rows.",
+    let arm = if arm.is_empty() { String::new() } else { format!("re-arm {arm}, then ") };
+    format!("you are DEAF ({} with no live beacon) and {} {} addressed to you wait unread: {arm}`fleet chat read` to read the waiting rows.",
             age(due.minutes as f64 * 60.0), due.unread, rows_word(due.unread))
 }
 
 /// The lead row: the seat, the minutes DEAF, the unread count and whether the wake line went in.
 pub fn lead_text(due: &Due, lead: Option<&str>, wake: &str, arm: &str) -> String {
-    format!("{}beacons: DEAF SEAT {} for {} min with {} unread addressed {}; {}. It must re-arm {} to be reachable.",
-            at_lead(lead), due.seat, due.minutes, due.unread, rows_word(due.unread), wake, arm)
+    let need = if arm.is_empty() { "Its next prompt starts Fleet's wait for it again.".to_owned() } else { format!("It must re-arm {arm} to be reachable.") };
+    format!("{}beacons: DEAF SEAT {} for {} min with {} unread addressed {}; {}. {need}",
+            at_lead(lead), due.seat, due.minutes, due.unread, rows_word(due.unread), wake)
 }
 
 /// The latch path under `global`.

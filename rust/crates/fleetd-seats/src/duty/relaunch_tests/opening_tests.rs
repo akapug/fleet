@@ -115,7 +115,6 @@ fn recovered_opening_only_its_own_waiter_covers_the_turn() {
     }
 }
 
-// danger: stuck: two programs of one agent run on one conversation
 #[test]
 fn a_restart_cut_while_its_window_opens_never_opens_a_second_one() {
     let (env, intent) = cut_while_opening("opening-comes");

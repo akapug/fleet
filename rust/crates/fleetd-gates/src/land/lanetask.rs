@@ -165,7 +165,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// danger: stuck: live fleetd-front spawns 8-12 git config/min in lanetask.rs:62; lane_task must read
     /// branch.<lane>.fabTask in-process with 0 git spawns and stay fresh after updates.
     #[test]
     fn lane_task_reads_config_in_process_without_spawning_git() {

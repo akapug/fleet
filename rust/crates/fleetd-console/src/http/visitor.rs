@@ -40,10 +40,9 @@ impl Console {
             let Some(fields) = payload.as_object() else { return Dispatch::Response(HttpResponse::json(400, json!({"error": "the body is a JSON object"}))) };
             // The owner's held Chat page is read anew, as after a message of his own.
             let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), &target.path);
-            let answer = match self.decisions.as_deref().filter(|_| target.path == post::VERDICT) {
-                Some(cards) => Some(cards.person_answers(who, fields)),
-                None => chat.listed_presses(who, &target.path, fields),
-            }.unwrap_or_else(|| (403, json!({"error": CLOSED})));
+            let answer = chat.listed_presses(who, &target.path, fields).or_else(|| {
+                self.decisions.as_deref().filter(|_| target.path == post::VERDICT).map(|cards| cards.person_answers(who, fields))
+            }).unwrap_or_else(|| (403, json!({"error": CLOSED})));
             return Dispatch::Response(HttpResponse::json(answer.0, answer.1));
         }
         if !matches!(request.method.as_str(), "GET" | "HEAD") { return closed(stream, CLOSED); }

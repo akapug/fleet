@@ -346,7 +346,7 @@ pub(crate) fn not_offered(store: &ChatStore, seat: &str, marks: &[String]) {
 
 /// Whose wish `row` is as it counts now: a member's whom the owner lets in no more is a guest's ([`crate::members`]).
 fn wished(settings: &Settings, row: &Map<String, Value>) -> Option<fleetd_infra::outside::Wish> {
-    let wish = fleetd_infra::outside::wished(row)?;
+    let wish = fleetd_infra::outside::marks(row)?;
     Some(fleetd_infra::outside::Wish { member: wish.member && crate::members::let_in(settings, row), ..wish })
 }
 
@@ -354,6 +354,11 @@ pub(crate) fn hand_outside<'r>(
     store: &ChatStore, settings: &Settings, seat: &str, room: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>, opens: bool, again: bool,
 ) -> bool {
     let mut new = false;
+    let rows: Vec<_> = rows.into_iter().collect();
+    // Shown again, in the same turn too, it may hold other words than those its home said were the owner's.
+    for id in rows.iter().filter(|row| row.get("foreign").is_some_and(|f| !f.is_null()) && !crate::members::typed_there(settings, row)).filter_map(|row| row.get("id")?.as_str()) {
+        if let Err(why) = fleetd_infra::outside::disprove(store.fleet_global(), seat, id) { unmarked(seat, &why); }
+    }
     for mark in marks_of(store, settings, seat, room, rows, opens) {
         match fleetd_infra::outside::hand(store.fleet_global(), seat, mark, again) { Ok(added) => new |= added, Err(why) => unmarked(seat, &why) }
     }
@@ -363,11 +368,34 @@ pub(crate) fn hand_outside<'r>(
 /// A mark that could not be written reads as an error at the seat's next tool call, never as no mark.
 fn unmarked(seat: &str, why: &str) { eprintln!("fleetd: {seat} was given a row from outside and its mark was not written ({why}); its calls count as marked"); }
 
+/// This exception is only for the turn mark, not for who may call, speak as the owner or give a landing review.
+/// The bridge attests the writer's server-side account in the signed source. Never infer it from displayed words.
+fn own_bridge_agent(settings: &Settings, row: &Row, verified_by: impl FnOnce() -> Option<String>) -> bool {
+    let Some(source) = row.get("foreign").and_then(Value::as_object) else { return false };
+    let field = |key: &str| source.get(key).and_then(Value::as_str);
+    let Some(owner) = field("owner") else { return false };
+    let Some(service) = field("service") else { return false };
+    if !owner.strip_prefix("github:").is_some_and(|login| !login.is_empty() && login.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        || !field("author").and_then(|s| s.strip_prefix("agent:")).is_some_and(crate::names::is_seat_token)
+        || !["channel", "remote_id"].iter().all(|key| field(key).is_some_and(|v| !v.trim().is_empty()))
+        || row.get("from").and_then(Value::as_str) != Some(service)
+        || row.contains_key(fleetd_infra::outside::LABEL) || row.contains_key(fleetd_infra::outside::MEMBER_LABEL) { return false; }
+    let settings = settings.snapshot();
+    settings.words("chat.foreign_owners").iter().any(|id| id == owner)
+        && settings.words("chat.foreign_posters").iter().any(|name| name == service)
+        && verified_by().as_deref() == Some(service)
+}
+
 fn marks_of<'r>(store: &ChatStore, settings: &Settings, seat: &str, room: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>, opens: bool) -> Vec<fleetd_infra::outside::Handed> {
     use fleetd_infra::outside;
     let mut names = None;
+    let mut verifier = None;
     rows.into_iter().filter_map(|row| {
         let (wish, id) = (wished(settings, row)?, row.get("id")?.as_str()?);
+        if own_bridge_agent(settings, row, || {
+            let (state, signer) = verifier.get_or_insert_with(|| crate::render::Verifier::new(store)).verify(row);
+            signer.filter(|_| state == crate::store::STATE_VERIFIED)
+        }) { return None; }
         let names = names.get_or_insert_with(|| crate::deliverable::seat_names(seat, &seat_scope(store, seat)));
         calls(settings, row, names).then(|| outside::Handed { attribution: outside::Member::from_room(row), row: id.to_owned(), who: wish.who, member: wish.member, let_in: wish.let_in, room: room.to_owned(), at: now_secs(), live: true, opens, over_at: 0.0 })
     }).collect()
@@ -381,7 +409,7 @@ fn calls(settings: &Settings, row: &Map<String, Value>, names: &[String]) -> boo
 
 /// Whether a row from outside calls the seat of these `names`: it opens a turn of its own where [`outside_turn`] tells one.
 pub(crate) fn calls_from_outside(settings: &Settings, row: &Map<String, Value>, names: &[String]) -> bool {
-    fleetd_infra::outside::wished(row).is_some() && calls(settings, row, names)
+    fleetd_infra::outside::marks(row).is_some() && calls(settings, row, names)
 }
 
 /// Who asks in `row`, as a sentence begins with him: a member of a project calls the seat of these `names`, by his own row or
@@ -484,10 +512,10 @@ pub(crate) fn first_asker<T>(settings: &Settings, entries: Vec<T>, row: impl Fn(
 /// while another asker's question is before the agent ([`AskedFirst`]).
 pub(crate) fn typing_row(store: &ChatStore, seat: &str, id: &str, type_it: impl FnOnce() -> TypeAs) -> TypeAs {
     let settings = store.settings();
-    if !fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) || !from_outside(store, &settings, seat, id) {
-        return typing_rows(store, seat, &[id.to_owned()], type_it);
-    }
-    if crate::look::told_turn_runs(store, &settings, seat, now_secs()) {
+    let reached = fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key));
+    if !reached || outside_call(store, &settings, seat, id).is_none() { return typing_rows(store, seat, &[id.to_owned()], type_it); }
+    if fleetd_infra::outside::members_may_ask(&|key| settings.lookup(key))
+        && crate::look::told_turn_runs(store, &settings, seat, now_secs()) {
         return TypeAs::Held("a turn of it runs, and a row from outside opens one of its own".to_owned());
     }
     // Two that come at once are asked one after the other, until the mark of the first stands.
@@ -503,7 +531,12 @@ pub(crate) fn typing_row(store: &ChatStore, seat: &str, id: &str, type_it: impl 
 
 /// Whether the row `id` names came from outside and calls `seat`.
 pub(crate) fn from_outside(store: &ChatStore, settings: &Settings, seat: &str, id: &str) -> bool {
-    crate::locate::row_by_id_for_seat(store, id, seat).is_some_and(|(_, row)| calls_from_outside(settings, &row, &crate::deliverable::seat_names(seat, &seat_scope(store, seat))))
+    outside_call(store, settings, seat, id).is_some()
+}
+
+pub(crate) fn outside_call(store: &ChatStore, settings: &Settings, seat: &str, id: &str) -> Option<crate::render::Row> {
+    let (_, row) = crate::locate::row_by_id_for_seat(store, id, seat)?;
+    calls_from_outside(settings, &row, &crate::deliverable::seat_names(seat, &seat_scope(store, seat))).then_some(row)
 }
 
 /// [`typing_row`] of one line that names several rows, typed where no turn runs.
@@ -1608,33 +1641,6 @@ pub fn holds_cursor(store: &ChatStore, room: &str, seat: &str, session: Option<&
         .is_some()
 }
 
-pub fn receipt(printed: &[Printed]) -> Map<String, Value> {
-    let had = !printed.is_empty();
-    let texts: Vec<Option<&str>> = printed.iter().map(|p| p.text.as_deref()).collect();
-    let n = crate::render::whole(&texts);
-    let mut part = false;
-    let mut keep = Vec::new();
-    for p in &printed[..n.min(printed.len())] {
-        if p.text.is_some() {
-            part = p.partial;
-        }
-        if !part {
-            keep.push(json!({"i": p.index, "id": p.id}));
-        }
-    }
-    let fits = n == printed.len() && keep.len() == n;
-    let first = printed.first();
-    let never = keep.is_empty()
-        && !first.is_some_and(|p| p.partial)
-        && crate::render::whole(&[first.and_then(|p| p.text.as_deref())]) == 0;
-    let mut out = Map::new();
-    out.insert("rows".into(), json!(keep));
-    out.insert("had".into(), json!(had));
-    out.insert("fits".into(), json!(fits));
-    out.insert("never".into(), json!(never));
-    out
-}
-
 /// An exact file read, not a sequential room delivery: it acknowledges its own [n] and moves no cursor.
 pub fn exact_receipt(had: bool) -> Map<String, Value> {
     let mut out = Map::new();
@@ -1666,7 +1672,7 @@ fn foreign_addressee(store: &ChatStore, room: &str, seat: &str, rows: &[Printed]
             keys.entry(c).or_insert_with(|| k.clone());
         }
     }
-    let read = crate::rows::read_checked(store, room);
+    let read = crate::rows::read_checked_render(store, room);
     let mut label: Option<String> = None;
     for row in read.rows.iter() {
         let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
@@ -1970,8 +1976,8 @@ mod tests {
         let _held = cursor::moving(&store, room, "bob", Some("s1")).unwrap();
         cursor::commit(&store, room, "bob", Some("s1"), Some(at.clone()), Some(at)).unwrap();
         let read = |id: &str| {
-            let printed = vec![Printed { index: 0, id: Some(id.to_string()), text: Some("the row".to_string()), partial: false }];
-            let got = receipt(&printed);
+            let got: Map<String, Value> =
+                serde_json::from_value(json!({"rows": [{"i": 0, "id": id}], "had": true, "fits": true, "never": false})).unwrap();
             assert_eq!(got.get("never").and_then(Value::as_bool), Some(false), "control: the row is shown whole");
             discharge(&store, room, "bob", Some("s1"), &got, Some("piped to another program")).unwrap().join("\n")
         };
@@ -2252,31 +2258,6 @@ mod tests {
         let key = row_key(&bare);
         assert!(key.starts_with('@') && key.len() == 13, "{key}");
         assert_eq!(key, row_key(&bare), "a function of the row alone");
-    }
-
-    #[test]
-    fn the_never_whole_sentence_needs_a_first_row_no_read_shows() {
-        let none: Vec<Printed> = Vec::new();
-        let got = receipt(&none);
-        assert_eq!(
-            got.get("never").and_then(Value::as_bool),
-            Some(false),
-            "an empty read owes nothing"
-        );
-        let big = "x".repeat(20_000); // over FULL_BYTES and HEAD_BYTES, so even the greedy whole() reads none of it
-        let one = vec![Printed {
-            index: 0,
-            id: Some("abcd1234".into()),
-            text: Some(big),
-            partial: false,
-        }];
-        let got = receipt(&one);
-        assert_eq!(got.get("had").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            got.get("never").and_then(Value::as_bool),
-            Some(true),
-            "a first row no read shows whole"
-        );
     }
 
     #[test]

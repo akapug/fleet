@@ -7,7 +7,7 @@
 
 use crate::state::{Answered, Holds, Item, Stood};
 use fleetd_chat::store::{ChatStore, VerifyContext, STATE_VERIFIED};
-use fleetd_chat::members::{self, GUEST_MAY, MEMBER_MAY};
+use fleetd_chat::members::{self, owner_may, GUEST_MAY, MEMBER_MAY};
 use fleetd_chat::{address, names, pending, post, read, redact, render::Row};
 use fleetd_infra::outside;
 use fleetd_room::{ActorSort, WorkItem};
@@ -48,6 +48,10 @@ const UNNAMED: &str = " These words name nobody. Only when they are not meant fo
 /// To an agent of another project that the line's word names: the sentences around the question say "this project".
 const VISITS: &str = " You are asked there as an agent of {project}: what this row says of the project holds for {project}, not for theirs.";
 
+/// In the row of a room not everybody reads.
+const PRIVATE: &str = " This talk is private. Unless {who} asks you in this talk to pass something on, do not say, quote or hint at its \
+    words in any other room, whoever asks you there: say that you cannot tell it there. Where you note them, note that they are private.";
+
 /// How an agent here asks one of another Fleet. The names stand without the @: this row calls nobody but its agent.
 const CALL: &str = " Your answer may also ask an agent of another Fleet there ({others}): write its name with an @ before it, and the \
     question. Each such @ calls it, so write none for thanks.";
@@ -57,8 +61,9 @@ const OTHERS: usize = 12;
 const OVERLAP_S: i64 = 30;
 
 pub enum Handed {
-    /// The row's id, its time, and whether it is a member's by the setting ([`members::let_in`]).
-    Row(String, i64, bool),
+    /// The row's id, its time, whether it is a member's by the setting ([`members::let_in`]), and whether it claims to be the owner's
+    /// own ([`outside::TYPED_THERE`]).
+    Row(String, i64, bool, bool),
     /// It will never work, in words for the room: nothing in them says where or how this Fleet runs.
     Never(&'static str),
     Personal,
@@ -83,8 +88,12 @@ pub struct Names {
     /// The owner lets this home's members of the project ask, by this word of `chat.members_may_ask`, and it said this message a
     /// second time.
     pub may_ask: Option<String>,
+    /// He is the owner of this Fleet and typed it there himself, that home says, and this word of [`outside::OWNER_WRITES_THERE`] lets
+    /// it count as typed here once his turn has begun.
+    pub typed_there: Option<String>,
     /// He could be let in so, and the owner has not ([`NOT_LET_IN`]).
     pub not_let_in: bool,
+    pub private_room: Option<String>,
 }
 
 /// A name from outside, where it stands without a fence: letters, digits and little else, so it addresses nobody, opens no
@@ -104,7 +113,7 @@ fn one_word(name: &str) -> bool {
 const LONG: usize = 16_000;
 
 /// A fence longer than any run of backticks inside, so the words cannot close it.
-fn fenced(words: &str) -> String {
+pub(crate) fn fenced(words: &str) -> String {
     let short: String = words.chars().take(LONG).collect();
     if short.len() < words.len() {
         return format!("{}\n(Cut here: the message has {} letters.)", fenced(&short), words.chars().count());
@@ -116,7 +125,9 @@ fn fenced(words: &str) -> String {
 
 fn stands(row: fleetd_chat::types::ChatRow) -> Handed {
     let at = fleetd_infra::time::parse_ts_epoch(&row.ts).unwrap_or_else(fleetd_infra::time::now_epoch) as i64;
-    Handed::Row(row.id.unwrap_or_default(), at, row.foreign.is_some_and(|said| said.get(outside::LET_IN).is_some()))
+    let says = |word: &str| row.foreign.as_ref().is_some_and(|said| said.get(word).is_some());
+    let (let_in, typed_there) = (says(outside::LET_IN), says(outside::TYPED_THERE));
+    Handed::Row(row.id.unwrap_or_default(), at, let_in, typed_there)
 }
 
 /// What the owner typed himself in a room that this Fleet keeps, when the record on this disk proves it and he names the agent
@@ -135,10 +146,10 @@ fn row_key(line: &str, item: &Item) -> String {
 }
 
 /// The row of ours for `item` and its time, when it stands: a kill may have kept it from being noted.
-pub fn standing(store: &ChatStore, line: &str, place: &str, item: &Item) -> Option<(String, i64, bool)> {
+pub fn standing(store: &ChatStore, line: &str, place: &str, item: &Item) -> Option<(String, i64, bool, bool)> {
     let row = post::keyed_row(store, place, post::RELAY, &row_key(line, item)).ok()??;
-    let Handed::Row(id, at, let_in) = stands(row) else { return None };
-    Some((id, at, let_in))
+    let Handed::Row(id, at, let_in, typed_there) = stands(row) else { return None };
+    Some((id, at, let_in, typed_there))
 }
 
 /// The ids that a row of ours for `item` can have, whether it stands or not; the owner's own only over the line to ourselves,
@@ -231,10 +242,11 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
     let who = plain(&item.asker);
     let mut let_in = names.may_ask.as_ref();
     let mut member = names.of_ours && item.voice.may_ask(true) || let_in.is_some();
-    // Only `his` above proves the plan holder. A reply to our own question still comes back,
+    // Only `his` above proves the plan holder before the turn. One who claims to be he, by his home's word, asks as a guest until that
+    // home has said it again in the turn: that yes, and no standing of his there, lets such an agent work for him. A reply to our own question still comes back,
     // but on a personal plan it cannot carry permission to direct new work.
     if member && !fleetd_chat::roster::shared_plans(store)(seat) {
-        if !item.back { return Handed::Personal; }
+        if !item.back && names.typed_there.is_none() { return Handed::Personal; }
         (member, let_in) = (false, None);
     }
     let from = if item.machine.is_empty() { String::new() } else { format!(" (unaltered and from {})", plain(&item.machine)) };
@@ -242,18 +254,23 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
     let call = if others.is_empty() { String::new() } else { CALL.replace("{others}", &others.join(", ")) };
     let now = if item.before.is_some() { BEFORE } else if item.changed { CHANGED } else { "" }.replace("{who}", &who);
     let holds = if item.changed { HOLDS } else { "" };
-    // A message in a thread that names nobody is handed as a question, but says that its words mean nobody in particular.
-    let unnamed = if item.unnamed { UNNAMED.replace("{id}", &id) } else { String::new() };
+    let unnamed = if item.discord_reply {
+        format!(" This is a reply to you. Only if it needs no answer, end it with `fleet chat ack {id} done`.")
+    } else if item.unnamed { UNNAMED.replace("{id}", &id) } else { String::new() };
     let visits = names.works_for.as_ref().map_or_else(String::new, |of| VISITS.replace("{project}", &plain(of)));
-    let may = if member { MEMBER_MAY.to_owned() } else { format!("{GUEST_MAY}{}", if names.not_let_in { NOT_LET_IN } else { "" }) };
+    let may = if names.typed_there.is_some() { owner_may(&id) } else if member { MEMBER_MAY.to_owned() } else { format!("{GUEST_MAY}{}", if names.not_let_in { NOT_LET_IN } else { "" }) };
     let time = match names.call_ends_after_hours {
         None => " The line waits a week for an answer.".to_owned(),
         Some(0) => String::new(),
         Some(1) => " The room waits 1 hour for an answer.".to_owned(),
         Some(hours) => format!(" The room waits {hours} hours for an answer."),
     };
-    let text = format!("@{seat} From {who}{from}, in {}, {} (message {}). Your answer goes there.{time}{now}\n{}\n{}{}",
-        plain(&names.room), plain(&names.project), plain(&item.event), fenced(&item.asked), if item.back { BACK } else { ASK }.replace("{may}", &may).replace("{call}", &format!("{unnamed}{holds}{visits}{call}")).replace("{who}", &who).replace("{id}", &id), OUT.replace("{place}", place).replace("{id}", &id));
+    let where_ = match names.private_room.as_deref().map(|room| room.chars().filter(|c| c.is_alphanumeric() || "-_.:".contains(*c)).take(80).collect::<String>()).filter(|room| !room.is_empty()) {
+        Some(room) => format!("in {}, {} (message {}; private room {room})", plain(&names.room), plain(&names.project), plain(&item.event)),
+        None => format!("in {}, {} (message {})", plain(&names.room), plain(&names.project), plain(&item.event)),
+    };
+    let text = format!("@{seat} From {who}{from}, {where_}. Your answer goes there.{time}{now}\n{}\n{}{}{}",
+        fenced(&item.asked), if item.back { BACK } else { ASK }.replace("{may}", &may).replace("{call}", &format!("{unnamed}{holds}{visits}{call}")).replace("{who}", &who).replace("{id}", &id), if names.private_room.is_some() { PRIVATE.replace("{who}", &who) } else { String::new() }, OUT.replace("{place}", place).replace("{id}", &id));
     let mut foreign = json!({"service": "room", "channel": plain(&names.room), "author": who, "remote_id": item.event});
     // By his id and never by the shown name, which two may have. New words may be another's, and then the role that came with them is.
     if matches!(item.sort, Some(ActorSort::Person | ActorSort::Guest)) && !item.by.is_empty() {
@@ -266,6 +283,9 @@ pub fn hand(store: &ChatStore, line: &str, place: &str, seat: &str, item: &Item,
     }
     if let Some(word) = let_in {
         foreign[outside::LET_IN] = word.as_str().into();
+    }
+    if let Some(word) = &names.typed_there {
+        foreign[outside::TYPED_THERE] = json!({"word": word, "way": item.voice.via});
     }
     let seed = match fleetd_chat::agreement::load_machine_seed(store) {
         Ok(Some(seed)) => seed,
@@ -539,8 +559,8 @@ pub fn answers(store: &ChatStore, place: &str, items: &[&Item], over: &[&Answere
                             }
                         }
                     }
-                    // Read, and nobody waits for a word: only what came back to its asker ends so, and new words for what it answered.
-                    if item.follows() && found.len() == before {
+                    // Only the matching seat's done on this very row can end a Discord reply without words.
+                    if (item.follows() || item.discord_reply) && found.len() == before {
                         found.push(Found { work: item.work.clone(), ..Found::default() });
                     }
                 }

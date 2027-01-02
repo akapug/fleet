@@ -9,43 +9,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/fabd"
 )
-
-func TestHardeningAgreementPublishBoundsFileRead(t *testing.T) {
-	rootDir := filepath.Join(t.TempDir(), "client-root")
-	var calls atomic.Int32
-	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		if req["op"] == "agreement.publish" {
-			calls.Add(1)
-			return map[string]any{
-				"ok":            true,
-				"state":         "AGREED",
-				"tip":           strings.Repeat("a", 40),
-				"agreement_ref": "ag-big",
-				"replayed":      false,
-			}, true
-		}
-		return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
-	})
-
-	bigFile := filepath.Join(t.TempDir(), "oversized.json")
-	payload := `{"record":"` + strings.Repeat("x", 2<<20) + `","signature":"sig"}`
-	if err := os.WriteFile(bigFile, []byte(payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	code, _, stderr := captureRun([]string{"agreement", "publish", "--client-root", rootDir, "--file", bigFile})
-	if code != 1 || stderr == "" {
-		t.Fatalf("oversized agreement file: exit=%d stderr=%q, want exit 1 with diagnostic", code, stderr)
-	}
-	if calls.Load() != 0 {
-		t.Fatalf("oversized agreement file sent %d RPCs, want 0", calls.Load())
-	}
-}
 
 func TestHardeningMaintDMRejectsOptionInjectionAndDashHosts(t *testing.T) {
 	binDir := t.TempDir()
@@ -257,33 +225,6 @@ func TestHardeningTakeFlagAndHasFlagRespectDoubleDashAndDuplicates(t *testing.T)
 }
 
 func TestHardeningFloatFormattingGuardsNaNInfAndInt64Overflow(t *testing.T) {
-	if got := capNum(math.NaN()); got != "-" {
-		t.Fatalf("capNum(NaN) = %q, want -", got)
-	}
-	if got := capNum(math.Inf(1)); got != "-" {
-		t.Fatalf("capNum(+Inf) = %q, want -", got)
-	}
-	if got := capNum(math.Inf(-1)); got != "-" {
-		t.Fatalf("capNum(-Inf) = %q, want -", got)
-	}
-	if got := capNum(1e20); got != "1e+20" {
-		t.Fatalf("capNum(1e20) = %q, want 1e+20 (must not wrap int64)", got)
-	}
-	if got := capNum(float64(42)); got != "42" {
-		t.Fatalf("capNum(42) = %q, want 42", got)
-	}
-
-	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), 1e20} {
-		if got := clockZ(bad); got != "-" {
-			t.Fatalf("clockZ(%v) = %q, want -", bad, got)
-		}
-	}
-	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1)} {
-		if got := seconds(bad); got != "-" {
-			t.Fatalf("seconds(%v) = %q, want -", bad, got)
-		}
-	}
-
 	if got := fabd.GBWord(map[string]any{"mem_free_mb": math.NaN()}, "mem_free_mb"); got != "-" {
 		t.Fatalf("gbWord(NaN) = %q, want -", got)
 	}
@@ -300,46 +241,6 @@ func TestHardeningFloatFormattingGuardsNaNInfAndInt64Overflow(t *testing.T) {
 	})
 	if strings.Contains(vw, "NaN") || strings.Contains(vw, "Inf") {
 		t.Fatalf("volumeWord leaked non-finite float: %q", vw)
-	}
-}
-
-func TestHardeningStatusRejectsExtraPositionalsAndWaitsConflicts(t *testing.T) {
-	rootDir := filepath.Join(t.TempDir(), "client-root")
-	var calls atomic.Int32
-	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		calls.Add(1)
-		if req["op"] == "status.read" {
-			return map[string]any{
-				"ok":        true,
-				"scope":     "all",
-				"executors": []any{},
-				"waits":     map[string]any{"rows": []any{}, "summary": map[string]any{}},
-			}, true
-		}
-		return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
-	})
-
-	for _, args := range [][]string{
-		{"status", "node-a", "job_1", "extra", "--client-root", rootDir},
-		{"status", "--job", "job_1", "node-a", "extra", "--client-root", rootDir},
-		{"status", "--waits", "node-a", "--client-root", rootDir},
-		{"status", "--waits", "--live", "--client-root", rootDir},
-		{"status", "--waits", "--job", "job_1", "--client-root", rootDir},
-		{"status", "--waits", "--history", "--client-root", rootDir},
-		{"status", "--waits", "--limit", "5", "--client-root", rootDir},
-	} {
-		code, _, stderr := captureRun(args)
-		if code == 0 || stderr == "" {
-			t.Fatalf("%v: exit=%d stderr=%q, want non-zero with error", args, code, stderr)
-		}
-	}
-	if calls.Load() != 0 {
-		t.Fatalf("invalid status invocations sent %d RPCs, want 0", calls.Load())
-	}
-
-	code, stdout, stderr := captureRun([]string{"status", "--limit", "-h"})
-	if code != 0 || !strings.Contains(stdout, "usage:") || stderr != "" {
-		t.Fatalf("status --limit -h: exit=%d stdout=%q stderr=%q, want help exit 0", code, stdout, stderr)
 	}
 }
 

@@ -64,6 +64,25 @@ impl Page {
         self.cdp.call(method, params, STEP, &mut |_| {}).unwrap_or_else(|e| panic!("{e}"))
     }
 
+    /// Hold back every request whose address carries `needle`, until [Self::release] is called.
+    pub fn hold(&mut self, needle: &str) {
+        self.cdp.hold = Some(needle.to_owned());
+        // Only the one address is paused, so nothing else on the page waits on us.
+        self.call("Fetch.enable", json!({"patterns": [{"urlPattern": format!("*{needle}*"), "requestStage": "Request"}]}));
+        // Answer what the browser paused while this call waited, or nothing else would move.
+        self.call("Runtime.evaluate", json!({"expression": "1", "returnByValue": true}));
+    }
+
+    /// Let what [Self::hold] held go on, and stop holding.
+    pub fn release(&mut self) {
+        if self.cdp.hold.take().is_none() { return; }
+        let ids = std::mem::take(&mut self.cdp.paused);
+        self.call("Fetch.disable", json!({}));
+        for id in ids {
+            self.cdp.send("Fetch.continueRequest", json!({"requestId": id})).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
     pub fn size(&mut self, width: u32, height: u32) {
         self.call("Emulation.setDeviceMetricsOverride", json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 768}));
     }

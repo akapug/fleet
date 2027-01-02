@@ -67,7 +67,8 @@ pub(crate) fn rows(
         let card = text("card");
         let gist = text("gist");
         let gist = if token_gist(gist) { open.get(text("task")).map(|task| task_title(task)).unwrap_or(gist) } else { gist };
-        json!({"id": text("id"), "at": text("at"), "gist": gist, "state": state, "task": text("task"), "note": text("missing"), "card": card, "looked": looked})
+        let parts = row.get("parts").and_then(Value::as_array).map(|p| fleetd_infra::ownerwords::part_index(p)).unwrap_or_default();
+        json!({"id": text("id"), "at": text("at"), "gist": gist, "state": state, "task": text("task"), "note": text("missing"), "parts": parts, "card": card, "looked": looked})
     }).collect()
 }
 
@@ -86,7 +87,7 @@ pub(crate) fn wishes(chat: &ChatStore, names: &[String], is_withdrawn: impl Fn(&
     let leads: BTreeSet<String> = crate::said::population(chat).into_iter().filter(|p| !p.retired).filter_map(|p| p.lead.ok()?).collect();
     for lead in &leads {
         let mut answer = Value::Null;
-        for row in crate::voice_lookups::recent_rows(chat, &fleetd_chat::store::dm_room(lead), usize::MAX) {
+        for row in crate::voice::room_watch::recent_rows(chat, &fleetd_chat::store::dm_room(lead), usize::MAX) {
             let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
             let Some(at) = stamp_epoch(word("ts")) else { continue };
             if (at as i64) < since { break; }
@@ -96,7 +97,7 @@ pub(crate) fn wishes(chat: &ChatStore, names: &[String], is_withdrawn: impl Fn(&
             }
             let (said, id) = (word("text").trim(), fleetd_chat::ownerproof::record_id(word("id")));
             if !fleetd_chat::needs_act::owner_message_with_names(&row, names) || crate::chat::console_note(word("from"), said, names).is_some()
-                || crate::voice_stream::is_pure_small_talk(said) || is_withdrawn(&id) { continue; }
+                || crate::voice_front::is_pure_small_talk(said) || is_withdrawn(&id) { continue; }
             // Shown to it by the record of that; one from before that record begins was shown before it does.
             let reached = if answer.is_null() { let (shown, begins) = crate::chat::shown_at(chat, lead, word("id")); shown.or(begins.filter(|b| *b > at)) } else { None };
             out.push(json!({"id": id, "at": word("ts"), "gist": crate::look_home::clipped(said, 200), "state": if answer.is_null() { "sent" } else { "answered" }, "seat": lead, "said": answer, "reached": reached}));
@@ -187,7 +188,9 @@ fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
         // What [`wishes`] says of one of its own is the word itself.
         let mut word = match state_word(state(row)) { "" => state(row), known => known }.to_owned();
         if state(row) == "stale" { let _ = write!(word, " since {}", owner_when(text("looked"), zone, now)); }
-        let missing = match text("note") { "" => String::new(), m => format!("<p class=\"sub\">missing: {}</p>", free_text(m)) };
+        let mut missing = String::new();
+        if !text("parts").is_empty() { let _ = write!(missing, "<p class=\"sub\">Parts: {}</p>", free_text(text("parts"))); }
+        if !text("note").is_empty() { let _ = write!(missing, "<p class=\"sub\">missing: {}</p>", free_text(text("note"))); }
         // What he wrote to a lead leads to their talk.
         let to = match text("seat") { "" => String::new(), s => format!("<p class=\"sub\">to <a href=\"/chat/{}\">{}</a></p>", crate::pages_b2::qenc(&fleetd_chat::store::dm_room(s)), crate::render::esc(s)) };
         let said = row["said"]["text"].as_str().map_or_else(String::new, |words| {
@@ -255,6 +258,18 @@ pub(crate) fn draw(out: &mut String, rows: &[Value], facts: &Map<String, Value>,
 mod tests {
     use super::*;
     use fleetd_infra::time::now_epoch;
+
+    #[test]
+    fn directive_keeps_its_part_index() {
+        let latest = [("one".into(), json!({"id":"one", "state":"work", "gist":"finish the rollout",
+            "missing":"B: still testing (task/12)", "parts":[{"what":"A: ready", "task":"task/11"},
+                {"what":"B: still testing", "task":"task/12"}, {"what":"C: ready", "task":"task/13"}]}))].into();
+        let kept = rows(&latest, &[], |_| false, |_| false);
+        let mut out = String::new();
+        draw(&mut out, &kept, &Map::new(), None, &Zone::utc(), now_epoch() as i64);
+        assert!(out.contains("Parts: A: task/11; B: task/12; C: task/13"), "{out}");
+        assert!(out.contains("missing: B: still testing (task/12)") && out.contains(">in work</td>"), "{out}");
+    }
 
     #[test]
     fn an_ask_nobody_holds_past_an_hour_is_late() {

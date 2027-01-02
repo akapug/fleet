@@ -221,8 +221,8 @@ impl Retention {
             outbox_s: seconds(self.config.retention.outbox_min, 60),
             repo_s: seconds(read(REPO_RETENTION_DAYS, DEFAULT_REPO_RETENTION_DAYS), 86_400),
             held_by: match live(HELD_BY).and_then(Value::as_array) {
-                Some(paths) => paths.iter().filter_map(Value::as_str).map(crate::route_read::expand_tilde).collect(),
-                None => DEFAULT_HELD_BY.iter().map(|p| crate::route_read::expand_tilde(p)).collect(),
+                Some(paths) => paths.iter().filter_map(Value::as_str).map(|p| fleetd_infra::fs::configwrite::expand_path(p, None)).collect(),
+                None => DEFAULT_HELD_BY.iter().map(|p| fleetd_infra::fs::configwrite::expand_path(p, None)).collect(),
             },
             set_live: store.snapshot().settings.get(MODE).and_then(Value::as_str) == Some("remove"),
         })

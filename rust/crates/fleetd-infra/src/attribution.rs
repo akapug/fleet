@@ -5,7 +5,7 @@
 use crate::shell::is_py_space;
 
 /// Trailer keys that are an AI disclosure whatever their value (publish_law `_ATTRIBUTION_KEYS`).
-pub const ATTRIBUTION_KEYS: &[&str] = &["claude-session", "x-generated-by", "ai-generated-by"];
+pub const ATTRIBUTION_KEYS: &[&str] = &["claude-session", "codex-session", "x-generated-by", "ai-generated-by"];
 
 /// An address or URL at one of these domains, or under one, names a model (publish_law `_AI_DOMAINS`): a harness can write
 /// a plain display name over its vendor's address or link.
@@ -35,19 +35,26 @@ pub const FOOTER_VERBS: &[&str] = &[
 
 /// Python's `str.splitlines()`: every line boundary Python reads, `\r\n` as one.
 pub fn py_splitlines(s: &str) -> Vec<&str> {
+    py_splitlines_ends(s).into_iter().map(|(line, _)| line).collect()
+}
+
+/// As [`py_splitlines`], but each line keeps the bytes that ended it (`\r\n` as one, `""` for a last line with none), so a
+/// caller that rebuilds a message from the lines it keeps writes every surviving byte back as it stood.
+pub fn py_splitlines_ends(s: &str) -> Vec<(&str, &str)> {
     let (mut lines, bytes, mut start, mut i) = (Vec::new(), s.as_bytes(), 0usize, 0usize);
     while i < bytes.len() {
         let ch = s[i..].chars().next().unwrap();
         let len = ch.len_utf8();
         if matches!(ch, '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{001c}'..='\u{001e}' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
-            lines.push(&s[start..i]);
-            i += if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { 2 } else { len };
+            let end = if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + len };
+            lines.push((&s[start..i], &s[i..end]));
+            i = end;
             start = i;
         } else {
             i += len;
         }
     }
-    if start < bytes.len() { lines.push(&s[start..]); }
+    if start < bytes.len() { lines.push((&s[start..], "")); }
     lines
 }
 
@@ -159,7 +166,7 @@ fn vendor_bot(low: &str, marks: &[String], models: &[String]) -> bool {
 }
 
 /// Whether a token of `low` is a seat-shaped id: parts joined by `-` or `+`, the last carrying a digit and an earlier one
-/// a family word (`fleet-demowb-claude-2`; `Jean-Claude` carries no version and stays a person).
+/// a family word (`fleet-demoxb-claude-2`; `Jean-Claude` carries no version and stays a person).
 fn joined_id(low: &str, models: &[String]) -> bool {
     low.split(|c: char| is_py_space(c) || matches!(c, '<' | '>' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')).any(|token| {
         let parts: Vec<&str> = token.split(['-', '+']).filter(|p| !p.is_empty()).collect();
@@ -477,7 +484,7 @@ mod tests {
         for line in [
             "Generated with [Devin]",
             "Co-Authored-By: Devin <devin@example.com>",
-            "Co-Authored-By: fleet-demodc-devin-2",
+            "Co-Authored-By: fleet-demofc-devin-2",
         ] {
             let msg = format!("fix: x\n\n{line}\n");
             assert_eq!(authoring_lines(&msg, &marks, &models), vec![(3, line.to_string())], "must catch: {line}");

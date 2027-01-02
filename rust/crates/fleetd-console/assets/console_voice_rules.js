@@ -1,6 +1,5 @@
 export const voiceRules=(cfg={})=>{
-const SEND_RE=/(?:(?:^|\s)(?:send message|send it|post it)|(?:^|[.!?]\s+)(?:submit|send|post|go))\b[\s.!?…,;:'"’]*$/i;
-const SEND_STRIP=/(?:^|\s)(?:send message|send it|post it|submit|send|post|go)\b[\s.!?…,;:'"’]*$/i;
+const SEND_RE=/(^|[.!?…]\s+)(?:send message|send it|post it|submit|send|post|go)\b[\s.!…,;:'"’]*$/i;
 const STOP=["stop","quiet","silence","pause","halt","stop talking"];
 const CANCEL=["nevermind","never mind","cancel","clear","scratch that","forget it","delete that"];
 // No point inside a number or a name ends a sentence ("0.1.9", "example.com").
@@ -282,9 +281,9 @@ async function oggOpus(pcm){
  page(2,0,[head]);page(0,0,[new Uint8Array([...text("OpusTags"),5,0,0,0,...text("fleet"),0,0,0,0])]);
  for(let i=0;i<packs.length;i+=50){const last=i+50>=packs.length;page(last?4:0,last?total:(i+50)*OPUS_STEP,packs.slice(i,i+50))}
  return new Blob(pages,{type:"audio/ogg"})}
-function grammar(draft,text){const seg=text.toLowerCase().trim(),base=seg.replace(/[.!?…,;\s]+$/,""),all=draft?draft+" "+text:text;
+function grammar(draft,text){const seg=text.trim(),base=seg.toLowerCase().replace(/[.!?…,;\s]+$/,""),behind=t=>draft?draft+" "+t:t,all=behind(text);
  if(CANCEL.includes(base))return["cancel",""];
- if(SEND_RE.test(seg))return["send",all.replace(SEND_STRIP,"").replace(/[\s,;:]+$/,"").trim()];
+ if(SEND_RE.test(seg))return["send",behind(seg.replace(SEND_RE,"$1")).replace(/[\s,;:]+$/,"").trim()];
  return STOP.includes(base)?["stop",""]:["",all]}
 // --- What is for the ear.
 // Slice-4: only conversational rows may be spoken or replayed. Bracketed status/hook/

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use std::fs::File;
 
 /// The layout of a keep file; bump it when a fold's held state or its encoding changes.
-const KEEP_V: u64 = 1;
+const KEEP_V: u64 = 2;
 /// A signature this close to the read that took it never stands across a restart (the settings reader's `RACY_S`).
 const RACY_NS: i64 = 2_000_000_000;
 /// A changed index is written again at most this often (and at once by a process that has not written one yet).
@@ -589,8 +589,10 @@ impl CommitsFold {
             e.str(common);
             e.str(&h.name);
             e.str(&h.tip);
+            e.opt_str(h.project.as_deref());
             e.u64(h.window.0);
             e.u64(h.window.1 as u64);
+            e.bool(h.truncated);
             e.u64(h.slots.len() as u64);
             for (ts, slot) in &h.slots {
                 e.i64(*ts);
@@ -603,13 +605,15 @@ impl CommitsFold {
     fn keep_from(&self, conn: Connection, held: &[u8]) -> Option<()> {
         let mut d = Dec(held);
         let (keys, alive) = get_slots::<CommitKey>(&mut d)?;
-        let n = d.count(48)?;
+        let n = d.count(50)?;
         let mut repos = HashMap::with_capacity(n);
         for _ in 0..n {
             let common = d.str()?;
             let name = d.str()?;
             let tip = d.str()?;
+            let project = d.opt_str()?;
             let window = (d.u64()?, d.usize()?);
+            let truncated = d.bool()?;
             let slots_n = d.count(16)?;
             let mut slots = Vec::with_capacity(slots_n);
             for _ in 0..slots_n {
@@ -622,7 +626,7 @@ impl CommitsFold {
             }
             // An empty stamp never matches a live one: the first refresh asks git for the tip before it trusts any of it.
             let stamp = RefStamp { entries: Vec::new(), days_bits: window.0, cap: window.1 };
-            repos.insert(common, RepoHeld { name, tip, stamp, window, slots });
+            repos.insert(common, RepoHeld { name, tip, project, stamp, window, slots, truncated });
         }
         if !d.done() {
             return None;

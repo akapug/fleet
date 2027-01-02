@@ -28,7 +28,8 @@ pub struct CarryOptions<'a> {
 }
 
 fn expand_home(p: &str) -> String {
-    p.strip_prefix("~/").and_then(|r| std::env::var("HOME").ok().map(|h| format!("{h}/{r}"))).unwrap_or_else(|| p.to_owned())
+    let home = std::env::var("HOME").ok();
+    fleetd_infra::fs::tilde_path(p, home.as_deref().map(Path::new), fleetd_infra::fs::TILDE_SLASH_NO_BARE).to_string_lossy().into_owned()
 }
 
 fn sensitive_path(p: &str) -> bool {
@@ -577,10 +578,6 @@ impl FactsScope {
     pub fn as_str(self) -> &'static str { match self { Self::Team => "team", Self::All => "all" } }
 }
 
-/// The part of the power-compact store that an agent whose project is walled off sees (duty/projectbox.rs): the store itself
-/// holds every agent's words. The front lays the session's own carry here too, and the plugin leaves its row here.
-pub fn boxed_dir(global_dir: &Path, seat: &str) -> std::path::PathBuf { global_dir.join(".state/powercompact-boxed").join(seat) }
-
 /// Start environment for the carry plugin on a Claude seat, including `FLEET_FACTS_SCOPE` (default `"team"`).
 /// It carries no git identity: a seat commits as the identity its own `git -c user.name=...` names, and a
 /// GIT_AUTHOR_* or GIT_COMMITTER_* entry here would override that for every commit the seat makes.
@@ -763,14 +760,27 @@ pub struct FoldScan {
     proof: Vec<u8>,
     /// Whether the first read began past the file's start (its tail was cut).
     cut: bool,
-    /// (uuid, stamp) of each boundary read, oldest first.
-    seen: Vec<(String, Option<f64>)>,
+    /// (uuid, stamp, byte offset) of each boundary read, oldest first.
+    seen: Vec<(String, Option<f64>, u64)>,
+    /// Last SessionStart carry in file order. No transcript content survives in the cache.
+    receipt: Option<(u64, String)>,
     readable: bool,
     /// The next read starts inside a record (the cut tail's first line): skip to its end.
     partial: bool,
     /// The unparsed prefix `[window_start, first_complete)`: a cut record whose head lies before `window_start`.
     /// Kept so a backward prepend completes that record from the earlier bytes instead of re-reading the tail.
     head: Vec<u8>,
+}
+
+/// `[start..end)` of the transcript `path` names as one buffer: the shared warm tail window where it
+/// reaches, the file itself for the uncovered prefix — or None when the warm window cannot vouch for
+/// the span (a different file, a shrunk one, nothing warm), and the caller reads it exactly as before.
+fn file_span(file: &mut fs::File, path: &Path, id: (u64, u64), start: u64, end: u64) -> Option<Vec<u8>> {
+    let span = fleetd_infra::transcript::warm_span(path, id, start, end)?;
+    let mut buf = Vec::with_capacity((end - start) as usize);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    fleetd_infra::transcript::span_read(file, end - start, Some(&span)).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 == end - start).then_some(buf)
 }
 
 const FOLD_SCAN_CACHE_CAP: usize = 64;
@@ -830,26 +840,45 @@ pub fn save_fold_scan(transcript: &Path, scan: FoldScan) {
     cache.entries.insert(transcript.to_path_buf(), (seq, scan));
 }
 
+/// Only the fingerprint of the delivered witness line, not a copy of the carry.
+pub fn fold_receipt(text: &str) -> Option<String> {
+    text.lines().rev().find(|s| s.starts_with("WITNESS: session=")).map(|s| fleetd_infra::crypto::sha256_hex(s.as_bytes()))
+}
+
 impl FoldScan {
-    fn parse_boundaries(slice: &[u8], out: &mut Vec<(String, Option<f64>)>) {
-        for line in slice.split(|&b| b == b'\n') {
-            if !line.windows(18).any(|w| w == b"\"compact_boundary\"") {
+    /// A receipt affects only when we stop waiting. The scorer still checks each retained record.
+    pub fn replay_arrived(&self, fold: &str, wanted: &str) -> bool {
+        let Some((offset, receipt)) = &self.receipt else { return false };
+        receipt == wanted && self.seen.iter().rev().find(|(_, _, at)| at < offset).is_some_and(|(id, _, _)| id == fold)
+    }
+
+    fn parse_boundaries(slice: &[u8], mut offset: u64, out: &mut Vec<(String, Option<f64>, u64)>, receipt: &mut Option<(u64, String)>) {
+        for line in slice.split_inclusive(|&b| b == b'\n') {
+            let start = offset;
+            offset += line.len() as u64;
+            let Ok(text) = std::str::from_utf8(line) else { continue };
+            // The same witness is also echoed inside large request blobs. Don't decode those.
+            if !text.contains("\"compact_boundary\"") && !(text.contains("\"hook_additional_context\"") && text.contains("WITNESS: session=")) {
                 continue;
             }
             let Ok(r) = fleetd_infra::json::decode::<Value>(line) else { continue };
-            if r.get("type").and_then(Value::as_str) != Some("system")
-                || r.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
-                || r.get("isSidechain").and_then(Value::as_bool).unwrap_or(false)
-            {
-                continue;
+            if r.get("isSidechain").and_then(Value::as_bool).unwrap_or(false) { continue; }
+            if r["type"] == "attachment" && receipt.as_ref().is_none_or(|(at, _)| start > *at) {
+                let a = &r["attachment"];
+                if a["type"] == "hook_additional_context" && a["hookEvent"] == "SessionStart" {
+                    let body = &a["content"];
+                    let mark = body.as_str().and_then(fold_receipt).or_else(|| body.as_array()?.iter().rev().filter_map(Value::as_str).find_map(fold_receipt));
+                    if let Some(mark) = mark { *receipt = Some((start, mark)); }
+                }
             }
+            if r["type"] != "system" || r["subtype"] != "compact_boundary" { continue; }
             let Some(uuid) = r.get("uuid").and_then(Value::as_str).filter(|u| plain_name(u)) else { continue };
             let at = r.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339);
-            out.push((uuid.to_owned(), at.map(fleetd_infra::time::UtcTimestamp::as_unix_f64)));
+            out.push((uuid.to_owned(), at.map(fleetd_infra::time::UtcTimestamp::as_unix_f64), start));
         }
     }
 
-    fn scan_window(&mut self, file: &mut fs::File, id: (u64, u64), file_len: u64, window: u64) -> bool {
+    fn scan_window(&mut self, path: &Path, file: &mut fs::File, id: (u64, u64), file_len: u64, window: u64) -> bool {
         let offset = file_len.saturating_sub(window);
         *self = FoldScan {
             id: Some(id),
@@ -859,15 +888,19 @@ impl FoldScan {
             proof: Vec::new(),
             cut: offset > 0,
             seen: Vec::new(),
+            receipt: None,
             readable: false,
             partial: offset > 0,
             head: Vec::new(),
         };
+        if let Some(buf) = file_span(file, path, id, offset, file_len) {
+            return self.ingest_tail(file, &buf);
+        }
         self.read_tail_from(file, file_len)
     }
 
     /// Widen an already-scanned tail backward to `next_start` by reading ONLY the disjoint bytes `[next_start, window_start)` — never a byte already read.
-    fn prepend_from(&mut self, file: &mut fs::File, id: (u64, u64), next_start: u64) -> bool {
+    fn prepend_from(&mut self, path: &Path, file: &mut fs::File, id: (u64, u64), next_start: u64) -> bool {
         if next_start >= self.window_start {
             return true;
         }
@@ -879,9 +912,16 @@ impl FoldScan {
             return self.readable;
         };
         let mut combined = Vec::with_capacity(cap + self.head.len());
-        if file.seek(SeekFrom::Start(next_start)).is_err()
-            || file.by_ref().take(take).read_to_end(&mut combined).is_err()
-        {
+        let band = file_span(file, path, id, next_start, self.window_start);
+        let filled = match band {
+            Some(b) if b.len() == cap => {
+                combined.extend_from_slice(&b);
+                true
+            }
+            _ => file.seek(SeekFrom::Start(next_start)).is_ok()
+                && file.by_ref().take(take).read_to_end(&mut combined).is_ok(),
+        };
+        if !filled {
             return self.readable;
         }
         let got = combined.len();
@@ -903,7 +943,7 @@ impl FoldScan {
         let end = combined.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         if end > skip {
             let mut earlier = Vec::new();
-            Self::parse_boundaries(&combined[skip..end], &mut earlier);
+            Self::parse_boundaries(&combined[skip..end], next_start + skip as u64, &mut earlier, &mut self.receipt);
             earlier.extend(std::mem::take(&mut self.seen));
             self.seen = earlier;
         }
@@ -925,6 +965,12 @@ impl FoldScan {
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.by_ref().take(take).read_to_end(&mut buf).is_err() {
             return self.readable;
         }
+        self.ingest_tail(file, &buf)
+    }
+
+    /// The parse half of [`Self::read_tail_from`] over `buf` = the bytes `[self.offset..]` just read
+    /// (from the file itself or the shared warm tail window — the bytes are the same either way).
+    fn ingest_tail(&mut self, file: &mut fs::File, buf: &[u8]) -> bool {
         self.readable = true;
         // The cut tail starts inside a record: it is no line of its own.
         let start = if self.partial {
@@ -932,7 +978,7 @@ impl FoldScan {
                 Some(i) => i + 1,
                 None => {
                     if self.offset == self.window_start {
-                        self.head = buf;
+                        self.head = buf.to_vec();
                     }
                     return true;
                 }
@@ -945,7 +991,7 @@ impl FoldScan {
             self.first_complete = self.window_start + start as u64;
             self.head = buf[..start].to_vec();
         }
-        Self::parse_boundaries(&buf[start..end], &mut self.seen);
+        Self::parse_boundaries(&buf[start..end], self.offset + start as u64, &mut self.seen, &mut self.receipt);
         self.offset += end as u64;
         self.partial = false;
         let plen = CARRY_PROOF_BYTES.min(self.offset as usize);
@@ -974,7 +1020,7 @@ impl FoldScan {
             && (self.offset == 0
                 || read_proof(&mut file, self.offset, self.proof.len()).as_deref() == Some(self.proof.as_slice()));
         if !can_resume {
-            return self.scan_window(&mut file, id, file_len, FOLD_SCAN_BYTES);
+            return self.scan_window(transcript, &mut file, id, file_len, FOLD_SCAN_BYTES);
         }
         self.read_tail_from(&mut file, file_len)
     }
@@ -1019,9 +1065,9 @@ impl FoldScan {
         }
         for window in fold_scan_windows(bound) {
             let ok = if seeded {
-                self.prepend_from(&mut file, id, file_len.saturating_sub(window))
+                self.prepend_from(transcript, &mut file, id, file_len.saturating_sub(window))
             } else {
-                self.scan_window(&mut file, id, file_len, window)
+                self.scan_window(transcript, &mut file, id, file_len, window)
             };
             if !ok {
                 return self.readable;
@@ -1034,13 +1080,19 @@ impl FoldScan {
         self.readable
     }
 
+    /// The byte offset of `fold`'s own boundary line when this scan read it — the position a reader of
+    /// the records after it (the fold score's held-turn count) can start from instead of re-guessing a tail.
+    pub fn boundary_offset(&self, fold: &str) -> Option<u64> {
+        self.seen.iter().rev().find(|(id, _, _)| id == fold).map(|(_, _, at)| *at)
+    }
+
     /// The marks of the fold whose SessionStart(compact) was asked at `asked_at` (unix seconds), as read so far. A
     /// boundary with no readable stamp is taken for an older one.
     pub fn marks(&self, asked_at: f64) -> FoldMarks {
         if !self.readable {
             return FoldMarks::default();
         }
-        let own = self.seen.iter().position(|(_, at)| at.is_some_and(|at| at >= asked_at - FOLD_OWN_SLACK_S));
+        let own = self.seen.iter().position(|(_, at, _)| at.is_some_and(|at| at >= asked_at - FOLD_OWN_SLACK_S));
         let before = own.unwrap_or(self.seen.len());
         let after = match before.checked_sub(1) {
             Some(i) => Some(self.seen[i].0.clone()),
@@ -1183,6 +1235,46 @@ mod fold_scan_tests {
         let mut bounded = FoldScan::default();
         assert!(bounded.read_for_bounded(&with_boundary, asked2, len));
         assert_eq!(bounded.marks(asked2), want, "a bound covering the boundary gives the full read's marks");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_warm_tail_window_is_not_read_again() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-foldscan-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("warm.jsonl");
+        let pad = format!("{}\n", serde_json::json!({"type": "progress", "pad": "p".repeat(4000)}));
+        {
+            let mut f = fs::File::create(&t).unwrap();
+            let mut written = 0u64;
+            while written < 20 * 1024 * 1024 {
+                f.write_all(pad.as_bytes()).unwrap();
+                written += pad.len() as u64;
+            }
+        }
+        let file_len = fs::metadata(&t).unwrap().len();
+        let asked = fleetd_infra::time::UtcTimestamp::parse_rfc3339("2026-12-12T12:00:00Z").unwrap().as_unix_f64();
+        // Another reader (a prompt tail, an attach since) holds the last FOLD_SCAN_BYTES warm.
+        fleetd_infra::transcript::read_tail_with(
+            &t,
+            FOLD_SCAN_BYTES as u64,
+            fleetd_infra::transcript::DEFAULT_HOLD_BYTES,
+            fleetd_infra::transcript::DEFAULT_VERIFY_BYTES,
+            None,
+        )
+        .unwrap();
+        let mut scan = FoldScan::default();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        assert!(scan.read_for(&t, asked));
+        let read = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(scan.window_start, file_len - FOLD_SCAN_BYTES, "the same window is scanned, from warm bytes");
+        assert_eq!(scan.marks(asked), FoldMarks { fold: None, after: None });
+        assert!(
+            read < 256 * 1024,
+            "warm read_for read {read} B of a {file_len} B transcript (cold reads ~16.5 MiB across the progressive windows)"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1518,7 +1610,9 @@ mod ring_fault_tests {
             "progressive cold read should stop at 512 KiB window, read {cold_bytes} B of {file_len} B"
         );
 
-        // Append own boundary: cached resume must read >100x fewer bytes than file_len.
+        // Append own boundary and receipt: cached resume must match a full read.
+        let witness = "WITNESS: session=s epoch=e attempt=a sha=123456789abc";
+        let wanted = super::fold_receipt(witness).unwrap();
         {
             let mut f = fs::OpenOptions::new().append(true).open(&t).unwrap();
             let b_own = serde_json::json!({
@@ -1529,11 +1623,21 @@ mod ring_fault_tests {
                 "timestamp": "2026-12-18T12:05:00.200Z"
             });
             writeln!(f, "{b_own}").unwrap();
+            let receipt = serde_json::json!({"type":"attachment","attachment":{
+                "type":"hook_additional_context","hookEvent":"SessionStart","content":witness
+            }});
+            writeln!(f, "{receipt}").unwrap();
         }
+        let mut full = FoldScan::default();
+        assert!(full.read(&t));
         let r1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         let mut scan2 = cached_fold_scan(&t);
         assert!(scan2.read_for(&t, asked_at));
         let got2 = scan2.marks(asked_at);
+        assert_eq!(scan2.receipt, full.receipt);
+        assert!(scan2.replay_arrived("b-own-2", &wanted));
+        assert!(!scan2.replay_arrived("b-prev-1", &wanted));
+        assert!(!scan2.replay_arrived("b-own-2", "other"));
         save_fold_scan(&t, scan2);
         let delta_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r1);
         assert_eq!(got2, FoldMarks { fold: Some("b-own-2".into()), after: Some("b-prev-1".into()) });
@@ -1547,6 +1651,7 @@ mod ring_fault_tests {
         let mut scan3 = cached_fold_scan(&t);
         assert!(scan3.read_for(&t, asked_at));
         assert_eq!(scan3.marks(asked_at), FoldMarks { fold: None, after: Some(FIRST_FOLD.into()) });
+        assert!(scan3.receipt.is_none());
 
         let _ = fs::remove_dir_all(&d);
     }
@@ -1738,7 +1843,6 @@ mod carry_cache_bound_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// danger: stuck: cold --recover on multi-GB transcripts reads the full 40 MiB tail instead of stopping at the last compact_boundary
     #[test]
     fn recover_reverse_scan_stops_at_boundary_and_upgrades_for_non_recover() {
         use std::io::Write;

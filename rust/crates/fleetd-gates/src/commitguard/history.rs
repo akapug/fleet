@@ -2,7 +2,6 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use super::git::{batch_step, BatchStep, Repo, GIT_TIMEOUT};
@@ -56,16 +55,8 @@ fn short(s: &str) -> &str {
 }
 
 fn git(repo: &Repo, args: &[&str], feed: Option<&str>, timeout: Duration, env: &[(String, String)], drop: &[&str]) -> Result<(i32, String, String), String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(&repo.root);
-    for (k, v) in repo.env.iter().chain(env) {
-        cmd.env(k, v);
-    }
-    for k in drop {
-        cmd.env_remove(k);
-    }
-    match fleetd_infra::child::bounded(&mut cmd, feed.map(str::as_bytes), timeout) {
-        Ok(b) if b.finished() => Ok((b.code().unwrap_or(-1), String::from_utf8_lossy(&b.out).into_owned(), String::from_utf8_lossy(&b.err).into_owned())),
+    match repo.git_ex(args, feed.map(str::as_bytes), env, drop, usize::MAX, timeout) {
+        Ok(out) if out.rc.is_some() => Ok((out.rc.unwrap_or(-1), String::from_utf8_lossy(&out.out).into_owned(), String::from_utf8_lossy(&out.err).into_owned())),
         Ok(_) => Err(format!("git {} timed out", args.first().copied().unwrap_or(""))),
         Err(e) => Err(format!("cannot run git ({})", e.kind())),
     }

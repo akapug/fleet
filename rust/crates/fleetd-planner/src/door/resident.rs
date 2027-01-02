@@ -319,11 +319,6 @@ impl Resident {
         self.shared.kept.save();
     }
 
-    /// How many rounds have run (round 0 included).
-    pub fn rounds(&self) -> u64 {
-        self.shared.rounds.load(Ordering::SeqCst)
-    }
-
     /// Hosted `capacity.read` for `rules/capacity_note.ts`: the fields `facts::capacity_note_read` keeps, with exact
     /// field parity to `capacity.read`.
     pub(crate) fn fact_for_capacity_note(&self, args: &Value, payload: &Value) -> Result<Value, String> {
@@ -753,7 +748,7 @@ mod tests {
     fn settle(r: &Resident, what: &str, shows: impl Fn(&Resident) -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         while !shows(r) {
-            assert!(Instant::now() < end, "after {} rounds the held reading does not show {what}", r.rounds());
+            assert!(Instant::now() < end, "after {} rounds the held reading does not show {what}", r.shared.rounds.load(Ordering::SeqCst));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -852,7 +847,7 @@ mod tests {
         fs::create_dir_all(root.join(".state")).unwrap();
         let r = Resident::start_with_floor(&root, None, None, 0.6);
         assert!(r.watch_why.is_none(), "{:?}", r.watch_why);
-        let before = r.rounds();
+        let before = r.shared.rounds.load(Ordering::SeqCst);
         for i in 0..20 {
             let tmp = root.join(".state/.memo.tmp");
             fs::write(&tmp, fleetd_infra::json::encode(&json!({"v": 1, "at": i, "seat": "seat-a", "running": i})).unwrap()).unwrap();
@@ -860,7 +855,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(r.rounds(), before, "20 memo writes inside the floor ran rounds of their own");
+        assert_eq!(r.shared.rounds.load(Ordering::SeqCst), before, "20 memo writes inside the floor ran rounds of their own");
         // Unrelated writes in the same directory keep the wait waking on signals; the floor still comes due.
         let stop = Arc::new(AtomicBool::new(false));
         let noise = {
@@ -872,11 +867,11 @@ mod tests {
                 }
             })
         };
-        settle(&r, "the memos read at the floor, under unrelated writes", |r| r.rounds() > before);
+        settle(&r, "the memos read at the floor, under unrelated writes", |r| r.shared.rounds.load(Ordering::SeqCst) > before);
         stop.store(true, Ordering::SeqCst);
         let _ = noise.join();
         std::thread::sleep(Duration::from_millis(100));
-        assert!(r.rounds() - before <= 2, "{} rounds for one burst", r.rounds() - before);
+        assert!(r.shared.rounds.load(Ordering::SeqCst) - before <= 2, "{} rounds for one burst", r.shared.rounds.load(Ordering::SeqCst) - before);
         r.stop();
         let _ = fs::remove_dir_all(root);
     }
@@ -1211,7 +1206,6 @@ mod tests {
         );
     }
 
-    /// danger: stuck: register_dir watch matching lock/log/tmp files wakes planner-resident every 5s
     #[test]
     fn register_dir_watch_ignores_locks_and_logs_while_matching_seat_records() {
         let root = root();
@@ -1233,7 +1227,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: Stop capacity.read walks the full session transcript even though owing_stop only reads seats_room
     #[test]
     fn stop_capacity_read_skips_transcript_census_while_pretooluse_keeps_it() {
         let root = root();

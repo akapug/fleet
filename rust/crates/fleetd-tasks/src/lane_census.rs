@@ -138,38 +138,33 @@ impl Knobs {
     }
 }
 
-/// Outcome of reading one seat's `stopguard-slots-<seat>.json` memo at `now`.
-enum MemoState {
-    /// Valid v1 memo for `seat` inside `0..memo_s`; carries its `subagents` object if present.
-    Fresh(Option<Value>),
-    /// Valid v1 memo for `seat`, but `at` is missing or outside `0..memo_s`.
-    Stale(Option<f64>),
+const SLOTS_MEMO_VERSION: i64 = 1;
+
+/// Raw parsed outcome of one seat's `stopguard-slots-<seat>.json` memo, independent of `now`/`memo_s`.
+/// Shared by `lane_census`, `custodyserve`, and `laneboard` through the single stat-cached reader [`read_slots_memo`].
+pub(crate) enum SlotsMemoRead {
+    /// Regular JSON object naming `seat` (case-insensitively).
+    Named { doc: Arc<Value>, v_ok: bool, at: Option<f64>, subagents: Option<Value> },
+    /// Regular JSON object naming another seat (or no seat).
+    WrongSeat,
     /// Memo file does not exist.
     Absent,
-    /// Memo file exists and parsed, but does not match v1 or `seat`.
-    Mismatch,
 }
 
-fn memo_state(
-    path: &Path,
-    seat: &str,
-    now: f64,
-    memo_s: f64,
-    max_bytes: u64,
-) -> Result<MemoState, String> {
-    let eval = |seat_lower: Option<&str>, v_ok: bool, at: Option<f64>, subagents: Option<&Value>| {
-        if seat_lower != Some(seat.to_lowercase().as_str()) || !v_ok {
-            return Ok(MemoState::Mismatch);
+/// Read one seat's `stopguard-slots-<seat>.json` through the settled-file stat cache (`KEPT`).
+/// Missing files answer [`SlotsMemoRead::Absent`]; symlinks, unreadable files, oversize files, and non-object JSON
+/// evict the cache and return `Err`.
+pub(crate) fn read_slots_memo(path: &Path, seat: &str, max_bytes: u64) -> Result<SlotsMemoRead, String> {
+    let eval = |doc: Arc<Value>, seat_lower: Option<&str>, v_ok: bool, at: Option<f64>, subagents: Option<Value>| {
+        if seat_lower != Some(seat.to_lowercase().as_str()) {
+            return Ok(SlotsMemoRead::WrongSeat);
         }
-        match at {
-            Some(at) if memo_fresh(now - at, memo_s) => Ok(MemoState::Fresh(subagents.cloned())),
-            other => Ok(MemoState::Stale(other)),
-        }
+        Ok(SlotsMemoRead::Named { doc, v_ok, at, subagents })
     };
     let before = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             evict_memo(path);
-            return Ok(MemoState::Absent);
+            return Ok(SlotsMemoRead::Absent);
         }
         Ok(m) if m.is_file() => Some((Ident::of(&m), m.mode(), meta_settled(&m))),
         _ => {
@@ -179,14 +174,14 @@ fn memo_state(
     };
     if let Some((ident, mode, true)) = before {
         if let Some(hit) = kept_memo_hit(path, ident, mode, max_bytes) {
-            return eval(hit.seat_lower.as_deref(), hit.v_ok, hit.at, hit.subagents.as_ref());
+            return eval(hit.doc, hit.seat_lower.as_deref(), hit.v_ok, hit.at, hit.subagents);
         }
     }
     let (bytes, _) = match fs::read_no_follow(path, max_bytes, false) {
         Ok(got) => got,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             evict_memo(path);
-            return Ok(MemoState::Absent);
+            return Ok(SlotsMemoRead::Absent);
         }
         Err(e) => {
             evict_memo(path);
@@ -195,8 +190,12 @@ fn memo_state(
     };
     let doc: Value = fleetd_infra::json::decode(&bytes)
         .map_err(|e| format!("{} does not read ({e})", path.display()))?;
+    if !doc.is_object() {
+        evict_memo(path);
+        return Err(format!("{} is not a JSON object", path.display()));
+    }
     let seat_lower = doc["seat"].as_str().map(str::to_lowercase);
-    let v_ok = fleetd_infra::json::py_eq_int(doc.get("v"), 1);
+    let v_ok = fleetd_infra::json::py_eq_int(doc.get("v"), SLOTS_MEMO_VERSION);
     let at = doc["at"].as_f64();
     let mut subagents = doc.get("subagents").filter(|s| s.is_object()).cloned();
     if let (Some(Value::Object(map)), Some(since)) = (subagents.as_mut(), doc.get("since").and_then(Value::as_f64)) {
@@ -206,6 +205,8 @@ fn memo_state(
             map.insert("since".to_owned(), Value::from(since));
         }
     }
+    let doc_len = bytes.len();
+    let doc = Arc::new(doc);
     if let Some((ident, mode, true)) = before {
         let still_same = std::fs::symlink_metadata(path)
             .is_ok_and(|m| m.is_file() && Ident::of(&m) == ident && m.mode() == mode && meta_settled(&m));
@@ -216,6 +217,8 @@ fn memo_state(
                     ident,
                     mode,
                     max_bytes,
+                    doc: Arc::clone(&doc),
+                    doc_len,
                     seat_lower: seat_lower.clone(),
                     v_ok,
                     at,
@@ -230,7 +233,37 @@ fn memo_state(
     } else {
         evict_memo(path);
     }
-    eval(seat_lower.as_deref(), v_ok, at, subagents.as_ref())
+    eval(doc, seat_lower.as_deref(), v_ok, at, subagents)
+}
+
+/// Outcome of reading one seat's `stopguard-slots-<seat>.json` memo at `now`.
+enum MemoState {
+    /// Valid v1 memo for `seat` inside `memo_fresh`; carries its `subagents` object if present.
+    Fresh(Option<Value>),
+    /// Valid v1 memo for `seat`, but `at` is missing or outside `memo_fresh`.
+    Stale(Option<f64>),
+    /// Memo file does not exist.
+    Absent,
+    /// Memo file exists and parsed, but does not match v1 or `seat`.
+    Mismatch,
+}
+
+fn memo_state(
+    path: &Path,
+    seat: &str,
+    now: f64,
+    memo_s: f64,
+    max_bytes: u64,
+) -> Result<MemoState, String> {
+    match read_slots_memo(path, seat, max_bytes)? {
+        SlotsMemoRead::Absent => Ok(MemoState::Absent),
+        SlotsMemoRead::WrongSeat => Ok(MemoState::Mismatch),
+        SlotsMemoRead::Named { v_ok: false, .. } => Ok(MemoState::Mismatch),
+        SlotsMemoRead::Named { v_ok: true, at: Some(at), subagents, .. } if at >= 0.0 && memo_fresh(now - at, memo_s) => {
+            Ok(MemoState::Fresh(subagents))
+        }
+        SlotsMemoRead::Named { v_ok: true, at, .. } => Ok(MemoState::Stale(at)),
+    }
 }
 
 /// Whether a free-slots memo of this age is fresh. A pass takes its clock once, so a memo written while it runs reads a
@@ -1717,6 +1750,8 @@ struct MemoCached {
     ident: Ident,
     mode: u32,
     max_bytes: u64,
+    doc: Arc<Value>,
+    doc_len: usize,
     seat_lower: Option<String>,
     v_ok: bool,
     at: Option<f64>,
@@ -1730,6 +1765,7 @@ impl MemoCached {
         let sub_len = self.subagents.as_ref().map_or(0, |v| v.to_string().len());
         self.weight = ENTRY_OVERHEAD
             + path.as_os_str().len()
+            + self.doc_len
             + self.seat_lower.as_ref().map_or(0, String::len)
             + sub_len;
         self.weight
@@ -1789,6 +1825,7 @@ fn evict_memo(path: &Path) {
 }
 
 struct MemoHit {
+    doc: Arc<Value>,
     seat_lower: Option<String>,
     v_ok: bool,
     at: Option<f64>,
@@ -1806,6 +1843,7 @@ fn kept_memo_hit(path: &Path, ident: Ident, mode: u32, max_bytes: u64) -> Option
         .filter(|e| e.ident == ident && e.mode == mode && e.max_bytes == max_bytes)?;
     e.used = clock;
     Some(MemoHit {
+        doc: Arc::clone(&e.doc),
         seat_lower: e.seat_lower.clone(),
         v_ok: e.v_ok,
         at: e.at,
@@ -2795,19 +2833,7 @@ fn fill_dirty(rows: &mut [Value], k: &Knobs) {
 use crate::gitread::{commondir_of, gitdir_of, reflog_header};
 
 fn ref_sha(common: &Path, reference: &str) -> Option<String> {
-    if !reference.starts_with("refs/") || !crate::gitfiles::refname_ok(reference.as_bytes()) {
-        return None;
-    }
-    if let Some(loose) = read_text(&common.join(reference), 128) {
-        let loose = loose.trim();
-        if crate::gitread::oid(loose) {
-            return Some(loose.to_owned());
-        }
-    }
-    match fleetd_infra::revlist_cache::lookup_packed_ref_status(common, reference) {
-        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) => Some(sha),
-        _ => None,
-    }
+    crate::gitread::ref_sha(common, reference)
 }
 
 /// One reflog's events: when each line happened, the two ids it moves between, and the message after its tab.
@@ -4041,7 +4067,7 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: running_helper_rows re-reads 16 KiB meta.json + 32 KiB transcript head uncached for every
+    /// danger: revert: running_helper_rows re-reads 16 KiB meta.json + 32 KiB transcript head uncached for every
     /// living Claude subagent on every plan-lead-tick and lane-fill-nudge pass.
     #[cfg(target_os = "linux")]
     #[test]
@@ -4113,7 +4139,6 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a Claude helper stopped by TaskStop holds its row until age-out; SendMessage revives it, quiet and unreadable helpers stay held.
     #[test]
     fn claude_stopped_helper_releases_row_and_revives_on_send_message() {
         use std::io::Write as _;

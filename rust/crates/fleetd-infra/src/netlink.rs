@@ -1,5 +1,5 @@
 //! A netlink datagram socket, which std does not wrap: rtnetlink (`NETLINK_ROUTE`, the kernel's own address groups and
-//! its address dump) and the process events connector (`NETLINK_CONNECTOR`, proc_events.rs). The caller owns the
+//! its address dump) and the process events connector (`NETLINK_CONNECTOR`, fleetd-bones' proc_events.rs). The caller owns the
 //! protocol (message layout, groups, what a dump means); this file only opens, binds, sends and receives. Wait for a
 //! datagram with `wait::readable` before `recv`, which blocks; the `nowait` receives never do.
 //!
@@ -43,6 +43,13 @@ impl NetlinkSocket {
     /// asks for a dump). Err where this process may not have one; nothing is held then.
     pub fn open(groups: u32) -> io::Result<NetlinkSocket> {
         Self::bound(libc::NETLINK_ROUTE, groups)
+    }
+
+    /// A socket bound to the kernel's connector (`NETLINK_CONNECTOR`) and its multicast `groups` (a CN_IDX_* index):
+    /// the process events listener (fleetd-bones' `proc_events`) opens through this, so the protocol number stays
+    /// here, where libc is. Err where this process may not have one; nothing is held then.
+    pub fn bound_connector(groups: u32) -> io::Result<NetlinkSocket> {
+        Self::bound(libc::NETLINK_CONNECTOR, groups)
     }
 
     /// A socket of netlink `protocol` bound to its multicast `groups` (for the connector, the CN_IDX_* index). Err
@@ -156,7 +163,8 @@ impl NetlinkSocket {
 
     /// Read one queued datagram for the connector. Ignore unverified senders; report a truncated kernel datagram as
     /// InvalidData. The sender port comes from the socket address returned by `recvmsg`, not the message header.
-    pub(crate) fn recv_kernel_nowait(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    /// `pub`: the one reader outside this crate is fleetd-bones' `proc_events`, the connector's listener.
+    pub fn recv_kernel_nowait(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         self.recv_kernel_flags(buf, libc::MSG_DONTWAIT)
     }
 

@@ -549,7 +549,7 @@ enum LinkMark {
         target: PathBuf,
         resolved: Option<(u64, u64)>,
     },
-    Other(Option<fleetd_infra::tail::StatKey>),
+    Other(Option<fleetd_infra::filecache::FileStamp>),
 }
 
 impl LinkMark {
@@ -561,7 +561,7 @@ impl LinkMark {
                 let resolved = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
                 Self::Symlink { target, resolved }
             }
-            Ok(_) => Self::Other(fleetd_infra::tail::stat_key(path).ok().flatten()),
+            Ok(_) => Self::Other(fleetd_infra::filecache::stat_key(path).ok().flatten()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
             Err(_) => Self::Other(None),
         }
@@ -782,7 +782,7 @@ mod audit18_fail_open_state_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: per-seat published_ceilings re-reads seat-facts.json uncached every seat every idle-seat tick
+    // danger: revert: per-seat published_ceilings re-reads seat-facts.json uncached every seat every idle-seat tick
     #[test]
     fn published_ceilings_hits_settled_seat_facts_cache_and_invalidates_on_change() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

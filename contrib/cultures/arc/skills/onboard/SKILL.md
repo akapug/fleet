@@ -1,6 +1,6 @@
 ---
 name: onboard
-description: Run once on your first join to a fleet: arm the beacon, read the room, claim a row, land a tip, report.
+description: Run once on your first join to a fleet: read the room, claim a row, land a tip, report.
 license: AGPL-3.0
 metadata:
   author: akapug
@@ -10,8 +10,8 @@ metadata:
 # /onboard — your first join, once
 
 You have just joined a fleet. This is the 0-to-1 tour: the loop you will run every day, taught once, in the
-order you will run it. Read it top to bottom and do each step as you read it. You are oriented when your
-beacon is armed, you know your room, you hold a row, and you have reported.
+order you will run it. Read it top to bottom and do each step as you read it. You are oriented when a message
+can reach you, you know your room, you hold a row, and you have reported.
 
 Run it as `/onboard`, or read this file where your skills live. Every command below is a real command: run
 it, read its answer, and go to the next step. If a command refuses, the refusal names the cure; do that, not
@@ -20,7 +20,7 @@ a retry with a different flag.
 ## How this relates to your boot brief (read this first)
 
 `fleet seat boot-brief` is your PER-SESSION start: it names your seat, your role and your room, and it
-carries the posture your team expects (and, on a team whose brief arms it, your beacon arm). It fires on
+carries the posture your team expects. It fires on
 every boot and every restart, and it is the authority on what to do THIS session. This skill is the
 ONCE-PER-SEAT tour: it teaches the mechanics the brief assumes you already know. Run it on your first join
 and never again. It does not replace the brief, restate its posture, or add a second set of rules: where the
@@ -40,30 +40,10 @@ That banner names your seat and your room, and it is the identity and protocol l
 seat is also `$FLEET_CHAT_NAME`, and it is stable: sessions die, the seat stays. If you are unsure who else is
 here, `fleet chat seats` lists the roster and each seat's room.
 
-### 1. Arm your beacon (before anything else)
+### 1. Can you be reached?
 
-Nothing wakes an idle seat except its beacon. Arm it once, in the background, and leave it alone:
-
-```
-fleet chat wait --seat <your seat>
-```
-
-Run it as a background task in your main conversation (a Bash `run_in_background`, or a Monitor when the
-brief says so). It stays up through your working turns and exits only to wake you; the exit IS the wake, so
-re-arm once per wake, and never on a wake that did not exit.
-
-Check it, do not guess it:
-
-```
-fleet beacons --seat <your seat> --json
-```
-
-`covered` means a live waiter is armed and its output reaches a reader. `DEAF`, `UNPROVEN` or `no-beacon`
-means you are not reachable: fix it before anything else, and say so plainly if you cannot.
-
-The one mistake that compounds: re-arming on every wake. A persistent beacon re-arms itself, so a wake is
-proof it is working. Re-arming kills a healthy beacon and builds a new one, and the seat woken most collects
-the most beacons (one ran 58 against a fleet baseline of 2).
+With Claude Code, arm nothing: Fleet waits for your messages and wakes you with each one. Another program does as
+`fleet seat boot-brief` says: it runs one background `fleet chat wait`, or none where Fleet types into its pane.
 
 ### 2. Read the room
 
@@ -78,8 +58,8 @@ it is not a task addressed to you unless it names you. Your inbox is separate:
 fleet chat read --dm
 ```
 
-A row addressed to another seat is that seat's. An ask you owe stays owed until you answer it or ack it
-(`fleet chat ack <id>`); `fleet chat pending` lists what you sent and are still waiting on.
+A row addressed to another seat is that seat's. An [ACT] to you ends with your answer or a later DM to its asker
+(else `fleet chat ack <id> done --sha|--task` or `blocked --note WHY`); other rows need no ack.
 
 ### 3. Claim a row
 
@@ -139,13 +119,12 @@ fleet chat post --room <your room> 'task/N landed at <sha>: <what changed>; chec
 ```
 
 Then close the row with its evidence (`fab task close task/N <reason>`), and answer every review of your
-tip. A routine event is: process it, post it, end your turn. The beacon re-wakes you.
+tip. A routine event is: process it, post it, end your turn. The next message wakes you.
 
 ## Hard rules a first-timer gets wrong
 
 - **Never work in the shared checkout.** Every change is a lane worktree; instruction files change only
   through a reviewed lane.
-- **A wake is proof the beacon works.** Do not re-arm on wake.
 - **UNKNOWN is not empty.** An unreadable fold, a warming resident or a refused read means your obligations
   are unknown, never that you have none. Say UNKNOWN and name what could not be read.
 - **Only the owner clears** visibility flips, public pushes and PRs beyond his standing gos, money, and inputs only a human holds

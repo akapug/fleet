@@ -1,13 +1,9 @@
 //! Small helpers for words and files that several parts of the voice use.
 
-use fleetd_infra::filecache::read_bounded;
-use serde_json::Value;
+use fleetd_chat::settings::Settings;
 use std::collections::HashSet;
-use std::path::Path;
 
-pub(crate) fn single_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(crate) use fleetd_seats::pytext::one_line as single_line;
 
 pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -15,28 +11,6 @@ pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
     } else {
         let kept: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{kept}…")
-    }
-}
-
-pub(super) fn clip_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let end = s.floor_char_boundary(max_bytes.saturating_sub(3));
-    format!("{}...", &s[..end])
-}
-
-pub(super) fn is_noise_text(text: &str) -> bool {
-    let s = text.trim();
-    s.is_empty() || s.starts_with('[') || (s.starts_with('{') && s.ends_with('}'))
-}
-
-pub(super) fn clean_spoken(s: &str, fallback: &str) -> String {
-    let line = single_line(s);
-    if line.is_empty() {
-        fallback.to_owned()
-    } else {
-        clip_chars(&line, 360)
     }
 }
 
@@ -54,8 +28,6 @@ pub(super) fn is_repeatable_phrase(norm: &str) -> bool {
     matches!(
         norm,
         "one moment"
-            | "go on im listening"
-            | "go on i m listening"
             | "let me check"
             | "let me check that"
             | "checking now"
@@ -106,10 +78,6 @@ pub(crate) fn split_sentences_for_dedup(text: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn clip_words(s: &str, max_words: usize) -> String {
-    s.split_whitespace().take(max_words).collect::<Vec<_>>().join(" ")
-}
-
 pub(super) fn clip_text(s: &str, max_chars: usize) -> String {
     let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() <= max_chars {
@@ -126,10 +94,27 @@ pub(super) fn clip_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Maximum bytes read of one seat's or project's own file.
-const META_MAX_BYTES: u64 = 64 * 1024;
+/// Every line that the filter of chat posts would refuse is left out; what it refuses only as a whole is left out whole.
+pub(super) fn without_secrets(text: &str, settings: &Settings) -> String {
+    let refused = |text: &str| fleetd_chat::outboundguard::check(text, "voice", Some(settings)).is_some();
+    if !refused(text) {
+        return text.to_owned();
+    }
+    let kept: Vec<&str> = text.lines().filter(|l| !refused(l)).collect();
+    let kept = kept.join("\n");
+    if refused(&kept) { String::new() } else { kept }
+}
 
-pub(super) fn read_json_bounded(path: &Path) -> Option<Value> {
-    let bytes = read_bounded(path, META_MAX_BYTES).ok()?;
-    serde_json::from_slice(&bytes).ok()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // danger: secret: a key that stands in what a command printed is read by the model and said to him
+    #[test]
+    fn a_secret_that_a_command_printed_reaches_no_model() {
+        let key = format!("ANTHROPIC_AUTH_TOKEN=sk-ant-{}", "a1B2".repeat(12));
+        let settings = Settings::new(&std::env::temp_dir().join("no-settings-here"));
+        assert_eq!(without_secrets(&format!("box-a is up\n{key}\nbox-b sleeps"), &settings), "box-a is up\nbox-b sleeps");
+        assert_eq!(without_secrets(&key, &settings), "");
+    }
 }

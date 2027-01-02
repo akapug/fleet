@@ -689,9 +689,8 @@ fn full_sha(s: &str) -> bool {
     is_lower_hex(s, 40)
 }
 
-/// One parsed config file: (section, subsection, key) lowercased as git spells them in a listing, and the value (None for
-/// a key written with no `=`), in file order.
-type Entries = Vec<(String, Option<String>)>;
+pub use crate::gitread::refname_ok;
+use crate::gitread::{parse_config, Entries};
 
 /// Compact flat sorted table for small or unsorted `packed-refs` fallback: one contiguous byte slab for all refnames
 /// and one sorted row slice of `(offset, len, raw 20-byte OID)` (28 B/entry, 2 allocations total instead of 2 `String`
@@ -1702,168 +1701,6 @@ fn idx_holds(path: &Path, want: &[u8; 20]) -> Option<bool> {
     Some(false)
 }
 
-/// git refs.c check_refname_format with no flags: at least two components; no component empty, starting with a dot or
-/// ending in `.lock`; no `..`, `@{`, control character, space, `~^:?*[\`; not ending in a dot; never `@` alone.
-pub fn refname_ok(name: &[u8]) -> bool {
-    if name.is_empty() || name == b"@" || name.ends_with(b".") {
-        return false;
-    }
-    let mut parts = 0;
-    for part in name.split(|b| *b == b'/') {
-        parts += 1;
-        if part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock") {
-            return false;
-        }
-        for (i, b) in part.iter().enumerate() {
-            let bad = *b < 0x20 || *b == 0x7f || b" ~^:?*[\\".contains(b)
-                || (*b == b'.' && part.get(i + 1) == Some(&b'.'))
-                || (*b == b'@' && part.get(i + 1) == Some(&b'{'));
-            if bad {
-                return false;
-            }
-        }
-    }
-    parts >= 2
-}
-
-/// git config.c's grammar over one file, or None for anything it would refuse or this reader does not hold.
-pub(crate) fn parse_config(body: &str) -> Option<Entries> {
-    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
-    let chars: Vec<char> = body.chars().collect();
-    let (mut i, mut section, mut out) = (0usize, None::<String>, Vec::new());
-    let blank = |c: char| c == ' ' || c == '\t' || c == '\r';
-    while i < chars.len() {
-        let c = chars[i];
-        if blank(c) || c == '\n' {
-            i += 1;
-            continue;
-        }
-        if c == '#' || c == ';' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '[' {
-            i += 1;
-            let mut name = String::new();
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == '.') {
-                name.push(chars[i].to_ascii_lowercase());
-                i += 1;
-            }
-            if name.is_empty() {
-                return None;
-            }
-            if i < chars.len() && chars[i] == ' ' {
-                if name.contains('.') {
-                    return None;
-                }
-                while i < chars.len() && chars[i] == ' ' {
-                    i += 1;
-                }
-                if chars.get(i) != Some(&'"') {
-                    return None;
-                }
-                i += 1;
-                let mut sub = String::new();
-                loop {
-                    match chars.get(i)? {
-                        '"' => break,
-                        '\n' => return None,
-                        '\\' => {
-                            i += 1;
-                            match chars.get(i)? {
-                                '\\' | '"' => sub.push(chars[i]),
-                                _ => return None,
-                            }
-                        }
-                        ch => sub.push(*ch),
-                    }
-                    i += 1;
-                }
-                i += 1;
-                name = format!("{name}.{sub}");
-            }
-            if chars.get(i) != Some(&']') {
-                return None;
-            }
-            i += 1;
-            section = Some(name);
-            continue;
-        }
-        if !c.is_ascii_alphabetic() {
-            return None;
-        }
-        let mut key = String::new();
-        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-') {
-            key.push(chars[i].to_ascii_lowercase());
-            i += 1;
-        }
-        let full = format!("{}.{key}", section.as_deref()?);
-        while i < chars.len() && blank(chars[i]) {
-            i += 1;
-        }
-        match chars.get(i) {
-            None | Some('\n') => {
-                out.push((full, None));
-                continue;
-            }
-            Some('#') | Some(';') => {
-                out.push((full, None));
-                continue;
-            }
-            Some('=') => i += 1,
-            _ => return None,
-        }
-        // The value: leading space dropped, whitespace outside quotes kept as written between words and dropped at the
-        // end, a comment ending it outside quotes, the escapes git reads, a backslash-newline joining the next line.
-        let (mut value, mut quote, mut space, mut started) = (String::new(), false, String::new(), false);
-        while let Some(&ch) = chars.get(i) {
-            i += 1;
-            if ch == '\n' {
-                if quote {
-                    return None;
-                }
-                break;
-            }
-            if !quote && blank(ch) {
-                if started {
-                    space.push(ch);
-                }
-                continue;
-            }
-            if !quote && (ch == ';' || ch == '#') {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            value.push_str(&space);
-            space.clear();
-            started = true;
-            match ch {
-                '\\' => {
-                    let esc = *chars.get(i)?;
-                    i += 1;
-                    match esc {
-                        '\n' => {}
-                        '\\' => value.push('\\'),
-                        '"' => value.push('"'),
-                        'n' => value.push('\n'),
-                        't' => value.push('\t'),
-                        'b' => value.push('\u{8}'),
-                        _ => return None,
-                    }
-                }
-                '"' => quote = !quote,
-                ch => value.push(ch),
-            }
-        }
-        out.push((full, Some(value)));
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,108 +1755,81 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: live hub `tasks.gitfiles.packed_refs` (16/16, 30% bytes) and `tasks.gitfiles.config`
+    /// One settled-repo thrash case: build `repos` settled repos/worktrees, each holding `pad_refs` refs in its
+    /// packed-refs and `pad_sections` branch sections in its config, every ref pointing at `sha`; the repo
+    /// directories take `dir_width` digits. Pass 1 warms the caches, pass 2 over the same repos must answer every
+    /// rev-parse and read under `cap_kib` bytes.
+    #[cfg(target_os = "linux")]
+    fn caches_hold_settled_repos_without_thrashing(
+        repos: usize,
+        sha: char,
+        pad_refs: usize,
+        pad_sections: usize,
+        dir_width: usize,
+        cap_kib: u64,
+    ) {
+        use super::{answer, How};
+        let tag = format!("{repos}repos");
+        let base = std::env::temp_dir().join(format!("g5-gitfiles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sha = sha.to_string().repeat(40);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        packed.push_str(&format!("{sha} refs/heads/main\n"));
+        for k in 0..pad_refs {
+            packed.push_str(&format!("{sha} refs/heads/lane/pad-branch-{k:04}\n"));
+        }
+        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
+        for k in 0..pad_sections {
+            cfg.push_str(&format!("[branch \"lane/pad-{k:04}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
+        }
+        let mut settled = Vec::with_capacity(repos);
+        for i in 0..repos {
+            let repo = base.join(format!("repo-{:0w$}", i, w = dir_width));
+            let git = repo.join(".git");
+            std::fs::create_dir_all(git.join("objects")).unwrap();
+            std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(git.join("config"), &cfg).unwrap();
+            std::fs::write(git.join("packed-refs"), &packed).unwrap();
+            settled.push(repo);
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let query_all = || {
+            for repo in &settled {
+                let ran = answer(repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 1 << 20)
+                    .expect("gitfiles must answer rev-parse");
+                assert_eq!(ran.code, 0);
+                assert_eq!(ran.out, sha);
+            }
+        };
+        query_all();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        query_all();
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        eprintln!("[METRIC gitfiles_{tag}] warm_rchar={warm_rchar}");
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            warm_rchar < cap_kib * 1024,
+            "warm rev-parse across {repos} settled repos must read < {cap_kib} KiB, read {warm_rchar} B"
+        );
+    }
+
     /// (32/32, 47% bytes) saturate entry caps across >32 repos/worktrees, thrashing `work.claim`, `work.release`,
     /// and `task.close`; 40 settled repos must stay warm on pass 2 (< 64 KiB read).
     #[cfg(target_os = "linux")]
     #[test]
     fn gitfiles_caches_hold_more_than_thirty_two_repos_without_thrashing() {
-        use super::{answer, How};
-        let base = std::env::temp_dir().join(format!("g5-gitfiles-40repos-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let sha = "a".repeat(40);
-        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
-        packed.push_str(&format!("{sha} refs/heads/main\n"));
-        for k in 0..800usize {
-            packed.push_str(&format!("{sha} refs/heads/lane/pad-branch-{k:04}\n"));
-        }
-        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
-        for k in 0..200usize {
-            cfg.push_str(&format!("[branch \"lane/pad-{k:04}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
-        }
-        let mut repos = Vec::with_capacity(40);
-        for i in 0..40usize {
-            let repo = base.join(format!("repo-{i:02}"));
-            let git = repo.join(".git");
-            std::fs::create_dir_all(git.join("objects")).unwrap();
-            std::fs::create_dir_all(git.join("refs/heads")).unwrap();
-            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-            std::fs::write(git.join("config"), &cfg).unwrap();
-            std::fs::write(git.join("packed-refs"), &packed).unwrap();
-            repos.push(repo);
-        }
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        let query_all = || {
-            for repo in &repos {
-                let ran = answer(repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 1 << 20)
-                    .expect("gitfiles must answer rev-parse");
-                assert_eq!(ran.code, 0);
-                assert_eq!(ran.out, sha);
-            }
-        };
-        query_all();
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        query_all();
-        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        eprintln!("[METRIC gitfiles_40repos] warm_rchar={warm_rchar}");
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(
-            warm_rchar < 64 * 1024,
-            "warm rev-parse across 40 settled repos must read < 64 KiB, read {warm_rchar} B"
-        );
+        caches_hold_settled_repos_without_thrashing(40, 'a', 800, 200, 2, 64);
     }
 
-    /// danger: stuck: live hub `tasks.gitfiles.packed_refs` (64/64) and `tasks.gitfiles.config` (127/128)
     /// saturate entry caps at ~31-35% bytes across >128 repos/worktrees, driving 27 MB/run in fleetd-board-walk and gcloop.
     #[cfg(target_os = "linux")]
     #[test]
     fn gitfiles_caches_hold_more_than_128_repos_without_thrashing() {
-        use super::{answer, How};
-        let base = std::env::temp_dir().join(format!("g5-gitfiles-140repos-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let sha = "b".repeat(40);
-        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
-        packed.push_str(&format!("{sha} refs/heads/main\n"));
-        for k in 0..200usize {
-            packed.push_str(&format!("{sha} refs/heads/lane/pad-branch-{k:04}\n"));
-        }
-        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
-        for k in 0..60usize {
-            cfg.push_str(&format!("[branch \"lane/pad-{k:04}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
-        }
-        let mut repos = Vec::with_capacity(140);
-        for i in 0..140usize {
-            let repo = base.join(format!("repo-{i:03}"));
-            let git = repo.join(".git");
-            std::fs::create_dir_all(git.join("objects")).unwrap();
-            std::fs::create_dir_all(git.join("refs/heads")).unwrap();
-            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-            std::fs::write(git.join("config"), &cfg).unwrap();
-            std::fs::write(git.join("packed-refs"), &packed).unwrap();
-            repos.push(repo);
-        }
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        let query_all = || {
-            for repo in &repos {
-                let ran = answer(repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 1 << 20)
-                    .expect("gitfiles must answer rev-parse");
-                assert_eq!(ran.code, 0);
-                assert_eq!(ran.out, sha);
-            }
-        };
-        query_all();
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        query_all();
-        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        eprintln!("[METRIC gitfiles_140repos] warm_rchar={warm_rchar}");
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(
-            warm_rchar < 128 * 1024,
-            "warm rev-parse across 140 settled repos must read < 128 KiB, read {warm_rchar} B"
-        );
+        caches_hold_settled_repos_without_thrashing(140, 'b', 200, 60, 3, 128);
     }
 
-    /// danger: stuck: unsettled multi-MB sorted packed-refs after branch deletion causes work.release/work-gc to re-read 6.3 MB per lookup
+    /// danger: lost-data: unsettled multi-MB sorted packed-refs after branch deletion causes work.release/work-gc to re-read 6.3 MB per lookup
     #[cfg(target_os = "linux")]
     #[test]
     fn unsettled_sorted_packed_refs_uses_binary_search_without_rereading_whole_file() {
@@ -2062,7 +1872,6 @@ mod hardening_tests {
         );
     }
 
-    /// danger: stuck: live fleetd-front spawns ~6 git/s primarily from fleetd-tasks/src/git.rs because
     /// locked-missing worktrees, sparse config.worktree, cwd=.git, and direct Git::run/Git::call bypass gitfiles.
     #[test]
     fn git_run_and_call_answer_metadata_queries_in_process_without_spawning_git() {

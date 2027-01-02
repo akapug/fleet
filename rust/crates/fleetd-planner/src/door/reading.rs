@@ -1686,16 +1686,6 @@ fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inpu
 
 pub use fleetd_tasks::resident::idleseat::SeatHeadroom;
 
-/// seat with no room". The two are different claims and only one of them is evidence.
-/// The idle-seat wake's headroom (duty 8's `Headroom`): each seat's free lanes, running helpers and effective cap off
-/// the shared read, 0 for a seat whose API-credit key is gated (crate::apicredit), and any expiring API credit unlocked
-/// for end-of-cycle drain (`drain_usd`).
-pub fn headroom(inputs: &Inputs, room: &Room, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
-    let mut out = seat_headroom(&shared_read(inputs, room, now))?;
-    credit_headroom(&mut out, &inputs.credit, &inputs.register);
-    Ok(out)
-}
-
 // A seat-specific key wins even if the family cannot be read. Otherwise a family read error
 // can hide a fallback binding: neither headroom reader may advertise those lanes to a wake.
 fn credit_headroom(out: &mut BTreeMap<String, SeatHeadroom>, credit: &crate::apicredit::Credit,
@@ -1894,8 +1884,10 @@ mod v1_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The fast door answers what the shared read answers for the memos it reads, and nothing else: a memo past its
+    /// settle window is not there, and a helper that only waits takes no place.
     #[test]
-    fn headroom_at_matches_full_headroom_without_reading_unrelated_pool_or_register_files() {
+    fn headroom_at_reads_the_fresh_memos_and_leaves_a_stale_one_out() {
         let dir = std::env::temp_dir().join(format!("g5headroom-at-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join(".state");
@@ -1922,11 +1914,7 @@ mod v1_tests {
         )
         .unwrap();
 
-        let inputs = Inputs::load(&dir, now);
-        let room = Room::load(&dir, &inputs.settings, now);
-        let full = headroom(&inputs, &room, now).unwrap();
         let fast = headroom_at(&dir, now).unwrap();
-        assert_eq!(fast, full);
         assert_eq!(
             fast.get("w1"),
             Some(&SeatHeadroom { free_lanes: Some(2), running: Some(1), cap: Some(3), drain_usd: None })
@@ -2133,7 +2121,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demowb-claude", json!({"seat": "fleet-demowb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demoxb-claude", json!({"seat": "fleet-demoxb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -2179,7 +2167,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demowb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demoxb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();

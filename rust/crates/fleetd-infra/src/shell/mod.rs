@@ -64,7 +64,10 @@ fn chars_eq_str(chars: &[char], target: &str) -> bool {
 }
 
 enum Stop {
-    Unfinished(&'static str, usize),
+    /// A reading that ran to the end of its text with something still open: the reason, the 1-based line, and the 1-based
+    /// column of the open sign, both counted in the text this reader reads (a nested reader's `base_line` keeps its line
+    /// in the whole command).
+    Unfinished(&'static str, usize, usize),
     Recursion,
     Cap,
 }
@@ -328,10 +331,19 @@ impl<'o, 'e> Reader<'o, 'e> {
         self.base_line + self.s[..pos.min(self.n)].iter().filter(|&&c| c == '\n').count()
     }
 
+    /// The 1-based column of `pos` on the line it falls on: characters since the line's own newline, in this text's
+    /// reading (a nested reader counts inside its body, whose `base_line` still says the line in the whole command).
+    fn col_at(&self, pos: usize) -> usize {
+        let pos = pos.min(self.n);
+        let last = self.s[..pos].iter().rposition(|&c| c == '\n').map_or(0, |nl| nl + 1);
+        pos - last + 1
+    }
+
     fn mark_unread(&mut self, why: &str, pos: usize) {
         if self.out.unread.is_none() {
             self.out.unread = Some(why.to_string());
             self.out.unread_line = Some(self.line_at(pos));
+            self.out.unread_col = Some(self.col_at(pos));
         }
     }
 
@@ -728,7 +740,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             if c == '\'' {
                 match find_char(&self.s, '\'', i + 1) {
                     Some(j) => i = j + 1,
-                    None => return Err(Stop::Unfinished("quote", self.line_at(i))),
+                    None => return Err(Stop::Unfinished("quote", self.line_at(i), self.col_at(i))),
                 }
                 continue;
             }
@@ -743,7 +755,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             if self.local_routes && starts(&self.s, i, "<<") {
                 // A delimiter in a heredoc body is not the end of a substitution.
-                return Err(Stop::Unfinished("heredoc in substitution", self.line_at(i)));
+                return Err(Stop::Unfinished("heredoc in substitution", self.line_at(i), self.col_at(i)));
             }
             if c == '(' {
                 depth += 1;
@@ -755,7 +767,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             i += 1;
         }
-        Err(Stop::Unfinished("substitution", self.line_at(open)))
+        Err(Stop::Unfinished("substitution", self.line_at(open), self.col_at(open)))
     }
 
     /// The index just past the `"` that closes a double-quoted region whose text starts at `i`, past the expansions
@@ -776,7 +788,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 _ => i = self.expansion(i, Ctx::Dq, read)?,
             }
         }
-        Err(Stop::Unfinished("quote", self.line_at(open)))
+        Err(Stop::Unfinished("quote", self.line_at(open), self.col_at(open)))
     }
 
     fn close_backtick(&self, mut i: usize) -> Step<usize> {
@@ -791,7 +803,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             i += 1;
         }
-        Err(Stop::Unfinished("backtick", self.line_at(open)))
+        Err(Stop::Unfinished("backtick", self.line_at(open), self.col_at(open)))
     }
 
     /// The one bounded scanner for expansions: the expansion or substitution at `k` (`$(...)`, `$((...))`, `${...}`,
@@ -814,7 +826,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     Some('{') => Ok(self.param_end(after_dollar + 1, ctx, read)? + 1),
                     Some('\'') if ctx == Ctx::Bare => ansi_c(&self.s, after_dollar + 1)
                         .map(|(_, end)| end)
-                        .ok_or_else(|| Stop::Unfinished("quote", self.line_at(k))),
+                        .ok_or_else(|| Stop::Unfinished("quote", self.line_at(k), self.col_at(k))),
                     Some('\'') => {
                         // Inside double quotes bash's reading of `$'` in an expansion is not pinned down here.
                         self.mark_unread("quote in expansion", k);
@@ -865,7 +877,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             };
         }
         if k > to {
-            return Err(Stop::Unfinished("expansion", self.line_at(from)));
+            return Err(Stop::Unfinished("expansion", self.line_at(from), self.col_at(from)));
         }
         Ok(())
     }
@@ -887,14 +899,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                 '}' => return Ok(k),
                 '\\' => k + 2,
                 '\'' if ctx == Ctx::Bare => {
-                    find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))? + 1
+                    find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k), self.col_at(k)))? + 1
                 }
                 '\'' => self.dq_single(k, read)?,
                 '"' => self.dq_region(k + 1, read)?,
                 _ => self.expansion(k, ctx, read)?,
             };
         }
-        Err(Stop::Unfinished("expansion", self.line_at(open)))
+        Err(Stop::Unfinished("expansion", self.line_at(open), self.col_at(open)))
     }
 
     /// A `'` at `k` in a double-quoted `${...}` body: bash reads it as itself for some operators and as a quote for
@@ -902,7 +914,7 @@ impl<'o, 'e> Reader<'o, 'e> {
     /// it ends inside it: those expansions are read (they run under the literal reading) and the scan goes on past
     /// the span. Otherwise the reading is marked unread and goes on as the quoting reading does.
     fn dq_single(&mut self, k: usize, read: bool) -> Step<usize> {
-        let q = find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))?;
+        let q = find_char(&self.s, '\'', k + 1).ok_or_else(|| Stop::Unfinished("quote", self.line_at(k), self.col_at(k)))?;
         let mut p = k + 1;
         while p < q {
             if one_of(self.s[p], "}\"\\") {
@@ -912,7 +924,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             let next = match self.expansion(p, Ctx::Dq, false) {
                 Ok(next) => next,
                 // Under the literal reading it never closes: the readings part here.
-                Err(Stop::Unfinished(_, _)) => q + 1,
+                Err(Stop::Unfinished(_, _, _)) => q + 1,
                 Err(stop) => return Err(stop),
             };
             if next > q {
@@ -1011,7 +1023,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             if c == '\'' {
                 let j = find_char(&self.s, '\'', self.i + 1)
-                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i)))?;
+                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i), self.col_at(self.i)))?;
                 push_slice(&mut parts, &self.s, self.i + 1, j);
                 self.i = j + 1;
             } else if c == '"' {
@@ -1019,7 +1031,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 self.i += 1;
                 loop {
                     if self.i >= self.n {
-                        return Err(Stop::Unfinished("quote", self.line_at(open)));
+                        return Err(Stop::Unfinished("quote", self.line_at(open), self.col_at(open)));
                     }
                     let d = self.s[self.i];
                     if d == '"' {
@@ -1067,7 +1079,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 // ANSI-C quoting: `$'git' push` runs git, so the word is its decoded text.
                 let open = self.skip_cont(self.i + 1);
                 let (text, end) = ansi_c(&self.s, open + 1)
-                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i)))?;
+                    .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i), self.col_at(self.i)))?;
                 parts.push_str(&text);
                 self.i = end;
             } else if c == '$' && self.at(self.skip_cont(self.i + 1)) == Some('"') {
@@ -1196,7 +1208,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     '$' if self.skip_cont(k + 1) >= body_end || self.at(self.skip_cont(k + 1)) == Some('\'') => k + 1,
                     _ => match self.expansion(k, Ctx::Heredoc, true) {
                         Ok(next) if next <= body_end => next,
-                        Ok(_) | Err(Stop::Unfinished(_, _)) => {
+                        Ok(_) | Err(Stop::Unfinished(_, _, _)) => {
                             self.mark_unread("heredoc", k);
                             break;
                         }
@@ -1225,7 +1237,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         loop {
             if self.i >= self.n {
                 if self.local_routes && (!groups.is_empty() || !docs.is_empty()) {
-                    return Err(Stop::Unfinished("group or heredoc", self.line_at(self.i)));
+                    return Err(Stop::Unfinished("group or heredoc", self.line_at(self.i), self.col_at(self.i)));
                 }
                 self.finish(
                     std::mem::take(&mut words),
@@ -1265,12 +1277,12 @@ impl<'o, 'e> Reader<'o, 'e> {
             } else if one_of(c, ";&|()") {
                 if self.local_routes && c == '(' {
                     if self.at(self.i + 1) == Some('(') || !words.iter().all(group_prefix) {
-                        return Err(Stop::Unfinished("unsupported group", self.line_at(self.i)));
+                        return Err(Stop::Unfinished("unsupported group", self.line_at(self.i), self.col_at(self.i)));
                     }
                     groups.push(')');
                 }
                 if self.local_routes && c == ')' && groups.pop() != Some(')') {
-                    return Err(Stop::Unfinished("unmatched parenthesis", self.line_at(self.i)));
+                    return Err(Stop::Unfinished("unmatched parenthesis", self.line_at(self.i), self.col_at(self.i)));
                 }
                 let pipe = c == '|' && !starts(&self.s, self.i, "||");
                 if one_of(c, "()")
@@ -1343,7 +1355,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     match self.s[start] {
                         '{' => groups.push('}'),
                         '}' if groups.pop() != Some('}') => {
-                            return Err(Stop::Unfinished("unmatched brace", self.line_at(start)));
+                            return Err(Stop::Unfinished("unmatched brace", self.line_at(start), self.col_at(start)));
                         }
                         _ => {}
                     }
@@ -1721,7 +1733,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         while i < words.len() && !words[i].dynamic && KEYWORDS.contains(&words[i].text.as_str()) {
             let t = words[i].text.as_str();
             if self.local_routes && matches!(t, "case" | "function" | "coproc") {
-                return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i)));
+                return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i), self.col_at(self.i)));
             }
             if t == "function" && words[i + 1..].iter().any(|w| moves(&w.text)) {
                 // `function f { cd A; }` on one line: the cd is read as a word, never as a command.
@@ -1773,7 +1785,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 .first()
                 .is_some_and(|w| !w.dynamic && matches!(w.text.as_str(), "for" | "select" | "[["))
         {
-            return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i)));
+            return Err(Stop::Unfinished("unsupported shell form", self.line_at(self.i), self.col_at(self.i)));
         }
         if head.first().is_some_and(|w| w.text == "for" && !w.dynamic) {
             self.out.cwd_control = true;
@@ -2022,14 +2034,14 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let t = w.text.as_str();
                 if self.local_routes {
                     if (w.dynamic || w.glob) && !(spec.assigns && assign_match(t).is_some()) {
-                        return Err(Stop::Unfinished("wrapper operand", self.line_at(self.i)));
+                        return Err(Stop::Unfinished("wrapper operand", self.line_at(self.i), self.col_at(self.i)));
                     }
                     if options
                         && name == "env"
                         && (wrapper_short_opt(&spec, t, 'S').is_some()
                             || t.split('=').next() == Some("--split-string"))
                     {
-                        return Err(Stop::Unfinished("env split string", self.line_at(self.i)));
+                        return Err(Stop::Unfinished("env split string", self.line_at(self.i), self.col_at(self.i)));
                     }
                 }
                 if options
@@ -2115,7 +2127,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 let t = w.text.as_str();
                 if self.local_routes {
                     if w.dynamic || w.glob {
-                        return Err(Stop::Unfinished("shell option", self.line_at(self.i)));
+                        return Err(Stop::Unfinished("shell option", self.line_at(self.i), self.col_at(self.i)));
                     }
                     if t == "--" || t == "-" || t.len() < 2 || !t.starts_with(['-', '+']) {
                         break;
@@ -2145,7 +2157,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                             let start_line = self.line_at(self.i).saturating_sub(nls).max(self.base_line);
                             self.nested(chars_exact(&text.text), "shell-c", None, start_line)?;
                         }
-                        None if self.local_routes => return Err(Stop::Unfinished("shell text", self.line_at(self.i))),
+                        None if self.local_routes => return Err(Stop::Unfinished("shell text", self.line_at(self.i), self.col_at(self.i))),
                         None => {}
                     }
                     return Ok(());
@@ -2154,7 +2166,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
         } else if name == "ssh" {
             let local_commands = ssh_local_commands(&args, self.local_routes)
-                .ok_or_else(|| Stop::Unfinished("ssh local option", self.line_at(self.i)))?;
+                .ok_or_else(|| Stop::Unfinished("ssh local option", self.line_at(self.i), self.col_at(self.i)))?;
             let line = self.line_at(self.i);
             for local in local_commands {
                 self.nested(local.chars().collect(), "shell-c", None, line)?;
@@ -2524,10 +2536,11 @@ fn read_inner(
     match got {
         Ok(()) => {}
         // The earliest reason is the true cause: a stop at the end never overwrites one the reading met first.
-        Err(Stop::Unfinished(what, line)) => {
+        Err(Stop::Unfinished(what, line, col)) => {
             if out.unread.is_none() {
                 out.unread = Some(what.to_string());
                 out.unread_line = Some(line);
+                out.unread_col = Some(col);
             }
         }
         Err(Stop::Recursion) => set_once(&mut out.unread, "RecursionError"),
@@ -2604,10 +2617,10 @@ mod tests {
         };
         // A while loop over a pipe: the producer runs once; the condition's read and the body run each time round.
         let r = read("git rev-list --all | while read sha; do git merge-base --is-ancestor \"$sha\" main && echo \"$sha\"; done | wc -l", None, &env, 8);
-        assert_eq!(r.loop_bodies.len(), 1, "{:#}", r.to_json());
+        assert_eq!(r.loop_bodies.len(), 1, "{:#}", r.to_json_within(usize::MAX).unwrap());
         let body = &r.loop_bodies[0];
         assert_eq!((body.kind, body.items.is_none()), ("while", true));
-        assert_eq!(programs(&r, body.first, body.end), ["read", "git", "echo"], "{:#}", r.to_json());
+        assert_eq!(programs(&r, body.first, body.end), ["read", "git", "echo"], "{:#}", r.to_json_within(usize::MAX).unwrap());
         assert_eq!(r.commands[0].program(), "git");
         assert_eq!(r.commands[r.commands.len() - 1].program(), "wc");
         // A for over a substitution: its producer is read with the head; the body, and a substitution in it, per item.
@@ -2615,11 +2628,11 @@ mod tests {
         let body = &r.loop_bodies[0];
         assert_eq!(body.kind, "for");
         let items = body.items.as_ref().expect("a for list");
-        assert!(items.len() == 1 && items[0].dynamic, "{:#}", r.to_json());
-        assert_eq!(programs(&r, body.first, body.end), ["python3", "echo"], "{:#}", r.to_json());
+        assert!(items.len() == 1 && items[0].dynamic, "{:#}", r.to_json_within(usize::MAX).unwrap());
+        assert_eq!(programs(&r, body.first, body.end), ["python3", "echo"], "{:#}", r.to_json_within(usize::MAX).unwrap());
         // A literal list, a nested loop and the redirect after done.
         let r = read("for r in a b c\ndo\n  until git -C \"$r\" fetch; do sleep 5; done\ndone < /dev/null", None, &env, 8);
-        assert_eq!(r.loop_bodies.len(), 2, "{:#}", r.to_json());
+        assert_eq!(r.loop_bodies.len(), 2, "{:#}", r.to_json_within(usize::MAX).unwrap());
         let (inner, outer) = (&r.loop_bodies[0], &r.loop_bodies[1]);
         assert_eq!((inner.kind, outer.kind), ("until", "for"));
         assert_eq!(outer.items.as_ref().map(|w| w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>()), Some(vec!["a", "b", "c"]));
@@ -2627,7 +2640,7 @@ mod tests {
         assert_eq!(programs(&r, outer.first, outer.end), ["git", "sleep"]);
         // An xargs that starts its command once per item is a loop over it; a plain xargs packs many items a run.
         let r = read("git ls-files | xargs -0n1 git log -1 --format=%ci", None, &env, 8);
-        assert_eq!(r.loop_bodies.len(), 1, "{:#}", r.to_json());
+        assert_eq!(r.loop_bodies.len(), 1, "{:#}", r.to_json_within(usize::MAX).unwrap());
         assert_eq!((r.loop_bodies[0].kind, r.loop_bodies[0].first, r.loop_bodies[0].end), ("xargs", 1, 2));
         assert_eq!(r.commands[1].program(), "git");
         for text in ["git ls-files | xargs grep -l x", "ls | xargs -n 50 wc -l", "ls | xargs -P4 -n100 gzip"] {
@@ -2638,7 +2651,7 @@ mod tests {
         }
         // Loop words as arguments open nothing.
         let r = read("echo while do done for", None, &env, 8);
-        assert!(r.loop_bodies.is_empty(), "{:#}", r.to_json());
+        assert!(r.loop_bodies.is_empty(), "{:#}", r.to_json_within(usize::MAX).unwrap());
     }
 
     #[test]
@@ -2661,20 +2674,28 @@ mod tests {
         let r = read("cd /tmp\necho ok\ngit push origin 'unterminated\nline 4", None, &env, 8);
         assert_eq!(r.unread.as_deref(), Some("quote"));
         assert_eq!(r.unread_line, Some(3));
+        assert_eq!(r.unread_col, Some(17));
         assert_eq!(r.to_json_with_loops_within(usize::MAX).unwrap()["unread_line"], 3);
-        assert!(r.to_json().get("unread_line").is_none(), "prior parity JSON keeps exact schema");
+        assert_eq!(r.to_json_with_loops_within(usize::MAX).unwrap()["unread_col"], 17);
+        assert!(r.to_json_within(usize::MAX).unwrap().get("unread_line").is_none(), "prior parity JSON keeps exact schema");
+        assert!(r.to_json_within(usize::MAX).unwrap().get("unread_col").is_none(), "prior parity JSON keeps exact schema");
 
         let r2 = read("cd /tmp\necho \"open on line 2\nstill open\nline 4", None, &env, 8);
         assert_eq!(r2.unread.as_deref(), Some("quote"));
         assert_eq!(r2.unread_line, Some(2));
+        assert_eq!(r2.unread_col, Some(6));
 
         let r3 = read("cd /tmp\nfab task comment task/1 --stdin <<'EOF'\nbody line 3", None, &env, 8);
         assert_eq!(r3.unread.as_deref(), Some("heredoc"));
         assert_eq!(r3.unread_line, Some(2));
+        // A heredoc's place is the newline that ends the opener line, where the body was owed: no sign stands there,
+        // so only the line is what this row's wording reads.
+        assert!(r3.unread_col.is_some());
 
         let r4 = read("cd /tmp\nbash <<'EOF'\necho ok\ngit push 'unterminated\nEOF", None, &env, 8);
         assert_eq!(r4.unread.as_deref(), Some("quote"));
         assert_eq!(r4.unread_line, Some(4));
+        assert_eq!(r4.unread_col, Some(10));
     }
 
 }

@@ -301,7 +301,7 @@ impl Door<'_> {
                 };
                 if m.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) < cutoff { continue; }
             }
-            let got = read_checked(self.store, &one);
+            let got = read_checked_render(self.store, &one);
             if got.fault.is_some() { unreadable.push(one); continue; }
             let held = Room::of(got.rows.clone());
             if room.is_none() && !held.rows.iter().any(|r| meeting::row_time(r.get("ts").and_then(Value::as_str)).is_some_and(|t| t >= cutoff)) {

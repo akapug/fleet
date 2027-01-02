@@ -1,0 +1,19 @@
+#!/bin/bash
+# the model proxy for keys of one's own: several makers forbid using a subscription through a proxy; docs/which-agent-runs-best-where.md says it at length
+set -euo pipefail
+[ "$(uname -m)" = x86_64 ] || { echo "proxy: x86_64 only" >&2; exit 1; }
+check() { command -v cli-proxy-api >/dev/null && echo cli-proxy-api in place; }
+[ "${1:-}" != --check ] || { check; exit; }
+fetch() { curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 30 --retry 4 --retry-delay 4 --retry-all-errors "$1" -o "$2"; }
+base=https://github.com/router-for-me/CLIProxyAPI/releases/latest/download
+s=$PWD/sums   # box-tool stands in a folder only root can write
+fetch "$base/checksums.txt" "$s"
+line=$(grep '_linux_amd64_no-plugin.tar.gz' "$s")
+ver=$(sed 's/.*CLIProxyAPI_\([0-9.]*\)_linux_amd64_no-plugin.tar.gz/\1/' <<<"$line")
+sum=$(cut -d' ' -f1 <<<"$line")
+tar=$PWD/proxy.tar.gz
+fetch "$base/CLIProxyAPI_${ver}_linux_amd64_no-plugin.tar.gz" "$tar"
+echo "$sum  $tar" | sha256sum -c -
+tar xzf "$tar" && mv cli-proxy-api /usr/local/bin/
+rm -f "$s" "$tar"
+check

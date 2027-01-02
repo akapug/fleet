@@ -126,6 +126,8 @@ struct Seen {
     at_byte: u64,
     /// What the seat holds after it, white space folded.
     held: String,
+    /// SessionStart deliveries by witness, separate from both the replay and any named overflow.
+    deliveries: HashMap<String, Vec<String>>,
     kept: HashSet<String>,
     status: BTreeSet<String>,
     /// Helpers and background commands running when it happened: id to description.
@@ -274,16 +276,35 @@ pub(super) fn replay_key(item: &Value) -> Option<String> {
     Some(fleetd_infra::crypto::sha256_hex(&serde_json::to_vec(&(ts, kind, call, text)).ok()?))
 }
 
+/// The slack a hinted tail window adds past the fold boundary's known depth: the file may append between the
+/// scan that named the offset and this read. A miss only falls through to the full bound, as before.
+const HELD_SPAN_MARGIN: u64 = 1 << 20;
+
 /// Only the named boundary and old turns actually replayed at it. Never infer retention
 /// from earlier transcript text, a later response, or the UUID of a tool invocation.
-pub(super) fn held_turns(path: &Path, fold: &str) -> (HashSet<String>, HashSet<String>) {
+/// `at` is the boundary's own byte offset when the caller's scan already read it (the fold score's
+/// FoldScan): the window is then sized to reach exactly that line instead of always trying the full bound.
+pub(super) fn held_turns(path: &Path, fold: &str, at: Option<u64>) -> (HashSet<String>, HashSet<String>) {
     let mut kept = HashSet::new();
     let mut replayed = HashSet::new();
     let mut uses = HashMap::new();
     let mut seq = 0;
     let (mut answers, mut tools) = (Vec::new(), Vec::new());
-    // Usually the boundary has only just landed. Widen only when it is outside that window.
-    for bound in [512 * 1024, fleetd_seats::carry::FOLD_SCAN_BYTES] {
+    // Usually the boundary has only just landed. Widen only when it is outside that window — or, when its
+    // byte offset is known, size the second window to reach it rather than the whole scan bound.
+    let mut bounds = vec![512 * 1024];
+    if let Some(off) = at {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let span = meta.len().saturating_sub(off).saturating_add(HELD_SPAN_MARGIN);
+            if span <= fleetd_seats::carry::FOLD_SCAN_BYTES {
+                bounds.push(span);
+            }
+        }
+    }
+    bounds.push(fleetd_seats::carry::FOLD_SCAN_BYTES);
+    bounds.sort_unstable();
+    bounds.dedup();
+    for bound in bounds {
         let Ok((bytes, cut)) = fleetd_infra::transcript::tail(path, bound) else { break };
         let mut at = None;
         for line in bytes.split_inclusive(|b| *b == b'\n').skip(usize::from(cut)) {
@@ -433,6 +454,12 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
                 if rec.get("isCompactSummary").is_some_and(truthy) {
                     fold.summary = text.lines().map(fold_space).filter(|l| !l.is_empty()).collect();
                     fold.summary_at = record_epoch(&rec);
+                }
+                if att_kind == "hook_additional_context" && str_of(att, "hookEvent") == "SessionStart"
+                    && rec.get("sessionId").and_then(Value::as_str).is_none_or(|id| id == session) {
+                    if let Some(key) = fleetd_seats::carry::fold_receipt(&text) {
+                        fold.deliveries.insert(key, super::lanes::received(&text).into_iter().map(str::to_owned).collect());
+                    }
                 }
                 fold.held.push_str(&held_entry(att_kind, &text));
                 fold.held.push('\n');
@@ -726,6 +753,7 @@ struct Judged {
     /// Prompts that are only a login code or key, left out by the carry on purpose.
     secrets_left_out: usize,
     helpers: (usize, usize),
+    lanes: (usize, usize),
     bests: Bests,
 }
 
@@ -1092,15 +1120,46 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
             }
         },
     }
-    // The carry names the rows that fit and points at the rest.
-    match tasks {
-        Some(Ok(rows)) if !holds("more open P0/P1 row(s)") && !holds("row(s) (fab task list --mine)") => {
-            let ids: Vec<String> = rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)).map(str::to_owned).collect();
-            let gone: Vec<String> = ids.iter().filter(|id| !holds(id)).cloned().collect();
-            if !gone.is_empty() { out.lost.push(("tasks", named("P0/P1 tasks held", &gone, ids.len()))); }
+    // Lane delivery is inline only. A pointer to the carry is not delivery; neither is a name elsewhere in the session.
+    let alignment = row.map(|r| &r["alignment"]);
+    if let Some(snapshot) = alignment.and_then(|a| a.get("pre_lanes")) {
+        let delivered = alignment.and_then(|a| a["receipt"].as_str()).and_then(|key| fold.deliveries.get(key));
+        match (snapshot.as_array(), delivered) {
+            (None, _) => out.unknown.push("the open lanes did not read at compaction".into()),
+            (_, None) => out.unknown.push("this fold's SessionStart receipt was not read".into()),
+            (Some(names), Some(got)) => {
+                // The same branch name can be held in two repositories; one entry cannot cover both.
+                let mut got = got.clone();
+                let mut missing = Vec::new();
+                let mut held = 0;
+                for name in names {
+                    match name.as_str().filter(|name| !name.is_empty()) {
+                        None => out.unknown.push("unreadable lane identity".into()),
+                        Some(name) => match got.iter().position(|n| n == name) {
+                            Some(at) => { got.swap_remove(at); held += 1; }
+                            None => missing.push(name.to_owned()),
+                        },
+                    }
+                }
+                out.lanes = (held, names.len());
+                if !missing.is_empty() { out.lost.push(("lanes", named("open lanes", &missing, names.len()))); }
+            }
         }
-        Some(Err(())) => out.unknown.push("the task ledger does not read".into()),
-        _ => {}
+    }
+    // Prefer the actual snapshot; the daily reader of older scores can only prove unchanged rows.
+    let open = alignment.and_then(|a| a["open_tasks"].as_array()).filter(|ids| !ids.is_empty());
+    let ids = if let Some(rows) = open {
+        rows.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+    } else {
+        match tasks {
+            Some(Ok(rows)) => rows.iter().filter_map(|r| r["id"].as_str()).map(str::to_owned).collect(),
+            Some(Err(())) => { out.unknown.push("the task ledger does not read".into()); Vec::new() }
+            None => Vec::new(),
+        }
+    };
+    if !fold.held.contains("more open P0/P1 row(s)") && !fold.held.contains("row(s) (fab task list --mine)") {
+        let gone: Vec<String> = ids.iter().filter(|id| !fold.held.contains(id.as_str())).cloned().collect();
+        if !gone.is_empty() { out.lost.push(("tasks", named("P0/P1 tasks held", &gone, ids.len()))); }
     }
     out
 }
@@ -1109,6 +1168,79 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
 fn rows_held<'a>(rows: &'a [Value], seat: &str, at: f64) -> Vec<&'a Value> {
     let then = |r: &Value, key: &str| r.get(key).and_then(Value::as_f64).is_some_and(|t| t <= at);
     rows.iter().filter(|r| then(r, "created") && then(r, "touched") && openrows::has_p0_p1(std::slice::from_ref(*r), seat)).collect()
+}
+
+/// The existing first-turn settlement has just seen the fold boundary and replay. Use the same reader and judge as
+/// the daily net, but only this session, bounded to the scorer's own window; never advance the daily cursors.
+fn at_delivery(env: &crate::settle::record::Env<'_>, row: &Value, transcript: &str) -> Result<Judged, String> {
+    let session = row["session_id"].as_str().unwrap_or("");
+    let seat = row["seat"].as_str().filter(|s| !s.is_empty()).ok_or("no seat for this fold")?;
+    let mut knobs = Knobs::of(&|key| env.settings.get(key).cloned().unwrap_or_default());
+    knobs.transcript_bytes = knobs.transcript_bytes.min(fleetd_seats::carry::FOLD_SCAN_BYTES);
+    let mut read = read_session(env.global_dir, session, transcript, None, BTreeMap::new(), &knobs)?;
+    let fold = read.folds.iter().find(|f| !f.id.is_empty() && row["fold_id"] == f.id)
+        .ok_or("no matching compaction boundary in the session window")?;
+    let key = row["alignment"]["receipt"].as_str().ok_or("no SessionStart witness for this carry")?;
+    if !fold.deliveries.contains_key(key) { return Err("no matching SessionStart receipt in the session".into()); }
+    read.bests = best::list(env.global_dir, env.state_root, seat);
+    read.settled = settled::list(env.global_dir, env.state_root, seat);
+    let heard = lineage::across_sessions(env.global_dir, &knobs.said, Some(seat), session, Vec::new(), fold.at, false);
+    Ok(judge(env.global_dir, fold, (&read, &heard), Some(row), None, &mut BTreeSet::new(), &knobs))
+}
+
+/// This answer becomes part of the one terminal score line. Only confirmed losses go to chat; in particular,
+/// do not broadcast the reasons for an inconclusive read (which may include text from the agent's record).
+pub(super) fn on_delivery(env: &crate::settle::record::Env<'_>, row: &Value, transcript: &str, chat: Option<&Path>) -> Value {
+    let checked = match at_delivery(env, row, transcript) {
+        Ok(checked) => checked,
+        Err(why) => return json!({"state":"unknown", "line":format!("Session not read: {why}")}),
+    };
+    let (held, total) = checked.lanes;
+    let coverage = if row["alignment"]["pre_lanes"].is_array() {
+        format!("Open lanes: {held} of {total}")
+    } else {
+        "Open lanes not read: no snapshot".to_owned()
+    };
+    let (state, line) = if !checked.lost.is_empty() {
+        let losses = checked.lost.iter().map(|(class, what)| match *class {
+            "lanes" | "tasks" => what.as_str(),
+            _ => what.split_once(" (").map_or(what.as_str(), |(count, _)| count),
+        }).collect::<Vec<_>>().join("; ");
+        ("bad", losses)
+    } else if !row["alignment"]["pre_lanes"].is_array() {
+        ("unknown", "cannot verify the open lanes".to_owned())
+    } else if !checked.unknown.is_empty() || !checked.doubt.is_empty() {
+        ("unknown", format!("{} items could not be verified", checked.unknown.len() + checked.doubt.len()))
+    } else if !checked.partly.is_empty() {
+        ("partly", "some owner messages only in the named file".to_owned())
+    } else {
+        ("good", "nothing missing".to_owned())
+    };
+    let mut result = json!({"state":state, "line":format!("{coverage}; {line}"), "lanes":{"held":held,"of":total}});
+    if state == "bad" {
+        result["notified"] = json!(notify(env, chat, row, &line));
+    }
+    result
+}
+
+fn notify(env: &crate::settle::record::Env<'_>, chat: Option<&Path>, row: &Value, loss: &str) -> Vec<String> {
+    let Some(chat) = chat else { return Vec::new() };
+    let seat = row["seat"].as_str().unwrap_or("");
+    let record = fleetd_seats::record::record_read(env.state_root, seat).ok().flatten().unwrap_or_default();
+    let now = fleetd_infra::time::now_epoch();
+    let lead = fleetd_seats::lead::candidates(env.global_dir, Some(chat), &record, &|k| env.settings.get(k).cloned(), now)
+        .into_iter().find(|s| !s.eq_ignore_ascii_case(seat));
+    let store = fleetd_chat::store::resolve_chat_store(env.global_dir, Some((chat, env.state_root)));
+    let Ok(seed) = fleetd_chat::agreement::load_machine_seed(&store) else { return Vec::new() };
+    let body = format!("After compaction, {seat} is missing work: {loss}. Check fab work list and the session before continuing.");
+    let session = row["session_id"].as_str().unwrap_or("");
+    let fold = row["fold_id"].as_str().unwrap_or("");
+    std::iter::once(seat).chain(lead.as_deref()).filter_map(|to| {
+        let key = format!("compact-loss/{session}/{fold}/{to}");
+        let lane = store.resolve_dm_target(&fleetd_chat::store::dm_room(to)).ok()?;
+        let text = fleetd_chat::store::address_dm_text(to, &body);
+        fleetd_chat::post::machine_row(&store, &lane, "seat-events", &text, seed.as_ref(), Some(&key)).ok().map(|_| to.to_owned())
+    }).collect()
 }
 
 /// Run the pass when it is due: the new record, or None when the last one is younger than `knobs.every_s` (0: off).
@@ -1174,7 +1306,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
     }
     let (mut good, mut bad, mut unknown, mut partly, mut machine, mut secrets_left_out) = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize);
     let mut answered_marks = 0usize;
-    let (mut words, mut helpers) = ((0usize, 0usize), (0usize, 0usize));
+    let (mut words, mut helpers, mut lanes) = ((0usize, 0usize), (0usize, 0usize), (0usize, 0usize));
     let mut bests = Bests::default();
     let mut findings: Vec<Value> = Vec::new();
     let mut seats: BTreeSet<String> = BTreeSet::new();
@@ -1188,6 +1320,17 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             told["of"] = json!(of);
             told
         };
+        // These adapters attach their carry in the very answer that writes the manifest; there is no
+        // SessionStart receipt at this point. A readable transcript with zero Claude boundaries isn't a pass.
+        if scored.is_empty() {
+            if let Some(reason) = manifest.get("check").and_then(|c| c["line"].as_str()).filter(|_| matches!(str_of(&manifest, "family"), "agy" | "devin")) {
+                seats.insert(seat.clone());
+                unknown += 1;
+                let at = manifest.get("captured_at").and_then(Value::as_f64).unwrap_or(now);
+                findings.push(finding("unknown", "", at, &[reason.to_owned()]));
+                continue;
+            }
+        }
         let place = positions.get(session).and_then(Value::as_object);
         let from = place.and_then(|p| Some((p.get("ino")?.as_u64()?, p.get("offset")?.as_u64()?)));
         let checked = place.map(|p| str_of(p, "fold").to_owned()).unwrap_or_default();
@@ -1252,6 +1395,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             words = (words.0 + said.words.0, words.1 + said.words.1);
             secrets_left_out += said.secrets_left_out;
             helpers = (helpers.0 + said.helpers.0, helpers.1 + said.helpers.1);
+            lanes = (lanes.0 + said.lanes.0, lanes.1 + said.lanes.1);
             bests.right += said.bests.right;
             bests.wrong += said.bests.wrong;
             bests.silent += said.bests.silent;
@@ -1322,7 +1466,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
         "v": 1, "at": now, "since": since, "late_after": now + 2.0 * knobs.every_s, "state": state, "cursor": cursor, "sessions": positions,
         "seats": seats.len(), "compactions": {"good": good, "bad": bad, "unknown": unknown, "partly": partly},
         "words": {"held": words.0, "of": words.1}, "secrets_left_out": secrets_left_out, "helpers": {"held": helpers.0, "of": helpers.1},
-        "answered_marks": answered_marks,
+        "lanes": {"held": lanes.0, "of": lanes.1}, "answered_marks": answered_marks,
         "bests": {"right": bests.right, "wrong": bests.wrong, "silent": bests.silent, "early": bests.early},
         "helper_folds": {"transcripts": helper_folds.transcripts, "of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
         "machine_words": machine, "findings": findings, "owed": owed,
@@ -1388,6 +1532,9 @@ fn head(doc: &Value) -> String {
     let all = n("good") + n("bad") + n("unknown") + n("partly");
     let of = |k: &str, part: &str| doc[k][part].as_u64().unwrap_or(0);
     let mut tail = String::new();
+    if of("lanes", "of") > 0 {
+        tail.push_str(&format!(". Open lanes kept: {} of {}", of("lanes", "held"), of("lanes", "of")));
+    }
     if doc["secrets_left_out"].as_u64().unwrap_or(0) > 0 {
         tail.push_str(&format!(". Login codes or keys left out on purpose: {}", doc["secrets_left_out"]));
     }

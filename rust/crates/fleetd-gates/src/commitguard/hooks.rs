@@ -91,9 +91,9 @@ fab_refusal_counted() {
       fi
     fi
     if [ -n "${fab_check_names:-}" ]; then
-      fab_stop=$(timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ --checks "$fab_check_names" 2>/dev/null | sed -n '/RETRY STOP:/p')
+      fab_stop=$(fab_timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ --checks "$fab_check_names" 2>/dev/null | sed -n '/RETRY STOP:/p')
     else
-      fab_stop=$(timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ 2>/dev/null | sed -n '/RETRY STOP:/p')
+      fab_stop=$(fab_timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ 2>/dev/null | sed -n '/RETRY STOP:/p')
     fi
     if [ -n "$fab_stop" ]; then
       printf '%s\n' "$fab_stop" >&2
@@ -109,7 +109,7 @@ const LEASED: &str = r#"fab_skip_leased() {
   fab_lease_rc=9
   fab_lease_line=
   if [ -x "$native_fleet" ]; then
-    fab_lease_line=$(timeout 5 "$native_fleet" friction record "$2" --reason "bypass:$1" --lease 2>/dev/null)
+    fab_lease_line=$(fab_timeout 5 "$native_fleet" friction record "$2" --reason "bypass:$1" --lease 2>/dev/null)
     fab_lease_rc=$?
   fi
   [ -n "$fab_lease_line" ] || fab_lease_line="[fleet bypass-lease] $1 IGNORED for $2, so the rung runs: no lease answer (exit $fab_lease_rc)"
@@ -131,8 +131,72 @@ const USER_HOOK: &str = r#"if [ -x "$user_hook" ]; then
 fi
 "#;
 
+/// `timeout` is GNU coreutils, absent on a stock Mac; `gtimeout` is what brew's coreutils names it, and perl's alarm is on every Mac (contrib/env/check knows the same two names).
+const FAB_TIMEOUT: &str = r#"fab_timeout() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$@"; return; fi
+  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$@"; return; fi
+  command -v perl >/dev/null 2>&1 || {
+    echo "[fab guard] REFUSED: this host has no timeout, gtimeout or perl, so the rung's time bound cannot be kept and it is not run" >&2
+    return 127
+  }
+  perl -e '
+use Errno;
+use POSIX qw(:signal_h);
+my @a = @ARGV;
+my ($ka, $secs, @cmd);
+if (@a > 2 && $a[0] eq "-k") { $ka = $a[1]; $secs = $a[2]; @cmd = @a[3..$#a]; }
+else { $secs = shift @a; @cmd = @a; }
+@cmd && $secs =~ /^[0-9]+$/ or exit 125;
+if (defined $ka) { $ka =~ /^[0-9]+$/ or exit 125; }
+# A signal that lands between the fork and the handlers below would end this wrapper by its default and leave the
+# scan, in a group of its own, running with no bound. Hold INT, TERM and HUP across the fork: the
+# child unblocks them before exec, the parent after its handlers are set, so a signal sent meanwhile waits and is
+# then passed on like any other.
+my $held = POSIX::SigSet->new(SIGINT, SIGTERM, SIGHUP);
+POSIX::sigprocmask(SIG_BLOCK, $held);
+# A shell without job control may start what it puts behind it with INT ignored, and a program hands that down: the scan
+# would not hear the INT passed on to it. So it starts with all three as they come.
+$SIG{$_} = "DEFAULT" for qw(INT TERM HUP);
+my $pid = fork();
+defined $pid or exit 125;
+if ($pid == 0) { POSIX::sigprocmask(SIG_UNBLOCK, $held); setpgrp(0, 0); exec @cmd; exit 127; }
+# Both sides put the child in its own group, like GNU timeout: the parent call also wins when a held signal is
+# delivered the moment the parent unblocks, before the child has run its own setpgrp, so kill -$pid finds the
+# group. A call after the child exec fails harmlessly (its group is already the child pid).
+POSIX::setpgid($pid, $pid);
+# The scan answers to a process group of its own, so a signal that ends this wrapper — the INT of a Ctrl-C above
+# all — never reaches it and the scan would run past every bound. Pass it on to the whole group, exiting with the
+# word GNU timeout gives it: 128 + the signal number.
+$SIG{INT}  = sub { kill "INT",  -$pid; exit 130 };
+$SIG{TERM} = sub { kill "TERM", -$pid; exit 143 };
+$SIG{HUP}  = sub { kill "HUP",  -$pid; exit 129 };
+POSIX::sigprocmask(SIG_UNBLOCK, $held);
+my $st = 0;
+$SIG{ALRM} = sub {
+  if ($st == 0) {
+    $st = 1;
+    kill "TERM", -$pid;
+    alarm($ka > 0 ? $ka : 1) if defined $ka;
+  } else {
+    $st = 2;
+    kill "KILL", -$pid;
+    alarm(0);
+  }
+};
+alarm($secs);
+my $w;
+do { $w = waitpid($pid, 0); } while (!defined($w) || ($w < 0 && $!{EINTR}));
+$w > 0 or exit 125;
+if ($st == 2) { exit 137 }
+if ($st == 1) { exit 124 }
+my $sig = $? & 127;
+exit($sig ? 128 + $sig : $? >> 8);
+' -- "$@"
+}
+"#;
+
 fn head(door: &str, subs: &Subs) -> String {
-    format!("#!/bin/sh\n{MANAGED} {door} leak-profile native v1\n{MARK}\nnative_fleetd={}\nnative_fleet={}\nuser_hook={}\n",
+    format!("#!/bin/sh\n{MANAGED} {door} leak-profile native v1\n{MARK}\nnative_fleetd={}\nnative_fleet={}\nuser_hook={}\n{FAB_TIMEOUT}",
         q(&subs.fleetd), q(&subs.fleet), q(&format!("{}/{door}.fab-user", subs.hooks_dir)))
 }
 
@@ -167,7 +231,7 @@ else
       [ "$fab_change_time" -le @CHANGE_TIMEOUT_MAX@ ] || fab_change_time=@CHANGE_TIMEOUT_MAX@
       ;;
   esac
-  timeout "$fab_change_time" "$native_fleetd" commit-guard private-name --change
+  fab_timeout "$fab_change_time" "$native_fleetd" commit-guard private-name --change
   fab_change_rc=$?
   fab_rung=
   case "$fab_change_rc" in
@@ -183,7 +247,7 @@ fn change_rung(refusal: &str) -> String {
     CHANGE_RUNG.replace("@CHANGE_REFUSAL@", refusal)
 }
 
-const GOFMT: &str = r#"if command -v gofmt >/dev/null 2>&1; then
+const GOFMT: &str = r#"if ! git rev-parse --verify --quiet MERGE_HEAD >/dev/null 2>&1 && command -v gofmt >/dev/null 2>&1; then
   fab_idx=$(git rev-parse --git-path index 2>/dev/null)
   case "$(basename "$fab_idx")" in
     index|index.lock) ;;
@@ -266,7 +330,7 @@ FAB_EDIT_FILES
     if [ "$#" -gt 0 ]; then
       fab_rung=edit-checks
       if [ -x "$fab_checks" ]; then
-        fab_edit_out=$(timeout -k 5 @EDIT_TIMEOUT@ "$fab_checks" --root "$fab_top" --files "$@" 2>&1)
+        fab_edit_out=$(fab_timeout -k 5 @EDIT_TIMEOUT@ "$fab_checks" --root "$fab_top" --files "$@" 2>&1)
         fab_edit_rc=$?
       else
         fab_edit_out="$fab_checks is not an executable file"
@@ -354,7 +418,7 @@ fab_push_checks() {
   fab_out_rc=127
   fab_out=
   if [ -x "$fab_checks" ]; then
-    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" --guard "$native_fleetd" 2>&1)
+    fab_out=$(fab_timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" --guard "$native_fleetd" 2>&1)
     fab_out_rc=$?
   fi
   fab_unread=
@@ -540,7 +604,7 @@ printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard hostpath --pre-pus
 exit "$fab_held"
 "#;
 
-/// The change rung's bound in each rendered door (`timeout`, seconds): rail_private_name::CHANGE_TIMEOUT_S, measured,
+/// The change rung's bound in each rendered door (`fab_timeout`, seconds): rail_private_name::CHANGE_TIMEOUT_S, measured,
 /// unless the run names its own in FAB_PRIVATE_NAME_CHANGE_TIME_S (the land's own commit does: it commits the whole fleet
 /// tree), capped at CHANGE_TIMEOUT_MAX_S. A value that is no whole number of seconds is the measured default, never 0.
 fn with_change_timeout(text: &str) -> String {
@@ -594,8 +658,11 @@ const PROVENANCE_RECORD: &str = "if [ -x \"$native_fleetd\" ]; then\n  \"$native
 pub fn commit_msg(subs: &Subs) -> String {
     let mut t = head("commit-msg", subs);
     t.push_str(NEED_FLEETD);
+    t.push_str(&trap("commit-msg"));
+    t.push_str(LEASED);
     t.push_str(USER_HOOK);
-    t.push_str(PROVENANCE_STAMP);
+    t.push_str(&leased_rung("FAB_TRAILER_SKIP", "trailer", r#""$native_fleetd" commit-guard trailer "$1""#, "exit $?"));
+    t.push_str(&bare_rung("commit-message", PROVENANCE_STAMP, "exit $?"));
     t.push('\n');
     t
 }
@@ -679,7 +746,7 @@ pub struct RailSubs {
 
 fn rail_head(door: &str, subs: &Subs) -> String {
     let own = |kind: &str| q(&format!("{}/{door}.{kind}-user", subs.hooks_dir));
-    format!("#!/bin/sh\n{MANAGED} {door} rail-profile native v1\n{RAIL_MARK}\nnative_fleetd={}\nnative_fleet={}\nuser_hook={}\nif [ ! -e \"$user_hook\" ] && [ ! -L \"$user_hook\" ]; then\n  user_hook={}\nfi\n",
+    format!("#!/bin/sh\n{MANAGED} {door} rail-profile native v1\n{RAIL_MARK}\nnative_fleetd={}\nnative_fleet={}\nuser_hook={}\nif [ ! -e \"$user_hook\" ] && [ ! -L \"$user_hook\" ]; then\n  user_hook={}\nfi\n{FAB_TIMEOUT}",
         q(&subs.fleetd), q(&subs.fleet), own("fab"), own("legacy-cli"))
 }
 

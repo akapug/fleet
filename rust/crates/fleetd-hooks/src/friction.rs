@@ -888,7 +888,7 @@ pub const USAGE: &str = "usage: fleet friction [--days N] [--seat] [--json]
   Skipped-rung bypasses (`bypass:<ENV>`) and declared passes print as their own census, never as refusals.
   Keys this reader does not compute are null and named in `not_computed` (--json), never a zero or an empty set.";
 
-/// The refusal reason for a clock that did not read. `friction::serve` (a belt against any caller) and the duty's
+/// The refusal reason for a clock that did not read. `friction::serve_with` (a belt against any caller) and the duty's
 /// caller both raise it, so it is one definition: a test that asserts the reason cannot drift between the two.
 pub const CLOCK_UNAVAILABLE: &str = "clock_unavailable";
 
@@ -925,11 +925,6 @@ impl Settings {
             breaks_expected_per_week: BREAKS_EXPECTED_PER_WEEK_DEFAULT,
         }
     }
-}
-
-/// `fleet friction <args>`: the words after `friction`, over the fleet's global dir. `now` ends the window.
-pub fn serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
-    serve_with(global_dir, global_dir, map, args, now, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]

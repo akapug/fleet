@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""One agent, two projects (internal tasks 16527, 17480): an agent of project A gets a row of project B, on a Fleet of its own.
+
+A throwaway HOME, two small git projects (a, b), a lead each and one worker of a. B's lead files a row and hands it over
+(with NO `fleet team set b --add`): the handoff itself grants the right to land that row's lane until it ends. Nothing is
+pressed after the handoff: fleetd's lane-fill starts the worker's helper. A script stands in for the agent program (no model,
+no login): it keeps its start folder and start text, runs its own SessionStart hooks, commits, runs `fleet land enter`, and
+closes the row. After landing, B's lead receives one line with the landed SHA and the row gets one comment line; a row the
+worker takes by itself in B is still refused.
+
+Run it in a Fab job; it builds this tree's fleetd and fabd and stages one release first (--staged DIR skips that):
+  fab test --wall-min 40 -- contrib/box/two-project-walk
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SCRIPTS = os.path.join(ROOT, "scripts")
+sys.dont_write_bytecode = True
+sys.path.insert(0, SCRIPTS)
+from release_tool_mixes import Fail, MixHome, say, shq, write_exec  # noqa: E402
+
+STAND_IN = r'''#!/usr/bin/env python3
+import json, os, re, subprocess, sys, time
+args = sys.argv[1:]
+if args[:1] in (["--version"], ["-v"]):
+    print("2.1.355 (Claude Code)"); sys.exit(0)
+if "-p" not in args:
+    sys.exit(0)
+out = @LOG@
+def keep(kind, **given):
+    with open(out, "a") as f:
+        f.write(json.dumps(dict(given, kind=kind, at=time.time())) + "\n")
+text = "\n".join(args)
+if not sys.stdin.isatty():
+    text += "\n" + sys.stdin.read()
+keep("start", cwd=os.getcwd(), text=text)
+config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+try:
+    hooks = json.load(open(os.path.join(config, "settings.json"))).get("hooks", {})
+except OSError as why:
+    hooks = {}
+    keep("hook", said="no settings: %s" % why)
+for group in hooks.get("SessionStart", []):
+    for hook in group.get("hooks", []):
+        payload = {"hook_event_name": "SessionStart", "session_id": "toy-helper", "cwd": os.getcwd(), "source": "startup"}
+        done = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), capture_output=True, text=True, timeout=60)
+        keep("hook", said=done.stdout + done.stderr, code=done.returncode)
+row = re.search(r"Work row (task/\d+)", text)
+if not row:
+    sys.exit(0)
+row = row.group(1)
+def sh(line):
+    done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=300)
+    keep("ran", line=line, code=done.returncode, said=(done.stdout + done.stderr)[-1500:])
+    return done
+sh("fab task show " + row)
+with open("greeting.txt", "w") as f:
+    f.write("hello from the helper\n")
+sh("git add greeting.txt && git commit -qm 'feat: a greeting (%s)'" % row)
+for _ in range(60):
+    done = sh("fleet land enter")
+    if "no answer yet" not in done.stdout + done.stderr:
+        break
+    time.sleep(5)
+# "report or close it", its start text says.
+sha = re.search(r"landed ([0-9a-f]{40})", done.stdout)
+if sha:
+    sh("fab task close %s %s 'SEEN: I ran \"git show HEAD:greeting.txt\", it said \"hello from the helper\"'" % (row, sha.group(1)))
+keep("done")
+'''
+
+
+# lane-fill looks every 300 s: it sees the row, tells the agent a window later, and starts the helper itself at the look after
+# that when the agent started none.
+START_S = 1200
+
+
+def build_release(work):
+    """This tree's fleetd and fabd, staged as they ship (as scripts/staging-gate does)."""
+    target = os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "rust", "target"), "staging")
+    env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target)
+    subprocess.run(["cargo", "build", "--offline", "--locked", "-p", "fleetd-front", "--bin", "fleetd", "-p", "fleetd-fab", "--bin", "fabd"],
+                   cwd=os.path.join(ROOT, "rust"), env=env, check=True)
+    tip = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], env=dict(env, GIT_CONFIG_GLOBAL="/dev/null"),
+                         capture_output=True, text=True, check=True).stdout.strip()
+    release = os.path.join(work, "releases-staging", tip)
+    os.makedirs(os.path.dirname(release))
+    done = subprocess.run(["sh", os.path.join(SCRIPTS, "stage-fleetd"), "--client", os.path.join(target, "debug", "fleetd"), release,
+                           os.path.join(target, "debug", "fabd")], capture_output=True, text=True)
+    if done.returncode:
+        raise Fail("stage-fleetd: " + (done.stdout + done.stderr)[-2000:])
+    return release
+
+
+class Walk:
+    def __init__(self, h):
+        self.h, self.began, self.step_at = h, time.monotonic(), time.monotonic()
+
+    def step(self, words):
+        now = time.monotonic()
+        say("STEP %6.1fs (+%.1fs) %s" % (now - self.began, now - self.step_at, words))
+        self.step_at = now
+
+    def do(self, script, cwd=None, ok=True, extra=None, timeout=120):
+        done = self.h.sh(script, cwd=cwd, ok=False, extra=extra, timeout=timeout)
+        say("$ %s\n%s" % (script, (done.stdout + done.stderr).strip()[-1500:]))
+        if ok and done.returncode:
+            raise Fail("exit %d: %s" % (done.returncode, script))
+        return done.stdout + done.stderr
+
+
+def project(w, name):
+    top = os.path.join(w.h.home, "work")
+    repo = os.path.join(top, name)
+    os.makedirs(repo)
+    w.do("git init -q --bare -b main ../%s.git && git init -q -b main . && git config user.name %s && git config user.email %s@example.invalid"
+         " && printf '# Project %s\\n' > README.md && printf 'The rule of project %s: greet in full words.\\n' > CLAUDE.md"
+         " && printf 'test:\\n\\ttest -s README.md\\n' > Makefile && git add . && git commit -qm start"
+         " && git remote add origin \"$HOME/work/%s.git\" && git push -qu origin main" % (name, name, name, name, name, name), cwd=repo)
+    return repo
+
+
+def walk(release):
+    scratch = tempfile.mkdtemp(prefix="two-", dir="/tmp")
+    with MixHome(scratch, "two", release) as h:
+        w = Walk(h)
+        calls = os.path.join(h.base, "helper.jsonl")
+        # The stand-in agent program: a print-mode start is a helper (STAND_IN); any other is a running agent, the toy
+        # seat console_presses.rs uses, which draws an input box, asks the hooks each turn and starts nothing itself.
+        toy = os.path.join(h.base, "toy")
+        helper = os.path.join(toy, "helper.py")
+        write_exec(helper, STAND_IN.replace("@LOG@", repr(calls)))
+        with open(os.path.join(ROOT, "rust", "crates", "fleetd-front", "tests", "fixtures", "toy_claude.sh")) as f:
+            # Claude Code names its transcript to every hook, and fleetd counts an agent's helpers from it; the toy seat does not.
+            said = '"cwd":"%s","source"'
+            program = f.read()
+            if said not in program:
+                raise Fail("toy_claude.sh no longer writes its hook payload as this walk expects")
+            write_exec(os.path.join(toy, "bin", "claude"), program.replace(said, '"cwd":"%s","transcript_path":"\'"$d/$sid.jsonl"\'","source"'))
+        write_exec(os.path.join(h.opt_bin, "claude"), "#!/bin/bash\n# claude, the stand-in\ncase \" $* \" in *\" -p \"*) exec %s \"$@\";; esac\n"
+                   "# a running agent keeps its ear on the chat, as the hooks tell a real one to, and a message gives it a turn\n"
+                   "[ -z \"$FLEET_CHAT_NAME\" ] || case \"$1\" in --version|-v|--help|-h|mcp|plugin|config|auth) ;; *)\n"
+                   "  (while :; do fleet chat wait --seat \"$FLEET_CHAT_NAME\" --replace 2>&1 | while IFS= read -r line; do printf '%%s\\n' \"$line\" >>\"$HOME/.fleet/waiter-$FLEET_CHAT_NAME.log\"; "
+                   "tmux send-keys -t \"$TMUX_PANE\" -l 'news on the chat'; tmux send-keys -t \"$TMUX_PANE\" Enter; sleep 5; done; sleep 2; done) >/dev/null 2>&1 & ;; esac\nTOY= exec %s \"$@\"\n"
+                   % (shq(helper), shq(os.path.join(toy, "bin", "claude"))))
+        os.symlink(os.path.join(h.home, ".fleet", "_global", "artifacts", "fleet", "runtime", "live", "bin", "fleetc"), os.path.join(toy, "bin", "fleetc"))
+        os.symlink(os.path.join(h.home, ".fleet", "_global", "fleetd-front", "run", "fleetd.sock"), os.path.join(toy, "sock"))
+        os.symlink(os.path.join(h.home, ".fleet", "_global"), os.path.join(toy, "_global"))
+        h.add_tool("tmux")
+        # Both switches of lane-fill's own start ship off; a fleet that wants helpers started by itself sets them.
+        # The window between lane-fill's tellings ships at 1200 s; 300 is its least, so the job is not 40 minutes long.
+        h.write_initial_settings({"bones.lanefill.enabled": True, "bones.lanefill.window_s": 300, "lanefill.headless_seats": ["a-claude-2=on"]})
+        h.start_fleetd()
+        try:
+            steps(w, calls)
+        except (Fail, subprocess.TimeoutExpired):
+            say("---- fleetd log ----\n" + h.read_log()[-3000:])
+            w.do("fleet q lane-fill; fleet seat list --all; cat .fleet/waiter-*.log | cut -c1-300 | tail -n 12", ok=False)
+            say("---- what fleetd said of the helper's start ----\n" + "\n".join(
+                line[:600] for line in h.read_log().splitlines() if re.search("lane-fill|helper", line)))
+            w.do("cat .fleet/_global/.state/lanefill/*; for f in $(find .fleet/_global -path '*panes*' -type f); do echo == $f; head -c 1500 $f; echo; done", ok=False)
+            if os.path.isfile(calls):
+                say(open(calls).read()[-6000:])
+            raise
+
+
+def steps(w, calls):
+    h = w.h
+    repos = {name: project(w, name) for name in ("a", "b")}
+    for name, repo in repos.items():
+        w.do("fleet projects add \"$PWD\" --name %s --apply" % name, cwd=repo, timeout=600)
+        w.do("fab init-local", cwd=repo)
+    h.start_fleetd(extra_args=("--registry-binding-home", repos["a"]))
+    w.step("two projects a and b registered, fleetd up")
+    lead_a, worker, lead_b = "a-claude", "a-claude-2", "b-claude"
+    for seat, name in ((lead_a, "a"), (worker, "a"), (lead_b, "b")):
+        cwd = os.path.join(h.home, "seats", seat)
+        w.do("git -C %s worktree add -q %s -b seat/%s" % (shq(repos[name]), shq(cwd), seat))
+        w.do("fleet seat add %s --harness claude-native --family claude --project %s --cwd %s --config-home %s --room %s --approve-start"
+             % (seat, name, shq(cwd), shq(os.path.join(h.home, "homes", seat)), name), cwd=cwd)
+    w.do("fleet team set a --expect 3 --role %s:lead --role admin:builder --reason toy --apply" % lead_a)
+    w.do("fleet team set b --expect 2 --role %s:lead --role admin:builder --reason toy --apply" % lead_b)
+    w.step("%s and %s of a, %s of b" % (lead_a, worker, lead_b))
+    for name in ("a", "b"):
+        w.do("fleet store add premise toy-rule-%s '|' 'In project %s, greet in full words.' --project %s --pin --source 'toy, today: greet in full words'" % (name, name, name), cwd=repos[name], ok=False)
+    for seat, name in ((worker, "a"), (lead_b, "b")):
+        w.do("fleet seat spawn %s" % seat, cwd=os.path.join(h.home, "seats", seat), timeout=300)
+    time.sleep(20)
+    w.do("fleet seat list --all")
+    w.step("%s and %s run (the stand-in in tmux)" % (worker, lead_b))
+
+    def as_seat(seat):
+        return {"FLEET_CHAT_NAME": seat, "FLEETD_KEY_FILE": os.path.join(h.home, ".fleet", "_global", "keys", seat + ".json")}
+
+    # internal task 17480: NO `fleet team set b --add`: B's lead handing the row to `worker` is itself the landing right for
+    # that row's lane until it ends.
+    said = w.do("fab task add 'A greeting in b' --project b --act 'add greeting.txt and land it' --due 24h"
+                " --intent scale --criterion 'greeting.txt is on main of b'", cwd=repos["b"], extra=as_seat(lead_b))
+    row = re.search(r"\btask/\d+\b", said).group(0)
+    w.step("%s (b's lead) filed %s" % (lead_b, row))
+    w.do("fab task handoff %s %s" % (row, worker), cwd=repos["b"], extra=as_seat(lead_b))
+    w.do("fab task show %s" % row, cwd=repos["b"], extra=as_seat(lead_b))
+    w.step("handed to %s of a; nothing is pressed from here on" % worker)
+
+    def heard():
+        if not os.path.isfile(calls):
+            return []
+        with open(calls) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    looked, deadline = time.monotonic(), time.monotonic() + START_S
+    while not any(x["kind"] == "start" for x in heard()):
+        if time.monotonic() > deadline:
+            raise Fail("no helper started by itself within %d s of the handoff" % START_S)
+        if time.monotonic() - looked > 120:
+            looked = time.monotonic()
+            w.do("fleet q lane-fill; fleet seat list", ok=False)
+        time.sleep(2)
+    start = next(x for x in heard() if x["kind"] == "start")
+    w.step("the helper started by itself, in %s" % start["cwd"])
+    say("---- its start text ----\n" + start["text"][start["text"].find("You are a headless helper"):])
+    deadline = time.monotonic() + 300
+    while not any(x["kind"] == "done" for x in heard()):
+        if time.monotonic() > deadline:
+            raise Fail("the helper did not finish within 300 s")
+        time.sleep(2)
+    for x in heard():
+        if x["kind"] == "hook":
+            say("---- its SessionStart hook said ----\n" + x["said"][:3000])
+        if x["kind"] == "ran":
+            say("helper $ %s -> %d\n%s" % (x["line"], x["code"], x["said"]))
+    if not start["cwd"].startswith(repos["b"] + "-wt" + os.sep):
+        raise Fail("the helper started in %s, not in a folder of b" % start["cwd"])
+    with open(os.path.join(start["cwd"], "CLAUDE.md")) as f:
+        say("CLAUDE.md of its start folder: " + f.read().strip())
+    everything = start["text"] + "".join(x["said"] for x in heard() if x["kind"] == "hook")
+    say("Fleet's own rules named in its start text or SessionStart hook: a: %s, b: %s" % ("toy-rule-a" in everything, "toy-rule-b" in everything))
+    if "This row belongs to project b." not in start["text"] or "lead of b) lands it" in start["text"]:
+        raise Fail("the start text does not tell the helper to land by b's way itself")
+    landed = w.do("git fetch -q origin && git log origin/main -3 --format='%h %an <%ae>%n%B' && git show origin/main:greeting.txt", cwd=repos["b"])
+    if "hello from the helper" not in landed:
+        raise Fail("b's main does not hold the helper's file")
+    landed_sha = w.do("git rev-parse origin/main", cwd=repos["b"]).strip().splitlines()[-1].strip()
+    close_calls = [x for x in heard() if x["kind"] == "ran" and x["line"].startswith("fab task close ")]
+    if not close_calls:
+        raise Fail("the helper never ran fab task close after landing")
+    if "is not on the trunk" in close_calls[-1]["said"]:
+        raise Fail("fab task close refused 'is not on the trunk' on stale origin/main: " + close_calls[-1]["said"])
+    w.do("git fetch -q origin && git log origin/main -1 --format='%h %s'", cwd=repos["a"])
+    w.step("landed on b's main at %s, asked by %s" % (landed_sha, ", ".join(re.findall(r'"author":"([^"]+)"', landed)[:1])))
+    time.sleep(15)
+    say("---- what reached %s, b's lead ----" % lead_b)
+    w.do("cat .fleet/waiter-%s.log | cut -c1-400" % lead_b, ok=False)
+    w.do("fleet chat read --room b --last 30", cwd=repos["b"], extra=as_seat(lead_b), ok=False)
+    lead_dm = w.do("fleet chat read --dm", cwd=repos["b"], extra=as_seat(lead_b), ok=False)
+    row_comments = w.do("fab task show %s --comments" % row, cwd=repos["b"], extra=as_seat(lead_b), ok=False)
+    if landed_sha not in lead_dm or row not in lead_dm:
+        raise Fail("b's lead (%s) DM inbox does not hold %s and %s:\n%s" % (lead_b, row, landed_sha, lead_dm))
+    if landed_sha not in row_comments:
+        raise Fail("%s comments do not hold landed sha %s:\n%s" % (row, landed_sha, row_comments))
+    w.step("b's lead DM inbox and %s comments both hold %s" % (row, landed_sha))
+
+    # Security boundary (internal task 17480): a row the worker takes by itself in b MUST STILL BE REFUSED by the landing door.
+    self_said = w.do("fab task add 'Unowned row in b' --project b --owner unowned --act 'should not land' --due 24h"
+                     " --intent scale --criterion 'refused'", cwd=repos["b"], extra=as_seat(lead_b))
+    self_row = re.search(r"\btask/\d+\b", self_said).group(0)
+    w.do("fab task claim %s" % self_row, cwd=repos["b"], extra=as_seat(worker))
+    claim_out = w.do("fab work claim self-taken-%s --task %s" % (self_row.replace("/", "-"), self_row),
+                     cwd=repos["b"], extra=as_seat(worker))
+    self_wt = claim_out.strip().splitlines()[0].split("\t")[0].strip()
+    with open(os.path.join(self_wt, "self-taken.txt"), "w") as f:
+        f.write("must not land\n")
+    w.do("git add self-taken.txt && git commit -qm 'feat: self-taken (%s)'" % self_row, cwd=self_wt)
+    refused = w.h.sh("fleet land enter", cwd=self_wt, ok=False, extra=as_seat(worker), timeout=120)
+    refused_text = (refused.stdout + refused.stderr).strip()
+    say("$ fleet land enter (self-taken %s) -> rc=%d\n%s" % (self_row, refused.returncode, refused_text[-1000:]))
+    if refused.returncode == 0 or "the team of b does not name" not in refused_text:
+        raise Fail("self-taken row %s was not refused by b's landing door (rc=%d): %s" % (self_row, refused.returncode, refused_text))
+    w.step("security check passed: self-taken %s was refused by b's landing door" % self_row)
+
+
+def main():
+    staged = sys.argv[2] if sys.argv[1:2] == ["--staged"] else None
+    os.environ.setdefault("GIT_CONFIG_GLOBAL", "/dev/null")
+    try:
+        compile(STAND_IN.replace("@LOG@", "''"), "stand-in", "exec")  # a stand-in that does not parse reads as "no helper started"
+        walk(staged or build_release(tempfile.mkdtemp(prefix="rel-", dir="/tmp")))
+    except Fail as why:
+        say("two-project-walk: FAIL: %s" % why)
+        return 1
+    say("two-project-walk: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

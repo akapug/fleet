@@ -5,7 +5,7 @@ use crate::store::{slug, ChatStore, DM_PREFIX};
 use crate::types::{ChatRow, RoomSummary};
 use std::fs;
 
-/// Result of strict `read_checked` over a room log.
+/// Result of strict [`read_checked_typed`] over a room log.
 #[derive(Debug, Clone, Default)]
 pub struct CheckedRead {
     pub rows: Vec<ChatRow>,
@@ -117,14 +117,17 @@ fn each_line(mut file: &fs::File, from: u64, whole_only: bool, mut each: impl Fn
     Ok(end)
 }
 
-/// Read all valid rows in a room with strict UTF-8 and torn-line accounting.
-pub fn read_checked(store: &ChatStore, room: &str) -> Result<CheckedRead> {
+/// Read all valid rows in a room with strict UTF-8 and torn-line accounting: typed [`ChatRow`]s and
+/// torn/undecodable counts. The render-row read with byte spans and the held cache is
+/// [`crate::rows::read_checked_render`].
+pub fn read_checked_typed(store: &ChatStore, room: &str) -> Result<CheckedRead> {
     let resolved = store.resolve_dm_target(room)?;
-    read_checked_path(&store.room_path(&resolved))
+    read_checked_path_typed(&store.room_path(&resolved))
 }
 
 /// Strictly read all valid rows from one pinned room file without re-resolving `.dm-redirect`.
-pub(crate) fn read_checked_path(path: &std::path::Path) -> Result<CheckedRead> {
+/// The render-row path read is [`crate::rows::read_checked_path_render`].
+pub(crate) fn read_checked_path_typed(path: &std::path::Path) -> Result<CheckedRead> {
     let mut out = CheckedRead::default();
     let found = each_row(path, |row| match row {
         Line::Row(row) => out.rows.push(*row),
@@ -139,9 +142,9 @@ pub fn rows_since(store: &ChatStore, room: &str, after: i64) -> Result<Vec<crate
     crate::span_index::recent_objs_after(store, &store.resolve_dm_target(room)?, after, usize::MAX)
 }
 
-/// Read every valid row in a room (strict `read_checked`).
+/// Read every valid row in a room (strict `read_checked_typed`).
 pub fn read_room_all(store: &ChatStore, room: &str) -> Result<Vec<ChatRow>> {
-    Ok(read_checked(store, room)?.rows)
+    Ok(read_checked_typed(store, room)?.rows)
 }
 
 fn collect_namespace(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
@@ -219,9 +222,9 @@ mod ledger_stream_tooth {
         let d = dir();
         let store = ChatStore::new(d.join("chat"), d.join("global"));
         let n = tooth_ledger(&store.room_path("tooth"), &line()).unwrap();
-        let (got, held) = peak(|| read_checked(&store, "tooth").unwrap());
+        let (got, held) = peak(|| read_checked_typed(&store, "tooth").unwrap());
         assert_eq!((got.rows.len(), got.torn_lines, got.undecodable_lines), (0, n, 0));
-        assert!(held < TOOTH_PEAK_MAX, "read_checked held {held} bytes over a 64 MiB room");
+        assert!(held < TOOTH_PEAK_MAX, "read_checked_typed held {held} bytes over a 64 MiB room");
         let (rows, held) = peak(|| read_room_all(&store, "tooth").unwrap());
         assert_eq!(rows.len(), 0);
         assert!(held < TOOTH_PEAK_MAX, "read_room_all held {held} bytes over a 64 MiB room");
@@ -235,11 +238,11 @@ mod failopen_hardening_tests {
     use std::path::Path;
 
     #[test]
-    fn read_checked_path_fails_closed_on_non_regular_device() {
-        let got = read_checked_path(Path::new("/dev/null"));
+    fn read_checked_path_typed_fails_closed_on_non_regular_device() {
+        let got = read_checked_path_typed(Path::new("/dev/null"));
         assert!(
             matches!(got, Err(ChatError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
-            "read_checked_path must refuse non-regular /dev/null with InvalidInput, got {got:?}"
+            "read_checked_path_typed must refuse non-regular /dev/null with InvalidInput, got {got:?}"
         );
     }
 }

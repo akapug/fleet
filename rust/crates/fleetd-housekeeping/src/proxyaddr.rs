@@ -602,9 +602,7 @@ fn kept_tries(global_dir: &Path) -> BTreeMap<String, i64> {
     tries.filter_map(|(seat, n)| Some((seat.clone(), n.as_i64().filter(|n| *n > 0)?))).collect()
 }
 
-fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use fleetd_infra::heap::locked as hold;
 
 impl Core {
     fn units(&self) -> Vec<String> {
@@ -1112,14 +1110,6 @@ impl Watcher {
     /// The state, for a deterministic turn (a test's) or a read; the thread holds it only for one turn at a time.
     pub fn core(&self) -> MutexGuard<'_, Core> {
         hold(&self.core)
-    }
-
-    pub fn tick(&self, dirty: bool) {
-        self.core().tick(dirty);
-    }
-
-    pub fn deadline(&self) -> f64 {
-        self.core().deadline()
     }
 
     /// The last published record (never blocks on a turn in flight).

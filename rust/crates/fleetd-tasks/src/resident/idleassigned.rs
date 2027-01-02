@@ -253,7 +253,7 @@ pub fn unstarted_with_rules(
         if rules.why_not_offer(row, now).is_some() {
             continue;
         }
-        if timing.owner_answer_holds && answered(row, seat_lower, seat_aliases) {
+        if timing.owner_answer_holds && sweep_answered(row, seat_lower, seat_aliases) {
             continue;
         }
         let Some(assigned) = progress_at(row, seat_lower) else { continue };
@@ -273,16 +273,20 @@ const CLAIMED: &str = "claimed:";
 /// The owner's stamped event counts only past the filing, so a
 /// row its owner filed and never answered is not answered by its own `add`. No owner act is no answer.
 pub fn answered(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
-    answered_acts(row, owner_lower, seat_aliases, None)
+    answered_acts(row, owner_lower, seat_aliases, None, false)
 }
 
 /// Whether the row's owner had answered it before `before` (epoch seconds): [`answered`] over only the acts older than the write stamped at `before`.
 pub fn answered_before(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>, before: f64) -> bool {
-    answered_acts(row, owner_lower, seat_aliases, Some(before))
+    answered_acts(row, owner_lower, seat_aliases, Some(before), false)
+}
+
+fn sweep_answered(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
+    answered_acts(row, owner_lower, seat_aliases, None, true)
 }
 
 /// [`answered`], and [`answered_before`] when `before` names an instant: acts at or after it do not count.
-fn answered_acts(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>, before: Option<f64>) -> bool {
+fn answered_acts(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>, before: Option<f64>, sweep: bool) -> bool {
     let (mut mine, mut theirs): (Option<f64>, Option<f64>) = (None, None);
     let mut act = |by: Option<&str>, at: Option<f64>| {
         let Some(at) = at.filter(|a| a.is_finite()) else { return };
@@ -292,13 +296,23 @@ fn answered_acts(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String,
         let slot = if by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) { &mut mine } else { &mut theirs };
         *slot = Some(slot.map_or(at, |s| s.max(at)));
     };
+    // What the row's last stamped event is: a comment write stamps `touched` with it too (verbs/write.rs), so in the
+    // sweep's reading the touch and the stamp of a comment are one event, not two.
+    let last_ev = row.as_object().and_then(crate::record::answer_stamp).and_then(|stamp| stamp.get("ev")).and_then(Value::as_str).map(str::to_owned);
+    let last_ev_comment = last_ev.as_deref() == Some("comment");
     for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
         // Native comments carry `at`; handoffs and older comments carry `ts`.
         let at = c.get("at").and_then(parse_ts_epoch).or_else(|| c.get("ts").and_then(parse_ts_epoch));
-        act(c.get("by").and_then(Value::as_str), at);
+        let by = c.get("by").and_then(Value::as_str);
+        if sweep && !by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) {
+            continue;
+        }
+        act(by, at);
     }
     if let Some(touch) = row.get("touched") {
-        act(touch.get("by").and_then(Value::as_str), touch.get("ts").and_then(parse_ts_epoch));
+        if !(sweep && last_ev_comment) {
+            act(touch.get("by").and_then(Value::as_str), touch.get("ts").and_then(parse_ts_epoch));
+        }
     }
     // Native `created` and `at` use fractional seconds. `ts` is floor-to-second, so preferring the
     // earlier of the two would mistake an owner's initial filing for an answer.
@@ -306,17 +320,26 @@ fn answered_acts(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String,
     if let Some(stamp) = row.as_object().and_then(crate::record::answer_stamp) {
         let stamped = stamp.get("at").and_then(parse_ts_epoch);
         let stamped_by = stamp.get("by").and_then(Value::as_str);
-        if stamped_by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) {
-            // The owner's own filing (`add` stamps `at` = `created`) is no answer, under a former name too: read the
-            // stamp with the same lineage the act slot reads, or a row its renamed owner filed and never answered
-            // reads as answered.
-            act(stamped_by, stamped.filter(|at| filed.is_none_or(|f| *at > f)));
-        } else {
-            act(stamped_by, stamped);
+        let stamp_is_owner = stamped_by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases));
+        let skip_another_seat_comment = sweep && last_ev_comment && !stamp_is_owner;
+        if !skip_another_seat_comment {
+            if stamp_is_owner {
+                // The owner's own filing (`add` stamps `at` = `created`) is no answer, under a former name too: read the
+                // stamp with the same lineage the act slot reads, or a row its renamed owner filed and never answered
+                // reads as answered.
+                act(stamped_by, stamped.filter(|at| filed.is_none_or(|f| *at > f)));
+            } else {
+                act(stamped_by, stamped);
+            }
         }
     }
     act(None, row.get("takeover").and_then(|t| t.get("ts")).and_then(parse_ts_epoch));
     act(None, row.get("custody_updated").and_then(parse_ts_epoch));
+    if sweep {
+        act(None, row.get("reopen_at").and_then(parse_ts_epoch));
+        act(None, row.get("next_at").and_then(parse_ts_epoch));
+        act(None, row.get("reopened_wrong_end").and_then(|r| r.get("at")).and_then(parse_ts_epoch));
+    }
     act(None, filed);
     mine.is_some_and(|m| theirs.is_none_or(|t| m >= t))
 }

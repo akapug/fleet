@@ -6,7 +6,7 @@ pub fn task_usage() -> &'static str {
     crate::argv_usage::section("task")
 }
 
-const SWITCHES: [&str; 11] = [
+const SWITCHES: [&str; 12] = [
     "--all",
     "--all-projects",
     "--apply",
@@ -16,10 +16,11 @@ const SWITCHES: [&str; 11] = [
     "--mine",
     "--open-children-stay",
     "--producer",
+    "--whole",
     "-h",
     "--help",
 ];
-const VALUED: [&str; 40] = [
+const VALUED: [&str; 41] = [
     "--act",
     "--add-label",
     "--affects",
@@ -60,6 +61,7 @@ const VALUED: [&str; 40] = [
     "--look",
     "--look-must",
     "--limit",
+    "--words",
 ];
 
 pub use fleetd_infra::argv::asks_help;
@@ -80,8 +82,8 @@ const TASK_SPEC: FlagSpec = FlagSpec {
 };
 
 pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
-    ("show", FlagSpec { switches: &["--json", "--comments", "--all"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
-    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--moved", "--json", "--evidence", "--comments"], valued: &["--owner", "--project", "--limit", "--since"], rest: &[] }),
+    ("show", FlagSpec { switches: &["--json", "--whole", "--comments", "--all"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
+    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--moved", "--json", "--evidence", "--comments"], valued: &["--owner", "--project", "--words", "--limit", "--since"], rest: &[] }),
     ("history", FlagSpec { switches: &["--json"], valued: &[], rest: &[] }),
     ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project", "--limit"], rest: &[] }),
     ("health", FlagSpec { switches: &["--all-projects", "--json"], valued: &["--project"], rest: &[] }),
@@ -140,32 +142,77 @@ pub fn close_call(args: &[String], own: Option<&str>) -> String {
 /// same argv without the flag, so the same checks judge it. The commit goes right after the id. None: a value that cannot
 /// stand there (a path as `--ref`, no value).
 pub fn close_words(args: &[String]) -> Option<Vec<String>> {
-    let (mut kept, mut commits, mut words) = (Vec::new(), Vec::new(), args.iter());
+    let close_valued = SUBVERB_FLAGS
+        .iter()
+        .find(|(name, _)| *name == "close")
+        .map_or(&[][..], |(_, spec)| spec.valued);
+    let (mut kept, mut commits, mut dash_notes, mut words) = (Vec::new(), Vec::new(), Vec::new(), args.iter());
+    let mut saw_ddash = false;
     while let Some(word) = words.next() {
         let (flag, inline) = word.split_once('=').map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
         match flag {
             "--" => {
+                saw_ddash = true;
                 kept.push(word.clone());
                 kept.extend(words.by_ref().cloned());
             }
             "--ref" | "--sha" | "--note" | "--comment" => {
-                let value = inline.or_else(|| words.next().map(String::as_str)).filter(|v| !v.trim().is_empty() && !v.starts_with("--"))?;
+                let value = match inline {
+                    Some(v) => Some(v).filter(|v| !v.trim().is_empty())?,
+                    None => words.next().map(String::as_str).filter(|v| {
+                        !v.trim().is_empty()
+                            && (!v.starts_with("--")
+                                || (matches!(flag, "--note" | "--comment") && v.contains(char::is_whitespace)))
+                    })?,
+                };
                 if matches!(flag, "--note" | "--comment") {
-                    kept.push(value.to_owned());
+                    if value.starts_with('-') {
+                        dash_notes.push(value.to_owned());
+                    } else {
+                        kept.push(value.to_owned());
+                    }
                 } else if (7..=40).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit()) {
                     commits.push(value.to_owned());
                 } else {
                     return None;
                 }
             }
-            _ => kept.push(word.clone()),
+            _ => {
+                kept.push(word.clone());
+                if inline.is_none() && close_valued.contains(&flag) {
+                    if let Some(val) = words.next() {
+                        kept.push(val.clone());
+                    }
+                }
+            }
         }
     }
     if !commits.is_empty() {
-        if kept.first().is_none_or(|id| id.starts_with('-')) {
-            return None;
+        let mut i = 0;
+        let mut literal = false;
+        let mut id_at = None;
+        while i < kept.len() {
+            let word = kept[i].as_str();
+            if literal || !word.starts_with('-') || word == "-" {
+                id_at = Some(i);
+                break;
+            }
+            if word == "--" {
+                literal = true;
+                i += 1;
+                continue;
+            }
+            let (flag, inline) = word.split_once('=').map_or((word, None), |(f, v)| (f, Some(v)));
+            i += if inline.is_none() && close_valued.contains(&flag) { 2 } else { 1 };
         }
-        kept.splice(1..1, commits);
+        let at = id_at?;
+        kept.splice(at + 1..at + 1, commits);
+    }
+    if !dash_notes.is_empty() {
+        if !saw_ddash {
+            kept.push("--".to_owned());
+        }
+        kept.extend(dash_notes);
     }
     Some(kept)
 }
@@ -263,9 +310,11 @@ pub enum Arity {
     Many,
 }
 
-pub const TASK_FLAGS: [Flag; 36] = [
+pub const TASK_FLAGS: [Flag; 38] = [
     Flag("--json", "json", Arity::Switch),
+    Flag("--whole", "whole", Arity::Switch),
     Flag("--comments", "comments", Arity::Switch),
+    Flag("--words", "words", Arity::Value),
     Flag("--limit", "limit", Arity::Value),
     Flag("--all", "all", Arity::Switch),
     Flag("--owner", "owner", Arity::Value),
@@ -746,5 +795,55 @@ mod tests {
         assert!(unknown_flag(&w(&["priorities", "--all", "--frobnicate"]))
             .unwrap()
             .starts_with("unknown flag --frobnicate for 'fab task priorities'"));
+    }
+
+    #[test]
+    fn close_words_handles_leading_flags_and_dash_notes() {
+        let (close_opts, close_text) = crate::verbs::fenced_opts("close");
+        let check = |args: &[&str], want_id: &str, want_text: &[&str]| {
+            let out = close_words(&w(args)).unwrap_or_else(|| panic!("expected Some for {args:?}"));
+            let mut guard_words = vec!["close".to_owned()];
+            guard_words.extend(out.iter().cloned());
+            assert_eq!(unknown_flag(&guard_words), None, "guard refused {out:?} from {args:?}");
+            let parsed = parse(&out, close_opts, close_text)
+                .unwrap_or_else(|e| panic!("parse failed for {out:?} from {args:?}: {e}"));
+            assert_eq!(parsed.id.as_deref(), Some(want_id), "{args:?} -> {out:?}");
+            let got: Vec<&str> = parsed.text.iter().map(String::as_str).collect();
+            assert_eq!(got, want_text, "{args:?} -> {out:?}");
+        };
+
+        // 1. Flags before the task ID must not cause close_words to reject --sha.
+        check(
+            &["--repo", "/tmp/r", "task/1", "--sha", "abcdef1234567", "--note", "SEEN: it"],
+            "task/1",
+            &["abcdef1234567", "SEEN: it"],
+        );
+        check(
+            &["--open-children-stay", "task/1", "--sha", "abcdef1234567", "--note", "SEEN: it"],
+            "task/1",
+            &["abcdef1234567", "SEEN: it"],
+        );
+
+        // 2. Dash-prefixed notes (bullets or flag prose) must stay positional text, not become unknown flags.
+        check(
+            &["task/1", "--sha", "abcdef1234567", "--note", "- bullet; SEEN: it", "--repo", "/tmp/r"],
+            "task/1",
+            &["abcdef1234567", "- bullet; SEEN: it"],
+        );
+        check(
+            &["task/1", "--sha", "abcdef1234567", "--note", "--after fixed; SEEN: it"],
+            "task/1",
+            &["abcdef1234567", "--after fixed; SEEN: it"],
+        );
+
+        // 3. A valued close flag's value that happens to spell --ref/--note is not reparsed.
+        assert_eq!(
+            close_words(&w(&["task/1", "--learned", "--ref", "abcdef1234567", "SEEN: it"])),
+            Some(w(&["task/1", "--learned", "--ref", "abcdef1234567", "SEEN: it"]))
+        );
+
+        // 4. Missing task ID or missing --note value before another flag still refuses.
+        assert_eq!(close_words(&w(&["--sha", "abcdef1234567"])), None);
+        assert_eq!(close_words(&w(&["task/1", "--note", "--sha", "abcdef1234567"])), None);
     }
 }

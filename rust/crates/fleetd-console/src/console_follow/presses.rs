@@ -157,6 +157,16 @@ fn reads(paused: &Value) -> bool { matches!(paused["request"]["method"].as_str()
 impl CdpClient {
     /// Once writes are held: let a paused read go on, fail any other request, and answer a dialog, which would hold the page.
     pub(super) fn answer_held(&mut self, ev: &Value) -> Result<(), String> {
+        // A test holding one address back (tests/support/hands.rs `hold`): that one waits, every other goes on.
+        if self.hold.is_some() && ev["method"].as_str() == Some("Fetch.requestPaused") {
+            let p = &ev["params"];
+            let held = self.hold.as_deref().unwrap_or("");
+            if p["request"]["url"].as_str().unwrap_or("").contains(held) {
+                self.paused.push(p["requestId"].clone());
+                return Ok(());
+            }
+            return self.send("Fetch.continueRequest", json!({"requestId": p["requestId"]}));
+        }
         let Some(stopped) = &mut self.stopped else { return Ok(()) };
         let p = &ev["params"];
         let (method, params) = match ev["method"].as_str() {

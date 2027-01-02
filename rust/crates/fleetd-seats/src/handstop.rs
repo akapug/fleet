@@ -33,6 +33,8 @@ fn row(line: &str) -> Option<Row> {
     if !(line.contains("\"tool_use\"") || of_user && !line.contains("\"tool_result\"")) {
         return None;
     }
+    // Typed, or through the agent's inbox, whose entry says "peer" and not "human".
+    if of_user && line.contains(LINE) { return Some(Row::Answered); }
     let row = serde_json::from_str::<Value>(line).ok()?;
     if ["isSidechain", "isMeta", "isCompactSummary"].iter().any(|k| row.get(*k).and_then(Value::as_bool) == Some(true)) {
         return None;
@@ -69,7 +71,7 @@ fn row(line: &str) -> Option<Row> {
     if ["<command-", "<local-command", "<bash-"].iter().any(|head| words.starts_with(head)) {
         return None;
     }
-    (text.contains(LINE) || fleetd_infra::programtext::typed_part(&text).is_some_and(|part| !part.trim().is_empty())).then_some(Row::Answered)
+    fleetd_infra::programtext::typed_part(&text).is_some_and(|part| !part.trim().is_empty()).then_some(Row::Answered)
 }
 
 /// The newest cut in `lines` that nobody answered and after which the agent does not work again.
@@ -171,7 +173,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // danger: stuck: a cut agent is told to carry on over a person's word, or never, since fleet's own lines read as his.
+    // danger: reached-people: a cut agent is told to carry on over a person's word, or never, since fleet's own lines read as his.
     #[test]
     fn a_stop_stands_past_fleets_lines_and_ends_at_a_persons_word() {
         let row = |text: &str, more: Value| {
@@ -189,6 +191,8 @@ mod tests {
         assert!(read(&[&cut, &fleets[0], &fleets[1], &fleets[2]]));
         assert!(!read(&[&cut, &row("go on", json!({"origin": {"kind": "human"}})), &fleets[0]]));
         assert!(!read(&[&cut, &row(&format!("[from seat-health] {LINE} 04:57 PST"), json!({}))]), "told once");
+        let inbox = format!("Another Claude session sent a message:\n[fleet chat inbox → me]\n[from seat-health] {LINE} 04:57 PST");
+        assert!(!read(&[&cut, &row(&inbox, json!({"isMeta": true, "origin": {"kind": "peer"}}))]), "told once, through its inbox");
         assert!(!read(&[&row("[Request interrupted by user]", json!({"interruptedByShutdown": true}))]));
         let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}}).to_string();
         let helpers = call.replacen('{', "{\"isSidechain\":true,", 1);

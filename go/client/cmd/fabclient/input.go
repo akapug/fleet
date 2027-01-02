@@ -10,7 +10,7 @@ import (
 	"github.com/akapug/fleet/client/internal/fabd"
 )
 
-const inputUsage = "usage: fab input drop <sha256> [--project P] [--repo R] [--host H] [--dry-run] [--json] [--client-root DIR]\n" +
+const inputUsage = "usage: fab input drop <sha256> [--project P] [--repo ID] [--host H] [--dry-run] [--json] [--client-root DIR]\n" +
 	"fab input drop: end one kept input immediately on the hub and reachable nodes (refused while a live job holds it).\n" +
 	"--dry-run: says what a drop would answer and what holds the input, changes nothing, needs only the right to read; exit 1 if it would be refused."
 
@@ -52,6 +52,10 @@ func cmdInput(args []string) int {
 	}
 	sha := strings.TrimSpace(rest[0])
 	repo := vals["--repo"]
+	if strings.Contains(repo, "/") || repo == "." || repo == ".." {
+		fmt.Fprintf(os.Stderr, "fab input drop: --repo takes a repository's id, not the folder %s; leave it out and name the project (--project P), or run this in the project's folder; nothing was sent\n", repo)
+		return 1
+	}
 	if repo == "" {
 		repo = b.Repo
 		// Outside a checkout a named project's binding carries the project id where the repo belongs: send none.

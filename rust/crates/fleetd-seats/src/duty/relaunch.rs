@@ -1948,13 +1948,13 @@ fn see_it_taken(duty: &SeatsDuty, seat: &str, pane: &str, line: &str, look: std:
     for _ in 0..TAKEN_LOOKS {
         std::thread::sleep(wait);
         wait = (wait * 2).min(look);
-        if duty.watches().is_stopping() || duty.verdict(seat).is_ok_and(|(_, f)| f.turn.as_word().is_some_and(|w| w != crate::state::TURN_BETWEEN)) {
-            return;
-        }
+        if duty.watches().is_stopping() { return; }
+        // The box first: a window that only draws our line reads as a running turn.
         let Ok(screen) = host.tail(pane, crate::host::SUBMIT_TAIL_LINES) else { continue };
         if crate::host::box_is_only(&screen, line) {
             if host.send(pane, "", true).is_err() { return; }
-        } else if crate::host::under_line(&screen, line).is_some_and(|under| Some(under) != before) {
+        } else if crate::host::under_line(&screen, line).is_some_and(|under| Some(under) != before)
+            || duty.verdict(seat).is_ok_and(|(_, f)| f.turn.as_word().is_some_and(|w| w != crate::state::TURN_BETWEEN)) {
             return;
         }
     }
@@ -4498,7 +4498,7 @@ mod queued_scaling_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: seat-wake queued_relaunches reads 8 MiB CALLS_BYTES per active helper on every 30s tick (relaunch.rs living() + helperdoor::step) and re-reads all settled .meta.json files, breaching the 600ms bones clock job bar
+    // danger: reached-people: seat-wake queued_relaunches reads 8 MiB CALLS_BYTES per active helper on every 30s tick (relaunch.rs living() + helperdoor::step) and re-reads all settled .meta.json files, breaching the 600ms bones clock job bar
     #[test]
     fn queued_relaunches_skip_calls_window_and_cache_settled_metas_for_active_helpers() {
         use crate::atrest::HelperVerdict;

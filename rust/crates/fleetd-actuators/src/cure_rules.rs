@@ -60,11 +60,11 @@ struct Place<'a> {
 }
 
 fn places(patch: &str) -> Vec<Place<'_>> {
-    let (mut all, mut path, mut old, mut now): (Vec<Place<'_>>, _, _, Place<'_>) = (Vec::new(), "", 0, Place::default());
-    let (mut left_old, mut left_new) = (0usize, 0usize);
-    for line in patch.lines() {
-        // Inside a hunk a line is what its first sign says, whatever stands behind it.
-        if left_old > 0 || left_new > 0 {
+    let mut all: Vec<Place<'_>> = Vec::new();
+    for hunk in crate::cure_diff::parse_hunks(patch) {
+        let path = if hunk.path.is_empty() { hunk.old_path } else { hunk.path };
+        let (mut old, mut now) = (hunk.old_from, Place::default());
+        for line in hunk.lines {
             match line.as_bytes().first() {
                 Some(b'-') => {
                     if !now.into.is_empty() {
@@ -74,41 +74,26 @@ fn places(patch: &str) -> Vec<Place<'_>> {
                         now = Place { path, line: old, ..Place::default() };
                     }
                     now.out.push(&line[1..]);
-                    (old, left_old) = (old + 1, left_old.saturating_sub(1));
+                    old += 1;
                 }
                 Some(b'+') => {
                     if now.out.is_empty() && now.into.is_empty() {
                         now = Place { path, line: old, ..Place::default() };
                     }
                     now.into.push(&line[1..]);
-                    left_new = left_new.saturating_sub(1);
                 }
                 Some(b'\\') => {}
                 _ => {
                     if !(now.out.is_empty() && now.into.is_empty()) {
                         all.push(std::mem::take(&mut now));
                     }
-                    (old, left_old, left_new) = (old + 1, left_old.saturating_sub(1), left_new.saturating_sub(1));
+                    old += 1;
                 }
             }
-            continue;
         }
         if !(now.out.is_empty() && now.into.is_empty()) {
-            all.push(std::mem::take(&mut now));
+            all.push(now);
         }
-        if let Some(both) = line.strip_prefix("diff --git a/") {
-            path = both.split_once(" b/").map_or("", |(_, b)| b);
-        } else if let Some(at) = line.strip_prefix("@@ -") {
-            let mut sides = at.split(' ').map(|side| {
-                let (from, many) = side.trim_start_matches('+').split_once(',').unwrap_or((side.trim_start_matches('+'), "1"));
-                (from.parse::<usize>().unwrap_or(0), many.parse::<usize>().unwrap_or(0))
-            });
-            let (from, many) = sides.next().unwrap_or_default();
-            (old, left_old, left_new) = (from, many, sides.next().unwrap_or_default().1);
-        }
-    }
-    if !(now.out.is_empty() && now.into.is_empty()) {
-        all.push(now);
     }
     all
 }

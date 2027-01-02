@@ -28,23 +28,10 @@ pub enum Reader<T> {
 }
 
 impl<T> Reader<T> {
-    /// Did the instrument read a value?
-    pub fn is_read(&self) -> bool {
-        matches!(self, Reader::Read(_))
-    }
-
     /// The value when read, else `None`.
     pub fn value(&self) -> Option<&T> {
         match self {
             Reader::Read(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// The reason a read failed, when it did.
-    pub fn unknown(&self) -> Option<&str> {
-        match self {
-            Reader::Unknown(why) => Some(why),
             _ => None,
         }
     }
@@ -72,7 +59,7 @@ pub mod waiters {
     pub const VERB: [&str; 2] = ["chat", "wait"];
     pub const SEAT_ENV: [&str; 2] = ["FLEET_CHAT_NAME", "MELD_CHAT_NAME"];
     pub const ARGV_BYTES: usize = 65_536;
-    pub const BOOLEAN: [&str; 7] = ["ambient", "follow", "once", "replace", "down", "any", "on-behalf"];
+    pub const BOOLEAN: [&str; 8] = ["ambient", "follow", "once", "replace", "down", "any", "on-behalf", "hook"];
     pub const VALUED: [&str; 8] = ["sock", "key-file", "timeout", "hold-ms", "bundle", "room", "seat", "waiter"];
 
     pub fn wrapper_end(command: &str) -> Option<usize> {
@@ -274,19 +261,35 @@ pub mod waiters {
     pub const ARM_RECIPES: &[&str] = &[
         "*=fleet chat wait --seat {seat}",
         "agy=fleet chat wait --seat {seat}",
-        "claude-native=fleet chat wait --seat {seat} --replace --follow",
-        "claude-proxy=fleet chat wait --seat {seat} --replace --follow",
-        "claude-native/lead=fleet chat wait --seat {seat} --replace --follow --bundle 600",
-        "claude-native/expert=fleet chat wait --seat {seat} --replace --follow --bundle 600",
-        "claude-proxy/lead=fleet chat wait --seat {seat} --replace --follow --bundle 600",
-        "claude-proxy/expert=fleet chat wait --seat {seat} --replace --follow --bundle 600",
+        "claude-native=fleet chat wait --seat {seat} --replace",
+        "claude-proxy=fleet chat wait --seat {seat} --replace",
+        "claude-native/lead=fleet chat wait --seat {seat} --replace --bundle 600",
+        "claude-native/expert=fleet chat wait --seat {seat} --replace --bundle 600",
+        "claude-proxy/lead=fleet chat wait --seat {seat} --replace --bundle 600",
+        "claude-proxy/expert=fleet chat wait --seat {seat} --replace --bundle 600",
     ];
-    /// Streaming Monitor lease duration in seconds (Claude Code's 30-minute cap; prior default `beacons.lease_s`).
+    /// A `--follow` wait's lease in seconds, the streaming reader's cap (Claude Code's 30-minute Monitor; prior default `beacons.lease_s`).
     pub const LEASE_S: u64 = 1800;
-    /// Maximum rows a Monitor window may bring and still count as quiet for one-shot fallback (prior default `beacons.quiet_rows`).
-    pub const QUIET_ROWS: i64 = 1;
     /// Seconds a delivered re-arm or boot turn gets to produce a live beacon before retry (prior default `beacons.rearm_verify_s`).
     pub const REARM_VERIFY_S: f64 = 1800.0;
+
+    /// Setting: the agents fleet's own hook waits for, so that none of them starts a wait: `*` each one whose program is
+    /// Claude Code, `-NAME` not that one (fleetd-seats `seathooks` writes the hook, `chat.wait` asks here for each call of it).
+    pub const HOOK_WAIT_KEY: &str = "chat.hook_wait";
+
+    pub fn claude_program(names: &[&str]) -> bool {
+        names.iter().any(|name| matches!(*name, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
+    }
+
+    /// Whether fleet's hook waits for `seat`, whose program goes by `names` ([`crate::recipe::arm_names`]). A setting that
+    /// `setting` does not hold is the shipped one.
+    pub fn hook_waits(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> bool {
+        if !claude_program(names) { return false; }
+        let words = setting(HOOK_WAIT_KEY).or_else(|| crate::duty::shipped_defaults().get(HOOK_WAIT_KEY).cloned());
+        let has = |word: &str| words.iter().filter_map(serde_json::Value::as_array).flatten()
+            .any(|w| w.as_str().is_some_and(|w| w.trim().eq_ignore_ascii_case(word)));
+        !has(&format!("-{seat}")) && (has("*") || has(seat))
+    }
 
     /// The shipped beacon arm recipes ([`ARM_RECIPES`]).
     pub fn shipped_arm_recipes() -> Vec<String> {
@@ -310,116 +313,58 @@ pub mod waiters {
 
     pub const BEACON_DESCRIPTION: &str = "inbox beacon";
     pub const ONE_SHOT_EXPIRY: &str = "one-shot: a wake ends with exactly one live waiter; if the duplicate guard says one is live, that is the re-arm; never on NO RE-ARM DUE; never record its ID";
-    macro_rules! rearm_when {
-        () => {
-            "while you still expect rows, arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)"
-        };
-    }
-    /// When a follower is armed again, in the words every text that teaches it uses.
-    pub const REARM_WHEN: &str = rearm_when!();
-    /// How a follower's seat re-arms: a Monitor's rows are events while it runs and only its lease (`beacons.lease_s`) ends
-    /// it; the background wait [`Arm::first`] teaches first ends at its row.
-    pub const WARM_EXPIRY: &str = concat!("WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; ", rearm_when!(), "; after a background wait's row, answer it and run that wait again; never record its ID");
 
-    /// Whether an arm command follows (`--follow` without `--once`): it prints each row and keeps waiting, so only a
-    /// streaming reader (Claude Code's Monitor) holds it; a background task read on exit never would (the wait refuses it,
-    /// `no_reader`).
-    pub fn arm_follows(command: &str) -> bool {
-        let words: Vec<&str> = command.split_whitespace().collect();
-        words.contains(&"--follow") && !words.contains(&"--once")
-    }
-
-    /// A seat's beacon arm, in the one form every text that teaches it uses (the SessionStart banner, the boot brief, the
-    /// Stop hold, the DEAF remedy).
+    /// A seat's beacon arm, in the one form every text that teaches it uses (the SessionStart banner, the boot brief, the Stop hold, the DEAF remedy).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Arm {
         /// The wait command from [`arm_recipe_of`].
         pub command: String,
-        /// The tool call that holds it: a follower as a Monitor for the harness's lease, else a background task.
+        /// The tool call that holds it: a background task.
         pub call: String,
-        /// Whether it follows ([`arm_follows`]).
-        pub warm: bool,
-        /// How it is re-armed: [`WARM_EXPIRY`] or [`ONE_SHOT_EXPIRY`].
+        /// How it is re-armed: [`ONE_SHOT_EXPIRY`].
         pub expiry: &'static str,
-        /// The most rows a Monitor window may bring and still be called quiet (`beacons.quiet_rows`; [`Arm::quiet`]).
-        pub quiet_rows: i64,
+        /// Fleet's own hook waits for this seat ([`hook_waits`]): no text asks it to arm this while a wait of its stands.
+        pub by_hook: bool,
     }
 
     impl Arm {
+        /// The arm inside a sentence ("re-arm {said}"), the words every line typed or said to a seat uses.
         pub fn said(&self) -> String {
-            if self.warm { self.first() } else { arm_said(&self.command) }
+            arm_said(&self.command)
         }
 
-        /// The wait command without `--follow`: the background wait, which ends only when a row comes.
-        fn background(&self) -> String {
-            self.command.split_whitespace().filter(|w| *w != "--follow").collect::<Vec<_>>().join(" ")
-        }
-
-        pub fn first(&self) -> String {
-            if !self.warm {
-                return self.call.clone();
-            }
-            format!(
-                "Bash(command: {}, run_in_background: true; in a REPL, `.timeout(3000)`), which ends only when a row comes; only while you expect rows within the half hour (an open ask, a meld, a burndown), instead {}",
-                serde_json::to_string(&self.background()).unwrap_or_default(),
-                self.call
-            )
-        }
-
-        /// The one-shot background command (`--follow` removed) when this warm seat's Monitor just timed out after a quiet
-        /// window (`rows <= self.quiet_rows`); None for a busy window or a seat that arms no follower. Shared by the
-        /// `UserPromptSubmit` quiet note ([`Arm::quiet`]) and the `Stop` beacon hold so both hooks agree on the same turn.
-        pub fn quiet_command(&self, rows: usize) -> Option<String> {
-            if !self.warm || i64::try_from(rows).map_or(true, |rows| rows > self.quiet_rows) {
-                return None;
-            }
-            Some(self.background())
-        }
-
-        /// What a seat whose Monitor just timed out after `rows` rows is told: a quiet one waits in the background until its next row, because each Monitor timeout costs it a turn and the background wait has none.
-        pub fn quiet(&self, rows: usize) -> Option<String> {
-            let command = self.quiet_command(rows)?;
-            let s = if rows == 1 { "" } else { "s" };
-            Some(format!(
-                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends when a row comes, or when a newer wait of this seat takes over, so a \"still running\" notice about it needs nothing. When that background wait ends with a row, answer it and run the same background wait again; the Monitor only if you expect more within the half hour. When it ends without one, a newer wait of this seat already has the rows: do nothing."
-            ))
+        /// [`Arm::said`] for a line typed into the seat's window; empty when fleet's hook waits for it: the line is a prompt,
+        /// and the prompt starts that wait again.
+        pub fn typed(&self) -> String {
+            if self.by_hook { String::new() } else { self.said() }
         }
     }
 
-    /// [`Arm::said`] of a wait command.
+    /// [`Arm::said`] of a wait command: it exits to wake its seat, so a background task holds it.
     pub fn arm_said(command: &str) -> String {
-        if arm_follows(command) {
-            format!("`{command}` as a Monitor (each row arrives as its event; {REARM_WHEN})")
-        } else {
-            format!("`{command}` in background (it stays up through working turns and exits only to wake the seat idle, so it is armed once per wake)")
-        }
+        format!("`{command}` in background (it stays up through working turns and exits only to wake the seat idle, so it is armed once per wake)")
     }
 
     /// A seat's own arm in words, from its register record and the estate's settings under `global`: the `*` one-shot for a
     /// seat with no record or a record that names no harness.
     pub fn seat_arm_said(global: &std::path::Path, record: Option<&serde_json::Map<String, serde_json::Value>>, seat: &str) -> String {
+        seat_arm(global, record, seat).said()
+    }
+
+    pub fn seat_arm(global: &std::path::Path, record: Option<&serde_json::Map<String, serde_json::Value>>, seat: &str) -> Arm {
         let names = record.map(crate::recipe::arm_names).unwrap_or_default();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let settings = crate::duty::read_settings_map(global).unwrap_or_default();
-        beacon_arm(&names, seat, &|key| settings.get(key).cloned()).said()
+        beacon_arm(&names, seat, &|key| settings.get(key).cloned())
     }
 
-    /// The seat's [`Arm`] from [`ARM_RECIPES`], [`LEASE_S`], and [`QUIET_ROWS`] (shipped oneshot beacon mode).
-    pub fn beacon_arm(names: &[&str], seat: &str, _setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
+    /// The seat's [`Arm`] from [`ARM_RECIPES`] (shipped oneshot beacon mode).
+    pub fn beacon_arm(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
         let recipes = shipped_arm_recipes();
         let command = arm_recipe_of(names, seat, &recipes);
-        let warm = arm_follows(&command);
         let quoted = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-        let call = if warm {
-            format!("Monitor(command: {}, description: {}, timeout_ms: {})", quoted(&command), quoted(BEACON_DESCRIPTION), LEASE_S.saturating_mul(1000))
-        } else {
-            format!("Bash(command: {}, run_in_background: true)", quoted(&command))
-        };
-        Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY }, quiet_rows: QUIET_ROWS }
-    }
-
-    pub fn renew_in_turn(arm: &Arm) -> String {
-        format!("renew your inbox watch beside your next tool call: {} (only while you expect rows within the half hour, else let it end; this saves an empty turn)", arm.call)
+        let call = format!("Bash(command: {}, run_in_background: true)", quoted(&command));
+        Arm { command, call, expiry: ONE_SHOT_EXPIRY, by_hook: hook_waits(names, seat, setting) }
     }
 
     /// A reader that cannot answer is UNKNOWN, not "no waiter".
@@ -1119,7 +1064,6 @@ pub mod policy {
     pub fn rests(rest: &Reader<RestRecord>, now: f64) -> bool {
         at_rest(rest, now) && !matches!(rest, Reader::Read(record) if rest::any_word(record))
     }
-    impl ResumeHold { pub fn admits(&self) -> bool { matches!(self, ResumeHold::Admitted) } }
 
     /// THE BEACON CENSUS'S REST WORD.
     ///
@@ -1298,30 +1242,6 @@ pub mod rebootplan {
         };
         let get_str = |k: &str| object.get(k).and_then(serde_json::Value::as_str).map(str::to_owned);
         Ok(Plan { preset: get_str("preset"), seats, others, saved_at: object.get("saved_at").and_then(serde_json::Value::as_f64).filter(|v| v.is_finite()), used_at, used_epoch: get_str("used_epoch"), used_boot: get_str("used_boot") })
-    }
-
-    pub fn choices(plan: &Plan, seats: &[&str]) -> Result<BTreeMap<String, String>, String> {
-        let mut folded = BTreeSet::new();
-        for seat in seats {
-            if seat.is_empty() || *seat != seat.trim() {
-                return Err("reboot plan seat membership is UNKNOWN".to_owned());
-            }
-            if !folded.insert(seat.to_lowercase()) {
-                return Err("reboot plan seat membership repeats a seat identity".to_owned());
-            }
-        }
-        let named: BTreeMap<String, String> = plan
-            .seats
-            .iter()
-            .map(|(seat, choice)| (seat.to_lowercase(), choice.clone()))
-            .collect();
-        Ok(seats
-            .iter()
-            .map(|seat| {
-                let choice = named.get(&seat.to_lowercase()).cloned().unwrap_or_else(|| plan.others.clone());
-                ((*seat).to_owned(), choice)
-            })
-            .collect())
     }
 }
 
@@ -1819,7 +1739,7 @@ pub mod rebind {
 
     /// What one refresh of a seat's process fields did.
     #[derive(Debug, Clone, PartialEq)]
-    pub enum Refreshed { Unchanged, Bound(i32), Cleared(i32), Ambiguous(usize) }
+    pub enum Refreshed { Unchanged, Bound(i32), Cleared(i32), Ambiguous(usize), GivenBack(String) }
 
     /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it.
     pub fn refresh_process(register: &Register, seat: &str, census: &Census, proc_root: &Path) -> Result<Refreshed, String> {
@@ -1884,14 +1804,26 @@ pub mod rebind {
         if found.is_empty() && census.rows.iter().any(|r| !r.child && !r.headless && r.seat.is_none()) {
             if let (Some(home), Some(cwd)) = (text("config_home"), text("worktree").or_else(|| text("repo"))) {
                 let (home, cwd) = (real(home), real(cwd));
-                found = mains(&|r| r.seat.is_none() && r.home.as_deref().is_some_and(|h| real(h) == home) && r.cwd.as_deref().is_some_and(|c| real(c) == cwd));
+                // A folder is many agents': a process in it that holds another conversation is not this seat's, unless it runs in
+                // its own window.
+                let own = |r: &Row| r.session.is_none() || text("session").is_none_or(|s| r.session.as_deref() == Some(s)) || (r.pane.is_some() && r.pane.as_deref() == text("handle"));
+                found = mains(&|r| r.seat.is_none() && own(r) && r.home.as_deref().is_some_and(|h| real(h) == home) && r.cwd.as_deref().is_some_and(|c| real(c) == cwd));
             }
         }
         let pid = record.get("session_pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok());
         let ident = text("session_pid_identity");
         let alive = pid.zip(ident).is_some_and(|(p, id)| proc_birth_identity(proc_root, p).as_deref() == Some(id));
         let mut fields = Map::new();
+        // A conversation another agent's live process holds is that agent's: this record gets back the one it had before.
+        let taken = |s: &str| census.rows.iter().any(|r| !r.child && !r.headless && r.session.as_deref() == Some(s) && r.seat.as_deref().is_some_and(|other| other != seat));
+        let back = (found.is_empty() && !alive && record.contains_key(ENDED) && text("session").is_some_and(taken))
+            .then(|| text("session_prev").filter(|prev| text("session") != Some(*prev) && !taken(prev))).flatten();
         let outcome = match found.as_slice() {
+            [] if back.is_some() => {
+                let prev = back.unwrap_or_default().to_owned();
+                fields.insert("session".into(), Value::String(prev.clone()));
+                Refreshed::GivenBack(prev)
+            }
             [row] => {
                 let identity = format!("proc:{}", row.starttime);
                 if proc_birth_identity(proc_root, row.pid).as_deref() != Some(identity.as_str()) { return Err(Refreshed::Unchanged); }
@@ -2037,7 +1969,8 @@ pub mod panewake {
     #[derive(Debug, Clone, Default)]
     pub struct Row { pub dm: bool, pub text: String }
 
-    /// `rearm` is the seat's own arm in words (`waiters::Arm::said`), None for a seat only its pane wakes.
+    /// `rearm` is the seat's own arm in words (`waiters::Arm::typed`), empty where there is nothing to arm, None for a seat
+    /// only its pane wakes.
     pub fn wake_line(seat: &str, row: Option<&Row>, room: Option<&str>, rearm: Option<&str>, inbox: bool) -> Option<String> {
         let mut line = match row {
             None => format!("read your DMs: fleet chat read --dm --seat {seat}"),
@@ -2054,13 +1987,14 @@ pub mod panewake {
                 format!("{line}; also check your inbox for pending rows: fleet chat read --dm --seat {seat}")
             };
         }
-        Some(format!("{line}; then re-arm your waiter: {arm}"))
+        Some(if arm.is_empty() { line } else { format!("{line}; then re-arm your waiter: {arm}") })
     }
 
-    /// `arm` is the seat's own arm in words (`waiters::Arm::said`).
+    /// `arm` is the seat's own arm in words (`waiters::Arm::typed`).
     pub fn nag_line(seat: &str, owed: bool, registered: bool, arm: &str) -> String {
         if registered { return format!("[fleet] a waiter of {seat} is registered and running and is not reaching it: run `fleet chat wait --down --seat {seat}` first, then arm {arm}"); }
         let state = if owed { "a row to you waits unread and no live beacon reaches you" } else { "no live beacon reaches you" };
+        if arm.is_empty() { return format!("[fleet] {state}: Fleet's own wait for your messages had ended, and starts again with this line. There is nothing to arm."); }
         format!("[fleet] {state}: arm {arm} now; if that is refused duplicate_beacon, a waiter of this seat is registered and is not reaching you: run `fleet chat wait --down --seat {seat}` first, then arm again")
     }
 
@@ -2241,11 +2175,11 @@ pub mod panewake {
             Ok(_) => {}
         }
         let harness = record.get("harness").and_then(serde_json::Value::as_str);
-        // Orca omits `terminal.draft` for an empty Claude composer (`DraftState::Missing`), AND also when
-        // `!source_is_screen` (detached/unrendered) or a dialog hides the composer (`host.rs:3533-3559`). On a
+        // Orca omits `terminal.draft` for an empty Claude composer (`DraftState::Missing`), AND also when a dialog
+        // hides the composer or a vendor CLI's framed box is absent on a rendered screen (`host.rs:4498-4545`
+        // `draft_from_read`; a reply off the output stream, `!source_is_screen`, reads `Unknown`, not `Missing`). On a
         // `draft_counts` (non-Claude) pane, `Missing` is always unproved (`gate_send` refuses it). On a Claude pane
-        // with `reads_composer()`, defer `Missing` to the one-key `box_probe` right after `prove_pane`/`ended`/`hold_gate`,
-        // matching `foldresume.rs:1020,1071` (`continue_delivery` never trusts `Missing` without probing).
+        // with `reads_composer()`, defer `Missing` to the one-key `box_probe` right after `prove_pane`/`ended`/`hold_gate`.
         let probe_allowed = host.reads_composer() && !crate::host::draft_counts(harness);
         // A host that reads the screen and not the composer (tmux, herdr) may be shown no box at all: that is not known, and
         // not known holds no ordinary line, or nobody wakes the seat. Text it does read still does.

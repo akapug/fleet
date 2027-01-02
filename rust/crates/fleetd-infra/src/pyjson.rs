@@ -341,6 +341,11 @@ pub fn truthy_opt(v: Option<&PyJson>) -> bool {
     v.is_some_and(truthy)
 }
 
+/// A number word the Fleet lines print: a whole number (`x.fract() == 0.0`) with magnitude below 1e15 prints as an integer (`85`, not `85.0`); anything else prints as Rust's `{x}` (`0.1`).
+pub fn num_word(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
+}
+
 pub fn float_repr(f: f64) -> String {
     if f.is_nan() {
         return "NaN".into();

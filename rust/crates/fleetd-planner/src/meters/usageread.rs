@@ -360,10 +360,6 @@ pub fn windows_s(words: &[String]) -> Vec<(String, f64)> {
     }).collect()
 }
 
-pub fn window_pace(series: &[(f64, f64, Option<f64>)], now: f64, word: &str, window_s: f64, tol_s: f64, drop_pct: f64) -> Value {
-    crate::publisher::fold::window_pace(series, now, word, window_s.round().max(0.0) as u64, tol_s, drop_pct, &[], 0.0)
-}
-
 // -- incremental native history fold for pace() ------------------------------------------------------------------------------
 fn de_opt_str<'de, D>(de: D) -> Result<Option<std::borrow::Cow<'de, str>>, D::Error>
 where
@@ -1267,7 +1263,7 @@ pub fn reader_says(s: &Settings, now: f64) -> String {
 ///   unused  what would be stale, on an account `seated` (the casefolded addresses in use: a seat runs on it, or
 ///   [`pool_accounts`] names it, as [`reads_item`] passes them) does not name: nothing draws it, so its unread
 ///   reading starves no seat. `seated` None (the census unread, or
-///   `usageread.alarm_unused_accounts` on) reads no account unused: an unread mapping never silences a stale one.
+///   judged when the census did not read whole: an unread mapping never silences a stale one.
 pub fn stale_accounts(rec: Option<&Value>, now: f64, bound_s: f64, actives: &BTreeMap<String, Option<bool>>,
                       seated: Option<&BTreeSet<String>>, retire: Option<(&BTreeSet<String>, f64)>) -> Vec<Value> {
     judged(rec, now, bound_s, actives, seated, retire).into_iter().map(|(_, row)| row).collect()
@@ -1362,7 +1358,8 @@ const UNUSED_RETIRED_S: f64 = 14.0 * 86_400.0;
 pub(crate) fn judged_in_use(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, Option<bool>>,
                             seated: Option<&BTreeSet<String>>, now: f64) -> Vec<(String, Value)> {
     let bound = 2700.0_f64;
-    let retire = if s.flag("usageread.alarm_unused_accounts") { None } else { seated.map(|seats| (seats, UNUSED_RETIRED_S)) };
+    // The retirement is part of the unused verdict: an account with no seat on it reads unused rather than paging.
+    let retire = seated.map(|seats| (seats, UNUSED_RETIRED_S));
     let seats = in_use(s, rec, seated);
     let rows = stale_accounts(rec, now, bound, actives, seats.as_ref(), retire);
     held_entries(rec).into_iter().map(|(email, _)| email.clone()).zip(rows).collect()
@@ -1378,19 +1375,16 @@ pub fn reads_item(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, 
            "bar": format!("every account read within {}, or idle", pk_span(bound)), "env": {HOST_ENV: host_words(rec)}})
 }
 
-/// The casefolded accounts in use (a seat runs on one, or [`pool_accounts`] names it), or None: the census unread, or
-/// `usageread.alarm_unused_accounts` on, judges every held account.
+/// The casefolded accounts in use (a seat runs on one, or [`pool_accounts`] names it), or None when the census did not
+/// read whole (judges every held account).
 fn in_use(s: &Settings, rec: Option<&Value>, seated: Option<&BTreeSet<String>>) -> Option<BTreeSet<String>> {
-    seated.filter(|_| !s.flag("usageread.alarm_unused_accounts")).map(|on| on | &pool_accounts(s, rec))
+    seated.map(|on| on | &pool_accounts(s, rec))
 }
 
 /// Whether any held account outside the pool is past `usageread.stale_alarm_s` (and neither walled nor idle),
 /// so duty 2's live census rows can distinguish `unused` from `stale` without walking `/proc` when all accounts
 /// are fresh, walled, idle, or already in the pool.
 fn needs_seated(s: &Settings, rec: &Value, actives: &BTreeMap<String, Option<bool>>, now: f64) -> bool {
-    if s.flag("usageread.alarm_unused_accounts") {
-        return false;
-    }
     let bound = 2700.0_f64;
     // A pool account past the retirement age needs the census too: with no seat proved on it, it reads unused.
     let retired_s = UNUSED_RETIRED_S;

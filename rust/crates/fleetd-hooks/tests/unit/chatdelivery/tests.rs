@@ -46,6 +46,17 @@ fn a_helper_reaches_its_agent_from_inside_a_script_file() {
     assert_eq!(call(Some("h1"), "cat /tmp/q.sh"), None);
     // A payload without a valid `agent_id` carries no mark.
     assert_eq!(call(None, "bash /tmp/q.sh"), None);
+    let act = |command: &str| call(Some("h1"), command);
+    assert_eq!(act("fleet settings set hooks.x true").as_deref(), Some(marked));
+    assert_eq!(act("fleet push fix-branch").as_deref(), Some(marked));
+    assert_eq!(act("fleet seat stop kim").as_deref(), Some(marked));
+    assert_eq!(act("fab work release lane-x").as_deref(), Some(marked));
+    assert_eq!(act("fleet land heads fleet"), None, "a read of the list stays bare");
+    assert_eq!(act("fleet settings get hooks.x"), None);
+    assert_eq!(act("fleet chat post ops 'hi'").as_deref(), Some(marked));
+    assert_eq!(act("fleet chat read --room ops"), None);
+    assert_eq!(act("fleet chat wait --seat bob --bundle 600"), None);
+    assert_eq!(act("git status"), None);
 }
 
 #[test]
@@ -90,6 +101,7 @@ fn non_chat_read_post_tool_use_skips_registry_room_lookup() {
         helper_agent: None,
         helper_to: None,
         tasks: None,
+            owner_opened: false,
     };
 
     let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");

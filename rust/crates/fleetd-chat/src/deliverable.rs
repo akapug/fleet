@@ -315,14 +315,6 @@ pub fn deliverable(
     )
 }
 
-/// `address.addressed(row, address)`: exact child mentions only, including parent-to-child posts.
-pub fn addressed(row: &Row, address: &str) -> bool {
-    let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
-    !["dm", "react", "ack", "ambient", "restored"]
-        .iter()
-        .any(|k| truthy(row.get(*k)))
-        && crate::address::mentions(text, address)
-}
 
 /// `address.seat_scope`: the seat's beacon tuning and roster admission from one roster read at `now` (epoch secs).
 /// [`crate::delivery::seat_scope`] is the same read for callers with no clock.

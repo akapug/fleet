@@ -189,7 +189,7 @@ use super::*;
         assert_eq!(got, 2, "task/4 and task/6 have their answer; task/1..3 wait on close confirmation, and task/5's proposal still waits for the lead");
     }
 
-    // danger: stuck: a finished row counted startable has a seat start work that only waits for the lead.
+    // danger: reached-people: a finished row counted startable has a seat start work that only waits for the lead.
     #[test]
     fn a_cure_awaiting_the_version_is_no_row_to_start() {
         let root = std::env::temp_dir().join(format!("g5-board-finished-{}", std::process::id()));

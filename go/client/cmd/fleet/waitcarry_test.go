@@ -42,6 +42,13 @@ func TestAWaitWithNoPinCarriesOntoTheSelectedRelease(t *testing.T) {
 	if binary, why := carryBinary(old, []string{"", "seat-a"}, "bbb"); why != "" || binary != filepath.Join(root, "releases", "bbb", "bin", "fleetc") {
 		t.Fatalf("no pin, front and fleetd both name bbb: got %q, %q", binary, why)
 	}
+	today := carryEstate(t, "")
+	if err := os.Symlink(filepath.Join("releases", "bbb"), filepath.Join(today, "live")); err != nil {
+		t.Fatal(err)
+	}
+	if binary, why := carryBinary(filepath.Join(today, "releases", "aaa"), []string{"seat-a"}, "bbb"); why != "" || binary != filepath.Join(today, "releases", "bbb", "bin", "fleetc") {
+		t.Fatalf("an estate that selects by live: got %q, %q", binary, why)
+	}
 	if binary, why := carryBinary(old, []string{"seat-a"}, "ccc"); binary != "" || !strings.Contains(why, "front") || !strings.Contains(why, "names bbb, not ccc") {
 		t.Errorf("fleetd named a release front does not select: got %q, %q", binary, why)
 	}

@@ -724,16 +724,6 @@ impl LaneEndState {
         }
         out
     }
-
-    pub fn due(&self) -> Option<String> {
-        let keys: Vec<&str> = self
-            .lanes
-            .iter()
-            .filter(|(_, r)| r.state.as_deref() == Some("open"))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        (!keys.is_empty()).then(|| keys.join(","))
-    }
 }
 
 pub fn laneend_wake_text(seat: &str, row: &str, label: Option<&str>, lane: &str) -> String {

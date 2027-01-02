@@ -80,7 +80,7 @@ const KEPT_A_YEAR: &str = "Cache-Control: public, max-age=31536000, immutable\r\
 /// A file's address, its kind, its own word on being kept, and its bytes.
 type Asset = (&'static str, &'static str, &'static str, &'static [u8]);
 /// Every file a page or the browser itself asks for, the same bytes for every reader.
-static ASSETS: LazyLock<[Asset; 28]> = LazyLock::new(|| [
+static ASSETS: LazyLock<[Asset; 29]> = LazyLock::new(|| [
     ("/console_nodes.css", CSS, "", NODES_STYLE.as_bytes()),
     ("/console_homegrid.css", CSS, "", HOMEGRID_CSS),
     ("/console_voice.css", CSS, "", VOICE_CSS),
@@ -90,6 +90,7 @@ static ASSETS: LazyLock<[Asset; 28]> = LazyLock::new(|| [
     ("/console_seats.js", JS, "", SEATS_MODULE.as_bytes()),
     ("/console_shared.js", JS, "", include_bytes!("../../assets/console_shared.js")),
     ("/console_box.js", JS, "", include_bytes!("../../assets/console_box.js")),
+    ("/console_write.js", JS, "", include_bytes!("../../assets/console_write.js")),
     ("/console_window.js", JS, "", include_bytes!("../../assets/console_window.js")),
     ("/console_agent_page.js", JS, "", include_bytes!("../../assets/console_agent_page.js")),
     ("/console_agent_page.css", CSS, "", include_bytes!("../../assets/console_agent_page.css")),
@@ -115,13 +116,12 @@ static ASSETS: LazyLock<[Asset; 28]> = LazyLock::new(|| [
 /// did, a release that changes none of them leaves the browser what it has, and the page tells a visitor no release.
 pub(crate) static ASSETS_AT: LazyLock<String> = LazyLock::new(|| assets_at(&*ASSETS));
 
-static VILLAGE: LazyLock<[Asset; 30]> = LazyLock::new(|| [
+static VILLAGE: LazyLock<[Asset; 28]> = LazyLock::new(|| [
     ("/village/style.css", CSS, "", include_bytes!("../../assets/village/style.css")),
     ("/village/village.js", JS, "", include_bytes!("../../assets/village/village.js")),
     ("/village/auth.js", JS, "", include_bytes!("../../assets/village/auth.js")),
     ("/village/boxmap.js", JS, "", include_bytes!("../../assets/village/boxmap.js")),
     ("/village/book-export.js", JS, "", include_bytes!("../../assets/village/book-export.js")),
-    ("/village/chat.js", JS, "", include_bytes!("../../assets/village/chat.js")),
     ("/village/house.js", JS, "", include_bytes!("../../assets/village/house.js")),
     ("/village/land.js", JS, "", include_bytes!("../../assets/village/land.js")),
     ("/village/minimap.js", JS, "", include_bytes!("../../assets/village/minimap.js")),
@@ -131,7 +131,6 @@ static VILLAGE: LazyLock<[Asset; 30]> = LazyLock::new(|| [
     ("/village/session-mobility.js", JS, "", include_bytes!("../../assets/village/session-mobility.js")),
     ("/village/stream.js", JS, "", include_bytes!("../../assets/village/stream.js")),
     ("/village/townlayout.js", JS, "", include_bytes!("../../assets/village/townlayout.js")),
-    ("/village/voice.js", JS, "", include_bytes!("../../assets/village/voice.js")),
     ("/village/avatars/index.js", JS, "", include_bytes!("../../assets/village/avatars/index.js")),
     ("/village/avatars/cat.js", JS, "", include_bytes!("../../assets/village/avatars/cat.js")),
     ("/village/avatars/dog.js", JS, "", include_bytes!("../../assets/village/avatars/dog.js")),

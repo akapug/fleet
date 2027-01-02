@@ -40,7 +40,7 @@ decompose and proceed.
    - CLI or API: run the real command or endpoint with non-empty input.
    - Data flow: trace entry to owner to effect on real input.
    - Coordination: prove the send and its receipt — with Fleet, the row you can
-     read back (`fleet chat read`) or ack (`fleet chat ack`); without it, the
+     read back (`fleet chat read`); without it, the
      sent message and the reply in whatever channel carried it — plus the
      pending state and the recipient's reply, as appropriate.
 5. **Drive one authoritative plan.** Do not stack independent loops. Update the

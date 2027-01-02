@@ -645,7 +645,7 @@ mod tests {
             off: 0,
             judged: fleetd_store::settings::off_census::Judged::BuildsFleet,
             overdue: vec![],
-            engine: vec![],
+            asks: vec![],
             source: String::new(),
             tree: String::new(),
         };
@@ -909,7 +909,7 @@ mod tests {
                     due: "2026-12-20".into(),
                 },
             ],
-            engine: vec![],
+            asks: vec![],
             source: "test".into(),
             tree: "test".into(),
         };

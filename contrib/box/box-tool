@@ -1,0 +1,45 @@
+#!/bin/bash
+# box-tool NAME...   puts tools into the box, each by its own script in /opt/box/tools; without a NAME it lists them,
+# and what each one that is in says when it is started (the script's own --check).
+# NAME=VERSION takes that version and fails when it is not what came; setup.json has the versions. NAME alone takes the newest.
+# box-tool --missing NAME...   which of these, and of those this box had before, the container lacks
+# Named when the image is built (docker build --build-arg TOOLS="NAME ...") a tool is there at once. One put into a running box
+# is gone with that container, but its name is kept beside the box's work, and fleet-box fetches it again.
+set -euo pipefail
+dir=/opt/box/tools there=/opt/box/in kept=/state/.fleet/_global/box-tools
+if [ $# = 0 ]; then
+  for t in "$dir"/*; do printf '%-10s%s\n%10s%s\n' "${t##*/}" "$("$t" --check 2>/dev/null || echo 'not in')" '' "$(sed -n '2s/^# //p' "$t")"; done
+  exit
+fi
+if [ "$1" = --missing ]; then
+  shift
+  for t in $({ printf '%s\n' "$@"; cat "$kept" 2>/dev/null || true; } | awk 'NF && !had[$0]++'); do [ -e "$there/${t%%=*}" ] || echo "$t"; done
+  exit
+fi
+for t; do
+  # A slash only between the browser's two versions: npm takes a version with a slash for a folder or somebody's repository.
+  [[ $t =~ ^([a-z][a-z-]*(=[0-9][0-9A-Za-z.+-]*)?|browser=[0-9][0-9.]*/[0-9][0-9.]*)$ ]] && [ -x "$dir/${t%%=*}" ] || { echo "box-tool: no tool $t; these can be had: $(ls -x "$dir")" >&2; exit 2; }
+done
+# The agents are an ordinary user, and a tool is root's: this one command they may run as root, nothing else.
+if [ "$(id -u)" != 0 ]; then
+  sudo -n "$0" "$@"
+  [ ! -d "${kept%/*}" ] || for t; do grep -qx "$t" "$kept" 2>/dev/null || echo "$t" >>"$kept"; done
+  exit
+fi
+export HOME=/root DEBIAN_FRONTEND=noninteractive   # not the box's own home: that one is a volume
+umask 022   # fleet-box closes its files to others, and the browser runs as a user of its own
+mkdir -p "$there"
+exec 9>"$there.lock"; flock 9   # apt and npm take one at a time
+# A download that stands still would hold the box's start for good: curl by itself waits without end.
+# Root works in a folder of its own: what an agent laid in /tmp or in the folder it stands in would else be read, or run, as root.
+CURL_HOME=$(mktemp -d /tmp/box-tool.XXXXXX); export CURL_HOME; cd "$CURL_HOME"
+printf '%s\n' connect-timeout=15 speed-limit=1 speed-time=30 retry=3 retry-all-errors >"$CURL_HOME/.curlrc"
+for t; do
+  began=$SECONDS
+  n=${t%%=*} v=; [ "$n" = "$t" ] || v=${t#*=}
+  BOX_TOOL_VERSION=$v "$dir/$n"
+  [ -z "$v" ] || "$dir/$n" --check | grep -qF "${v%%/*}" || { echo "box-tool: $n $v was asked for, and $("$dir/$n" --check) came" >&2; exit 1; }
+  touch "$there/$n"
+  echo "box-tool: $n is in, $((SECONDS - began)) s"
+done
+rm -rf /var/lib/apt/lists/* /root/.npm /tmp/box-tool.*

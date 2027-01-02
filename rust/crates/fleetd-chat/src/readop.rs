@@ -5,7 +5,7 @@ use crate::render::{
     ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, short_line, whole, Budget, Index, Line, Prefix,
     Row, Verifier, SHORT_CHARS,
 };
-use crate::rows::{read_checked, read_checked_path, Checked};
+use crate::rows::{read_checked_render, read_checked_path_render, Checked};
 use crate::settings::Settings;
 use crate::store::{agent_lane, dm_room, slug, ChatStore, DM_PREFIX};
 use fleetd_infra::duty::Refusal;
@@ -868,7 +868,7 @@ pub(crate) fn enforce_lane_gate_for(
 }
 
 /// The seat name a `dm-<name>-<hash>` lane slug names, for the sentence a refused private read prints. The tail is
-/// cut only when it is the 8 hex digits [`crate::store::seat_key`] appends; a lane named by hand (`dm-fleet-demowb-claude`)
+/// cut only when it is the 8 hex digits [`crate::store::seat_key`] appends; a lane named by hand (`dm-fleet-demoxb-claude`)
 /// keeps its whole name, so the sentence never calls it `fleet`.
 fn dm_seat_name(lane: &str) -> String {
     let stem = lane.strip_prefix(DM_PREFIX).unwrap_or(lane);
@@ -1309,8 +1309,8 @@ fn one_row(r: &Reader, req: &Map<String, Value>, ask: &Asked, read_any_lane: boo
     };
     let src = match (shared_project, pinned_auth) {
         (Some(project), _) => crate::shared_rooms::SharedRooms::for_store(r.store).read_checked_room(project, &room),
-        (None, Some(auth)) => read_checked_path(r.store, &auth.path),
-        (None, None) => read_checked(r.store, &room),
+        (None, Some(auth)) => read_checked_path_render(r.store, &auth.path),
+        (None, None) => read_checked_render(r.store, &room),
     };
     let total = src.total();
     if n > total {
@@ -1404,8 +1404,8 @@ fn which_rows(r: &Reader, req: &Map<String, Value>, ask: &Asked) -> Result<Leg<C
     } else {
         let src = match (shared_project, pinned_auth) {
             (Some(project), _) => crate::shared_rooms::SharedRooms::for_store(r.store).read_checked_room(project, &room),
-            (None, Some(auth)) => crate::rows::read_checked_path(r.store, &auth.path),
-            (None, None) => read_checked(r.store, &room),
+            (None, Some(auth)) => crate::rows::read_checked_path_render(r.store, &auth.path),
+            (None, None) => read_checked_render(r.store, &room),
         };
         let total = src.total();
         let fault = src.fault.clone();
@@ -1559,7 +1559,7 @@ fn print_page<'a>(r: &Reader, req: &Map<String, Value>, ask: &Asked, chosen: &'a
         let continuation = match previous { Some(id) => vec!["--after".to_string(), id], None => vec!["--since".to_string(), stop.to_string()] };
         let dm_seat = text(req, "seat").or(text(req, "positional"));
         let mut spell: Vec<String> = vec!["fleet".into(), "chat".into(), "read".into()];
-        if room.starts_with(DM_PREFIX) {
+        if room.starts_with(DM_PREFIX) && (own || dm_seat.is_some()) {
             spell.push("--dm".into());
             if let Some(s) = dm_seat {
                 spell.extend(["--seat".into(), s.to_string()]);
@@ -1659,13 +1659,14 @@ fn json_row(room: &str, m: &Row) -> Value {
            "text": text, "reply-to": m.get("reply_to").cloned().unwrap_or(Value::Null), "acts": {"act": act, "fyi": fyi}})
 }
 
-/// parts/short.py mode: `--short` asks, `--full` refuses, and with neither a reader whose model family chat.short_read_families
-/// names reads short. The client sends the family its launch stamped; it chooses a rendering and authorizes nothing.
+/// parts/short.py mode: `--short` asks, `--full` refuses, and with neither an agent of a family chat.short_read_families names
+/// reads short, `*` naming every one. The client sends the family its launch stamped; a person at a terminal has none. `--json`
+/// is a program's and is never shortened by itself. It chooses a rendering and authorizes nothing.
 fn reads_short(r: &Reader, req: &Map<String, Value>) -> bool {
     if flag(req, "short") || flag(req, "full") { return flag(req, "short"); }
-    let word = |k: &str| req.get("client").and_then(|c| c.get(k)).and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-    let family = word("family");
-    !family.is_empty() && word("backend") != "native" && r.settings.words("chat.short_read_families").contains(&family)
+    let family = req.get("client").and_then(|c| c.get("family")).and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    let named = r.settings.words("chat.short_read_families");
+    !family.is_empty() && !flag(req, "json") && named.iter().any(|w| w == "*" || *w == family)
 }
 
 /// parts/short.py keeper: which rows a short read still prints whole. A row owed to the reader, an owner's row and a row the
@@ -1927,7 +1928,7 @@ fn resolve_rows(
                     any_foreign = true;
                 }
             } else {
-                let src = reads.entry(located_path.clone()).or_insert_with(|| crate::rows::read_checked_path(r.store, &located_path));
+                let src = reads.entry(located_path.clone()).or_insert_with(|| crate::rows::read_checked_path_render(r.store, &located_path));
                 if !lane_ok {
                     let sender_ok = src.rows.iter()
                         .find(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str()))
@@ -1940,7 +1941,7 @@ fn resolve_rows(
             resolved_items.push((id.clone(), located_slug, located_path, lane_ok));
         } else {
             if !span_views.contains_key(&key) && !span_missing.contains(&key) {
-                reads.entry(located_path.clone()).or_insert_with(|| crate::rows::read_checked_path(r.store, &located_path));
+                reads.entry(located_path.clone()).or_insert_with(|| crate::rows::read_checked_path_render(r.store, &located_path));
             }
             resolved_items.push((id.clone(), located_slug, located_path, true));
         }

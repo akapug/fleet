@@ -10,9 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::settings::read_setting_str;
+use crate::settings::{read_setting_str, setting as read_setting};
 
 pub(crate) const MAX_LATCH: usize = 512;
+
+/// The right the area gate does not run under (`ops.rs require_set_scope`), and so the one a refusal in an area
+/// nobody keeps asks to be given.
+const SETTING_SET: &str = "settings.set";
 
 pub(crate) struct RefusalNotice {
     global: PathBuf,
@@ -53,6 +57,7 @@ struct MissingRight {
     right_key: String,
     granter: String,
     cmd: Option<String>,
+    shown: Option<String>,
     notify: bool,
 }
 
@@ -197,7 +202,11 @@ impl RefusalNotice {
             .map(|c| format!(": {c}"))
             .unwrap_or_default();
         let tag = if notified { " (notified)" } else { "" };
-        Some(format!("{text} — ask @{}{tag}{cmd_suffix}", missing.granter))
+        Some(format!(
+            "{} — ask @{}{tag}{cmd_suffix}",
+            missing.shown.as_deref().unwrap_or(text),
+            missing.granter
+        ))
     }
 
     fn notify_once(&self, caller: &str, op: &str, missing: &MissingRight, lane: Option<&str>, request: &Map<String, Value>) -> bool {
@@ -292,15 +301,29 @@ impl RefusalNotice {
                 cmd: Some(format!(
                     "fleet team set {proj} --expect <V> --add {caller}:builder:<FAMILY> --reason 'grant team access' --apply (version V via `fleet team {proj}`)"
                 )),
+                shown: None,
                 notify: true,
             });
         }
         if let Some(area) = parse_closed_area(text) {
+            if self.area_keeper(&area).is_none() {
+                let granter = self.granter_that_may_give(caller, SETTING_SET)?;
+                return Some(MissingRight {
+                    right_key: format!("area:{area}"),
+                    granter,
+                    cmd: Some(format!("fleet seat grant {caller} settings.set")),
+                    // The refusal's own words end with the dead-end grant ("… opens it: fleet settings set
+                    // settings.area_keeper_areas …"); the notice's grant stands where that sentence was.
+                    shown: Some(closed_area_way_on(text, &format!("fleet seat grant {caller} settings.set"))),
+                    notify: true,
+                });
+            }
             let granter = self.seats_keeper().or_else(|| self.integrator_seat())?;
             return Some(MissingRight {
                 right_key: format!("area:{area}"),
                 granter,
                 cmd: Some(format!("fleet settings set settings.area_keeper_areas --add {area} --because WHY")),
+                shown: None,
                 notify: true,
             });
         }
@@ -313,6 +336,7 @@ impl RefusalNotice {
                 right_key: format!("cap:{cap}"),
                 granter,
                 cmd: None,
+                shown: None,
                 notify: false,
             });
         }
@@ -330,6 +354,7 @@ impl RefusalNotice {
             right_key: format!("cap:{cap}"),
             granter,
             cmd: Some(format!("fleet seat grant {caller} {cap}")),
+            shown: None,
             notify: true,
         })
     }
@@ -360,6 +385,63 @@ impl RefusalNotice {
 
     fn area_keeper(&self, area: &str) -> Option<String> {
         self.realms_keeper(area, Some(&format!("rust/crates/fleetd-{area}")))
+    }
+
+    fn granter_that_may_give(&self, caller: &str, cap: &str) -> Option<String> {
+        let other = |seat: &String| !seat.eq_ignore_ascii_case(caller);
+        let named: Vec<String> = [self.asker_lead(caller), self.seats_keeper(), self.integrator_seat()]
+            .into_iter()
+            .flatten()
+            .filter(other)
+            .collect();
+        named
+            .iter()
+            .find(|seat| self.may_give(seat, cap))
+            .cloned()
+            .or_else(|| self.integrator_seat().filter(other))
+    }
+
+    /// Whether `seat`'s key may give `cap`: the check `identity_admin.rs`'s `may_promote` makes, read over the
+    /// seat's own record and the settings the way the seat-key pass grants a key — what its name earns
+    /// (`keycheck::name_grants`: the integrator's four administrative rights among them) and the rights its record's
+    /// role gave with it (`role_rights`), net of `seats.denied_capabilities`. It holds `seats.promote_by`
+    /// (`identity.add` by default), or it hands on within the `seats.role_grants` words: it holds `seats.manage`,
+    /// holds `cap` itself, and some role word names it.
+    fn may_give(&self, seat: &str, cap: &str) -> bool {
+        use fleetd_seats::identity::{self, SettingRead};
+        let setting = |key: &str| read_setting(&self.global, key);
+        let words = setting(identity::ROLE_GRANTS);
+        let named = match fleetd_seats::keycheck::name_grants(&setting, &self.global, &self.global, seat) {
+            Ok(grants) => grants.caps,
+            Err(_) => Vec::new(),
+        };
+        let mut held: BTreeSet<String> = named.into_iter().collect();
+        if let Some(role) = fleetd_seats::keycheck::recorded_role_rights(&self.global, &self.state_root, seat).ok().flatten() {
+            for gave in identity::role_grants(Some(&words), &role.word).unwrap_or_default() {
+                if role.rights.as_ref().is_some_and(|rights| rights.iter().any(|cap| cap == gave)) {
+                    held.insert(gave.to_owned());
+                }
+            }
+        }
+        let held = identity::effective(&held, &identity::deny_policy(identity::flat_deny_read(&self.global)));
+        let by = identity::promotion_policy(&mut |key| match setting(key) {
+            Value::Null => SettingRead::Absent,
+            value => SettingRead::Value(value),
+        });
+        match by {
+            Ok(by) => held.contains(by) || identity::role_grants_held_by(Some(&words), &held, &[cap]),
+            // A `seats.promote_by` that names no capability grants nothing, as the store holds it.
+            Err(_) => false,
+        }
+    }
+
+    fn asker_lead(&self, caller: &str) -> Option<String> {
+        let record = fleetd_seats::record::record_read(&self.state_root, caller).ok().flatten()?;
+        let room = record.get("room").and_then(Value::as_str)?.trim();
+        let project = fleetd_seats::duty::project_key_from_global(&self.global, room).ok().flatten()?;
+        let lead = fleetd_seats::duty::project_lead(&self.global, &project).ok().flatten()?;
+        let lead = lead.trim().to_owned();
+        (!lead.is_empty() && !lead.eq_ignore_ascii_case(caller)).then_some(lead)
     }
 
     /// One ask to `area`'s keeper, the same words once a day. -> whom it went to.
@@ -398,6 +480,14 @@ fn parse_team_project(text: &str) -> Option<&str> {
     let after = text.split_once("the team of ")?.1;
     let proj = after.split_once(" does not name ")?.0.trim();
     (!proj.is_empty() && !proj.contains(char::is_whitespace)).then_some(proj)
+}
+
+fn closed_area_way_on(text: &str, grant: &str) -> String {
+    const OPENED_IT: &str = "; a holder of settings.set opens it:";
+    match text.split_once(OPENED_IT) {
+        Some((before, _)) if text.ends_with("--because WHY") => format!("{before}: {grant}"),
+        _ => grant.to_owned(),
+    }
 }
 
 fn parse_closed_area(text: &str) -> Option<&str> {
@@ -446,6 +536,7 @@ fn parse_fab_refusal(detail: &str) -> Option<MissingRight> {
         right_key: format!("cap:{cap}"),
         granter,
         cmd,
+        shown: None,
         notify: true,
     })
 }
@@ -881,7 +972,7 @@ mod tests {
         let cmd = refused_command(&global, "cli.run", &long_req).expect("long words name a command");
         assert!(cmd.len() <= 80, "command must be at most 80 characters: {} chars", cmd.len());
 
-        // A multi-byte word crossing byte 80 must cut at a character boundary, not panic (fleet-demozb-claude-32).
+        // A multi-byte word crossing byte 80 must cut at a character boundary, not panic (fleet-demobc-claude-32).
         // A 3-byte char puts byte 79 strictly inside a character, so a naive truncate(79) panics.
         let wide = "日".repeat(40); // 120 bytes, each char 3 bytes
         let wide_req = Map::from_iter([("words".into(), json!(["land", "enter", &wide]))]);
@@ -889,7 +980,7 @@ mod tests {
         assert!(wide_cmd.len() <= 80, "wide command must be at most 80 characters: {}", wide_cmd.len());
         assert!(wide_cmd.is_char_boundary(wide_cmd.len()), "wide command must end on a char boundary");
 
-        // An inline `--option=VALUE` is one word: its value is cut after the `=`, never printed (fleet-demozb-claude-32).
+        // An inline `--option=VALUE` is one word: its value is cut after the `=`, never printed (fleet-demobc-claude-32).
         let inline_req = Map::from_iter([("words".into(), json!(["land", "enter", "--token=supersecret"]))]);
         let inline_cmd = refused_command(&global, "cli.run", &inline_req).expect("inline words name a command");
         assert!(inline_cmd.contains("--token"), "inline option name must be kept: {inline_cmd}");
@@ -1009,6 +1100,118 @@ mod tests {
             let got = refused_command(&global, "cli.run", &req).unwrap_or_default();
             assert_eq!(got.as_str(), want, "{name}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_setting_in_an_area_nobody_keeps_names_the_askers_lead_not_the_area_list() {
+        let dir = std::env::temp_dir().join(format!("refusal-area-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let state = global.join("fleetd-front");
+        let chat = state.join("chat");
+        std::fs::create_dir_all(state.join("seats")).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"seats.integrator_seat": "integ-seat"}).to_string()).unwrap();
+        // A checkout that stands: `rust/crates/fleetd-trash` is there, so a record claiming it keeps `trash`.
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("rust/crates/fleetd-trash")).unwrap();
+        std::fs::write(
+            state.join("seats/seats-keeper.json"),
+            json!({"seat": "seats-keeper", "role": "expert", "area": "rust/crates/fleetd-seats | seats"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("seats/seat-trash.json"),
+            json!({"seat": "seat-trash", "area": "rust/crates/fleetd-trash | trash"}).to_string(),
+        )
+        .unwrap();
+        let reg = |path: &str| json!({"projects": {"proj-a": {"name": "proj-a", "path": path}, "proj-b": {"name": "proj-b", "path": path}}});
+        std::fs::write(global.join("registry.json"), reg(&repo.to_string_lossy()).to_string()).unwrap();
+        std::fs::write(
+            global.join("registry-authored.json"),
+            json!({"projects": {
+                "proj-a": {"path": repo.to_string_lossy().to_string(), "team": {"v": 1, "members": [{"seat": "lead-a", "family": "claude", "role": "lead"}]}},
+                "proj-b": {"path": repo.to_string_lossy().to_string(), "team": {"v": 1, "members": [{"seat": "lead-b", "family": "claude", "role": "lead"}]}},
+            }}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("seats/seat-alpha.json"),
+            json!({"seat": "seat-alpha", "project": "proj-a", "room": "proj-a-fleet-demoxb-claude"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("seats/lead-a.json"),
+            json!({"seat": "lead-a", "role": "expert", "role_rights": ["seats.manage", "settings.set"]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("seats/seat-beta.json"),
+            json!({"seat": "seat-beta", "project": "proj-b", "room": "proj-b-fleet-demoxb-claude"}).to_string(),
+        )
+        .unwrap();
+        // A lead whose role names no word, so its key holds only the seat verbs: it cannot give `settings.set`.
+        std::fs::write(
+            state.join("seats/lead-b.json"),
+            json!({"seat": "lead-b", "role": "worker"}).to_string(),
+        )
+        .unwrap();
+
+        let sent: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let sink = Arc::clone(&sent);
+        let notice = RefusalNotice::new(global.clone(), state.clone(), chat).with_tell(Arc::new(move |to, body, key| {
+            sink.lock().unwrap().push((to.to_owned(), body.to_owned(), key.to_owned()));
+            Ok(())
+        }));
+
+        let caller = json!({"name": "seat-alpha"});
+        let req = Map::from_iter([("words".into(), json!(["settings", "set", "box_weight.cpu_quota_pct", "300", "--because", "WHY"]))]);
+        let text = "box_weight.cpu_quota_pct: the area box_weight is not open to its keeper \
+                    (settings.area_keeper_areas); a holder of settings.set opens it: \
+                    fleet settings set settings.area_keeper_areas --add box_weight --because WHY";
+        let mut refused = Err(Refusal::with("capability_denied", text));
+        notice.handle("cli.run", &req, Some(&caller), &mut refused);
+        let line = refused.unwrap_err().detail.unwrap();
+
+        assert!(line.contains("— ask @lead-a"), "the notice names the lead of the asker: {line}");
+        assert!(line.contains("fleet seat grant seat-alpha settings.set"), "the grant named would really let the asker through: {line}");
+        // The area list is no longer named as the way on. The refusal's own last words (`a holder of settings.set
+        // opens it: fleet settings set settings.area_keeper_areas …`) are fleetd-store's text, cut only where the
+        // notice already carries the grant that really works.
+        assert!(!line.contains("opens it: fleet settings set"), "an area nobody keeps: the area list is no way on: {line}");
+        let (to, body, _) = sent.lock().unwrap()[0].clone();
+        assert_eq!(to, "lead-a", "the lead of the asker is asked: {body}");
+        assert!(!body.contains("settings.area_keeper_areas"), "the lead is not sent the area list: {body}");
+
+        let beta = json!({"name": "seat-beta"});
+        let mut other = Err(Refusal::with("capability_denied", text));
+        notice.handle("cli.run", &req, Some(&beta), &mut other);
+        let line = other.unwrap_err().detail.unwrap();
+        assert!(!line.contains("ask @lead-b"), "a lead that may not give settings.set is not named: {line}");
+        let (to, _, _) = sent.lock().unwrap()[1].clone();
+        assert_eq!(to, "integ-seat", "the integrator answers where no nearer key may give it: {line}");
+
+        // Where the area HAS a keeper — this checkout keeps `trash`, its record claiming `rust/crates/fleetd-trash` —
+        // the area list is still the way on, and the seats keeper is asked as it was.
+        let mut kept = Err(Refusal::with(
+            "capability_denied",
+            "trash.retention_days: the area trash is not open to its keeper \
+             (settings.area_keeper_areas); a holder of settings.set opens it: \
+             fleet settings set settings.area_keeper_areas --add trash --because WHY",
+        ));
+        notice.handle("cli.run", &req, Some(&caller), &mut kept);
+        let line = kept.unwrap_err().detail.unwrap();
+        assert!(line.contains("— ask @seats-keeper"), "the area list stands where the area has a keeper: {line}");
+        assert!(line.contains("fleet settings set settings.area_keeper_areas --add trash"), "{line}");
+
+        std::fs::write(global.join("settings.json"), json!({}).to_string()).unwrap();
+        let mut no_integrator = Err(Refusal::with("capability_denied", text));
+        notice.handle("cli.run", &req, Some(&beta), &mut no_integrator);
+        let line = no_integrator.unwrap_err().detail.unwrap();
+        assert!(!line.contains("ask @lead-b"), "with no integrator named, a lead that may not give settings.set is still not named: {line}");
+        assert!(!line.contains("ask @seats-keeper"), "with no integrator named, the seats keeper is not named for a right its key may not give: {line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -41,18 +41,17 @@ pub(crate) fn own_tests(repo: &Path, red: &LandRed, patch: &str) -> Vec<String> 
 /// Each file of a diff with the lines it has new, from and to.
 fn edited(diff: &str) -> Vec<(&str, Vec<(usize, usize)>)> {
     let mut all: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
-    for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            all.push((path, Vec::new()));
-        } else if let Some((_, new)) = line.strip_prefix("@@ -").and_then(|l| l.split_once(" +")) {
-            let at = new.split(' ').next().unwrap_or_default();
-            let (from, many) = at.split_once(',').unwrap_or((at, "1"));
-            if let (Some((_, lines)), Ok(from), Ok(many)) = (all.last_mut(), from.parse::<usize>(), many.parse::<usize>()) {
-                lines.push((from, from + many.max(1) - 1));
-            }
+    for hunk in crate::cure_diff::parse_hunks(diff) {
+        if !hunk.path.ends_with(".rs") {
+            continue;
+        }
+        let range = (hunk.new_from, hunk.new_from + hunk.new_len.max(1) - 1);
+        if let Some((_, lines)) = all.last_mut().filter(|(p, _)| *p == hunk.path) {
+            lines.push(range);
+        } else {
+            all.push((hunk.path, vec![range]));
         }
     }
-    all.retain(|(path, _)| path.ends_with(".rs"));
     all
 }
 

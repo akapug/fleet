@@ -13,8 +13,9 @@
 //! NOT PORTED, NAMED: the pass's give-way to hook bodies in flight (`loopfirst.yielding`).
 
 use crate::attendance::{edge, field, repair_due, truthy, Attendance, Attended, Transition, NO_BEACON};
-use crate::beaconcensus::{age, arm_recipes, cardinality_line, own_arm, remedy_for_seat, render_with, summary, Beacons, SeatSide, SENDER};
+use crate::beaconcensus::{age, arm_recipes, cardinality_line, hook_waited, own_arm, remedy_for_seat, render_with, summary, Beacons, SeatSide, SENDER, STARTS_AGAIN};
 use crate::beacons as registry;
+use crate::settings::Settings;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_seats::duty::{TypeAs, TURN_RUNS};
 use fleetd_seats::wake::panewake::{nag_line, wake_line, Ledger, Row};
@@ -188,7 +189,7 @@ fn num(v: Option<&Value>) -> Option<f64> {
 
 use fleetd_infra::time::now_epoch;
 
-pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
+pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: Option<&dyn SeatSide>, settings: Option<&Settings>) -> String {
     let reference = num(att.get("covered")).filter(|v| *v != 0.0).or_else(|| num(att.get("seen")));
     let how_long = reference.map_or_else(|| "never seen answering".to_owned(), |r| format!("unreachable for {}", age(now - r)));
     let why = |default: &str| att.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(default).to_owned();
@@ -196,20 +197,30 @@ pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: 
         "DEAF-IN-EFFECT" => format!("DEAF-IN-EFFECT SEAT {seat} — {}. Every liveness surface reads healthy and the delivery still did not become a turn, so re-arming the beacon fixes nothing: the pane itself has to take a turn.", why("?")),
         "DEAF" if truthy(att.get("pane")) => format!("UNREACHABLE THROUGH ITS PANE: SEAT {seat} — {}. Only its pane wakes it, so no wait is a remedy: look at the pane itself (`fleet seat where {seat}`).", why("a typed wake went unanswered")),
         "DEAF" => {
+            let waited = hook_waited(seat, seats, settings);
             let typed = att.get("repair").filter(|e| field(e, "outcome") == "typed").and_then(|e| num(e.get("closed_at")))
-                .map_or_else(String::new, |at| format!(" Fleet typed it its re-arm {} ago, and it has not armed.", age(now - at)));
-            format!("DEAF SEAT {seat} — {how_long}: {}. It must re-arm {} to be reachable here.{typed}", why("no live beacon, so fleet cannot wake it"), remedy_for_seat(seat, None, recipes, seats))
+                .map_or_else(String::new, |at| if waited {
+                    format!(" Fleet typed it a line {} ago, and no wait of it stands yet.", age(now - at))
+                } else {
+                    format!(" Fleet typed it its re-arm {} ago, and it has not armed.", age(now - at))
+                });
+            let remedy = if waited {
+                STARTS_AGAIN.to_owned()
+            } else {
+                format!("It must re-arm {} to be reachable here.", remedy_for_seat(seat, None, recipes, seats))
+            };
+            format!("DEAF SEAT {seat} — {how_long}: {}. {remedy}{typed}", why("no live beacon, so fleet cannot wake it"))
         }
         _ => format!("UNREACHABLE SEAT {seat} — {how_long}: {}. No beacon could be PROVEN live and the seat could not be classified, so this is a POSSIBLE outage, not a clean bill.", why("?")),
     }
 }
 
-pub fn edge_body(fresh: &[Transition], rep: &Map<String, Value>, now: f64, leads: &[String], recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
+pub fn edge_body(fresh: &[Transition], rep: &Map<String, Value>, now: f64, leads: &[String], recipes: &[String], seats: Option<&dyn SeatSide>, settings: Option<&Settings>) -> String {
     let (mut lines, mut alarm) = (Vec::new(), false);
     for (seat, att, prior) in fresh {
         if truthy(att.get("alarm")) {
             alarm = true;
-            lines.push(alarm_line(seat, att, now, recipes, seats));
+            lines.push(alarm_line(seat, att, now, recipes, seats, settings));
             continue;
         }
         let what = match field(att, "state") {
@@ -244,7 +255,8 @@ pub fn reconcile_line(seat: &str, waiters: &[(u64, u64)], arm: &str) -> String {
     } else {
         waiters.iter().map(|(p, s)| format!("`fleet chat wait --down --seat {seat} --waiter {p}:{s}`")).collect::<Vec<_>>().join(", ")
     };
-    format!("a waiter of this seat is registered and running but is not waking you: run {stops}, then arm {arm}")
+    let then = if arm.is_empty() { "; Fleet's own wait starts again with this line".to_owned() } else { format!(", then arm {arm}") };
+    format!("a waiter of this seat is registered and running but is not waking you: run {stops}{then}")
 }
 
 fn pane_offer(evidence: &Value) -> Option<(Offer, Option<String>)> {
@@ -373,9 +385,12 @@ pub struct Posted {
 }
 
 impl Posted {
+    /// A seat's verdict is a reading, not a failed pass. A registry the pass could not list is a failure even
+    /// when the affected seats read UNPROVEN and therefore owe no alarm.
     pub fn failure(&self) -> Option<String> {
-        let said = |k: &str| self.sent.get(k).and_then(Value::as_str).map(str::to_owned);
-        self.attended.error.clone().or_else(|| said("error")).or_else(|| said("cardinality_error"))
+        self.attended.error.clone().or_else(|| {
+            ["error", "cardinality_error", "prune_error"].iter().find_map(|k| self.sent.get(*k)?.as_str().map(str::to_owned))
+        })
     }
 
     /// Whether the pass moved anything a reader sees: an edge delivered to #seats, a line typed, a pane-unread notice.
@@ -418,8 +433,8 @@ pub(crate) fn former_sessions(row: &Map<String, Value>, bound: &str) -> BTreeSet
 fn offer_wake_line(seat: &str, row: &Offer, room: Option<&str>, arm: Option<&str>, say_read: bool) -> Option<String> {
     match row.owner_line.as_deref() {
         Some(whole) => Some(match arm {
-            Some(arm) => format!("{whole}; then re-arm your waiter: {arm}"),
-            None => whole.to_owned(),
+            Some(arm) if !arm.is_empty() => format!("{whole}; then re-arm your waiter: {arm}"),
+            _ => whole.to_owned(),
         }),
         None => wake_line(seat, Some(&row_of(row)), room, arm, say_read),
     }
@@ -549,14 +564,14 @@ impl Beacons {
             return self.turn(side, seat, Some(&row.id));
         }
         let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
-        let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
+        let arm = rearm.then(|| own_arm(&self.settings, &record, seat).typed());
         let whole = room.filter(|_| !rearm && !self.seats.guest(seat) && row.owner_line.is_none() && !row.dm).and_then(|room| self.question_whole(seat, &row.id, room)).filter(|_| side.pastes(seat));
         let line = match &whole {
             Some(line) => line.clone(),
             None => offer_wake_line(seat, row, room, arm.as_deref(), true)?,
         };
         // The owner's page reads what an agent with hooks says in its window; of this one it may see the answer that is sent alone.
-        let line = if row.owner_line.is_some() && !rearm && !self.seats.guest(seat) { format!("{line} [{}]", crate::render::answer_him(&row.id, true)) } else { line };
+        let line = if row.owner_line.is_some() && !rearm && !self.seats.guest(seat) { format!("{line} [{}]", crate::render::answer_him(&row.id)) } else { line };
         if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
             return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
@@ -669,11 +684,11 @@ impl Beacons {
             }
         }
         // What somebody outside asks opens a turn of its own, after the one of ours, and is marked before it starts.
-        let own_turns = crate::delivery::outside_turn(&self.store, &self.settings, seat).is_some();
-        if own_turns {
+        let own_turns = crate::delivery::outside_turn(&self.store, &self.settings, seat).is_some_and(|turn| {
             let theirs = |id: &String| crate::delivery::from_outside(&self.store, &self.settings, seat, id);
-            if !due.iter().all(theirs) { due.retain(|id| !theirs(id)); }
-        }
+            if turn.direct && !due.iter().all(theirs) { due.retain(|id| !theirs(id)); }
+            turn.direct
+        });
         // One asker from outside in a turn; the next one's is the turn after it.
         if fleetd_infra::outside::reached(self.store.fleet_global(), &|key| self.settings.lookup(key)) {
             due = crate::delivery::first_asker(&self.settings, due, |id| crate::locate::row_by_id_for_seat(&self.store, id, seat).map(|(_, row)| row)).0;
@@ -713,7 +728,7 @@ impl Beacons {
     /// Whether `seat` wrote a row where `row` was asked, or to its writer, at `since` or later.
     fn spoke_since(&self, seat: &str, row: &crate::inbox::TurnRow, since: f64) -> bool {
         [row.room.clone(), crate::store::dm_room(&row.from)].iter().any(|room| {
-            crate::rows::read_checked_path(&self.store, &self.store.room_key_path(room)).rows.iter().any(|m| {
+            crate::rows::read_checked_path_render(&self.store, &self.store.room_key_path(room)).rows.iter().any(|m| {
                 m.get("from").and_then(Value::as_str).is_some_and(|from| from.eq_ignore_ascii_case(seat))
                     && num(m.get("ts")).or_else(|| m.get("ts").and_then(Value::as_str).and_then(fleetd_seats::fold::parse_iso8601)).is_some_and(|at| at >= since.floor())
             })
@@ -772,7 +787,7 @@ impl Beacons {
             // A seat only its pane wakes has no wait to arm: it is typed its rows' reads, never this.
             return Some(("skipped", "only its pane wakes it, so there is no wait to re-arm".to_owned()));
         }
-        let arm = own_arm(&self.settings, &record, seat).said();
+        let arm = own_arm(&self.settings, &record, seat).typed();
         let from_row = ask.row.and_then(|row| offer_wake_line(seat, row, ask.room, Some(&arm), !row.dm).map(|l| (l, Some(row.id.as_str()))));
         let (line, row_id) = from_row.unwrap_or_else(|| (ask.line.clone(), None));
         if let Some(why) = side.no_agent(seat) {
@@ -844,7 +859,7 @@ impl Beacons {
     }
 
     fn post_edges(&self, fresh: &[Transition], rep: &Map<String, Value>) -> bool {
-        let text = edge_body(fresh, rep, now_epoch(), &self.leads(fresh, rep), &arm_recipes(&self.settings), Some(self.seats.as_ref()));
+        let text = edge_body(fresh, rep, now_epoch(), &self.leads(fresh, rep), &arm_recipes(&self.settings), Some(self.seats.as_ref()), Some(&self.settings));
         let mut parts: Vec<Value> = fresh.iter().map(|(seat, att, _)| {
             let mut part = vec![json!(seat), att.get("state").cloned().unwrap_or(Value::Null), att.get("since").cloned().unwrap_or(Value::Null)];
             if truthy(att.get("lead_due")) && self.lead_for(seat).is_some() {
@@ -1118,6 +1133,9 @@ impl Beacons {
         if crate::wait::is_service_sender(&self.settings, row) {
             return false;
         }
+        if !crate::address::mentions(&body, seat) {
+            return false;
+        }
         text(&self.seats.record(&from), "project").as_deref() == Some(project.as_str())
             || self.seats.project_lead(&project).ok().flatten().is_some_and(|lead| lead.eq_ignore_ascii_case(&from))
     }
@@ -1152,7 +1170,7 @@ impl Beacons {
             if let Some(owed) = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owed.get_mut(seat) { owed.retain(|held| rows.iter().any(|(row, ..)| id(row) == *held)); }
         }
         let seen = self.seen(seat).unwrap_or(0.0);
-        let outside = |row: &Map<String, Value>| fleetd_infra::outside::wished(row).is_some();
+        let outside = |row: &Map<String, Value>| fleetd_infra::outside::marks(row).is_some();
         // No read shows a question that waited for another's ([`crate::delivery::AskedFirst`]), so a newer row does not stand for it:
         // each is typed, the oldest first, and after what is new of ours.
         let waited = (!rows.first().is_some_and(|(row, _, at)| *at > seen && !outside(row)) && rows.iter().any(|(row, ..)| outside(row))).then(|| {
@@ -1206,7 +1224,7 @@ impl Beacons {
         let path = self.store.room_key_path(&room_key);
         let full = match crate::span_index::read_single_row_for_display_path(&path, &offer.id) {
             Ok(Some(Some(view))) => Some(view.row),
-            _ => crate::rows::read_checked_path(&self.store, &path)
+            _ => crate::rows::read_checked_path_render(&self.store, &path)
                 .rows
                 .iter()
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(offer.id.as_str()))
@@ -1296,17 +1314,13 @@ impl Beacons {
             // running and no wake path of its, on a DEAF seat: the nag is then the registry's reconcile, keyed to those waits.
             let registered = verdict == "DEAF" && (truthy(row.get("ghosts")) || truthy(row.get("nonwaking")));
             let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
-            // What a working seat lacks: a follower lives through its turns, so one gone for beacons.rearm_grace_s is owed its
-            // re-arm. A one-shot's wait ended by ringing it into this turn, and its turn end arms the next: nothing is owed.
-            let grace = crate::beacons::REARM_GRACE_S;
-            if verdict == "BUSY" && !(arm.warm && num(img.get("since")).is_some_and(|at| now - at >= grace)) {
+            if verdict == "BUSY" {
                 continue;
             }
             let line = if registered {
-                format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.said()))
+                format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.typed()))
             } else {
-                let shell = ", as this tool call and not in a shell,";
-                nag_line(seat, false, false, &if arm.warm { format!("{}{shell}", arm.said()) } else { arm.said() })
+                nag_line(seat, false, false, &arm.typed())
             };
             let still_owed = || !self.armed(seat);
             let (row_offer, room) = match offer.as_ref() {
@@ -1327,11 +1341,12 @@ impl Beacons {
     /// seat's row alone. -> (whether that was a try: false while it only waits; what it did, and the command by hand).
     pub fn rearm_one(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
         let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
-        let (counts, what) = self.rearm_asked(seat, side, arm.warm);
-        (counts, format!("{what}; by hand: fleet seat type {seat} --text 'arm your inbox beacon now: {}'", arm.call))
+        let (counts, what) = self.rearm_asked(seat, side);
+        let text = if arm.by_hook { "fleet chat read".to_owned() } else { format!("arm your inbox beacon now: {}", arm.call) };
+        (counts, format!("{what}; by hand: fleet seat type {seat} --text '{text}'"))
     }
 
-    fn rearm_asked(&self, seat: &str, side: &dyn PaneSide, warm: bool) -> (bool, String) {
+    fn rearm_asked(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
         if !crate::attendance::PASS_ENABLED {
             return (true, "the beacon keeper is off, so nothing was typed".into());
         }
@@ -1350,11 +1365,10 @@ impl Beacons {
         match heard {
             Some((_, why)) => (true, format!("the beacon keeper did not type it: {why}")),
             None if verdict == "WAKING" => (false, "it is arming itself (WAKING), so the beacon keeper waits".into()),
-            None if verdict == "BUSY" && !warm => (typed, "the beacon keeper does not re-arm a one-shot beacon while the seat is BUSY".into()),
+            None if verdict == "BUSY" => (typed, "the beacon keeper does not re-arm a one-shot beacon while the seat is BUSY".into()),
             None if typed => {
                 (true, "the beacon keeper had typed its re-arm already, and types it again after beacons.rearm_verify_s, at most beacons.rearm_typed_bound times".into())
             }
-            None if verdict == "BUSY" => (false, "it reads its rows at its next hook, and the beacon keeper types its re-arm once its beacon is gone for beacons.rearm_grace_s".into()),
             None => (true, format!("the beacon keeper typed nothing: its census reads it {verdict}")),
         }
     }
@@ -1364,7 +1378,7 @@ impl Beacons {
         let now = now_epoch();
         let pruned = parts.time("prune", || registry::prune(&registry::registry_dir(&self.store.global_dir), now, &self.proc_root, &self.settings, true));
         if let Err(e) = pruned {
-            sent.insert("prune_error".into(), json!(e.to_string()));
+            sent.insert("prune_error".into(), json!(format!("cannot read the beacon registry: {e}")));
         }
         parts.reserve("census");
         let from = Mark::now();
@@ -1425,12 +1439,15 @@ impl Beacons {
         let lines: Vec<String> = if as_json {
             serde_json::to_string_pretty(&Value::Object(shown)).unwrap_or_default().lines().map(str::to_owned).collect()
         } else {
-            render_with(&posted.rep, &arm_recipes(&self.settings), Some(self.seats.as_ref()))
+            render_with(&posted.rep, &arm_recipes(&self.settings), Some(self.seats.as_ref()), Some(&self.settings))
         };
         let mut answer = CliAnswer::out(0, lines);
+        if let Some(e) = posted.sent.get("prune_error").and_then(Value::as_str) {
+            answer.notes.push(format!("fleet beacons: {e}"));
+        }
         if let Some(e) = &posted.attended.error {
             answer.rc = 2;
-            answer.notes = vec![format!("fleet beacons: register write failed ({e}) — attendance not recorded")];
+            answer.notes.push(format!("fleet beacons: register write failed ({e}) — attendance not recorded"));
             return answer;
         }
         if let Some(c) = &posted.attended.census {
@@ -1445,7 +1462,7 @@ impl Beacons {
             answer.rc = 2;
             return answer;
         }
-        if posted.sent.contains_key("cardinality_error") {
+        if posted.failure().is_some() {
             answer.rc = 2;
             return answer;
         }

@@ -1,0 +1,161 @@
+#!/bin/bash
+# Pack an installed Fleet and open it in another home, all made up: throwaway homes, a stand-in for Claude Code, no model, no sign-in of anybody.
+# In a Fab job, in a small machine of its own (minutes); --input is the folder scripts/package-release wrote:
+#   fab test --require probe=own-kernel --cores 2 --memory-gb 6 --wall-min 15 --input FOLDER -- own-kernel -- contrib/box/walk-here
+# With a FOLDER behind it, it only makes the pack and leaves it there: contrib/box/walk here opens that one in a box.
+# contrib/env/check machine does the same as a person does it, with the login service and a second user.
+set -u
+here=$(cd "$(dirname "$0")" && pwd) in=${FAB_INPUT_DIR:?the release folder, by fab test --input}
+[ -n "${WALK_CLEAN:-}" ] || exec env -i WALK_CLEAN=1 FAB_INPUT_DIR="$in" PATH="$PATH" LANG=C.UTF-8 TERM=xterm bash "$here/walk-here" "$@"
+T=/tmp/w; rm -rf $T; mkdir -p $T/arc; path=$PATH reds=0
+must() { local what=$1; shift; if "$@"; then echo "OK $what"; else echo "RED $what"; reds=$((reds + 1)); fi; }
+no() { ! "$@"; }
+quiet() { "$@" >/dev/null 2>&1; }
+at() { # at NAME: this shell works in that home from here on
+  export HOME=$T/$1 FLEET_ARTIFACT_ROOT=$T/$1/.fleet/_global/artifacts/fleet/runtime
+  export FLEETD_KEY_FILE=$HOME/.fleet/_global/fleetd-front/admin-key.json TMUX_TMPDIR=$HOME
+  export PATH=$HOME/.local/bin:$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$path; cd "$HOME" || exit 1
+}
+new() { # new NAME PORT: a home with Fleet newly installed
+  mkdir -p "$T/$1/stand-in" "$T/$1/.local/bin"; at "$1"
+  cp "$(readlink -f "$(command -v python3)")" stand-in/claude
+  printf '#!/bin/sh\nexec "%s/stand-in/claude" -I "%s/../../scripts/release-vm-boot" agent "$@"\n' "$HOME" "$here" >.local/bin/claude; chmod +x .local/bin/claude
+  sh "$in/install" >install.log 2>&1 || { tail -5 install.log; exit 1; }
+  echo "{\"console.port\": $2}" >.fleet/_global/settings.json
+  git config --global user.name x; git config --global user.email x@example.invalid
+}
+declare -A server
+up() { fleetd >>"$HOME/server.log" 2>&1 & server[$1]=$!; for _ in $(seq 60); do quiet fleet settings get seats.pane_host && return; sleep 0.5; done; tail -5 "$HOME/server.log"; return 1; }
+down() { kill "${server[$1]}"; wait "${server[$1]}"; }
+sums() { (cd "$T/$1" && find . -path ./.fleet/_global/artifacts -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; find . -path ./.fleet/_global/artifacts -prune -o ! -type f -printf '%p %l\n' | sort) | sha256sum; }
+joined() { (unset FLEETD_KEY_FILE; cd "$HOME/watch" && FLEET_CHAT_NAME=watch-claude fleet chat join | sed -n 1p); }
+ask() { # ask WORDS: demo-claude, from the seat watch-claude; its answer
+  local n; n=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  (unset FLEETD_KEY_FILE; cd "$HOME/watch" && FLEET_CHAT_NAME=watch-claude fleet chat post --dm demo-claude -- "$1 reply with exactly one line: ACK $n now") >/dev/null
+  for _ in $(seq 60); do grep -h "post rc 0.*ACK $n" "$HOME/.fleet/homes/demo-claude/stand-in.log" 2>/dev/null && return; sleep 2; done; echo "no answer in 120 s"; return 1
+}
+secret() { printf 'PLANT%s0%s' "$1" "$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"; }
+sign_in() { # sign_in FOLDER ACCESS REFRESH: what Claude Code keeps once a person signed in; made up
+  mkdir -p "$1"; printf '{"claudeAiOauth":{"accessToken":"%s","refreshToken":"%s","expiresAt":%s000,"subscriptionType":"max","scopes":["user:inference"]}}\n' "$2" "$3" "$(($(date +%s) + 2592000))" >"$1/.credentials.json"
+  [ -e "$1/.claude.json" ] || echo '{"oauthAccount":{"emailAddress":"demo-claude@example.invalid"}}' >"$1/.claude.json"
+}
+
+echo "#### a computer where Fleet has worked: node $(node --version)"
+new old 7501; up old || exit 1
+fleet settings set seats.pane_host tmux --because walk | sed -n 1p; fleet settings set beacon_doorbell.min_gap_s 0 --because walk | sed -n 1p
+H=$HOME/.fleet/homes/demo-claude; claude1=$(secret claude) claude2=$(secret refresh) claude3=$(secret anthropic) claude4=$(secret mcp) claude5=$(secret settings)
+codex1=$(secret codex) codex2=$(secret codextoml) own1=$(secret person) netrc=$(secret netrc) url=$(secret url) env1=$(secret env)
+sign_in "$H" "$claude1" "$claude2"
+mkdir -p "$HOME/code" "$T/elsewhere"
+for p in "$HOME/watch" "$HOME/code/demo" "$T/elsewhere/barn"; do git init -q -b main "$p"; echo hi >"$p/README"; git -C "$p" add README; git -C "$p" commit -qm first; done
+git -C "$T/elsewhere/barn" remote add origin "https://x:$url@git.example.invalid/barn.git"; git -C "$T/elsewhere/barn" update-ref refs/remotes/origin/main HEAD
+for p in "$HOME/watch" "$HOME/code/demo" "$T/elsewhere/barn"; do fleet projects add "$p" --name "$(basename "$p")" --trunk refs/heads/main --apply | sed -n 1p; done
+git -C "$HOME/watch" remote add -- origin --mirror=push; git -C "$HOME/code/demo" config -- user.email --unset
+fleet seat add demo-claude --harness claude-native --family claude --project demo --cwd "$HOME/code/demo" --config-home "$H" --room demo --role lead --approve-start | sed -n 1p
+fleet seat add watch-claude --harness claude-native --family claude --project watch --cwd "$HOME/watch" --config-home "$HOME/.fleet/homes/watch-claude" --room watch | sed -n 1p
+printf '#!/bin/sh\n[ "$1" != --version ] || { echo "codex-cli 0.150.0"; exit; }\necho "$@" >>~/codex.args; echo "› "; exec sleep 999\n' >.local/bin/codex; chmod +x .local/bin/codex
+fleet seat add barn-codex --cli codex --family codex --project barn --cwd "$T/elsewhere/barn" --room barn 2>&1 | sed -n 1p
+fleet seat start demo-claude | sed -n 1p
+mkdir -p "$HOME/.fleet/homes/demo-idle-claude"; cp "$H"/.c*.json "$HOME/.fleet/homes/demo-idle-claude"; fleet seat add demo-idle-claude --harness claude-native --family claude --project demo --cwd "$HOME/code/demo" --config-home "$HOME/.fleet/homes/demo-idle-claude" --room demo --approve-start | sed -n 1p
+fleet seat start demo-idle-claude | sed -n 1p; sleep 5; fleet seat stop demo-idle-claude --reason 'the walk' | sed -n 1p
+joined; word=heron$RANDOM; ask "walk-keep $word"
+echo 'oiled' >code/demo/door; git -C code/demo add door; git -C code/demo commit -qm 'oil the door'; echo loose >code/demo/loose
+fleet task add 'paint the shed' --project demo --act 'paint it' --due 2d --criterion 'the shed is green' | grep filed
+fleet task comment task/1 'the green paint is in the cellar' | tail -1
+fleet store add prior shed-friday 'the shed is painted on fridays | 0.9' --source 'the walk, today' 2>&1 | tail -1
+echo '#### made-up keys, where Claude Code, Codex and a person keep theirs; each also said in the talk'
+node -e 'const fs=require("fs"),[h,a,b,c]=process.argv.slice(1);let f=h+"/.claude.json",d=JSON.parse(fs.readFileSync(f));d.primaryApiKey=a;d.mcpServers={x:{type:"http",url:"http://x.invalid",headers:{Authorization:"Bearer "+b}}};fs.writeFileSync(f,JSON.stringify(d));f=h+"/settings.json";d=JSON.parse(fs.readFileSync(f));d.env={...d.env,ANTHROPIC_AUTH_TOKEN:c};fs.writeFileSync(f,JSON.stringify(d))' "$H" "$claude3" "$claude4" "$claude5"
+C=$HOME/.fleet/_global/seats/barn-codex/codex; mkdir -p "$C/sessions/2026/12/30" .codex .claude/projects/-private
+printf '{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"x","account_id":"y"}}\n' "$codex1" | tee .codex/auth.json >"$C/auth.json"
+printf 'model = "gpt"\n[mcp_servers.x.env]\nX_API_KEY = "%s"\n' "$codex2" >>"$C/config.toml"
+sign_in "$HOME/.claude" "$own1" "$own1"; printf 'machine x login y password %s\n' "$netrc" >.netrc
+planted="$claude1 $claude2 $claude3 $claude4 $claude5 $codex1 $codex2 $own1 $netrc $url $env1"
+sid=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).session' .fleet/_global/fleetd-front/seats/demo-claude.json)
+talk=$(ls "$H"/projects/*/"$sid.jsonl") cid=0199a213-81a0-7800-8aa1-bbab2a035a53
+node -e 'const [f,s,w]=process.argv.slice(1);require("fs").appendFileSync(f,JSON.stringify({type:"user",sessionId:s,message:{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"cat says\n"+w+" "+Buffer.from(w).toString("base64")}]}})+"\n")' "$talk" "$sid" "$planted"
+printf '{"type":"session_meta","payload":{"id":"%s"}}\n{"type":"event_msg","payload":{"message":"the barn is RED, and %s"}}\n' $cid "$planted" >"$C"/sessions/2026/12/30/rollout-2026-12-30T08-00-00-$cid.jsonl
+node -e 'const fs=require("fs"),f=process.argv[1],d=JSON.parse(fs.readFileSync(f));d.session=process.argv[2];fs.writeFileSync(f,JSON.stringify(d))' .fleet/_global/fleetd-front/seats/barn-codex.json $cid
+fleet chat post --room demo 'The word for the door is SHED umber.' | cut -c1-60; fleet chat post --room demo "the old passwords were $planted" | cut -c1-60; fleet task comment task/1 "login is $claude1" | tail -1 | cut -c1-60
+# A person's own things, which no pack has any business with.
+echo '{"type":"user","message":{"content":"PERSONAL-own-conversation"}}' >.claude/projects/-private/0199a213-0000-7800-8aa1-bbab2a035a53.jsonl
+cp "$talk" "$(dirname "$talk")/0199a213-1111-7800-8aa1-bbab2a035a53.jsonl"; echo '{"x":"PERSONAL-other-session"}' >>"$(dirname "$talk")/0199a213-1111-7800-8aa1-bbab2a035a53.jsonl"
+echo PERSONAL-diary >diary.txt; fleet seat list
+
+echo '#### packed while it runs'
+X_TOKEN=$env1 "$here/pack" save --here $T/arc; must 'pack save ends 0' test $? = 0
+f=$(ls $T/arc/*.fleetpack); "$here/pack" status --here
+look() { # look FOLDER: which planted values it holds, in three forms
+  local w form; for w in $planted; do for form in "$w" "$(printf %s "$w" | base64 -w0 | tr -d '=')" "$(printf %s "$w" | od -An -tx1 | tr -d ' \n')"; do grep -rqaF -- "$form" "$1" && echo "FOUND $w"; done; done; }
+mkdir $T/o; tail -n +2 "$f" | tar --zstd -xf - -C $T/o; (cd $T/o && find . -type f | sort)
+for b in "$T"/o/projects/*.bundle; do git clone -q --mirror "$b" "$T/o/g" && git -C "$T/o/g" log --all -p >"$b.history"; rm -rf "$T/o/g"; done
+found=$(look $T/o); echo "$found"; must 'no planted key is in the pack' test -z "$found"
+must 'the same look finds them where they are' test "$(look "$HOME" | sort -u | wc -l)" -ge 10
+must 'nothing of the person is in the pack' no grep -rqa PERSONAL $T/o
+must 'the agent'"'"'s conversation is in it' grep -rqa "keeping $word" $T/o/agents/demo-claude/talk
+must 'and the Codex one' grep -rqa 'the barn is RED' $T/o/agents/barn-codex/talk
+sed -n 's/^/  /;1,3p' $T/o/agents/barn-codex/talk/2026/12/30/* | cut -c1-200
+
+fleet seat stop demo-claude --reason walk | tail -1; down old; pkill -f "$HOME/.fleet" ; sleep 1
+if [ -n "${1:-}" ]; then cat "$f" >"$1/${f##*/}"; echo "$reds RED"; exit "$reds"; fi
+
+echo '#### a Fleet that has worked is never opened into'
+mv code watch $T/elsewhere/   # so that no folder is in the way, and only Fleet itself is
+before=$(sums old); "$here/pack" open "$f" --here; must 'refused' test $? != 0; must 'and nothing of it changed' test "$before" = "$(sums old)"
+
+echo '#### a computer with Fleet newly installed, its server started as the installer says'
+new next 7502; up next || exit 1; sleep 5
+"$here/pack" open "$f" --here; must 'refused while the server runs' test $? != 0
+down next; before=$(sums next)
+head -c $(($(stat -c %s "$f") / 2)) "$f" >$T/arc/half; cp "$f" $T/arc/byte; printf X | dd of=$T/arc/byte bs=1 seek=5000 conv=notrunc 2>/dev/null; : >$T/arc/empty
+for d in half byte empty; do "$here/pack" open $T/arc/$d --here; must "$d: refused" test $? != 0; done
+must 'nothing changed' test "$before" = "$(sums next)"
+strange() { # strange WHAT CHANGE [TAR-OPTION...]: the good pack, made up anew with one thing in it that no pack holds
+  local what=$1 change=$2 said; shift 2; rm -rf $T/s $T/s.zst; mkdir $T/s; tail -n +2 "$f" | tar --zstd -xf - -C $T/s; (cd $T/s && eval "$change") || { must "$what: made" false; return; }
+  tar --zstd -cf $T/s.zst "$@" -C $T/s .; { echo "FLEET-PACK 1 $(sha256sum <$T/s.zst | cut -d' ' -f1) $(stat -c %s $T/s.zst)"; cat $T/s.zst; } >$T/arc/strange
+  said=$("$here/pack" open $T/arc/strange --here 2>&1); must "$what: refused" test $? != 0; cut -c1-220 <<<"$said"; must 'for what it holds' grep -qE 'it holds|its own list' <<<"$said"
+}
+strange 'a link out of the folder' 'ln -s /etc/hostname talk/chat/x.jsonl'
+strange 'a link in place of a file' 'rm team.json; ln -s /etc/hostname team.json'
+strange 'a second name of a file' 'ln settings.json talk/again'
+strange 'a pipe' 'mkfifo talk/pipe'
+strange 'a file that runs as its owner' 'chmod 4700 settings.json'
+strange 'a name that leads out' 'echo x >up' -P '--transform=s,^\./up$,../../out,'
+strange 'a name from the root' 'echo x >up' -P "--transform=s,^\./up$,$T/out,"
+strange 'a file it does not name' 'echo {} >talk/chat/more.jsonl'
+strange 'one large file of nothing' 'truncate -s 5G talk/large' -S
+strange 'too many files' 'mkdir many; cd many; seq 200001 | xargs touch'
+must 'nothing changed' test "$before" = "$(sums next)"; must 'and nothing beside it' no test -e $T/out
+rm -rf $T/s $T/s.zst $T/arc/strange
+mkdir -p code/demo; echo mine >code/demo/mine; before=$(sums next)
+"$here/pack" open "$f" --here; must 'a project folder of that name is there: refused' test $? != 0; must 'nothing changed' test "$before" = "$(sums next)"; rm -r code
+ln -s nowhere barn; ln -s nowhere watch; before=$(sums next)   # links to nothing: seen only when the folders are put in place
+"$here/pack" open "$f" --here; must 'stopped while it puts things in place' test $? != 0; must 'nothing changed' test "$before" = "$(sums next)"; rm barn watch
+echo '#### opened'
+"$here/pack" open "$f" --here; must 'pack open ends 0' test $? = 0
+find .fleet barn code -path '*/artifacts' -prune -o -path '*/.git' -prune -o -type f -print | grep -v before-pack | sort | head -60
+must 'what the server had made is kept beside it' sh -c 'ls .fleet/before-pack-*/fleetd-front/admin-key.json >/dev/null'
+must 'the diary stayed at home' no test -e diary.txt
+before=$(sums next); "$here/pack" open "$f" --here; must 'a second open is refused' test $? != 0; must 'nothing changed' test "$before" = "$(sums next)"
+printf '#!/bin/sh\n[ "$1" != --version ] || { echo "codex-cli 0.150.0"; exit; }\necho "$@" >>~/codex.args; echo "› "; exec sleep 999\n' >.local/bin/codex; chmod +x .local/bin/codex
+"$here/pack" wake --here; must 'wake before Fleet runs says so' test $? != 0
+up next || exit 1
+echo '## not signed in yet'; "$here/pack" wake --here; echo "ends $?"; fleet seat list
+sign_in "$HOME/.fleet/homes/demo-claude" made-up made-up   # and the person says yes to the folder, which Claude Code writes down so
+node -e 'const fs=require("fs"),[f,d]=process.argv.slice(1),o=JSON.parse(fs.readFileSync(f));((o.projects??={})[d]??={}).hasTrustDialogAccepted=true;fs.writeFileSync(f,JSON.stringify(o))' "$HOME/.fleet/homes/demo-claude/.claude.json" "$HOME/code/demo"
+echo '## signed in'; "$here/pack" wake --here; echo "ends $?"; fleet seat list
+joined; must 'the one that was stopped stays so' sh -c 'fleet seat list | grep "^demo-idle-claude" && ! tmux has-session -t =seat-demo-idle-claude'
+said=$(ask walk-recall); echo "$said"; must 'the agent knows the word of the old talk' grep -q "kept=$word" <<<"$said"
+fleet chat read --room demo --last 5; must 'the room has the old talk' sh -c 'fleet chat read --room demo --last 50 | grep -q "the old passwords were \*"'
+must 'signed as it was' sh -c '! fleet chat read --room demo --last 60 | grep "\[BAD-SIG" | grep -vq "old passwords"'
+fleet task show task/1 --comments; must 'the task has its number and its comment' sh -c 'fleet task show task/1 --comments | grep -q "in the cellar"'
+must 'the projects are here' sh -c 'git -C code/demo log --format=%s | grep -q "oil the door" && test -f barn/README && fleet projects list | grep -q barn'
+must 'no password in the address of the origin' test "$(git -C barn remote get-url origin)" = https://git.example.invalid/barn.git
+must 'a value that reads like an option is a value' test "$(git -C watch remote get-url origin) $(git -C code/demo config --local user.email)" = '--mirror=push --unset'
+must 'the store' sh -c 'fleet store list prior 2>/dev/null | grep -q shed-friday || grep -rq shed-friday .fleet/_global/priors'
+fleet settings get seats.pane_host; fleet team demo --json | head -c 600; echo; must "the Codex conversation lies in the agent's home" sh -c 'ls .fleet/_global/seats/barn-codex/codex/sessions/2026/12/30/*.jsonl'; cat codex.args
+tail -4 .fleet/_global/fleetd-front/seats/demo-claude.relaunch.log; tail -6 .fleet/homes/demo-claude/stand-in.log | cut -c1-300
+fleet seat stop demo-claude --reason walk | tail -1; down next
+
+echo '#### into one whose server never ran'
+new third 7503; "$here/pack" open "$f" --here >open.log 2>&1; must 'pack open ends 0' test $? = 0; must 'the tasks were taken over' grep -q 'with their old numbers' open.log
+pkill -f $T/ ; echo "$reds RED"; [ "$reds" = 0 ]

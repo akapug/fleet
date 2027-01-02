@@ -2,14 +2,14 @@
 //!
 //! # What this module does NOT cover (named, not silently dropped)
 //!
-//! `calibrate`/`estimate` are ported as pure math (they are pure over the records); their caller
+//! `estimate_from`/`source_size` are ported as pure math (they are pure over the records); their caller
 //! `fold_session` is not.
 //!
 //! # MAP cut (a finding, for the coordinator — budget is too small)
 //!
 //! Every reader in this module that can fail returns a named-unknown answer:
-//! `Known(w)` vs `Unknown(why)` for a value, and [`Hold`] (`Held`/`NotHeld`/`Unreadable`) for a hold.
-//! An unreadable source is `Unknown`/`Unreadable`, never an empty or benign default, and the two never compare equal.
+//! a value beside the `Unknown(why)` that stopped it, and a hold beside its `Unreadable`.
+//! An unreadable source never collapses into an empty or benign default, and the two never compare equal.
 
 use crate::pytext::truthy;
 use crate::Error;
@@ -238,39 +238,6 @@ impl fmt::Display for OverBound {
     }
 }
 
-/// A value read to its answer, or the reason it could not be. `Known` and `Unknown` never compare
-/// equal, even when the unknown's reason is empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Known<T> {
-    Known(T),
-    Unknown(String),
-}
-
-impl<T> Known<T> {
-
-    pub fn known(self) -> Option<T> {
-        match self {
-            Known::Known(v) => Some(v),
-            Known::Unknown(_) => None,
-        }
-    }
-
-    pub fn why(&self) -> Option<&str> {
-        match self {
-            Known::Known(_) => None,
-            Known::Unknown(why) => Some(why),
-        }
-    }
-}
-
-/// A hold decision: held, not held, or the hold could not be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Hold {
-    Held,
-    NotHeld,
-    Unreadable(String),
-}
-
 /// What a fold attempt answers, keeping "nothing to fold" apart from "could not fold".
 #[derive(Debug, Clone, PartialEq)]
 pub enum FoldAnswer {
@@ -320,24 +287,6 @@ pub fn text_of(c: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
-    }
-}
-
-/// `_result_text(b)` — a tool result's text when it is text alone, else `None`.
-pub fn result_text(b: &Value) -> Option<String> {
-    if get_str(b, "type") != Some("tool_result") {
-        return None;
-    }
-    match get(b, "content") {
-        Some(Value::Array(items)) => {
-            if items.iter().all(|x| get_str(x, "type") == Some("text")) {
-                Some(text_of(get(b, "content").unwrap()))
-            } else {
-                None
-            }
-        }
-        Some(Value::String(_)) => Some(text_of(get(b, "content").unwrap())),
-        _ => None,
     }
 }
 
@@ -1022,11 +971,6 @@ pub struct FoldKnobs {
 }
 
 impl FoldKnobs {
-    /// Only a bound: every other knob at the fold's own value.
-    pub fn bound(bound: i64) -> Self {
-        FoldKnobs { bound, ..FoldKnobs::default() }
-    }
-
     pub fn of_job(job: &Value) -> Result<Self, String> {
         let Some(bound) = job.pointer("/knobs/bound").and_then(Value::as_i64) else {
             return Err("the job names no fold bound (knobs.bound)".to_owned());
@@ -1132,9 +1076,7 @@ fn condense_line(kind: &str, source_id: &str, id: &str, text: &str, orig_chars: 
     }
 }
 
-fn one_line_words(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use crate::pytext::one_line as one_line_words;
 
 fn assistant_text_chars(d: &Value) -> usize {
     assistant_texts(d)
@@ -2527,23 +2469,6 @@ pub fn recipe_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
     }
 }
 
-/// `topic_of` — the selection's topic; only the expert recipe takes one, and it requires one.
-pub fn topic_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
-    let sel = selection.unwrap_or(&Value::Null);
-    let recipe = recipe_of(selection)?;
-    let topic = get(sel, "topic");
-    if recipe.as_deref() == Some("expert") {
-        match topic {
-            Some(Value::String(s)) if !s.trim().is_empty() => return Ok(Some(s.trim().to_owned())),
-            _ => return Err(refused("expert recipe requires a non-empty --topic")),
-        }
-    }
-    if topic.map(|t| !t.is_null()).unwrap_or(false) {
-        return Err(refused("--topic is only valid with --recipe expert"));
-    }
-    Ok(None)
-}
-
 
 /// `opening` — the kept head of a journal report: through the end of FOR THE NEXT STEP, else its opening block (at most 40 lines).
 pub fn opening(text: &str, numbered: bool) -> (String, usize, bool) {
@@ -3304,78 +3229,6 @@ pub(crate) fn next_fire(cron: &str, from: i64) -> Option<i64> {
 }
 
 
-/// One fold rung: the knobs a targeted fold tries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Window {
-    pub keep_recent_s: i64,
-    pub keep_recent_tokens: i64,
-    pub collapse_after_s: i64,
-    pub drop_summaries: bool,
-    pub tight: bool,
-}
-
-/// `windows` — the knobs a targeted fold tries, in order, each keeping less than the one before, deduped.
-pub fn windows(
-    keep_recent_s: i64,
-    keep_recent_tokens: i64,
-    collapse_after_s: i64,
-    drop_summaries: bool,
-    tight: bool,
-    recipe: Option<&str>,
-) -> Vec<Window> {
-    let collapse = if collapse_after_s != 0 {
-        collapse_after_s.min(1800)
-    } else {
-        1800
-    };
-    let w0 = Window {
-        keep_recent_s,
-        keep_recent_tokens,
-        collapse_after_s,
-        drop_summaries,
-        tight,
-    };
-    let w1 = Window { drop_summaries: true, ..w0.clone() };
-    let w2 = Window {
-        keep_recent_s: keep_recent_s / 2,
-        keep_recent_tokens: keep_recent_tokens / 2,
-        ..w1.clone()
-    };
-    let w3 = Window {
-        keep_recent_s: keep_recent_s.min(300),
-        keep_recent_tokens: 0,
-        collapse_after_s: collapse,
-        ..w1.clone()
-    };
-    let w4 = Window { tight: true, ..w3.clone() };
-    let mut out = vec![w0, w1, w2, w3, w4];
-    if matches!(recipe, Some("lean") | Some("expert")) {
-        let ws: Vec<Window> = [out[0].clone(), out[2].clone(), out[3].clone()]
-            .into_iter()
-            .map(|w| Window {
-                keep_recent_s: w.keep_recent_s,
-                keep_recent_tokens: w.keep_recent_tokens,
-                ..out[0].clone()
-            })
-            .collect();
-        let mut ws = ws;
-        if recipe == Some("lean") {
-            let last = ws.last().cloned().unwrap();
-            ws.push(Window { tight: true, ..last });
-        }
-        out = ws;
-    }
-    let mut seen: BTreeSet<(i64, i64, i64, bool, bool)> = BTreeSet::new();
-    let mut kept = Vec::new();
-    for w in out {
-        let key = (w.keep_recent_s, w.keep_recent_tokens, w.collapse_after_s, w.drop_summaries, w.tight);
-        if seen.insert(key) {
-            kept.push(w);
-        }
-    }
-    kept
-}
-
 /// `paired` — move interrupted user turns after the matching tool results.
 pub fn paired(records: &[Value], made_at: &str, close: bool, uuid: &dyn Fn() -> String) -> (Vec<Value>, i64, i64) {
     let mut out: Vec<Value> = Vec::new();
@@ -3515,11 +3368,6 @@ pub struct Calibration {
     pub worst: Option<i64>,
 }
 
-/// `calibrate` — fit tokens-per-char and tokens-per-signature-char on the source's own requests.
-pub fn calibrate(src_recs: &[(i64, Value)]) -> Calibration {
-    calibrate_on(src_recs, None, 20)
-}
-
 /// `calibrate(src_recs, least=20, ch=None)` with an optional precomputed chain.
 pub fn calibrate_on(src_recs: &[(i64, Value)], ch: Option<&[&(i64, Value)]>, least: usize) -> Calibration {
     let owned;
@@ -3594,18 +3442,6 @@ pub struct Estimate {
     pub src_chars: i64,
     pub fold_chars: i64,
     pub cal: Calibration,
-}
-
-/// `estimate` — the source's last real request plus the fitted cost of the difference the fold makes.
-pub fn estimate(
-    src_recs: &[(i64, Value)],
-    fold_records: &[Value],
-    coef: Option<f64>,
-    window: f64,
-    pct: f64,
-    max_out: i64,
-) -> Result<Estimate, Error> {
-    estimate_from(&source_size(src_recs, window, pct, max_out)?, fold_records, coef)
 }
 
 /// The source's half of [`estimate`], read from the source records alone: what the harness reads now, the rates fitted on

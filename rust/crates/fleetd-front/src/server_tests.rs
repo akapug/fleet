@@ -630,7 +630,7 @@ fn a_failed_hello_reply_is_unanswered_not_silent() {
     assert_eq!(snapshot.silent_dials, 0);
     assert_eq!(snapshot.unanswered_calls, 1);
     assert_eq!(snapshot.unanswered[0].what, "hello");
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -734,7 +734,7 @@ fn a_stop_drains_and_unlinks_its_own_socket() {
         std::thread::spawn(move || front.serve())
     };
     assert!(front.socket.exists());
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     serving.join().unwrap().unwrap();
     assert!(
         !front.socket.exists(),
@@ -812,7 +812,7 @@ fn until_warm_trims_boot_fragmented_arena_pages() {
     let front = start(&root, &root, Vec::new()).unwrap();
     crate::testwait::until("boot warmup trims", || front.warm_trims.load(std::sync::atomic::Ordering::Relaxed) > 0);
     let trims_after = front.warm_trims.load(std::sync::atomic::Ordering::Relaxed);
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(std::hint::black_box(&pinned).len(), 17);
@@ -843,7 +843,7 @@ fn signal_wait(signal: &Signal, timeout: Duration) -> bool {
     *guard
 }
 
-/// Duty whose `warm` callback exposes whether `fleetd-warm` has finished before `Front::stop()` returns.
+/// Duty whose `warm` callback exposes whether `fleetd-warm` has finished before `Front::stop_within()` returns.
 struct BgProbe {
     warm_entered: Signal,
     warm_done: Signal,
@@ -902,12 +902,12 @@ fn stop_joins_warm_and_census_threads_before_returning() {
     let front = start(&root, &root, vec![probe]).unwrap();
     assert!(signal_wait(&warm_entered, crate::testwait::HANG), "fleetd-warm entered warm()");
     // Nothing releases `warm()` before the join is judged: it parks on a `release` no one sets, so the
-    // thread is still inside `warm()` when `stop()` returns. A `stop()` that never joins it leaves
-    // `warm_exited` false and this fails; a `stop()` that joins it must have woken the thread first.
+    // thread is still inside `warm()` when `stop_within()` returns. A stop that never joins it leaves
+    // `warm_exited` false and this fails; a stop that joins it must have woken the thread first.
     // A timed release would only race the join — and wallclock refuses a rest for exactly that.
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     let warm_done = warm_exited.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(warm_done, "Front::stop must join fleetd-warm before returning");
+    assert!(warm_done, "Front::stop_within must join fleetd-warm before returning");
     // Now let the parked thread go, and wait for it to leave `warm()` rather than leaving the test to
     // end while the thread is still inside it.
     signal_set(&release);
@@ -939,9 +939,9 @@ fn stop_wakes_sleeping_bg_threads_and_allows_immediate_dir_cleanup() {
     let front = start_with_settings(&root, &root, vec![probe], None, None, Some(settings)).unwrap();
     assert!(signal_wait(&warm_entered, crate::testwait::HANG), "fleetd-warm polled once");
     assert!(signal_wait(&warm_done, crate::testwait::HANG), "fleetd-warm finished first pass");
-    front.stop();
-    // The event `stop()` owes, not a bound on how long it takes: both loops wait on `bg_stop` for their
-    // whole poll (`warm_poll` is 60 s above, the census cadence longer still), so a `stop()` that slept
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
+    // The event `stop_within()` owes, not a bound on how long it takes: both loops wait on `bg_stop` for their
+    // whole poll (`warm_poll` is 60 s above, the census cadence longer still), so a stop that slept
     // its way out instead of waking them would leave the handles unjoined, and the estate then still in
     // use by the census thread would not come out.
     let joined = front
@@ -952,7 +952,7 @@ fn stop_wakes_sleeping_bg_threads_and_allows_immediate_dir_cleanup() {
         .all(Option::is_none);
     assert!(
         joined,
-        "Front::stop must wake the sleeping fleetd-warm and fleetd-heap-census and join them before it returns"
+        "Front::stop_within must wake the sleeping fleetd-warm and fleetd-heap-census and join them before it returns"
     );
     std::fs::remove_dir_all(&root).unwrap();
 
@@ -960,7 +960,7 @@ fn stop_wakes_sleeping_bg_threads_and_allows_immediate_dir_cleanup() {
         let dir = private_test_root(&format!("g5bgloop-{i}"));
         std::fs::write(dir.join(crate::settings::SETTINGS_FILE), r#"{"console.enabled": false}"#).unwrap();
         let front = start(&dir, &dir, Vec::new()).unwrap();
-        front.stop();
+        assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -1060,7 +1060,7 @@ fn front_keeps_tls_after_setup_and_releases_it_in_stop_web() {
     drop(stream);
     front.stop_web();
     assert_eq!(TcpStream::connect_timeout(&addr, timeout).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1084,7 +1084,7 @@ fn the_tailnet_page_opens_when_its_address_comes_after_the_start() {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).expect("nobody serves the address that came later");
     assert!(answer.starts_with("HTTP/1.1 403 ") && answer.contains("console.tailnet_peers"), "{answer}");
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1113,6 +1113,6 @@ fn answers_its_own_calls_works_on_deep_socket_path_past_sun_path() {
         !std::path::Path::new(&lock_name).exists(),
         "answers_its_own_calls must not leak own-<pid>.sock.bind.lock"
     );
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     std::fs::remove_dir_all(&base).unwrap();
 }

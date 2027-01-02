@@ -7,14 +7,13 @@ use fleetd_infra::regex::Regex;
 pub use fleetd_infra::shell::quote as shell_quote;
 
 use super::git::{self, show, Repo, GITLINK};
+use fleetd_release::export::private_lists;
 
 const TAG: &str = "[fab secret]";
-pub(crate) const ADMIT_FILE: &str = ".fab/secret-admit";
-const ADMIT_ID_LEN: usize = 12;
+pub(crate) const ADMIT_FILE: &str = private_lists::SECRET_ADMIT;
 
 pub fn line_id(line: &[u8]) -> String {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    fleetd_infra::crypto::sha256_hex(line)[..ADMIT_ID_LEN].to_uppercase()
+    private_lists::line_id(line)
 }
 
 /// A file with a NUL byte in its first 8 KiB, git's own mark of a binary one, is looked at up to so many bytes.
@@ -154,17 +153,17 @@ fn admitted(raw: Vec<u8>, rel: &str, pats: &[(String, Regex)]) -> Result<Admissi
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let bad = || format!("{}:{} is not `<{ADMIT_ID_LEN}-hex-digit line id> <reason>`", show(rel.as_bytes()), n + 1);
-        let split = line.find([' ', '\t']).ok_or_else(bad)?;
-        let (id, rest) = (&line[..split], line[split..].trim_start_matches([' ', '\t']));
-        if id.len() != ADMIT_ID_LEN || !id.chars().all(|c| c.is_ascii_hexdigit()) || rest.is_empty() {
+        // The strict door: EVERY non-comment row must parse as `<12-hex line id> <reason>`, or the
+        // whole admission is UNKNOWN (the shared `private_lists::admit_row` does the parsing).
+        let bad = || format!("{}:{} is not `<{}-hex-digit line id> <reason>`", show(rel.as_bytes()), n + 1, private_lists::ADMIT_ID_LEN);
+        let Some((id, rest)) = private_lists::admit_row(line, private_lists::ADMIT_ID_LEN) else {
             return Err(bad());
-        }
-        if shape(rest, pats).is_some() {
+        };
+        if shape(&rest, pats).is_some() {
             notes.push(format!("{} line {} gives a reason that looks like a key: take it out", show(rel.as_bytes()), n + 1));
             continue;
         }
-        out.insert(id.to_uppercase(), (n + 1, rest.to_owned()));
+        out.insert(id, (n + 1, rest));
     }
     Ok((out, notes))
 }

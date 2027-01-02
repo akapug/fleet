@@ -1146,7 +1146,10 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>, he
         } else if !(ADMIN_FIXED.contains(&name.as_str()) || ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str())
             || is_admin_cache(&name)
             || (lease_locked && name == "locked")) {
-            return Err(Keep::Refused("admin-material", format!("unsupported per-worktree root/state or lock: {name}")));
+            // A plain file there is most often a mark some project's script left: say where it is and what frees the room.
+            let marks = name != "locked" && entry.file_type().is_ok_and(|t| t.is_file());
+            let way = if marks { ": none of git's own files. If a script of yours wrote it, delete that one file and release again" } else { "" };
+            return Err(Keep::Refused("admin-material", format!("unsupported per-worktree root/state or lock: {}{way}", entry.path().display())));
         } else if ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str()) || is_admin_cache(&name) {
             let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
             if !meta.is_file() || meta.nlink() != 1 {
@@ -1333,20 +1336,21 @@ fn write_record(journal: &Path, head: Option<&str>, phase: &str, doc: &Value) ->
 }
 
 /// The completed supersession of a tip that has no room to retire: the same receipt, naming its successor. Nothing is
-/// removed, so nothing is pinned.
-#[allow(clippy::too_many_arguments)] // the store, and the five words of the receipt
-pub(crate) fn file_superseded(st: &Settings, state: &Path, root: &Path, seat: &str, branch: &str, tip: &str, by: &str, reason: &str) -> Result<PathBuf, Keep> {
+/// removed, so nothing is pinned. `proven`: the trunk held the successor, or its row had ended, when this was filed.
+#[allow(clippy::too_many_arguments)] // the store, and the six words of the receipt
+pub(crate) fn file_superseded(st: &Settings, state: &Path, root: &Path, seat: &str, branch: &str, tip: &str, by: &str, reason: &str, proven: bool) -> Result<PathBuf, Keep> {
     let (_, common) = crate::vcs::common_of(root).ok_or_else(|| Keep::Unknown("the repository's git directory does not read".into()))?;
     let journal = intent_dir(&Cx::new(st, state), &common);
     std::fs::create_dir_all(&journal).map_err(io)?;
     let journal = real(&journal)?;
     let doc = json!({"schema": SCHEMA, "phase": "completed", "ts": crate::clock::iso(crate::clock::now()), "disposition": "superseded",
-        "seat": seat, "successor": by, "reason": reason, "refs": [],
+        "seat": seat, "successor": by, "reason": reason, "refs": [], "proven": proven,
         "snapshot": {"head": tip, "branch": format!("refs/heads/{branch}"), "phantom": false, "common": common, "intent_directory": journal}});
     write_record(&journal, Some(tip), "completed", &doc)
 }
 
-/// Positive evidence only: a release, not an intent, by the seat that owes this exact row, as (lane, head, the successor
+/// Positive evidence only: a release, not an intent, by the seat that owes this exact row, or by any agent where the
+/// receipt is proven (a lane of no known seat, `""`, is settled by such a one alone), as (lane, head, the successor
 /// the receipt names). A receipt that names none speaks for a conflict alone; a named one is the caller's to prove.
 /// Read only the candidate heads within the existing retirement bounds.
 /// Unread, legacy, oversized or ambiguous evidence leaves the duty outstanding.
@@ -1358,7 +1362,7 @@ pub fn superseded_tips(
     now: f64,
 ) -> BTreeSet<(String, String, Option<String>)> {
     let mut settled = BTreeSet::new();
-    if rows.is_empty() || seat.is_empty() {
+    if rows.is_empty() {
         return settled;
     }
     let Ok(st) = Settings::load(state) else { return settled };
@@ -1387,7 +1391,8 @@ pub fn superseded_tips(
         remaining -= bytes.len() as u64;
         let Ok(doc) = fleetd_infra::json::decode_strict(&bytes) else { continue };
         let snap = &doc["snapshot"];
-        if doc["schema"] != SCHEMA || doc["phase"] != "completed" || doc["disposition"] != "superseded" || doc["seat"] != seat
+        if doc["schema"] != SCHEMA || doc["phase"] != "completed" || doc["disposition"] != "superseded"
+            || (doc["proven"] != true && (seat.is_empty() || doc["seat"] != seat))
             || snap["head"] != head || snap["phantom"] != false || snap["common"].as_str().map(Path::new) != Some(common)
             || snap["intent_directory"].as_str().map(Path::new) != Some(dir.as_path()) {
             continue;
@@ -1397,6 +1402,7 @@ pub fn superseded_tips(
         let successor = match &doc["successor"] {
             Value::Null => None,
             Value::String(by) if oid(by) => Some(by.clone()),
+            Value::String(by) if by.starts_with("task/") => Some(by.clone()),
             _ => continue,
         };
         let Some(stamp) = doc["ts"].as_str() else { continue };
@@ -1919,7 +1925,7 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// danger: stuck: retire::snapshot spawns ls-files -v --stage -z and --resolve-undo -z twice per room despite already reading admin/index
+    /// danger: revert: retire::snapshot spawns ls-files -v --stage -z and --resolve-undo -z twice per room despite already reading admin/index
     #[test]
     fn retire_snapshot_reads_dirc_index_in_process_without_spawning_ls_files() {
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
@@ -1944,7 +1950,6 @@ mod hardening_w2_tests {
         assert!(execs <= 7, "DIRC v2/v3 index must avoid spawning ls-files -v --stage and --resolve-undo (ran {execs} git execs)");
     }
 
-    /// danger: stuck: retire::unheld streams every branch and remote ref via for-each-ref instead of filtering --points-at
     #[test]
     fn retire_unheld_uses_points_at_instead_of_streaming_all_refs() {
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
@@ -1972,7 +1977,7 @@ mod hardening_w2_tests {
         assert!(delta < 8 * 1024, "unheld for 2 fetched OIDs must not stream all 2000 refs (< 8 KiB, got {delta} B)");
     }
 
-    /// danger: stuck: retire::retire calls snapshot and recorded_homes twice per work.release, re-reading the multi-MiB admin/index and all seat JSON records cold every time
+    /// danger: release: retire::retire calls snapshot and recorded_homes twice per work.release, re-reading the multi-MiB admin/index and all seat JSON records cold every time
     #[test]
     fn retire_snapshot_and_recorded_homes_cache_settled_index_and_seat_records() {
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();

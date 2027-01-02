@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -22,6 +23,7 @@ func TestTheFlagTheKeptClientServesReachesTheKeptClient(t *testing.T) {
 		{"test", "--repo-id", "prj_00", "--", "true"},
 		{"build", "--repo-id", "prj_00", "--", "true"},
 		{"run", "--work-kind", "quick", "--", "true"},
+		{"job", "log", "job_ab", "--offset", "0", "--follow"},
 	} {
 		// The child's -test.run names the child arm, never this test: a test binary that ran this test started another
 		// of itself, and the process bound stopped it at 16,384 processes and 22 GB.
@@ -93,6 +95,105 @@ func keptClient(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return client
+}
+
+// screenRepo is a checkout holding a Go folder with no go.mod of its own, and a patch that applies to its HEAD.
+func screenRepo(t *testing.T) (repo string, diff []byte) {
+	t.Helper()
+	repo = makeGitRepo(t)
+	write := func(name, text string) {
+		t.Helper()
+		file := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("services/gopkg/plain.go", "package gopkg\n")
+	write("services/gopkg/plain_test.go", "package gopkg\n\nimport \"testing\"\n\nfunc TestPlain(t *testing.T) {}\n")
+	commitAll(t, repo)
+	if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte("y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("git", "-C", repo, "diff", "--", "f.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return repo, out
+}
+
+func TestTheHandOffRefusesTheFolderThePlainFormRefuses(t *testing.T) {
+	repo, diff := screenRepo(t)
+	patch := filepath.Join(t.TempDir(), "p.diff")
+	if err := os.WriteFile(patch, diff, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		flag []string
+	}{
+		{"a --patch file", []string{"--patch", patch}},
+		{"a --steps snapshot", []string{"--steps", "3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := append([]string{"test", "--repo", repo}, tc.flag...)
+			said, code := captureStderr(t, append(argv, "--", "services/gopkg"))
+			if code == 0 {
+				t.Fatalf("the folder was spent: exit 0\n%s", said)
+			}
+			if !strings.Contains(said, "is a folder of the repository and not a program") ||
+				!strings.Contains(said, "go test ./services/gopkg/...") {
+				t.Fatalf("the refusal is not the plain form's: %s", said)
+			}
+		})
+	}
+	// A program of PATH still passes the screen to the client.
+	said, _ := captureStderr(t, []string{"test", "--repo", repo, "--patch", patch, "--", "bash", "-c", "true"})
+	if strings.Contains(said, "folder of the repository") {
+		t.Fatalf("a program was refused as a folder: %s", said)
+	}
+}
+
+// A `--patch -` is read once here for the screen; the argv the client is handed names a file holding the same bytes,
+// so the client reads them again.
+func TestKeptScreenReadsAPatchOnStandardInput(t *testing.T) {
+	repo, diff := screenRepo(t)
+	old := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(diff); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = r
+	defer func() { os.Stdin = old }()
+	runArgv, restore, why := keptScreen("TEST", []string{"--repo", repo, "--patch", "-", "--", "services/gopkg"})
+	if restore != nil {
+		defer restore()
+	}
+	if !strings.Contains(why, "go test ./services/gopkg/...") {
+		t.Fatalf("the patch on stdin was not read for the screen: %q", why)
+	}
+	i := slices.Index(runArgv, "--patch")
+	if i < 0 || i+1 >= len(runArgv) || runArgv[i+1] == "-" {
+		t.Fatalf("the argv still names stdin: %q", runArgv)
+	}
+	got, err := os.ReadFile(runArgv[i+1])
+	if err != nil || string(got) != string(diff) {
+		t.Fatalf("the staged patch is not the stdin bytes: %v", err)
+	}
+	if restore == nil {
+		t.Fatal("no restore for the staged patch")
+	}
 }
 
 // A follow starts its own binary with two arguments: wait-carrier SOCKET. Empty stdin

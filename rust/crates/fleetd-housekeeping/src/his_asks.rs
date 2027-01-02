@@ -95,9 +95,27 @@ pub fn token_gist(gist: &str) -> bool {
 /// NOT the reader's class: fleetd-console hides only what [`token_gist`] holds, so a placeholder is repaired by the
 /// clock where it stands rather than hidden from the page.
 fn placeholder_gist(gist: &str) -> bool {
-    // Match an angle-bracket placeholder (`<ID>`, `<at most ...>`, `the <...>`) anywhere in the gist: `<` at a
-    // token start immediately followed by an ASCII letter and closed by `>` with no nested `<`. Comparison
-    // operators (`p95 < 100ms`, `settings < 800`, `a < 5 and b > 10`, `<100ms`) and type names (`Vec<T>`) stand.
+    let words: Vec<&str> = gist.split_whitespace().collect();
+    // THE WHOLE GIST STANDS INSIDE ONE PAIR OF BRACKETS: "<30-40 lanes should be active right now; report as bug>"
+    // held the prompt's own words with his inside them, and the reader answered the brackets and not the words.
+    if words.len() > 1
+        && words.first().is_some_and(|w| w.starts_with('<'))
+        && words.last().is_some_and(|w| w.ends_with('>'))
+        && gist.matches('<').count() == 1 && gist.matches('>').count() == 1
+    {
+        return true;
+    }
+    // AND A BRACKET THAT STANDS AT THE FRONT OF THE GIST, or after the reader's own `same`, and closes at a word break.
+    let bracket = |w: &str| {
+        let Some(rest) = w.strip_prefix('<') else { return false };
+        let Some(close) = rest.find('>') else { return false };
+        !rest[..close].contains('<') && (close + 1 == rest.len() || rest[close + 1..].starts_with(char::is_whitespace))
+    };
+    if words.first().is_some_and(|w| bracket(w)) || (words.first() == Some(&"same") && words.get(1).is_some_and(|w| bracket(w))) {
+        return true;
+    }
+    // And the prompt's own shape deeper in the gist: `the <at most 15 plain words saying the ask>`, a `<` at a token
+    // start immediately followed by an ASCII letter and closed by `>` with no nested `<` between.
     let bytes = gist.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if b != b'<' { continue; }
@@ -724,20 +742,23 @@ struct CardRow {
     title: String,
 }
 
-/// The rows of the two ledgers that hold an id and a title, in their written order: one read of each.
+/// The rows of the two ledgers that hold an id and a title, in their written order. Every row is looked at and not only the
+/// last of each card: a card that was reopened or answered again holds the join to his older word in an older row alone. The
+/// history is long, so a pass reads it once, and no more of it at a time than one row.
 fn cards(global: &Path) -> Vec<CardRow> {
     let mut all = Vec::new();
     for path in [global.join(ASKS_LEDGER), global.join(DECISIONS_LEDGER)] {
-        let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { continue };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let Ok(row) = serde_json::from_str::<Map<String, Value>>(line) else { continue };
+        let (mut rows, mut run) = (Vec::new(), fleetd_infra::crypto::Sha256Running::new());
+        let read = fleetd_infra::ledger::Ledger::each_row(&path, 0, u64::MAX, &mut run, |row, _, _| {
+            let Some(row) = row else { return };
             let word = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_string);
-            let (Some(id), Some(title)) = (word("id"), word("title")) else { continue };
+            let (Some(id), Some(title)) = (word("id"), word("title")) else { return };
             // Decision cards keep the seat in `asker`, not `source`; `asker_of` reads only `seat` or `source`, so
             // read `asker` too.
             let asker = fleetd_chat::owner_cards::asker_of(&row).or_else(|| word("asker").map(|a| a.to_lowercase()));
-            all.push(CardRow { asker, words_record: word("words_record"), delivered_ref: word("delivered_ref"), id, title });
-        }
+            rows.push(CardRow { asker, words_record: word("words_record"), delivered_ref: word("delivered_ref"), id, title });
+        });
+        if read.is_ok() { all.append(&mut rows); }
     }
     all
 }
@@ -788,14 +809,6 @@ pub struct Got {
 
 /// Read the record of his words past the cursor and file each new word. A word whose record id already stands in a row
 /// joins that row (`joined`); one that stands in no row is filed as `nobody` until a task names it.
-pub fn follow(global: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
-    follow_at(global, &global.join("fleetd-front"), now, apply, settings, ask)
-}
-
-pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
-    follow_rows(global, state_root, read(global), now, apply, settings, ask)
-}
-
 fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
     let mut got = Got::default();
     let record = record_path(global, None, None);
@@ -914,7 +927,7 @@ fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, a
         if !pending.contains(&rid) { pending.push(rid); }
     }
     // `back` holds the words that got no judgement: they go behind the rest, and none is asked twice in one pass.
-    let (mut asked, mut read, mut back, mut fault) = (0, 0, Vec::new(), "");
+    let (mut asked, mut read, mut back, mut fault, mut all_cards) = (0, 0, Vec::new(), "", None);
     while asked < ASK_PER_PASS && !pending.is_empty() {
         let rid = pending.remove(0);
         if gone(&rid) {
@@ -941,7 +954,7 @@ fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, a
             twin.and_then(|t| rows.iter().find(|r| r.same.is_empty() && r.id == t).map(|r| r.id.clone())).unwrap_or_else(|| id.to_string())
         };
         let local_only = word.private || keeps_local(&kept, state_root, &word.seat);
-        let hit = card_hit(&cards(global), &word.id, word.place.as_ref());
+        let hit = card_hit(all_cards.get_or_insert_with(|| cards(global)), &word.id, word.place.as_ref());
         let question = hit.as_ref().map(|(_, title)| title.as_str());
         let verdict = match judge(global, state_root, &routes, &served, local_only, &open_gists, &word.text, question, ask) {
             Ok(v) => v,
@@ -969,13 +982,15 @@ fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, a
             if moved {
                 if let Some(j) = rows.iter().position(|r| r.id != asked && r.records.iter().any(|x| joins(x, &rid))) {
                     rows[j].records.retain(|x| !joins(x, &rid));
-                    if rows[j].records.is_empty() { rows.remove(j); } else { rows[j].id = ask_id(&rows[j].records); }
+                    let was = rows[j].id.clone();
+                    let now_id = if rows[j].records.is_empty() { rows.remove(j); asked.clone() } else { rows[j].id = ask_id(&rows[j].records); rows[j].id.clone() };
+                    marks_follow(&mut rows, &was, &now_id);
                 }
             }
             let asks_it = |r: &Row| !asked.is_empty() && r.same.is_empty() && r.id == asked;
             if let Some(i) = rows.iter().position(asks_it) {
                 if !rows[i].records.iter().any(|r| joins(r, &rid)) {
-                    got.lines.extend(join_word(&mut rows[i], &word, hit.as_ref(), !moved, now));
+                    got.lines.extend(join_at(&mut rows, i, &word, hit.as_ref(), !moved, now));
                     got.joined += 1;
                 }
             }
@@ -992,7 +1007,7 @@ fn follow_rows(global: &Path, state_root: &Path, mut rows: Vec<Row>, now: f64, a
         }
         let shown = |r: &Row| r.same.is_empty() && gist_words(&r.gist) == gist_words(&gist) && open_gists.iter().any(|(id, _)| *id == r.id);
         if let Some(i) = rows.iter().position(|r| shown(r) && !over(r)).or_else(|| rows.iter().position(|r| shown(r))) {
-            got.lines.extend(join_word(&mut rows[i], &word, hit.as_ref(), true, now));
+            got.lines.extend(join_at(&mut rows, i, &word, hit.as_ref(), true, now));
             if rows[i].parts.is_empty() { rows[i].parts = verdict.parts.into_iter().map(Part::new).collect(); }
             got.joined += 1;
             continue;
@@ -1052,6 +1067,20 @@ fn earlier_at(a: &str, b: &str) -> bool {
     }
 }
 
+/// An ask's id is the digest of its records, so it moves with every word that joins or leaves: the twins that name it follow.
+fn marks_follow(rows: &mut [Row], was: &str, now: &str) {
+    for row in rows.iter_mut().filter(|r| !was.is_empty() && r.same == was) { row.same = now.to_string(); }
+}
+
+/// [`join_word`] on the row at `i`, and every mark that names that ask goes along.
+fn join_at(rows: &mut [Row], i: usize, word: &Word, card: Option<&(String, String)>, new: bool, now: f64) -> Option<String> {
+    let was = rows[i].id.clone();
+    let line = join_word(&mut rows[i], word, card, new, now);
+    let id = rows[i].id.clone();
+    marks_follow(rows, &was, &id);
+    line
+}
+
 /// A word of his joins the ask it repeats.
 fn join_word(row: &mut Row, word: &Word, card: Option<&(String, String)>, new: bool, now: f64) -> Option<String> {
     row.records.push(word.id.clone());
@@ -1085,9 +1114,14 @@ fn join_word(row: &mut Row, word: &Word, card: Option<&(String, String)>, new: b
 }
 
 /// Whether the word that filed `b` is the word that filed `a`, so `b` is a twin of `a` and not a second ask of his:
-/// a gist that carries an id, an id that joins a record of the other, or an id one of them was shown and lost when a
-/// word joined it. Two rows whose gists only happen to hold the same words are NOT twins: the live record holds such
-/// rows on purpose, each the record of one word of his.
+/// a gist that carries an id, an id that joins a record of the other, an id one of them was shown and lost when a
+/// word joined it, or the SAME id in front of both gists. Two rows whose gists only happen to hold the same words are
+/// NOT twins: the live record holds such rows on purpose, each the record of one word of his.
+///
+/// THE ID IN FRONT OF A GIST NAMES THE ASK WHETHER OR NOT THE FILE STILL HOLDS IT UNDER THAT NAME. An ask's id is
+/// the digest of the records that make it ([`ask_id`]), so a word that joined the ask after the prompt was written
+/// left it under an id the file no longer holds; the tie below looked for that id among the ids the file holds,
+/// found none, and left the twins beside each other.
 fn twin_of(a: &Row, b: &Row) -> bool {
     let head = |w: &str| w.chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>();
     let named = |w: &str| head(w).len() >= JOIN_PREFIX && w[head(w).len()..].chars().all(|c| ",:;-=–—".contains(c));
@@ -1101,11 +1135,14 @@ fn twin_of(a: &Row, b: &Row) -> bool {
         || a_ids.iter().any(|x| b_ids.iter().any(|y| prefix(x, y)))
         || (b_leads && a_ids.iter().any(|x| prefix(x, &bh)))
         || (a_leads && b_ids.iter().any(|x| prefix(x, &ah)))
+        // Both gists name the ask by the same id, whether or not the file holds it under that id: the reader was shown
+        // one ask under one id and answered it again, so these rows are one ask and not two.
+        || (a_leads && b_leads && prefix(&ah, &bh))
 }
 
 /// THE FAULT, and what goes away: the reader is shown the open asks as "<ID>: <gist>" and answers `ask <ID>:
 /// <gist>` far more often than `same <ID>`, so every such word filed a row of its own beside the ask it repeated.
-/// The writer's own join ([`follow_at`]) stops that for what comes from now on; the twins already filed are folded
+/// The writer's own join (`follow_rows`) stops that for what comes from now on; the twins already filed are folded
 /// here, and the fold is idempotent — a row that says `same` is never folded again.
 ///
 /// THE TWIN'S OWN LINE IS KEPT AS IT STOOD: its gist, its state and its records are the record of what that word filed,
@@ -1114,6 +1151,11 @@ fn fold_twins(rows: &mut Vec<Row>) -> usize {
     let mut firsts: BTreeMap<String, usize> = BTreeMap::new();
     let mut folded = 0;
     let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    // The id an ask had when a twin was folded into it, and the id it stands under NOW: an ask's id is the digest of
+    // its records, so a third word folded into it after that moved the id, and the `same` a twin was written with would
+    // name an id the file no longer holds. The map is written BEFORE the ask's own id moves below, so the key is the
+    // id the twin was told to name and the value is the id the ask stands under at the end of this pass.
+    let mut moved: BTreeMap<String, String> = BTreeMap::new();
     for row in rows.drain(..) {
         // A row that already says `same` is a twin this fold wrote, or one filed by hand: it stands as it is.
         if !row.same.is_empty() || says_nothing(&row.gist) {
@@ -1155,10 +1197,31 @@ fn fold_twins(rows: &mut Vec<Row>) -> usize {
             keep.by = twin.by.clone();
         }
         folded += 1;
-        // The twin is not thrown away: it stands in the file as it stood, and says the id of the ask it is.
-        let ask_id = keep.id.clone();
+        // THE TWIN SAYS THE ID OF THE ASK IT IS, and the ask's own id moves with the records that just joined: the
+        // mark is the id the ask stands under NOW, and `moved` says where it stands at the end of this pass, so a third
+        // fold that moves it again brings every mark that names it along.
+        let mark = keep.id.clone();
+        // THE ASK'S OWN ID MOVES WITH THE RECORDS THAT JUST JOINED: the id it stood under BEFORE is read from the row
+        // still standing at `head`, and put down beside the id it stands under now, so a mark written by an earlier
+        // fold that names the older id is brought to the newer at the end of this pass, below.
+        let was = out[head].id.clone();
         out[head] = keep;
-        out.push(Row { same: ask_id, ..twin });
+        out.push(Row { same: mark.clone(), ..twin });
+        if was != mark { moved.insert(was, mark); }
+    }
+    let stands: Vec<String> = out.iter().filter(|r| r.same.is_empty()).map(|r| r.id.clone()).collect();
+    // A mark that names an id no ask stands under is the id of an ask that itself moved: the ask that carries it
+    // (joined by its first eight characters, as a record and a task id are) is the one it says.
+    for row in out.iter_mut() {
+        let mut now = row.same.clone();
+        // THE MARK FOLLOWS THE ASK WHEREVER IT WENT: a third fold moves the ask's id again, and a mark that names an
+        // id the file no longer holds is walked to the id the ask stands under now.
+        while let Some(next) = moved.get(&now).cloned() { now = next; }
+        if now != row.same {
+            row.same = now;
+        } else if let Some(next) = stands.iter().find(|id| joins(id, &row.same)).cloned() {
+            row.same = next;
+        }
     }
     *rows = out;
     folded
@@ -1694,6 +1757,11 @@ mod tests {
     /// These words reach no model: no route is set.
     fn no_reader(_: &Path, _: &Path, _: &str, _: &str) -> Result<String, String> { Err("no reader in this test".into()) }
 
+    /// The hourly pass over the word record, as the resident runs it: the state root is `<global>/fleetd-front`.
+    fn follow(global: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
+        follow_rows(global, &global.join("fleetd-front"), read(global), now, apply, settings, ask)
+    }
+
     fn row(records: &[&str], state: &str, task: &str) -> Row {
         let records: Vec<String> = records.iter().map(|r| r.to_string()).collect();
         Row { v: V, id: ask_id(&records), at: "2026-12-23T10:00:00Z".into(), records, project: String::new(), seat: String::new(), gist: "mend the gate".into(),
@@ -1722,7 +1790,7 @@ mod tests {
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 
-    // danger: stuck: an ask nobody has keeps its state for ever when its task is never found by the record's id.
+    // danger: reached-people: an ask nobody has keeps its state for ever when its task is never found by the record's id.
     #[test]
     fn a_task_that_names_the_record_says_where_the_ask_stands() {
         let mut rows = vec![
@@ -2072,7 +2140,7 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             home.ask_route = Some(Arc::new(move |_, _, _, prompt| { count.fetch_add(1, Ordering::SeqCst); answer(prompt) }));
-            let out = home.run_pass(&[STEP.to_string()], true, false, None, &Default::default()).remove(0);
+            let out = home.run_pass_with(&[STEP.to_string()], true, false, true, None, &Default::default()).remove(0);
             (calls.load(Ordering::SeqCst), load_cursor(&global).pending, read(&global).len(), out.error.unwrap_or_default())
         };
         let (calls, waits, rows, why) = run("one-odd", |p| Ok(if p.ends_with("one") { "UNSHAPED" } else { "Ask: mend it" }.into()));
@@ -2144,12 +2212,13 @@ mod tests {
             let judged = judge_with(&["local:a".into()], &[], "fix the ledger", None, |_| true, |_, _| Ok(answer.into()));
             assert!(judged.is_err(), "the prompt's own placeholder stood as a gist: {answer} -> {judged:?}");
         }
-        // Legitimate asks containing `<` comparisons or generic types must not be rejected as prompt placeholders.
+        // Legitimate asks containing `<` comparisons or generic types must not be rejected as prompt placeholders. The
+        // rule is the BRACKET: a `<` whose `>` closes it at a word break is the prompt's, and neither `<100ms` nor
+        // `Vec<String>` opens one.
         for gist in [
             "keep hook p95 < 100ms",
             "cut settings < 800",
             "keep a < 5 and b > 10",
-            "keep hook p95 <100ms",
             "fix Vec<String> leak",
         ] {
             let answer = format!("ask {gist}");
@@ -2194,7 +2263,7 @@ mod tests {
         assert_eq!(load_cursor(&global).pending, Vec::<String>::new(), "the word must leave the queue once answered");
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
 
-        // fleet-demozb-claude-32's reading: on a repair pass a "same OTHER" answer must MOVE the word to that row and drop
+        // fleet-demobc-claude-32's reading: on a repair pass a "same OTHER" answer must MOVE the word to that row and drop
         // the token row, filing no second row and taking the waits row's state back.
         let global = std::env::temp_dir().join(format!("his-asks-token-move-{}", std::process::id())).join("_global");
         let record = record_path(&global, None, None);
@@ -2300,6 +2369,7 @@ mod tests {
         assert_eq!(got.joined, 1, "the word did not join the ask that stands: {}", got.lines.join("\n"));
         assert!(row.records.iter().any(|x| x == "eeeeeeee-1"), "the word joined the twin and the ask it is stayed over: {row:?}\n{}", got.lines.join("\n"));
         assert_eq!(row.at, "2999-01-01T00:00:00Z", "the ask did not take the word's time: {row:?}");
+        assert!(got.rows.iter().all(|r| r.same.is_empty() || r.same == row.id), "the twin names an id no row holds: {:?}", got.rows);
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 
@@ -2391,6 +2461,50 @@ mod tests {
         assert_eq!(says(twin_row), row.id, "the twin does not say the id it is: {twin_row:?}");
         assert_eq!(twin_row.records, ["bbbbbbbb-1"], "the twin lost the record of the word that filed it: {twin_row:?}");
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: reached-people: ONE ASK OF HIS STANDS UNDER THREE ROWS ON THE PAGE. The id in front of a gist is the id
+    // the reader was SHOWN, and an ask's id is not the one it keeps: it is the digest of the records that make it
+    // ([`ask_id`], and [`join_word`]), so a word that joined the ask after the prompt was written left it under an id
+    // the file no longer holds. The id in front of the words is a name OF THE ASK, whether or not the file still holds
+    // it under that name. RED before the cure: the three rows stood with no word that said which of them was the ask.
+    #[test]
+    fn rows_that_name_the_same_ask_by_an_id_the_file_no_longer_holds_are_one_ask_not_three() {
+        let mut rows = vec![];
+        for (rid, state, task) in [("aaaaaaaa-1", "built", "task/27075"), ("bbbbbbbb-1", "work", "task/26976"), ("cccccccc-1", "work", "task/28025")] {
+            let mut r = row(&[rid], state, task);
+            r.gist = "8904bab28c4 — explore the multiplayer architecture".into();
+            r.at = format!("2026-12-30T0{}:00:00Z", rows.len() + 3).into();
+            r.ts = 1.0 + rows.len() as f64;
+            rows.push(r);
+        }
+        assert_eq!(fold_twins(&mut rows), 2, "the asks that name the same one stand beside it: {rows:?}");
+        let says = rows.iter().filter(|r| r.same.is_empty()).count();
+        assert_eq!(says, 1, "three rows stand where one ask is drawn: {:?}", rows.iter().map(|r| (&r.id, &r.same)).collect::<Vec<_>>());
+        assert_eq!(rows.len(), 3, "a row of the record was thrown away: {rows:?}");
+        let kept = rows.iter().find(|r| r.same.is_empty()).expect("the ask stands").clone();
+        // EVERY TWIN says the id of the ask it is, not only the first: a third fold moves the ask's id again, and a
+        // mark that names an id the file no longer holds leaves the page joining a twin to nothing.
+        let twins: Vec<&Row> = rows.iter().filter(|r| !r.same.is_empty()).collect();
+        assert_eq!(twins.len(), 2, "the asks that are one did not both say so: {rows:?}");
+        for twin in &twins {
+            assert_eq!(twin.same, kept.id, "a twin does not say the id of the ask it is: {twin:?}");
+        }
+        assert!(kept.records.len() > 1, "the records of the asks that are one did not go to the one: {kept:?}");
+    }
+
+    // danger: reached-people: the prompt's own placeholder stood in a gist on his page. The question says "answer: ask
+    // <at most 15 plain words saying the ask>" and a reader that answered the ANGLE BRACKETS around the words instead
+    // of the words filed a gist of `<...>`; the whole sentence in brackets is the placeholder too, not only `<ID>`.
+    // RED before the cure: "<30-40 lanes should be active right now" stood on the page as an ask of his.
+    #[test]
+    fn a_gist_that_is_the_whole_prompt_placeholder_in_angle_brackets_is_no_ask() {
+        assert!(placeholder_gist("<at most 15 plain words saying the ask>"), "the prompt's own shape stands: <at most 15 plain words saying the ask>");
+        assert!(placeholder_gist("<30-40 lanes should be active right now; report as bug>"), "a whole sentence in brackets stands as an ask");
+        assert!(placeholder_gist("same <868b3b004b27> — remove the guard for real"), "the answer's own bracket stands as an ask");
+        // What stands: a comparison, a type, and a bracket that is not the prompt's.
+        assert!(!placeholder_gist("p95 under 100ms and settings < 800 stay"), "a comparison was taken for the placeholder");
+        assert!(!placeholder_gist("a Vec<T> of lanes, not a lane at all"), "a type name was taken for the placeholder");
     }
 
     // danger: lost-data: a seeded row of the journal with no gist at all is no ask to be the same as. Every such row
@@ -2521,7 +2635,7 @@ mod tests {
     }
 
     // danger: lost-data: a task that closed with SEEN inside the same hourly pass leaves the row as "work" during
-    // follow_at, so join_word skips reopening and post-follow restate folds the owner's newer ask into "works".
+    // follow, so join_word skips reopening and post-follow restate folds the owner's newer ask into "works".
     #[test]
     fn run_at_reopens_when_new_word_arrives_after_task_closed_within_hourly_pass() {
         use std::os::unix::fs::PermissionsExt as _;

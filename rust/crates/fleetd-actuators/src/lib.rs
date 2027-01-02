@@ -26,11 +26,16 @@ mod elder;
 pub use elder::Elder;
 pub mod fire;
 mod cure_beside;
+mod cure_context;
+mod cure_diff;
 mod cure_edits;
+mod cure_fab;
+mod cure_judge;
 mod cure_land;
 pub mod cure_rules;
 pub mod cure_up;
 pub mod fire_cure;
+mod land_red;
 pub mod notify_cli;
 pub mod obligation_digest;
 mod reflex;
@@ -185,18 +190,8 @@ impl Duty14Context {
         self
     }
 
-    pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.env.insert(k.into(), v.into());
-        self
-    }
-
     pub fn with_stdin(mut self, stdin: impl Into<String>) -> Self {
         self.stdin = stdin.into();
-        self
-    }
-
-    pub fn with_now(mut self, ts: u64) -> Self {
-        self.now_override = Some(ts);
         self
     }
 }

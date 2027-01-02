@@ -242,6 +242,25 @@ impl Default for Sha256Running {
     }
 }
 
+/// The tail bytes hashed by [`tail_sha256`]: the last 4 KiB up to the offset.
+pub const TAIL_HASH_BYTES: usize = 4096;
+
+/// SHA-256 of the last [`TAIL_HASH_BYTES`] bytes of `file` ending at `end_offset` (the whole file when it is
+/// shorter). `end_offset` 0 hashes the empty input. The four caches that verify an append-only file's tail
+/// against what they read call this one function.
+pub fn tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
+    use std::io::{Read, Seek, SeekFrom};
+    if end_offset == 0 {
+        return Ok(sha256(&[&[]]));
+    }
+    let tail_len = usize::try_from(end_offset.min(TAIL_HASH_BYTES as u64)).unwrap_or(TAIL_HASH_BYTES);
+    let start = end_offset.saturating_sub(tail_len as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; TAIL_HASH_BYTES];
+    file.read_exact(&mut buf[..tail_len])?;
+    Ok(sha256(&[&buf[..tail_len]]))
+}
+
 pub fn sha512(parts: &[&[u8]]) -> [u8; 64] {
     let mut hasher = Sha512::new();
     for part in parts {

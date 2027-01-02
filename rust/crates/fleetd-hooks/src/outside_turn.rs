@@ -9,16 +9,13 @@ use std::path::{Path, PathBuf};
 use fleetd_infra::outside::{self, Handed};
 use serde_json::{json, Map, Value};
 
+use crate::facts::setting;
 use crate::host::FactHost;
 
 /// What a turn called for from outside may do; owner-only.
 pub const SETTING_KEY: &str = "hooks.foreign_turn_allows";
 /// The guard's id: the friction ledger counts it so, and the owner's Guards page names it.
 pub use fleetd_infra::outside::RULE;
-
-fn setting<'s>(settings: &'s BTreeMap<String, Value>, key: &str) -> Option<&'s Value> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key))
-}
 
 fn words(settings: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
     setting(settings, key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|w| w.trim().to_owned()).collect()
@@ -32,7 +29,7 @@ pub(crate) fn kinds(global: &Path, settings: &BTreeMap<String, Value>) -> Option
 /// Whose words stand in a turn: the marks, or why they do not read.
 pub(crate) type Marks = Result<Vec<Handed>, String>;
 
-/// The task ids of the reports a prompt brings, a helper's or a background command's.
+/// The task ids of the reports a prompt brings.
 fn reports(prompt: &str) -> impl Iterator<Item = &str> {
     let notice = prompt.trim_start().starts_with("<task-notification");
     prompt.split("<task-id>").skip(1).filter_map(move |rest| rest.split_once("</task-id>").map(|(id, _)| id.trim())).filter(move |_| notice)
@@ -43,11 +40,7 @@ pub(crate) fn begins(global: &Path, seat: &str, payload: &Map<String, Value>) ->
     let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
     let prompt = text("prompt").unwrap_or("");
     outside::began(global, seat, text("session_id"), text("prompt_id"), prompt)?;
-    for helper in reports(prompt) {
-        for mark in outside::standing(global, seat, Some(helper))? {
-            outside::hand(global, seat, mark, true)?;
-        }
-    }
+    for helper in reports(prompt) { outside::carry(global, seat, Some(helper), None, false, false, false)?; }
     Ok(())
 }
 
@@ -66,43 +59,38 @@ pub(crate) fn marks(global: &Path, seat: &str, helper: Option<&str>, payload: &M
     Ok(marks)
 }
 
-/// The marks of a turn, or of a helper's (`from`), a member's too. Ones that cannot be told count.
-fn all_marks(global: &Path, seat: &str, from: Option<&str>) -> Vec<Handed> {
-    outside::standing(global, seat, from).unwrap_or_else(|_| vec![outside::unknown("a room that cannot be told", false)])
-}
-
 /// Words go to who works on after this call, and the marks of who sends them go along: to a helper that runs already, or from
 /// one to its agent, whose next turn they open. Why they may not go: to another session no mark follows.
 pub(crate) fn words_go(global: &Path, seat: &str, from: Option<&str>, to: &str) -> Option<String> {
-    let marks = all_marks(global, seat, from);
-    if marks.is_empty() { return None; }
     if to.contains([':', '/']) {
-        return Some(format!("[fleet {RULE}] REFUSED: {}. Left undone: {ELSEWHERE}: fleet chat dm AGENT 'TEXT'.", outside::asked(&Ok(marks))));
+        let marks = outside::standing(global, seat, from);
+        return (!matches!(&marks, Ok(rows) if rows.is_empty())).then(|| format!("[fleet {RULE}] REFUSED: {}. Left undone: {ELSEWHERE}: fleet chat dm AGENT 'TEXT'.", outside::asked(&marks)));
     }
-    if from.is_none() || to != "main" { inherit(global, seat, to, &marks, true); return None; }
-    for mark in marks {
-        if let Err(why) = outside::hand(global, seat, Handed { opens: true, ..mark }, true) { eprintln!("fleetd: a helper's words to {seat} bring a wish from outside, and its mark was not written ({why}); its calls count as marked"); }
-    }
+    go_along(global, seat, from, Some(to).filter(|to| *to != "main"), false);
     None
 }
 
-/// Whether the command left running only waits for our chat: each row it brings bears its own mark, so it bears none of the turn that
-/// started it. One command and nothing beside it, asking this Fleet with the agent's own key.
-pub(crate) fn waits_for_our_chat(payload: &Map<String, Value>) -> bool {
-    let line = payload.get("tool_input").and_then(|input| input.get("command")).and_then(Value::as_str).unwrap_or("");
-    let lines = plain(fleetd_chat::delivery::without_own_call(line)).unwrap_or_default();
-    let [words] = lines.as_slice() else { return false };
-    words.iter().take(3).map(String::as_str).eq(["fleet", "chat", "wait"])
-        && !words.iter().any(|w| ["sock", "key-file"].iter().any(|other| w.starts_with('-') && w.trim_start_matches('-').starts_with(other)))
+/// With --replace another name retires that seat's watch rather than arming ours (runChatWait).
+/// Go accepts either dash count and both value forms. An omitted name uses the caller's own key.
+fn own_wait(options: &[String], seat: &str) -> bool {
+    for (i, word) in options.iter().enumerate() {
+        let Some(flag) = word.strip_prefix('-') else { continue };
+        let flag = flag.trim_start_matches('-');
+        if flag.starts_with("sock") || flag.starts_with("key-file") { return false; }
+        let (name, value) = flag.split_once('=').map_or((flag, None), |(n, v)| (n, Some(v)));
+        if name == "seat" && !value.or_else(|| options.get(i + 1).map(String::as_str)).is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(seat)) {
+            return false;
+        }
+    }
+    true
 }
 
-/// A helper starts, or a command is left running, while its seat's turn stands under these marks: they are its own from here on.
-/// `acts`: it works on by itself, a command left running does not.
-pub(crate) fn hand_on(global: &Path, seat: &str, helper: &str, acts: bool) { inherit(global, seat, helper, &all_marks(global, seat, None), acts); }
+/// A helper starts while its seat's turn stands under these marks: they are its own from here on.
+pub(crate) fn hand_on(global: &Path, seat: &str, helper: &str) { go_along(global, seat, None, Some(helper), true); }
 
-fn inherit(global: &Path, seat: &str, helper: &str, marks: &[Handed], acts: bool) {
-    if let Err(why) = outside::inherit(global, seat, helper, marks, acts) {
-        eprintln!("fleetd: a helper of {seat} started in a turn asked for from outside, and its mark was not written ({why}); its calls count as marked");
+fn go_along(global: &Path, seat: &str, from: Option<&str>, to: Option<&str>, started: bool) {
+    if let Err(why) = outside::carry(global, seat, from, to, to.is_none(), true, started) {
+        eprintln!("fleetd: words asked for from outside go on from {} to {} of {seat}, and their mark was not written ({why}); the calls there count as marked", from.unwrap_or("the turn"), to.unwrap_or("the next turn"));
     }
 }
 
@@ -111,10 +99,10 @@ const ELSEWHERE: &str = "a message to another session; the chat carries it";
 /// Why the call is none such a turn may do, or None.
 pub(crate) fn refusal(marks: &Marks, look: &mut Look<'_>, tool: &str, input: &Map<String, Value>) -> Option<String> {
     if matches!(marks, Ok(rows) if rows.is_empty()) { return None; }
-    let why = look.call(tool, input).err()?;
+    let why = look.call(tool, input, marks.as_deref().unwrap_or_default()).err()?;
     let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let left = if line.chars().count() > 240 { format!("{} ...", line.chars().take(236).collect::<String>()) } else { line };
-    let next = look.instead.take().unwrap_or_else(|| "Say in the room in one sentence what you left undone and why, and ask one of ours: a message of theirs frees your next turn.".to_owned());
+    let next = look.instead.take().unwrap_or_else(|| format!("{}.", outside::LEFT_CLOSED));
     Some(format!("[fleet {RULE}] REFUSED: {}. {} Left undone: {left}. {next}", outside::asked(marks), outside::MAY))
 }
 
@@ -167,6 +155,12 @@ const VERBS: &[(&str, &str)] = &[
     ("fleet", "fleet seat list"), ("fleet", "fleet seat status"), ("fleet", "fleet seat state"), ("fleet", "fleet seat who"), ("fleet", "fleet seat where"), ("fleet", "fleet seat helpers"), ("fleet", "fleet seat board"), ("fleet", "fleet seat boot-brief"),
     ("test", "fab job get"), ("test", "fab job show"), ("test", "fab job state"), ("test", "fab job wait"), ("test", "fab job log"), ("test", "fab job list"), ("test", "fab job top"), ("test", "fab log"),
 ];
+
+/// Whether a command of Fleet's own programs opens with a verb on the list (`VERBS`): a read, or a write the service admits for any asker.
+pub(crate) fn listed(program: &str, args: &[String]) -> bool {
+    let line: Vec<&str> = std::iter::once(program).chain(args.iter().map(String::as_str)).collect();
+    VERBS.iter().any(|(_, verb)| { let verb: Vec<&str> = verb.split(' ').collect(); line.starts_with(&verb) })
+}
 
 /// One look at one call: the agent, where it stands, and the facts asked while looking.
 pub(crate) struct Look<'a> {
@@ -232,24 +226,34 @@ fn plain(text: &str) -> Result<Vec<Vec<String>>, ()> {
     Ok(out)
 }
 
-/// The answer to a row in the form the row itself shows (fleetd-line `OUT`), its text on lines of its own: the command's words, that text the
+/// The answer to a row in the form the row itself shows (room post or direct reply), its text on lines of its own: the command's words, that text the
 /// last of them. The mark is in quotes, so the shell reads nothing in the text and ends it at the first line that is the mark alone. No other
 /// command, no option beside these and nothing after the mark, so [`plain`] says the rest.
-fn answer(text: &str) -> Option<Vec<String>> {
+fn answer(text: &str, marks: &[Handed]) -> Option<Vec<String>> {
     let (line, below) = text.split_once(" <<'EOF'\n")?;
     let below: Vec<&str> = below.split('\n').collect();
     let (said, after) = below.split_at(below.iter().position(|l| *l == "EOF")?);
     if after[1..].iter().any(|l| !l.trim_matches(' ').is_empty()) || said.iter().any(|l| l.contains('\0')) { return None; }
     let mut words = plain(line).ok().filter(|all| all.len() == 1)?.pop()?;
-    let [fleet, chat, post, room, place, reply, row] = words.as_slice() else { return None };
-    let named = [fleet, chat, post, room, reply].into_iter().eq(["fleet", "chat", "post", "--room", "--reply-to"]) && ![place, row].iter().any(|w| w.is_empty() || w.starts_with('-'));
-    if !named { return None; }
+    let named = |word: &str| !word.is_empty() && !word.starts_with('-');
+    match words.as_slice() {
+        [fleet, chat, post, room, place, reply, row] if [fleet, chat, post, room, reply].into_iter().eq(["fleet", "chat", "post", "--room", "--reply-to"])
+            && named(place) && named(row) => {}
+        // Only the header shown by way_back, with the full id of a row handed to this turn.
+        [_, _, _, row] if named(row) && line.strip_prefix("fleet chat reply ") == Some(row.as_str()) && marks.iter().any(|mark| mark.row == *row) => {}
+        _ => return None,
+    }
     words.push(said.join("\n"));
     Some(words)
 }
 
+/// Count a literal answer as one command under the same marks in REPL and Bash.
+fn commands(command: &str, marks: &[Handed]) -> Result<Vec<Vec<String>>, ()> {
+    answer(command, marks).map(|words| vec![words]).map_or_else(|| plain(command), Ok)
+}
+
 /// The one tool a REPL code is, where it is a single call whose texts stand there as they are: a shell line, or a file written.
-fn one_tool(code: &str) -> Option<(&'static str, Map<String, Value>)> {
+fn one_tool(code: &str, marks: &[Handed]) -> Option<(&'static str, Map<String, Value>)> {
     /// A quoted text that JavaScript takes as it stands, and what comes after it.
     fn quoted(code: &str) -> Option<(&str, &str)> {
         let quote = code.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
@@ -262,7 +266,14 @@ fn one_tool(code: &str) -> Option<(&'static str, Map<String, Value>)> {
     let code = code.strip_prefix("await ").unwrap_or(code).trim_start();
     if let Some(line) = code.strip_prefix('$').filter(|line| line.starts_with('`')) {
         let (line, after) = quoted(line)?;
-        return matches!(after, "" | ".text()" | ".nothrow()").then(|| ("Bash", Map::from_iter([("command".to_owned(), json!(line))])));
+        // JavaScript normalizes carriage returns in templates; the shell must see exactly the lines we checked.
+        if line.contains('\r') { return None; }
+        if !matches!(after, "" | ".text()" | ".nothrow()") {
+            // The stop hook asks for .timeout(3000). A decimal literal only, never a JS expression or a chain.
+            let ms = after.strip_prefix(".timeout(")?.strip_suffix(')')?;
+            if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) || commands(line, marks).ok()?.len() != 1 { return None; }
+        }
+        return Some(("Bash", Map::from_iter([("command".to_owned(), json!(line))])));
     }
     let (file, after) = quoted(code.strip_prefix("write(")?.trim_start())?;
     let (_, after) = quoted(after.strip_prefix(',')?.trim_start())?;
@@ -346,7 +357,7 @@ impl Look<'_> {
         if self.kinds.contains("write") && self.lane(cwd).is_ok() { format!("{LINE}{LINE_LANE}") } else { LINE.to_owned() }
     }
 
-    fn call(&mut self, tool: &str, input: &Map<String, Value>) -> Said {
+    fn call(&mut self, tool: &str, input: &Map<String, Value>, marks: &[Handed]) -> Said {
         let text = |key: &str| input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         let named = |of: &[&str]| -> Vec<String> { input.iter().filter(|(key, _)| of.iter().any(|w| key.to_lowercase().contains(w))).filter_map(|(_, v)| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned).collect() };
         let mut at: Vec<String> = self.cwd.map(str::to_owned).into_iter().collect();
@@ -358,12 +369,13 @@ impl Look<'_> {
             "Bash" | "Monitor" => {
                 if at.is_empty() { return Err("a command in a folder that does not read".to_owned()); }
                 let command = text("command").ok_or("a command that does not read")?;
-                let lines = answer(command).map(|words| vec![words]).map_or_else(|| plain(command), Ok).map_err(|()| {
+                let lines = commands(command, marks).map_err(|()| {
                     if command.trim_start().starts_with("fleet chat post ") { self.instead = Some(ANSWER.to_owned()); }
                     self.line_refusal(&at[0])
                 })?;
                 for words in lines {
-                    self.one(&words, &mut at).map_err(|why| format!("{} ({why})", words.join(" ")))?;
+                    // refusal() clips the line. The reason must survive even a long chat body.
+                    self.one(&words, &mut at).map_err(|why| format!("{why}: {}", words.join(" ")))?;
                 }
                 Ok(())
             }
@@ -398,9 +410,9 @@ impl Look<'_> {
             // Its code reads files and the network without a word to Fleet. Where the owner let "repl" go, the two forms that are
             // one other tool and nothing else are looked at as that tool: a Claude with REPL alone has no other way to its answer.
             "REPL" if !self.kinds.contains("repl") => Err("REPL, whose code reads files and the network without a word to Fleet; end this turn, and answer in the next one of ours".to_owned()),
-            "REPL" => match text("code").and_then(one_tool) {
-                Some((tool, input)) => self.call(tool, &input),
-                None => Err("REPL, but for one of these alone in its code, words written out: await $`COMMAND` , or await write('FILE', `TEXT`) for a text of its own, which cat FILE | fleet chat post ROOM --stdin then sends".to_owned()),
+            "REPL" => match text("code").and_then(|code| one_tool(code, marks)) {
+                Some((tool, input)) => self.call(tool, &input, marks),
+                None => Err("REPL needs one literal call: await $`COMMAND` (optionally .timeout(3000)), or await write('FILE', `TEXT`) for a text of its own, which cat FILE | fleet chat post ROOM --stdin then sends".to_owned()),
             },
             _ => Err(format!("{tool}, which is not on the list")),
         }
@@ -666,8 +678,11 @@ impl Look<'_> {
         let line = std::iter::once(program).chain(args.iter().map(String::as_str)).collect::<Vec<_>>();
         if line.starts_with(&["fab", "test"]) { return Err("a test runs the code of the lane, and that reaches what the computer it runs on does; one of ours runs it".to_owned()); }
         let found = VERBS.iter().find(|(_, verb)| { let verb: Vec<&str> = verb.split(' ').collect(); line.starts_with(&verb) });
-        let Some((kind, _)) = found else { return Err("not a word of Fleet's on the list".to_owned()) };
+        let Some((kind, verb)) = found else { return Err("not a word of Fleet's on the list".to_owned()) };
         self.may(kind, program)?;
+        if *verb == "fleet chat wait" && !own_wait(&args[2..], self.seat) {
+            return Err(format!("wait only for your own inbox: fleet chat wait --seat {} --replace, with the usual socket and key", self.seat));
+        }
         if *kind == "chat" && line.iter().any(|w| outside::orders(w)) { return Err("an order ([ACT]) to another agent; as a plain sentence it goes".to_owned()); }
         // A file it is to read or send; a sentence names none.
         line.iter().map(|w| w.split_once('=').filter(|_| w.starts_with('-')).map_or(*w, |(_, v)| v)).try_for_each(|w| self.named(w.trim_start_matches('@'), at))

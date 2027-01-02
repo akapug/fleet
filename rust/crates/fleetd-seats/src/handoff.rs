@@ -407,7 +407,7 @@ fn py_value_text(v: &Value) -> String {
     }
 }
 
-fn handoff_nag(sid: &str, captured: bool, stale: Option<&str>, now: f64) -> String {
+fn handoff_nag(sid: &str, stale: Option<&str>, now: f64) -> String {
     let short: String = (if sid.is_empty() { "?" } else { sid }).chars().take(8).collect();
     let head = if let Some(stale) = stale {
         let when = mtime(Path::new(stale)).unwrap_or(now);
@@ -415,9 +415,7 @@ fn handoff_nag(sid: &str, captured: bool, stale: Option<&str>, now: f64) -> Stri
     } else {
         format!("fleet handoff: NO handoff artifact for session {short} — the next window starts blind.")
     };
-    let mut out = vec![head, "  author one NOW: fleet handoff write   (stdin: DONE/REMAINING/NEXT prose -> the project journal shelf)".to_owned()];
-    if captured { out.push("  automatic snapshot taken — the next session reads it via: fleet now show".to_owned()); }
-    out.join("\n")
+    format!("{head}\n  author one NOW: fleet handoff write   (stdin: DONE/REMAINING/NEXT prose -> the project journal shelf)")
 }
 
 /// compaction.py `typed_promises`, reduced to its durable contract: producer-authored rows fold by id and positive
@@ -604,7 +602,6 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
     }
 
     let project = project_for_cwd(&duty.global_dir, cwd);
-    let captured = crate::now::capture(&duty.global_dir, sid, cwd, project.as_deref(), 40).is_some();
     let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let start = transcript_session_start(transcript);
     const EVENT_FRESH_H: f64 = 2.0;
@@ -630,12 +627,12 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
     } else if scan.found.is_none() && compacting {
         let standing_start = start.unwrap_or(f64::NEG_INFINITY);
         let standing = contract_scan(&query, standing_start);
-        said.push(handoff_nag(sid, captured, standing.found.as_ref().map(|(_, p)| p.as_str()), now));
+        said.push(handoff_nag(sid, standing.found.as_ref().map(|(_, p)| p.as_str()), now));
         if !standing.unread.is_empty() {
             said.push(format!("fleet handoff: (and the STANDING-question scan could not read {} — the nag above may be missing a stale artifact it would otherwise name)", standing.unread.join("; ")));
         }
     } else if scan.found.is_none() {
-        said.push(handoff_nag(sid, captured, None, now));
+        said.push(handoff_nag(sid, None, now));
     }
     let text = said.join("\n");
     if !text.is_empty() && compacting {

@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn a_query_over_an_empty_estate_answers_with_unknown_sources_not_a_refusal() {
         let (index, base) = index();
-        index.warm();
+        index.refresh();
         let a = handle(&index, &words(&["anything", "--json"]), "");
         assert_eq!(a.rc, 0, "{:?}", a.notes);
         assert_eq!(a.lines.len(), 1);

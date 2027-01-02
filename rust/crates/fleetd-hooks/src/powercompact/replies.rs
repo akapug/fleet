@@ -306,7 +306,6 @@ mod tests {
         assert!(matches!(watch.step(&live_reply), Some(Step::Said { chars: 500, last: true, .. })));
     }
 
-    // danger: false-green: an unseen older kept-tail replay after a boundary must not close a newer open turn or poison backfill state.
     #[test]
     fn unseen_older_replay_does_not_close_newer_turn_and_backfill_skips_it() {
         let dir = std::env::temp_dir().join(format!("g5-turnwatch-backfill-{}", std::process::id()));

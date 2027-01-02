@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(slots(&[(1, 20), (2, 3)], true), [0, 1], "the other job may take the only warm one");
     }
 
-    /// danger: stuck: every job on a node fails at once when a same-second burst undercharges refill after J1 leases the fullest slot and drops _ct_order's `most` for J2..Jk.
+    /// danger: reached-people: every job on a node fails at once when a same-second burst undercharges refill after J1 leases the fullest slot and drops _ct_order's `most` for J2..Jk.
     #[test]
     fn surely_warm_accounts_for_most_dropping_when_earlier_jobs_lease_fullest_slots() {
         let gib = 1u64 << 30;

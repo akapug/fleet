@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use fleetd_land::kinds::{Answer, Because, ChangeId, Check, Landed, Oid, Proof, TestId};
 use fleetd_land::log::{Ending, Event, Tail};
@@ -86,13 +87,15 @@ pub(super) struct Index {
     pending_inserts: usize,
 }
 
-/// One landing: its commit on main, when, the author the landing log names, and the task its lane names (0: none).
-#[derive(Clone, Copy)]
+/// One landing: its commit on main, when, the author the landing log names, the task its lane names (0: none), and the
+/// parts of the project its own files stand in, by the id in `Index::parts`.
+#[derive(Clone)]
 struct Landing {
     sha: u32,
     at_s: u32,
     who: u32,
     task: u32,
+    parts: Vec<u32>,
 }
 
 /// A guilty change that stands on main, with the first red, or one taken out, with the commit that did it.
@@ -168,7 +171,8 @@ impl Index {
     fn land(&mut self, landed: &Landed, at_ms: u64) {
         let at_s = u32::try_from(at_ms / 1000).unwrap_or(u32::MAX);
         self.max_at_s = self.max_at_s.max(at_s);
-        let landing = Landing { sha: self.shas.id(landed.place.commit.as_str()), at_s, who: self.seats.id(&landed.author), task: task_of(&landed.change.0) };
+        let parts = landed.touched.parts.iter().map(|part| self.parts.id(part)).collect();
+        let landing = Landing { sha: self.shas.id(landed.place.commit.as_str()), at_s, who: self.seats.id(&landed.author), task: task_of(&landed.change.0), parts };
         self.lands.push(landing);
     }
 
@@ -186,9 +190,9 @@ impl Index {
         self.named.iter().filter(move |((t, _), _)| **t == *test).map(|((_, part), named)| (self.parts.of((*part).into()), named))
     }
 
-    /// The landings held: the commit, the author, the task.
-    pub(super) fn lands(&self) -> impl Iterator<Item = (&str, &str, u32)> {
-        self.lands.iter().map(|l| (self.shas.of(l.sha), self.seats.of(l.who), l.task))
+    /// The landings held: the commit, the author, the task, and the parts of the project its own files stand in.
+    pub(super) fn lands(&self) -> impl Iterator<Item = (&str, &str, u32, Vec<&str>)> {
+        self.lands.iter().map(|l| (self.shas.of(l.sha), self.seats.of(l.who), l.task, l.parts.iter().map(|id| self.parts.of(*id)).collect()))
     }
 
     fn take(&mut self, proof: &Proof) {
@@ -408,8 +412,101 @@ impl Logs {
 
 static LOGS: Mutex<Logs> = Mutex::new(Logs { tick: 0, entries: BTreeMap::new() });
 
-/// What `ask` finds in this log. None: it does not read, so nothing is said of it and it is read whole the next time.
+static LOGS_FILLED: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+
+static READING: LazyLock<Mutex<HashMap<PathBuf, std::thread::JoinHandle<()>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn fill(log: &Path) -> Option<(Tail, Index)> {
+    let (mut tail, mut index) = (Tail::default(), Index::default());
+    let mut named = Vec::new();
+    let read = tail.fold(log, |entry| match &entry.event {
+        Event::Landed(l) => index.land(l, entry.at_ms),
+        event => {
+            named.extend(names(event, entry.at_ms));
+            event.for_each_proof(|proof| index.take(&proof));
+        }
+    });
+    match read {
+        Ok(_) => {
+            named.into_iter().for_each(|n| index.name(n));
+            index.compact();
+            Some((tail, index))
+        }
+        // fail-open-allow: an unread log has no row, and no row is no sentence
+        Err(_) => None,
+    }
+}
+
+pub(super) fn start_read(log: &Path) {
+    let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    if reading.contains_key(log) {
+        return;
+    }
+    // It may have been filled while this ask was looking: then there is nothing to read.
+    if LOGS.lock().unwrap_or_else(PoisonError::into_inner).entries.contains_key(log) {
+        return;
+    }
+    let owned = log.to_owned();
+    // fail-open-allow: a thread that cannot start leaves the log unheld, and the next ask starts it again
+    let spawned = std::thread::Builder::new()
+        .name(format!("heard-read {}", owned.display()))
+        .spawn({
+            let path = owned.clone();
+            move || {
+                let filled = fill(&path);
+                let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((tail, index)) = filled {
+                    logs.tick = logs.tick.wrapping_add(1);
+                    let tick = logs.tick;
+                    logs.entries.insert(path.clone(), (tick, tail, index));
+                    logs.evict_over_cap(&path);
+                    LOGS_FILLED.notify_all();
+                }
+                drop(logs);
+                READING.lock().unwrap_or_else(PoisonError::into_inner).remove(&path);
+            }
+        });
+    match spawned {
+        Ok(handle) => {
+            reading.insert(owned.clone(), handle);
+            *READS.lock().unwrap_or_else(PoisonError::into_inner).entry(owned).or_default() += 1;
+        }
+        // fail-open-allow: no thread, nothing held, and the next ask tries again
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+fn reads_started(log: &Path) -> usize {
+    *READS.lock().unwrap_or_else(PoisonError::into_inner).get(log).unwrap_or(&0)
+}
+
+#[cfg(test)]
+fn wait_read(log: &Path) {
+    let handle = READING.lock().unwrap_or_else(PoisonError::into_inner).remove(log);
+    // The guard drops here: the read thread takes READING last, and holding it across join deadlocks.
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+const FIRST_READ_WAIT: Duration = Duration::from_millis(250);
+
+/// What `ask` finds in this log.
 pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
+    if !LOGS.lock().unwrap_or_else(PoisonError::into_inner).entries.contains_key(log) {
+        start_read(log);
+        let held = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (held, _) = LOGS_FILLED
+            .wait_timeout_while(held, FIRST_READ_WAIT, |held| !held.entries.contains_key(log))
+            .unwrap_or_else(PoisonError::into_inner);
+        if !held.entries.contains_key(log) {
+            return None;
+        }
+        drop(held);
+    }
     let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
     logs.tick = logs.tick.wrapping_add(1);
     let tick = logs.tick;
@@ -453,6 +550,7 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
 mod tests {
     use super::*;
     use fleetd_land::kinds::TestId;
+    use fleetd_land::log::{Log, Rows};
 
     fn proof(sha: &str, job: &str, test: &str, answer: Answer, at_s: u64) -> Proof {
         let oid: fleetd_land::kinds::Oid = serde_json::from_value(serde_json::Value::String(sha.into())).unwrap();
@@ -506,5 +604,37 @@ mod tests {
             !rows.iter().any(|(_, s, _, _)| *s == stale_sha),
             "20-day-old green row must be pruned beyond retention window"
         );
+    }
+
+    fn written_log(tag: &str, sha: &str, test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("heard-18549-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log.jsonl");
+        let rows = Rows::open(&log).unwrap();
+        let oid: fleetd_land::kinds::Oid = serde_json::from_value(serde_json::Value::String(sha.into())).unwrap();
+        let place = fleetd_land::kinds::Place { commit: oid.clone(), tree: oid.clone(), parent: oid };
+        let at_s = 1_800_000_000u64;
+        rows.append(at_s * 1000, Event::Landed(fleetd_land::kinds::Landed::plain(fleetd_land::kinds::ChangeId("c1".into()), "akapug".into(), place.clone(), at_s * 1000))).unwrap();
+        rows.append(at_s * 1000, Event::Answered(proof(sha, "job_18549", test, Answer::Failed, at_s))).unwrap();
+        drop(rows);
+        log
+    }
+
+    #[test]
+    fn heard_with_not_held_starts_one_background_read_and_gives_rows_after() {
+        let log = written_log("read", &format!("{:040x}", 7), "read_test");
+        // A log not held starts one background read of it. This small log is read within the first ask's wait bound,
+        // so the first ask itself gives the rows.
+        assert_eq!(reads_started(&log), 0, "no read yet before the first ask");
+        let rows = with(&log, |index| index.of_with_job("read_test").map(|(part, sha, _, green, job)| (part.to_owned(), sha.to_owned(), green, job.map(str::to_owned))).collect::<Vec<_>>());
+        assert_eq!(reads_started(&log), 1, "the first ask must start one background read");
+        // A second ask right behind it, before anybody waited for that read to end, starts no second one.
+        let again = with(&log, |index| index.of("read_test").count());
+        assert_eq!(reads_started(&log), 1, "a second ask must not start a second read");
+        wait_read(&log);
+        assert_eq!(again, Some(1), "the second ask is answered too");
+        assert_eq!(rows, Some(vec![("fleetd-hooks".to_owned(), format!("{:040x}", 7), Some(false), Some("job_18549".to_owned()))]));
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 }

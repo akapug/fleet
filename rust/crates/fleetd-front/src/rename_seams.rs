@@ -108,5 +108,18 @@ pub fn production(global: &Path, state_root: &Path, chat_dir: &Path) -> RenameSe
         })),
         canon: None,
         moves: None,
+        tell: Some(crate::landtell::bones(chat_dir, state_root)),
+        note: Some(std::sync::Arc::new({
+            let (global, state_root, chat_dir) =
+                (global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
+            move |seat: &str, text: &str| {
+                let duty = crate::seats_duty(&global, &state_root, &chat_dir);
+                match fleetd_seats::duty::seat_type_as(&duty, seat, "seat-rename", text) {
+                    fleetd_seats::duty::TypeAs::Sent(_) => Ok(()),
+                    fleetd_seats::duty::TypeAs::Held(why) | fleetd_seats::duty::TypeAs::Refused(why) => Err(why),
+                    fleetd_seats::duty::TypeAs::Usage => Err("the rename notice was empty".to_owned()),
+                }
+            }
+        })),
     }
 }

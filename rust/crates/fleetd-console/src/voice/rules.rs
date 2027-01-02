@@ -1,18 +1,11 @@
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-pub(crate) const SHIPPED: &str = include_str!("voice_talk_rules.txt");
+pub(crate) const SHIPPED: &str = include_str!("one_loop_page.txt");
 pub(crate) const FILE: &str = "voice-talk-rules.md";
-const MAX_BYTES: u64 = 16 * 1024;
+const MAX_BYTES: u64 = 24 * 1024;
 const FIRST_LINE: &str = "written-against: sha256:";
-
-/// The `@` lines a text shows the model, each look-up by its topic.
-fn forms(text: &str) -> BTreeSet<String> {
-    let lines = text.lines().filter(|line| line.starts_with('@'));
-    lines.map(|line| line.split_whitespace().take(if line.starts_with("@look ") { 2 } else { 1 }).collect::<Vec<_>>().join(" ")).collect()
-}
 
 /// The text of the file at `path`, if it may stand in; else the shipped one, and why where there is such a file.
 pub(crate) fn read(path: &Path) -> (Arc<str>, Option<String>) {
@@ -34,9 +27,5 @@ fn judge(file: &str) -> Result<String, String> {
     }
     // An editor ends a file with a line break; the shipped text has none.
     let text = text.trim_end();
-    let holds = forms(text);
-    match forms(SHIPPED).into_iter().find(|form| !holds.contains(form)) {
-        Some(form) => Err(format!("it has no line that begins with {form}")),
-        None => Ok(text.to_owned()),
-    }
+    if text.is_empty() { Err("it is empty".to_owned()) } else { Ok(text.to_owned()) }
 }

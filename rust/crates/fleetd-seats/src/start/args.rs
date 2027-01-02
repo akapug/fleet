@@ -1,6 +1,5 @@
 
 use crate::recipe::Settings;
-use std::collections::BTreeMap;
 
 /// The permission flag and the setting that gives its value (`PERMISSION_FLAG`, `PERMISSION_KEY`).
 pub const PERMISSION_FLAG: &str = "--permission-mode";
@@ -242,6 +241,3 @@ pub fn chosen_model(
         .or_else(|| own(record.get("model").and_then(serde_json::Value::as_str)))
         .or_else(|| super::start_env::family_model(record, settings))
 }
-
-/// An env map for a test (kept so the module's types are usable without the rest of the start).
-pub type Env = BTreeMap<String, String>;

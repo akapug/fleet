@@ -114,9 +114,13 @@ pub trait Home {
     /// read, and what is gone, is not in the answer. A home without that address says 404. Whoever asks waits seconds for it.
     fn message(&self, project: &str, id: &str) -> Got<Value>;
     /// The signed word of a home whose room went elsewhere. A home without that address says 404.
-    fn moved(&self) -> Got<Value> { (404, None) }
+    fn moved(&self, _machine: &[u8; 32]) -> Got<Value> { (404, None) }
+    /// Only the saved old home, authenticated as the same line, can answer for a completed return.
+    fn returned(&self, _old: &Curl, _machine: &[u8; 32], _id: &str) -> Got<Value> { (0, None) }
     /// Asks the home at `new` for our key to its project `project`, signed with this computer's key.
     fn follow_key(&self, _new: &str, _project: &str, _seed: &[u8; 32]) -> Got<Value> { (0, None) }
+    /// Which key of ours this home is asked with: a mark that changes with it and tells nothing of it. None: with none.
+    fn key_mark(&self) -> Option<String> { None }
 }
 
 /// The home by its address, asked with curl as Fleet's other calls out of the house are. The key goes in by curl's own
@@ -128,6 +132,17 @@ pub struct Curl {
 }
 
 impl Curl {
+    fn move_poll(&self, machine: &[u8; 32], id: Option<&str>) -> Got<Value> {
+        self.heard(|| {
+            let (cmd, mut config) = self.ask("/v1/fleet/move", None);
+            let key = fleetd_infra::crypto::hex_encode(machine);
+            let suffix = id.map_or_else(String::new, |id| format!(" {id}"));
+            config.extend_from_slice(format!("header = \"Fleet-Follow: 2 {key}{suffix}\"\n").as_bytes());
+            let (status, reply, _) = self.send_for_said(30, cmd, &config);
+            (status, reply)
+        })
+    }
+
     fn ask(&self, path: &str, body: Option<&str>) -> (Command, Vec<u8>) {
         let mut config = Vec::new();
         let mut line = |name: &str, value: &str| {
@@ -182,9 +197,13 @@ impl Curl {
 
     /// One call, keeping what the home said of a refusal in its own words: `error`, `why` or `message` of its JSON, or its plain body as it came (the console answers a stranger in plain text).
     pub(crate) fn call_for_said<T: DeserializeOwned>(&self, seconds: u64, path: &str, body: Option<&str>) -> (u16, Option<T>, String) {
-        let (mut cmd, config) = self.ask(path, body);
+        let (cmd, config) = self.ask(path, body);
+        self.send_for_said(seconds, cmd, &config)
+    }
+
+    fn send_for_said<T: DeserializeOwned>(&self, seconds: u64, mut cmd: Command, config: &[u8]) -> (u16, Option<T>, String) {
         cmd.args(["--max-time", &seconds.to_string(), "--write-out", "\n%{http_code}"]);
-        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), Duration::from_secs(seconds + 5), LONGEST as usize);
+        let got = fleetd_infra::child::capped(&mut cmd, Some(config), Duration::from_secs(seconds + 5), LONGEST as usize);
         let Some(text) = got.ok().filter(|got| got.ok()).map(|got| got.out_text()) else { return (0, None, String::new()) };
         let (text_body, status) = text.rsplit_once('\n').unwrap_or_default();
         let status = status.parse().unwrap_or(0);
@@ -209,6 +228,28 @@ impl Curl {
     pub(crate) fn rows(&self, room: &str, root: Option<&str>, before: Option<&str>, limit: usize) -> Got<PageView> {
         let thread = root.map(|root| format!("/{}/thread", enc(root))).unwrap_or_default();
         self.call(&format!("/v1/rooms/{}/events{thread}?limit={limit}{}", enc(room), before.map(|b| format!("&before={}", enc(b))).unwrap_or_default()), None)
+    }
+
+    /// The native events cursor belongs to the home. A missing mode or cursor is not an empty result.
+    pub(crate) fn search_room(&self, room: &str, words: &str, meaning: bool, before: Option<&str>, until: Instant, left: &mut usize) -> Result<PageView, &'static str> {
+        let (mode, limit) = if meaning { ("meaning", 20) } else { ("exact", 200) };
+        let mut body = json!({"mode":mode, "words":words, "limit":limit});
+        if let Some(cursor) = before { body["before"] = cursor.into(); }
+        let (mut cmd, config) = self.ask(&format!("/v1/rooms/{}/search", enc(room)), Some(&body.to_string()));
+        let time = until.saturating_duration_since(Instant::now());
+        let short = "search incomplete: time or byte limit reached";
+        *left = left.checked_sub(config.len()).ok_or(short)?;
+        if time.as_millis() == 0 || *left == 0 { return Err(short); }
+        cmd.args(["--max-time", &format!("{:.3}", time.as_secs_f64()), "--write-out", "\n%{http_code}"]);
+        let got = fleetd_infra::child::capped(&mut cmd, Some(&config), time, *left).map_err(|_| short)?;
+        if !got.ok() || Instant::now() >= until { return Err("does not answer or exceeded the search budget"); }
+        *left = left.checked_sub(got.out.len()).ok_or(short)?;
+        let unsupported = if meaning { "meaning search unsupported or refused" } else { "exact search unsupported or refused" };
+        if got.out.ends_with(b"\n503") { return Err("does not answer now"); }
+        let text = got.out.strip_suffix(b"\n200").ok_or(unsupported)?;
+        let page: Value = serde_json::from_slice(text).map_err(|_| unsupported)?;
+        if page["mode"] != mode || page.get("older").is_none() || (meaning && !page["older"].is_null()) { return Err(unsupported); }
+        serde_json::from_value(page).map_err(|_| unsupported)
     }
 
     /// One claim or answer. Unlike ordinary room posts, nothing retries or outlives the turn.
@@ -279,7 +320,16 @@ impl Curl {
 }
 
 impl Home for Curl {
-    fn moved(&self) -> Got<Value> { self.heard(|| self.call("/v1/fleet/move", None)) }
+    fn key_mark(&self) -> Option<String> {
+        (!self.key.is_empty()).then(|| fleetd_infra::crypto::sha256_hex(format!("fleet-line-key\0{}", self.key).as_bytes())[..16].to_owned())
+    }
+    fn moved(&self, machine: &[u8; 32]) -> Got<Value> {
+        self.move_poll(machine, None)
+    }
+    fn returned(&self, old: &Curl, machine: &[u8; 32], id: &str) -> Got<Value> {
+        if !fleetd_infra::crypto::is_lower_hex(id, 32) { return (0, None); }
+        old.move_poll(machine, Some(id))
+    }
     fn follow_key(&self, new: &str, project: &str, seed: &[u8; 32]) -> Got<Value> { Curl::signed_follow(new, project, seed) }
     fn post(&self, room: &str, post: &PostBody) -> Got<Posted> {
         let (status, posted, _) = self.post_said(room, post);

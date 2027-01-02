@@ -210,7 +210,7 @@ enum Decision {
     Stopped { sent: u64 },
 }
 
-fn norm_seat(s: &str) -> String {
+pub(crate) fn norm_seat(s: &str) -> String {
     s.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 

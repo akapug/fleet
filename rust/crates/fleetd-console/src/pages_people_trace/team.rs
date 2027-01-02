@@ -45,20 +45,16 @@ fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { ""
 
 pub(super) fn waiting(reading: &fleetd_tasks::waits::Reading) -> Value {
     use fleetd_tasks::waits::Kind;
-    let mut who: Vec<(&str, f64, String, usize)> = Vec::new();
-    for w in &reading.waits {
-        let (name, what) = match w.kind {
-            Kind::Row => match w.what.split_once(" ← ").and_then(|(id, from)| Some((id, from.split_once(" (")?))) {
-                Some((id, (name, room))) => (name, format!("row {id} in {}", room.trim_end_matches(')'))),
-                None => (w.what.as_str(), String::new()),
-            },
-            _ => (A_MEETING, w.what.clone()),
-        };
-        match who.iter_mut().find(|(known, ..)| w.kind == Kind::Row && *known == name) {
-            Some((.., more)) => *more += 1,
-            None => who.push((name, w.at, what, 0)),
-        }
-    }
+    let who: Vec<(&str, f64, String, Option<&str>)> = reading.waits.iter().map(|w| match w.kind {
+        Kind::Row => match w.what.split_once(" ← ").and_then(|(id, from)| Some((id, from.split_once(" (")?))) {
+            Some((id, (name, room))) => {
+                let room = room.trim_end_matches(')');
+                (name, w.at, format!("row {id} in {room}"), Some(room))
+            }
+            None => (w.what.as_str(), w.at, String::new(), Some("")),
+        },
+        _ => (A_MEETING, w.at, w.what.clone(), None),
+    }).collect();
     json!({"who": who, "faults": reading.faults})
 }
 
@@ -132,17 +128,33 @@ impl Tree<'_> {
     fn waiting_line(&self, r: &AgentRow<'_>) -> String {
         let waits = &self.waited[r.seat.as_str()];
         // His word waits no more once the card shows its answer, or what the agent said as its turn ended: more than a status
-        // line, and after it was shown his word. The chat knows only an answer written there.
-        let shown = self.lanes.get(r.seat.as_str()).and_then(|lane| lane["shown"].as_f64()).unwrap_or(0.0);
-        let answered = self.answer(r).filter(|(said, sure)| *sure || !matches!(r.word(), "Burning" | "Deaf") && fleetd_infra::statusline::is_reply(said["text"].as_str().unwrap_or("")) && said["at"].as_f64().is_some_and(|at| at > shown)).and_then(|(said, _)| said["at"].as_f64());
-        let his = |w: &Value| w[0].as_str().is_some_and(|name| name.eq_ignore_ascii_case(self.owner));
-        let who: Vec<&Value> = waits["who"].as_array().into_iter().flatten().filter(|w| !his(w) || answered.is_none_or(|at| w[1].as_f64().is_some_and(|since| since >= at))).collect();
-        let (first, seat) = match who.first() { Some(first) => (*first, esc(&r.seat)), None => (&Value::Null, String::new()) };
+        // line, and after it was shown his word. That answer is in their DM lane only, so rows in other rooms and newer rows
+        // stay visible.
+        let shown = self.lanes.get(r.seat.as_str()).and_then(|lane| lane["shown"].as_f64());
+        let answered = self.answer(r).filter(|(said, sure)| *sure || !matches!(r.word(), "Burning" | "Deaf") && fleetd_infra::statusline::is_reply(said["text"].as_str().unwrap_or("")) && shown.zip(said["at"].as_f64()).is_some_and(|(shown, at)| at > shown)).and_then(|(said, _)| said["at"].as_f64());
+        let dm = fleetd_chat::store::dm_room(&r.seat);
+        let his_name = |name: &str| name.eq_ignore_ascii_case(self.owner);
+        let mut who: Vec<(&str, f64, &str, usize, bool)> = Vec::new();
+        for w in waits["who"].as_array().into_iter().flatten() {
+            let name = w[0].as_str().unwrap_or("somebody");
+            let at = w[1].as_f64().unwrap_or(self.now_s);
+            let what = w[2].as_str().unwrap_or("");
+            let room = w[3].as_str();
+            if his_name(name) && room.is_some_and(|rm| rm.eq_ignore_ascii_case(&dm)) && answered.is_some_and(|ans| w[1].as_f64().is_some_and(|since| since < ans)) {
+                continue;
+            }
+            let is_row = room.is_some();
+            match who.iter_mut().find(|(known, .., row)| is_row && *row && *known == name) {
+                Some((_, _, _, more, _)) => *more += 1,
+                None => who.push((name, at, what, 0, is_row)),
+            }
+        }
+        let seat = esc(&r.seat);
         if !self.hand.signed_in { return if who.is_empty() { String::new() } else { format!(r#"<p class="warn">{} {} on it</p>"#, who.len(), if who.len() == 1 { "waits" } else { "wait" }) }; }
-        let since = |w: &Value| match (self.now_s - w[1].as_f64().unwrap_or(self.now_s)).max(60.0) as u64 { s @ ..3600 => format!("{} min", s / 60), s @ ..86_400 => format!("{} h", s / 3600), s => plural((s / 86_400) as usize, "day") };
-        let name = |w: &Value| if his(w) { "You".to_owned() } else { esc(w[0].as_str().unwrap_or("somebody")) };
-        let mut out: String = who.iter().map(|w| format!(r#"<p class="warn" title="{}">{} {} for {seat}{}, {}{}</p>"#, esc(w[2].as_str().unwrap_or("")), name(w), if his(w) { "wait" } else { "waits" }, if w[0] == A_MEETING { "" } else { "'s answer" }, since(w), match w[3].as_u64() { Some(more @ 1..) => format!(" and {more} more"), _ => String::new() })).collect();
-        if who.len() > 2 { out = format!(r#"<details><summary class="warn">{}, {} and {} more wait for {seat}, {}</summary>{out}</details>"#, name(first), name(who[1]), who.len() - 2, since(first)); }
+        let since = |at: f64| match (self.now_s - at).max(60.0) as u64 { s @ ..3600 => format!("{} min", s / 60), s @ ..86_400 => format!("{} h", s / 3600), s => plural((s / 86_400) as usize, "day") };
+        let label = |name: &str| if his_name(name) { "You".to_owned() } else { esc(name) };
+        let mut out: String = who.iter().map(|&(name, at, what, more, _)| format!(r#"<p class="warn" title="{}">{} {} for {seat}{}, {}{}</p>"#, esc(what), label(name), if his_name(name) { "wait" } else { "waits" }, if name == A_MEETING { "" } else { "'s answer" }, since(at), if more > 0 { format!(" and {more} more") } else { String::new() })).collect();
+        if who.len() > 2 { out = format!(r#"<details><summary class="warn">{}, {} and {} more wait for {seat}, {}</summary>{out}</details>"#, label(who[0].0), label(who[1].0), who.len() - 2, since(who[0].1)); }
         for why in waits["faults"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = write!(out, r#"<p class="bad">{}</p>"#, esc(why)); }
         out
     }

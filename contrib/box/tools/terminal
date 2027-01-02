@@ -1,0 +1,11 @@
+#!/bin/bash
+# The agents' windows and a shell on a web page: ttyd. box-door shows it to whom the box's site lets look in
+set -euo pipefail
+check() { ttyd --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+v=${BOX_TOOL_VERSION:-1.7.7} from=https://github.com/tsl0922/ttyd/releases/download f=ttyd.$(uname -m)
+curl -fsSL "$from/$v/SHA256SUMS" | grep " $f\$" >sum
+curl -fsSL "$from/$v/$f" -o "$f"
+sha256sum -c sum
+install -m 755 "$f" /usr/local/bin/ttyd
+check

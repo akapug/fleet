@@ -191,7 +191,7 @@ fn api_addresses() -> BTreeSet<String> {
 /// danger: login: what stands in the address gets into the link that starts a call on his phone
 #[test]
 fn only_a_plain_address_becomes_a_link_and_android_calls_with_one_press() {
-    let script = [r#"const all=[];const node=t=>{const n={tag:t,kids:[],append(...k){this.kids.push(...k)},replaceChildren(){this.kids=[]},setAttribute(){}};all.push(n);return n};
+    let script = [r#"const all=[];const node=t=>{const n={tag:t,kids:[],addEventListener(){},append(...k){this.kids.push(...k)},replaceChildren(){this.kids=[]},setAttribute(){}};all.push(n);return n};
 let address,agent;const document={createElement:node,body:{dataset:{}},addEventListener(){},querySelector:()=>({after(){}}),getElementById:()=>null};
 Object.defineProperty(globalThis,"navigator",{value:{get userAgent(){return agent}}});
 globalThis.fetch=async()=>({ok:true,json:async()=>({state:"on",address})});"#, &include_str!("../../assets/console_call.js").replace("export ", ""),
@@ -568,6 +568,72 @@ fn off_ends_the_child_and_the_line_at_once_and_a_second_call_takes_the_place_of_
     }
     until("nothing listens", || line.console.calls.told().open.is_none());
     drop(open);
+    let _ = std::fs::remove_dir_all(papers);
+}
+
+/// danger: reached-people: he calls one agent from its chat and his words go to the voice, or the next call still goes to that agent
+#[test]
+fn a_call_from_an_agents_chat_is_with_that_agent_once() {
+    let (line, papers) = with_line("with-agent");
+    let settings = line.root.join("_global/settings.json");
+    let mut lists: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    lists["console.voice_front_room"] = json!("alpha");
+    std::fs::write(&settings, lists.to_string()).unwrap();
+    std::fs::write(line.root.join("chat/alpha.jsonl"), "").unwrap();
+    let _open = line.start();
+    let asks = |from: u8, cookie: &str, seat: &str| {
+        let answer = line.send(from, "POST /api/window/call-for", &format!("X-Fleet-Page: tok\r\nCookie: {cookie}\r\n"), &json!({"seat": seat}).to_string());
+        status(&answer).to_owned()
+    };
+    assert_eq!(asks(5, &line.cookie, "keeper"), "403", "no call is set up");
+    line.caller.store(5, Ordering::SeqCst);
+    line.call_on();
+    assert_eq!((asks(5, "fleet_owner=no", "keeper"), asks(6, &line.sign_in(6), "keeper")), ("403".into(), "403".into()), "nobody, and another device");
+    assert_eq!((asks(5, &line.cookie, "voice-front"), asks(5, &line.cookie, "nobody-here")), ("403".into(), "403".into()));
+    let calls = || {
+        let before = children(&papers);
+        let mut s = dial(&line);
+        hear(&mut s, "ready\n");
+        let child = children(&papers).into_iter().find(|c| !before.contains(c)).unwrap();
+        let key = note(&child)["key"].as_str().unwrap().to_owned();
+        assert_eq!(status(&line.send(0, "POST /api/owner/voice/call", &key_headers(&key), r#"{"event":"open","seat":"voice-front"}"#)), "200");
+        (s, key)
+    };
+    let has = |what: &str| line.rows().iter().filter(|row| row.contains(what)).count();
+    assert_eq!(asks(5, &line.cookie, "keeper"), "200");
+    let (first, key) = calls();
+    until("he hears whom the call is with", || (has("Keeper is on the line.") == 1).then_some(()));
+    assert_eq!(status(&line.words(&key, "Is the gate painted?")), "200");
+    until("his words reach the agent", || (has("@keeper [ACT] [voice] Is the gate painted?") == 1).then_some(()));
+    let (second, key) = calls();
+    let hers = has(r#""from":"voice-front""#) + has(r#""from": "voice-front""#);
+    assert_eq!(status(&line.words(&key, "Is the fence painted?")), "200");
+    until("the voice answers", || (has(r#""from":"voice-front""#) + has(r#""from": "voice-front""#) > hers).then_some(()));
+    assert_eq!((has("@keeper [ACT] [voice] Is the fence"), has("is on the line.")), (0, 1), "the next call is with the voice");
+    assert_eq!(asks(5, &line.cookie, "keeper"), "403", "a press that comes after its call is not kept for the next one");
+    line.press(5, &line.cookie, "call-end");
+    until("no call is up", || line.console.calls.told().up_since.is_none());
+    // Call on the Voice page takes back what was pressed in the agent's chat.
+    assert_eq!((asks(5, &line.cookie, "keeper"), asks(5, &line.cookie, "")), ("200".into(), "200".into()));
+    let third = calls();
+    assert_eq!(has("is on the line."), 1);
+    // He hangs up on an agent before a word of his went out: it is told so once, with the half sentence there was.
+    line.press(5, &line.cookie, "call-end");
+    until("no call is up", || line.console.calls.told().up_since.is_none());
+    for (half, told) in [("", "; nothing was said that I could pass on."), ("Tell the lead to", "in the middle of a sentence: \\\"Tell the lead to\\\"")] {
+        assert_eq!(asks(5, &line.cookie, "keeper"), "200");
+        let (call, key) = calls();
+        assert!(half.is_empty() || status(&line.words(&key, half)) == "200");
+        let waits = || line.send(0, "POST /api/owner/voice/call", &key_headers(&key), r#"{"event":"quiet","seat":"voice-front"}"#);
+        until("half a sentence waits", || (half.is_empty() || waits().contains("\"turns\":1")).then_some(()));
+        assert_eq!(status(&line.send(0, "POST /api/owner/voice/call", &key_headers(&key), r#"{"event":"close","seat":"voice-front"}"#)), "200");
+        line.press(5, &line.cookie, "call-end");
+        until("the agent hears that he rang", || (has(told) == 1).then_some(()));
+        until("no call is up", || line.console.calls.told().up_since.is_none());
+        drop(call);
+    }
+    assert_eq!(has("He rang you at"), 2, "a call in which his words went out tells of none");
+    drop((first, second, third));
     let _ = std::fs::remove_dir_all(papers);
 }
 

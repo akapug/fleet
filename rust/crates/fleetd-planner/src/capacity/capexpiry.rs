@@ -413,13 +413,18 @@ fn modes_after(root: &Path, inputs: &Inputs, e: &Ends) -> String {
     format!(" The planner's own number without it, read now: {}.", if said.is_empty() { "UNKNOWN, no pool of it read".to_owned() } else { said.join("; ") })
 }
 
-/// The timed writes of `home` seen before their end (already told or still waiting for their lead) that the gc loop has
-/// since taken out of the file (its `lapse` row). One told after its end as well only keeps its record, in `standing`.
+/// The timed writes of `home` seen before their end (already told or still waiting for their lead), or whose end notice
+/// is still owed, that the gc loop has since taken out of the file (its `lapse` row). One told after its end as well only
+/// keeps its record, in `standing`.
 fn lapsed(name: &'static str, home: &Path, told: &Told, now: f64, standing: &mut Vec<String>) -> Result<Vec<Ends>, String> {
     let head = format!("timed:{name}:");
     let mut seen = std::collections::BTreeSet::new();
     let mut out: Vec<Ends> = Vec::new();
-    for of in told.told.keys().chain(told.wait.keys()).filter_map(|k| Some(k.strip_prefix(&head)?.split_once(":pre")?.0)) {
+    // A failed end notice leaves only its `:expired` wait behind: read that too, or it is never told again.
+    for of in told.told.keys().chain(told.wait.keys()).filter_map(|k| {
+        let rest = k.strip_prefix(&head)?;
+        Some(rest.split_once(":pre").or_else(|| rest.split_once(":expired"))?.0)
+    }) {
         if !seen.insert(of) {
             continue;
         }

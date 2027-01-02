@@ -17,7 +17,7 @@ use crate::fire_cure::{cap, guards, reds_alone, Fab, LandRed};
 use crate::resident::{asked_once, engine_logs, hold, id_of, text_setting, Keeper, Setting, Tell, MAIN, OUT};
 use fleetd_land::desk::branch_of;
 use fleetd_land::heads::{told, OpenRed};
-use fleetd_land::kinds::{Because, ChangeId, Landed};
+use fleetd_land::kinds::{Answer, Because, ChangeId, Check, Landed, Oid};
 use fleetd_land::log::{Ending, Entry, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -285,10 +285,28 @@ pub(crate) fn offered(row: Row, home: &FireHome) -> Result<(), String> {
 }
 
 /// The changes that went out, or a landing on one of these files, since this commit came: then somebody has it already.
-fn already(rows: &[Entry], since: &str, suspects: &[String], files: &[String]) -> Option<String> {
+fn already(rows: &[Entry], since: &str, suspects: &[String], files: &[String], reds: &[String], open: bool) -> Option<String> {
     let from = rows.iter().position(|e| matches!(&e.event, Event::Landed(l) if l.place.commit.as_str() == since))?;
+    // The landing of it after the reading: a reading that names a fix that came before it cured nothing.
+    let landed = |commit: &Oid, at: u64| rows[from + 1..].iter().filter(|e| e.at_ms >= at).find_map(|e| match &e.event {
+        Event::Landed(l) if l.place.commit == *commit => Some(e.at_ms),
+        _ => None,
+    });
+    // A green of one of these reds on that commit. The rows hold the answer each test gave on each commit it judged, so
+    // this reads what main said of its own tests there, not of a guess of a file.
+    let green_after = |commit: &Oid, _at: u64| {
+        rows.iter().any(|e| match &e.event {
+            Event::Answered(p) if p.place.commit == *commit => match &p.check {
+                Check::Test(test) => reds.contains(&id_of(test)) && matches!(p.answer, Answer::Passed),
+                _ => false,
+            },
+            _ => false,
+        })
+    };
     rows[from + 1..].iter().find_map(|e| match &e.event {
         Event::TakenOut { change, .. } if suspects.contains(&change.0) => Some(format!("{} went out of main", change.0)),
+        Event::ReadAfter { fix, .. } if !open => fix.as_ref().and_then(|fix| landed(fix, e.at_ms).map(|_| fix)).map(|fix| format!("a reading of it went in as {}", fix.as_str())),
+        Event::ReadAfter { fix, .. } => fix.as_ref().and_then(|fix| landed(fix, e.at_ms).filter(|&at| green_after(fix, at))).map(|_| "a reading of it cured it and went in".to_owned()),
         Event::Landed(l) if l.undoes.is_none() && !suspects.contains(&l.change.0) => {
             let file = files.iter().find(|f| l.touched.paths.iter().any(|p| p == *f))?;
             Some(format!("{} landed on {file}", l.change.0))
@@ -355,7 +373,7 @@ pub fn hand_up(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, desk
     let files = named_files(&why, &read("patch.diff"));
     let mut own = files.clone();
     own.extend(red.ids.iter().filter_map(|i| i.split_once(':')?.1.split_once("::").map(|(f, _)| f.to_owned())));
-    if let Some(had) = already(&rows, &red.since, &suspects, &own) {
+    if let Some(had) = already(&rows, &red.since, &suspects, &own, &red.ids, true) {
         note(json!({"to": null, "why": had}));
         return None;
     }
@@ -428,21 +446,19 @@ pub fn look(home: &FireHome, setting: &Setting, desk: &Desk, tell: &Tell) -> Res
         }
         let id = ask.id.clone();
         let note = |kind: &str, what: serde_json::Value| drop(home.record_event(&id, kind, what, now));
-        // A patch proven for the change that is named waits for its author's word, whoever is named.
-        let named_already = ask.offer.as_ref().is_some_and(|o| !o.red.guilty.is_empty());
         let mine: Vec<&OpenRed> = open.iter().filter(|r| ask.tests.contains(&id_of(&r.test))).collect();
         let over = if mine.is_empty() {
             Some("main is green again".to_owned())
         } else if let Some(out) = going.iter().find(|c| ask.offer.is_some() && ask.suspects.contains(&c.0)) {
             Some(format!("{} is on its way out of main", out.0))
-        } else if let Some(named) = mine.iter().find_map(|r| r.guilty.as_ref()).filter(|_| !named_already) {
+        } else if let Some(named) = mine.iter().find_map(|r| r.guilty.as_ref()).filter(|_| ask.offer.is_none()) {
             Some(format!("the landing engine names {} for it; its own row to that author stands", named.0))
         } else if mine.iter().all(|r| r.ended.is_some_and(|(end, _)| end == Ending::NoChange)) {
             Some("the hunt has ended: no change turns it green, so it is not yours; look at what changed on the boxes or in time".to_owned())
         } else if now > ask.at + OLD_S {
             Some("nobody closed it in six hours".to_owned())
         } else {
-            already(&rows, &ask.since, &ask.suspects, &[])
+            already(&rows, &ask.since, &ask.suspects, &[], &ask.tests, !mine.is_empty())
         };
         if let Some(why) = over {
             failed.extend(ask.seats().filter_map(|seat| (desk.close)(seat, ask.mark(), &why).err()));
@@ -520,11 +536,8 @@ pub fn land_taken(home: &FireHome, setting: &Setting, desk: &Desk, fab: &dyn Fab
         let now = crate::now_secs();
         let note = |kind: &str, what: serde_json::Value| drop(home.record_event(&ask.id, kind, what, now));
         let (end, text) = match went {
-            Ok((lane, main, reader)) => {
+            Ok((lane, main)) => {
                 note(LANDED, json!({"by": by, "lane": lane, "main": main, "red_to_landed_s": now.saturating_sub(ask.red_at)}));
-                if let Some((reader, text)) = reader {
-                    let _ = tell(&reader, &text, &format!("{}-taken-read", ask.id));
-                }
                 (format!("@{by} took the patch, and it is on main as {lane}"), format!("[FYI] @{by} the patch {} you took is on main as {lane} at {main}, under your name. To take it out: fleet land undo {lane} WHY", ask.mark()))
             }
             Err(why) => if let Some(cured) = cured_without(&case) {
@@ -551,7 +564,7 @@ pub fn land_taken(home: &FireHome, setting: &Setting, desk: &Desk, fab: &dyn Fab
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleetd_land::kinds::{Oid, Place, TestId};
+    use fleetd_land::kinds::{Answer, Check, Oid, Place, Proof, TestId};
 
     fn oid(c: char) -> Oid {
         Oid::try_from(c.to_string().repeat(40)).unwrap()
@@ -559,6 +572,10 @@ mod tests {
 
     fn test() -> TestId {
         TestId::try_from(["fleetd-toy", "suite", "calc::t"].map(String::from)).unwrap()
+    }
+
+    fn other_test() -> TestId {
+        TestId::try_from(["fleetd-toy", "suite", "calc::other"].map(String::from)).unwrap()
     }
 
     fn landed(change: &str, commit: char, at_ms: u64) -> Entry {
@@ -577,6 +594,64 @@ mod tests {
             because: Because::Word { by: "ann".to_owned(), why: "w".to_owned() },
             reds: vec![test.clone()],
         })
+    }
+
+    fn read_after(at_ms: u64, fix: Option<char>, why: &str) -> Entry {
+        Entry::new(at_ms, at_ms, Event::ReadAfter {
+            change: oid('a'),
+            commits: vec![oid('a')],
+            by: "gem".to_owned(),
+            family: "gemini".to_owned(),
+            fix: fix.map(oid),
+            why: why.to_owned(),
+        })
+    }
+
+    fn green(commit: char, at_ms: u64, test: &TestId) -> Entry {
+        Entry::new(at_ms, at_ms, Event::Answered(Proof {
+            check: Check::Test(test.clone()),
+            place: Place { commit: oid(commit), tree: oid(commit), parent: oid('e') },
+            answer: Answer::Passed,
+            inputs: None,
+            runner: "box".to_owned(),
+            job: "job".to_owned(),
+            started_ms: 1,
+            ended_ms: at_ms,
+            core_ms: 1,
+            tests_ms: 0,
+        }))
+    }
+
+    #[test]
+    fn a_reading_counts_as_the_cure_only_by_what_it_did() {
+        let t = test();
+        let reds = [id_of(&t)];
+        let since = oid('c').as_str().to_owned();
+        let read = |rows: &[Entry]| already(rows, &since, &["lane/x".to_owned()], &[], &reds, true);
+
+        // Its words alone ("it hides the fault") are no cure: the red stands, and nothing says it is cured.
+        let words = [landed("lane/before", 'c', 1000), read_after(2000, None, "it hides the fault")];
+        assert_eq!(read(&words), None);
+        assert_eq!(already(&words, &since, &["lane/x".to_owned()], &[], &reds, false), None, "its words alone are no reading of that");
+
+        // Its fix is no landing of main: nothing says it is cured, open or not.
+        let no_fix = [landed("lane/before", 'c', 1000), read_after(2000, Some('8'), "it hides the fault")];
+        assert_eq!(read(&no_fix), None);
+        assert_eq!(already(&no_fix, &since, &["lane/x".to_owned()], &[], &reds, false), None);
+
+        // Its fix landed, but no test of this red ran green on it: no cure by it, open or not.
+        let no_green = [landed("lane/before", 'c', 1000), landed("lane/fix", '8', 1500), read_after(2000, Some('8'), "it hides the fault"), green('9', 1600, &t)];
+        assert_eq!(read(&no_green), None);
+        assert_eq!(already(&no_green, &since, &["lane/x".to_owned()], &[], &reds, false), None);
+
+        // A green of another red says nothing of this one.
+        let other = [landed("lane/before", 'c', 1000), landed("lane/fix", '8', 1500), read_after(2000, Some('8'), "it hides the fault"), green('8', 1600, &other_test())];
+        assert_eq!(read(&other), None);
+
+        // Its fix landed after the reading, and its test ran green on it: that is a cure, open or not.
+        let cure = [landed("lane/before", 'c', 1000), read_after(2000, Some('8'), "it hides the fault"), landed("lane/fix", '8', 2500), green('8', 2600, &t)];
+        assert_eq!(read(&cure).as_deref(), Some("a reading of it cured it and went in"));
+        assert_eq!(already(&cure, &since, &["lane/x".to_owned()], &[], &reds, false).as_deref(), Some("a reading of it went in as 8888888888888888888888888888888888888888"));
     }
 
     #[test]

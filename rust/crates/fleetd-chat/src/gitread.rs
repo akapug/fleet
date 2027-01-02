@@ -122,7 +122,6 @@ pub fn git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32>,
 mod tests {
     use super::*;
 
-    /// danger: stuck: live fleetd-front spawns git rev-parse in fleetd-chat/src/gitread.rs:28;
     /// read-only rev-parse and repeat merge-base --is-ancestor on OIDs must answer without spawning git.
     #[test]
     fn gitread_rev_parse_and_repeat_ancestry_spawn_zero_git() {

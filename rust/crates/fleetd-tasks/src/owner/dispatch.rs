@@ -1047,7 +1047,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// danger: stuck: tasks.dispatches retains all ended dispatches as full JSON Values unbounded in RAM (46.7 MiB live, bound=None)
     #[test]
     fn ended_dispatches_stay_bounded_in_ram_and_rehydrate_losslessly_from_disk() {
         use fleetd_infra::duty::Roster;

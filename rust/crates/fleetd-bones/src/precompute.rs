@@ -13,6 +13,7 @@ use fleetd_infra::fs::{
     fadvise_dontneed_range, open_no_follow, read_no_follow, replace_atomic, LockGuard,
     ReplaceOptions, COLD_FADVISE_BYTES,
 };
+use fleetd_infra::fs::realpath_lossy;
 use serde_json::{Map, Value};
 
 type JsonMap = Map<String, Value>;
@@ -129,20 +130,6 @@ fn read_json_object_bounded(path: &Path, max_bytes: u64) -> Option<JsonMap> {
         Value::Object(map) => Some(map),
         _ => None,
     }
-}
-
-fn realpath_lossy(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn expand_tilde(spelled: &str, user_home: &Path) -> PathBuf {
-    if spelled == "~" {
-        return user_home.to_path_buf();
-    }
-    if let Some(rest) = spelled.strip_prefix("~/") {
-        return user_home.join(rest);
-    }
-    PathBuf::from(spelled)
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -1444,18 +1431,12 @@ impl Outcomes {
     }
 }
 
-/// `precompute.py` `summary(rows)` -> `{n, precomputed, median_s, max_s}` or `None`.
+#[allow(clippy::too_many_arguments)]
 /// The outcome sensor's fields on one seat row, from its newest auto compactions (`rows`, as `Outcomes::read` keeps them):
 /// `last_at` and `last_precomputed` of the newest, `missed` (not precomputed within `window_s` of `now`) and their
 /// `missed_median_s`, `flag` (every forced flag true in the home's cached flags; null when its config does not read), and
 /// `red` when the newest was not precomputed. A seat with no compaction read has no verdict: nothing is said of it. A
 /// compaction that began under `arm`, the seat's arm point, is left out of all of these and counted in `under_arm`.
-pub fn sense(row: &mut JsonMap, rows: &[BoundaryRow], arm: Option<i64>, home: &Path, force: &[String], now: f64, window_s: f64) {
-    let feats = read_flags(&config_path(home)).0;
-    sense_with_flags(row, rows, arm, home, feats.as_ref(), force, now, window_s);
-}
-
-#[allow(clippy::too_many_arguments)]
 fn sense_with_flags(
     row: &mut JsonMap,
     rows: &[BoundaryRow],
@@ -1518,6 +1499,7 @@ fn slow_red(row: &JsonMap, now: f64, window_s: f64) -> Option<&str> {
     (recent && !row.get("arm_cause").is_some_and(Value::is_string)).then_some(red)
 }
 
+/// `precompute.py` `summary(rows)` -> `{n, precomputed, median_s, max_s}` or `None`.
 pub fn summary(rows: &[BoundaryRow]) -> Option<JsonMap> {
     if rows.is_empty() {
         return None;
@@ -1595,6 +1577,21 @@ fn proc_alive(pid: Option<i64>, identity: Option<&str>, proc_root: &Path) -> Opt
     let now = proc_starttime(pid, proc_root)?;
     let ident = identity.filter(|s| !s.is_empty())?;
     Some(ident == format!("proc:{now}"))
+}
+
+/// The process numbers of `<proc_root>`, sorted: the one place they are listed.
+fn proc_pids(proc_root: &Path) -> Vec<i64> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<i64> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|name| name.parse::<i64>().ok())
+        .collect();
+    pids.sort_unstable();
+    pids
 }
 
 fn proc_read_environ(pid: i64, proc_root: &Path) -> Option<BTreeMap<String, String>> {
@@ -1998,16 +1995,10 @@ impl PrecomputeRefresher {
 
     fn live_seats(&self, state: &mut RefresherState) -> BTreeMap<String, i64> {
         let mut best: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let Ok(entries) = fs::read_dir(&self.proc_root) else {
+        if !self.proc_root.is_dir() {
             return BTreeMap::new();
-        };
-        let mut pids: Vec<i64> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
-            .filter_map(|name| name.parse::<i64>().ok())
-            .collect();
-        pids.sort_unstable();
+        }
+        let pids = proc_pids(&self.proc_root);
         for pid in pids {
             let Ok(raw) =
                 read_bounded(&self.proc_root.join(pid.to_string()).join("cmdline"), MAX_PROC_BYTES)
@@ -2154,7 +2145,7 @@ impl PrecomputeRefresher {
 
     fn orca_homes(&self) -> Vec<PathBuf> {
         let spelled = self.setting_str("seats.orca_user_data");
-        let root = expand_tilde(&spelled, &self.user_home);
+        let root = fleetd_infra::fs::configwrite::expand_path(&spelled, Some(&self.user_home));
         let profiles = root.join("claude-profiles");
         let Ok(entries) = fs::read_dir(&profiles) else {
             return Vec::new();
@@ -2197,7 +2188,7 @@ impl PrecomputeRefresher {
             if !self.opted_in(Some(seat), family, proxy) {
                 continue;
             }
-            let real_path = realpath_lossy(&expand_tilde(cfg_home, &self.user_home));
+            let real_path = realpath_lossy(&fleetd_infra::fs::configwrite::expand_path(cfg_home, Some(&self.user_home)));
             let real = real_path.to_string_lossy().into_owned();
             out.entry(real).or_insert_with(|| proxy && !real_path.join(CREDS).is_file());
         }
@@ -2265,7 +2256,7 @@ impl PrecomputeRefresher {
                 None => fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction).map(|f| (f, f)),
             };
             if let Some(arm) = arm {
-                let home = realpath_lossy(&expand_tilde(home, &self.user_home));
+                let home = realpath_lossy(&fleetd_infra::fs::configwrite::expand_path(home, Some(&self.user_home)));
                 out.entry(home.to_string_lossy().into_owned()).or_insert(arm);
             }
         }
@@ -2336,16 +2327,10 @@ impl PrecomputeRefresher {
 
     fn telemetry_on(&self, state: &mut RefresherState, home: &str) -> Vec<(String, i64)> {
         let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.proc_root) else {
+        if !self.proc_root.is_dir() {
             return out;
-        };
-        let mut pids: Vec<i64> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
-            .filter_map(|name| name.parse::<i64>().ok())
-            .collect();
-        pids.sort_unstable();
+        }
+        let pids = proc_pids(&self.proc_root);
         for pid in pids {
             let Ok(raw) =
                 read_bounded(&self.proc_root.join(pid.to_string()).join("cmdline"), MAX_PROC_BYTES)
@@ -4956,7 +4941,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a new proxy seat waits minutes at every compaction, and nothing says so
+    // danger: reached-people: a new proxy seat waits minutes at every compaction, and nothing says so
     #[test]
     fn the_guard_fills_a_proxy_home_made_after_the_last_fetch() {
         const BOOT: i64 = 1_799_000_000;
@@ -5032,7 +5017,7 @@ mod tests {
         let row_at = |at: f64, pre: bool, ms: f64| BoundaryRow { at: Some(at), auto: true, precomputed: pre, ms: Some(ms), tokens: None };
         let lapsed = [row_at(now - 90_000.0, true, 2_500.0), row_at(now - 7_200.0, false, 71_000.0), row_at(now - 600.0, false, 118_000.0)];
         let mut row = Map::new();
-        sense(&mut row, &lapsed, Some(408_000), &home, &force, now, 86_400.0);
+        sense_with_flags(&mut row, &lapsed, Some(408_000), &home, read_flags(&config_path(&home)).0.as_ref(), &force, now, 86_400.0);
         assert_eq!(row.get("last_precomputed"), Some(&Value::Bool(false)));
         assert_eq!(row.get("missed"), Some(&Value::from(2)));
         assert_eq!(row.get("missed_median_s"), Some(&Value::from(94.5)));
@@ -5056,7 +5041,7 @@ mod tests {
         write_claude_config(&home, "a@example.invalid", cured);
         let healed = [row_at(now - 7_200.0, false, 71_000.0), row_at(now - 60.0, true, 3_000.0)];
         let mut row = Map::new();
-        sense(&mut row, &healed, Some(408_000), &home, &force, now, 86_400.0);
+        sense_with_flags(&mut row, &healed, Some(408_000), &home, read_flags(&config_path(&home)).0.as_ref(), &force, now, 86_400.0);
         assert_eq!(row.get("red"), Some(&Value::Null));
         assert_eq!(row.get("last_precomputed"), Some(&Value::Bool(true)));
         assert_eq!(row.get("missed"), Some(&Value::from(1)));
@@ -5065,19 +5050,19 @@ mod tests {
         // a precompute that never had a size to start at. A miss at full size is still told, whatever came after it.
         let sized = |at: f64, tokens: i64| BoundaryRow { tokens: Some(tokens), ..row_at(at, false, 52_300.0) };
         let mut row = Map::new();
-        sense(&mut row, &[sized(now - 7_200.0, 222_328), sized(now - 60.0, 233_700)], Some(408_000), &home, &force, now, 86_400.0);
+        sense_with_flags(&mut row, &[sized(now - 7_200.0, 222_328), sized(now - 60.0, 233_700)], Some(408_000), &home, read_flags(&config_path(&home)).0.as_ref(), &force, now, 86_400.0);
         assert_eq!((row.get("red"), row.get("missed"), row.get("under_arm")), (Some(&Value::Null), Some(&Value::from(0)), Some(&Value::from(2))));
         assert_eq!(slow_red(&row, now, 86_400.0), None);
         assert!(outcome_text(&row).contains("2 began under its arm point"), "{}", outcome_text(&row));
         let mut row = Map::new();
-        sense(&mut row, &[sized(now - 7_200.0, 431_000), sized(now - 60.0, 233_700)], Some(408_000), &home, &force, now, 86_400.0);
+        sense_with_flags(&mut row, &[sized(now - 7_200.0, 431_000), sized(now - 60.0, 233_700)], Some(408_000), &home, read_flags(&config_path(&home)).0.as_ref(), &force, now, 86_400.0);
         assert!(slow_red(&row, now, 86_400.0).is_some_and(|red| red.contains("; 1 of its compactions")), "{row:?}");
         let mut row = Map::new();
-        sense(&mut row, &[sized(now - 60.0, 233_700)], None, &home, &force, now, 86_400.0);
+        sense_with_flags(&mut row, &[sized(now - 60.0, 233_700)], None, &home, read_flags(&config_path(&home)).0.as_ref(), &force, now, 86_400.0);
         assert!(slow_red(&row, now, 86_400.0).is_some(), "an arm point that does not read excuses nothing");
         // No compaction read: no verdict either way.
         let mut row = Map::new();
-        sense(&mut row, &[], None, &dir.join("gone"), &force, now, 86_400.0);
+        sense_with_flags(&mut row, &[], None, &dir.join("gone"), read_flags(&config_path(&dir.join("gone"))).0.as_ref(), &force, now, 86_400.0);
         assert_eq!(row.get("red"), Some(&Value::Null));
         assert_eq!(row.get("flag"), Some(&Value::Null));
         let _ = fs::remove_dir_all(&dir);

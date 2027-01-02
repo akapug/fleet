@@ -139,7 +139,7 @@ fn ownerwords_index_heap_stays_compact_and_preserves_nearest_find_withdraw() {
         let row = json!({
             "id": format!("row-{n:05}"),
             "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
-            "seat": "fleet-demonc",
+            "seat": "fleet-demopc",
             "session": "sess-main",
             "speaker": "default",
             "speaker_by": "console",

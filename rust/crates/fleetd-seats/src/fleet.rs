@@ -1207,7 +1207,6 @@ fn reboot_plan(_duty: &crate::duty::SeatsDuty) -> CliAnswer {
 mod one_walk_tests {
     use super::*;
 
-    /// danger: false-green: SessionHolders::walk must match per-seat session_holders bit-for-bit (skip read-only
     /// transcript readers, keep read-write transcripts and presence locks) in a single /proc pass.
     #[test]
     fn session_holders_walk_matches_per_seat_scan_for_jsonl_and_presence_locks() {
@@ -1244,7 +1243,6 @@ mod one_walk_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: stale or corrupt stopguard-slots memos must read as unread/unknown, never 0 helpers
     #[test]
     fn published_helpers_reads_fresh_memos_and_marks_stale_or_corrupt_unread() {
         let dir = std::env::temp_dir().join(format!("fleet-pub-helpers-{}", std::process::id()));
@@ -1351,6 +1349,10 @@ mod one_walk_tests {
         });
         crate::testwait::until("fake ssh mux runs", || {
             std::fs::read(format!("/proc/{mux_pid}/cmdline")).is_ok_and(|c| c.starts_with(b"ssh:")).then_some(())
+        });
+        // spawn() returns inside the exec: until the program is laid out its environment reads empty, and of_agents passes it by.
+        crate::testwait::until("plain child runs", || {
+            std::fs::read(format!("/proc/{plain_pid}/environ")).is_ok_and(|e| e.windows(10).any(|w| w == b"cut-shared")).then_some(())
         });
         let duty = crate::duty::SeatsDuty::new(&global, &state_root, None);
         let found = of_agents(&duty, &["cut-shared"]);

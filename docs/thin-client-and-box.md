@@ -80,9 +80,15 @@ Use this when an always-on Linux box (a workstation, home server, or desktop on 
 
 Run all Fleet and Fab commands on the always-on boxâ€”**do not install `fleetd` or `fabd` on the thin client**.
 
-1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local --as both`: tests then run on the box behind your agents and never crowd them out (`--as hub`: none run there; [what the words mean](which-computer.md#say-what-the-computer-is-for)). Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
+1. Install Fleet on the box (on Linux with `sh install --service`, or with the one-line install ending in `sh -s -- --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local --as both`: tests then run on the box behind your agents, on the processor time they leave and in a fixed part of the memory (`--as hub`: none run there; [what the words mean](which-computer.md#say-what-the-computer-is-for)). Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
 2. Choose the window host that runs on the box:
-   - **Orca:** taken first where it is installed; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
+   - **Orca:** taken first where it is installed. A box with no screen runs Orca's own server as a service of your user. Not as root:
+
+```sh
+curl -fsSL https://github.com/stablyai/orca/releases/latest/download/install-orca-server.sh | sh
+~/.local/bin/orca-ide serve service install --bind 0.0.0.0 --refuse-public --command "$HOME/.local/bin/orca-ide"
+```
+
    - **herdr:** start herdr on the box, then run:
 
 ```sh
@@ -121,7 +127,7 @@ Check `console.worker_devices` so your personal laptop is **not** listed thereâ€
 fleet settings get console.worker_devices
 ```
 
-Keep Fab worker machines and shared boxes in `console.worker_devices`, and enroll only personal devices via `console.owner_logins` or `console.owner_devices`. If a personal laptop was previously a Fab worker and is now retired or held, make sure its entry in `console.worker_devices` does not list the laptop's real Tailscale node ID (either remove the laptop from Fab's node inventory and `console.worker_devices`, or replace its node ID with a placeholder while it remains held in Fab so the unmapped-worker guard does not block sign-in).
+Keep Fab worker machines and shared boxes in `console.worker_devices`, and enroll only personal devices via `console.owner_logins` or `console.owner_devices`. If a personal laptop was previously a Fab worker and is now retired or held, make sure its entry in `console.worker_devices` does not list the laptop's real Tailscale node ID (either remove the laptop from Fab's node inventory and `console.worker_devices`, or, while it remains held in Fab, replace its entry with `ALIAS/no-tailnet-ALIAS`, its short name for `ALIAS`, so the unmapped-worker guard does not block sign-in).
 
 Restart `fleetd` on the box (for a login service, `systemctl --user restart fleet-fleetd-current.service`).
 
@@ -143,7 +149,15 @@ ssh A -t 'tmux attach -t seat-demo-claude'
 Detach with Ctrl-b then d; the agent keeps running on the box while your laptop sleeps.
 
 - **With herdr:** open a terminal on your laptop, SSH to the box, and attach to or manage your herdr panes on the box while using the browser console for chat, tasks, lanes, and questions.
-- **With Orca:** open Orca on your thin client pointed at your box over SSH/remote workspace, and keep one browser tab open for the console. Keep unused browser tabs closed or suspended on a 24 GB laptop so Orca (~1.8 GiB PSS) plus the console tab have plenty of headroom.
+- **With Orca:** install Orca on your laptop too and enable its `orca-ide` shell launcher, then type this one line there, once. Replace `YOU` with your user on the box and `A` with its address:
+
+```sh
+orca-ide environment add --name Box --pairing-code "$(ssh YOU@A '~/.local/bin/orca-ide pair --address A' | grep -o 'orca://[^ ]*')"
+```
+
+  An open Orca then shows the box's projects within about half a minute. The link it fetches is a key to the box: this way it is never on a screen or in a file. Typed again, the line renews the connection. We tried it from Linux. On a Mac the command should be `/Applications/Orca.app/Contents/Resources/bin/orca`; we have not tried that.
+
+  Keep one browser tab open for the console. Keep unused browser tabs closed or suspended on a 24 GB laptop so Orca (~1.8 GiB PSS) plus the console tab have plenty of headroom.
 
 ### 4. Verify the thin client stays thin
 

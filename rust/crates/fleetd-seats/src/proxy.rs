@@ -230,25 +230,56 @@ fn unit_seat(unit: Option<&str>, units: &[String]) -> Option<String> {
     })
 }
 
+/// Whether `path` resolves to an existing regular file with at least one execute bit set.
+fn is_executable_file(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+/// Linux `/proc/<pid>/comm` truncates executable basenames to 15 bytes (`TASK_COMM_LEN - 1`).
+fn comm_for_exe(path: &str) -> Option<String> {
+    let base = Path::new(path).file_name()?.to_str()?;
+    if base.is_empty() { return None; }
+    let bytes = base.as_bytes();
+    Some(String::from_utf8_lossy(&bytes[..bytes.len().min(15)]).into_owned())
+}
+
 /// `proxy.found(record, setting, proc)`: [(pid, unit)] of the seat's own proxy processes: the config.yaml on their argv
 /// is the seat's, or their unit is its. A proc root that will not list is a ProxyError.
 pub fn found(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path) -> Result<Vec<(String, Option<String>)>, ProxyError> {
     let seat = text(record, "seat").ok_or("record names no seat")?;
     let config = realpath(&config_path(record).ok_or_else(|| format!("{seat} has no directory on its record, so no config.yaml names its proxy"))?);
     let units = words(setting, "proxyaddr.units");
-    let names: Vec<String> = ["cli-proxy-api", "cli-proxy-api-devin"].into_iter().map(str::to_owned).collect();
+    let transient = (!seat.is_empty()).then(|| transient_unit(record));
+    let mut names: Vec<String> = ["cli-proxy-api", "cli-proxy-api-devin"].into_iter().map(str::to_owned).collect();
+    for raw in [
+        text(record, "proxy_exe").filter(|e| !e.is_empty()),
+        family_exe(record, setting),
+        setting("seats.proxy_exe").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()),
+    ].into_iter().flatten() {
+        let expanded = expanduser(&raw);
+        let resolved = realpath(&expanded);
+        for candidate in [expanded.as_str(), resolved.as_str()] {
+            if let Some(c) = comm_for_exe(candidate) {
+                if !names.contains(&c) { names.push(c); }
+            }
+        }
+    }
     let entries = std::fs::read_dir(proc_root).map_err(|_| format!("the process table will not read: {}", proc_root.display()))?;
     let mut pids: Vec<(u64, String)> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter_map(|n| n.parse::<u64>().ok().map(|p| (p, n))).collect();
     pids.sort();
     let mut out = Vec::new();
     for (_, pid) in pids {
         let unit = unit_of(&pid, proc_root);
-        if unit_seat(unit.as_deref(), &units).as_deref() == Some(seat.as_str()) {
+        if unit.as_deref().is_some_and(|u| transient.as_deref() == Some(u))
+            || unit_seat(unit.as_deref(), &units).as_deref() == Some(seat.as_str())
+        {
             out.push((pid, unit));
             continue;
         }
         let Some(comm) = comm_of(&pid, proc_root) else { continue };
-        if names.contains(&comm) && config_of(&argv_of(&pid, proc_root)).is_some_and(|given| realpath(&given) == config) {
+        let comm_match = names.iter().any(|n| n == &comm) || comm.starts_with("cli-proxy-api.");
+        if comm_match && config_of(&argv_of(&pid, proc_root)).is_some_and(|given| realpath(&given) == config) {
             out.push((pid, unit));
         }
     }
@@ -298,6 +329,17 @@ pub fn serves(unit: &str, config: &str, run: &dyn Runner) -> bool {
     if code != 0 { return false; }
     let want = realpath(config);
     execstart_argvs(&said).iter().any(|a| config_of(a).is_some_and(|given| realpath(&given) == want))
+}
+
+/// Whether `unit`'s own ExecStart runs `exe` on `config`.
+pub fn serves_exe(unit: &str, config: &str, exe: &str, run: &dyn Runner) -> bool {
+    let (code, said) = run.run(&argv(&["show", unit, "-p", "ExecStart"]));
+    if code != 0 { return false; }
+    let (want_cfg, want_exe) = (realpath(config), realpath(exe));
+    execstart_argvs(&said).iter().any(|a| {
+        a.first().is_some_and(|bin| realpath(bin) == want_exe)
+            && config_of(a).is_some_and(|given| realpath(&given) == want_cfg)
+    })
 }
 
 /// `re.findall(r"argv\[\]=([^;]*)", said)`, each split on whitespace.
@@ -479,9 +521,22 @@ fn resolve_proxy_exe_with_path(configured: &str, path_env: Option<&std::ffi::OsS
 pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path, units: &dyn Units) -> Result<String, ProxyError> {
     let seat = text(record, "seat").ok_or("record names no seat")?;
     let config = config_path(record).ok_or_else(|| format!("{seat} has no directory on its record, so no config.yaml names its proxy"))?;
+    let pinned = match text(record, "proxy_exe").filter(|e| !e.is_empty()) {
+        Some(raw) => {
+            let expanded = expanduser(&raw);
+            if !is_executable_file(&expanded) {
+                return Err(format!("{seat}'s pinned proxy_exe {expanded} is not an existing executable file (refusing to fall back)"));
+            }
+            Some(expanded)
+        }
+        None => None,
+    };
     let all = units_of(record, setting);
     let templates = &all[..all.len() - 1];
-    let serving: Vec<&String> = templates.iter().filter(|u| serves(u, &config, units)).collect();
+    let serving: Vec<&String> = templates.iter().filter(|u| match pinned.as_deref() {
+        Some(exe) => serves_exe(u, &config, exe, units),
+        None => serves(u, &config, units),
+    }).collect();
     for unit in templates {
         if !serving.contains(&unit) && LIVE.contains(&active(unit, units).as_str()) {
             // A wrong unit left looping under the seat's name is never its proxy.
@@ -515,11 +570,15 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
         confirm(record, unit, setting, units)?;
         return Ok(format!("started {unit}"));
     }
-    let configured = text(record, "proxy_exe").filter(|e| !e.is_empty())
-        .or_else(|| family_exe(record, setting))
-        .or_else(|| setting("seats.proxy_exe").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()))
-        .ok_or_else(|| format!("{seat} names no proxy exe: record, seats.proxy_exe_families and seats.proxy_exe are all empty"))?;
-    let exe = resolve_proxy_exe_with_path(&configured, std::env::var_os("PATH").as_deref());
+    let exe = match pinned {
+        Some(expanded) => expanded,
+        None => {
+            let configured = family_exe(record, setting)
+                .or_else(|| setting("seats.proxy_exe").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()))
+                .ok_or_else(|| format!("{seat} names no proxy exe: record, seats.proxy_exe_families and seats.proxy_exe are all empty"))?;
+            resolve_proxy_exe_with_path(&configured, std::env::var_os("PATH").as_deref())
+        }
+    };
     let unit = transient_unit(record);
     let live = LIVE.contains(&active(&unit, units).as_str());
     if live && proxy_port(record).is_some_and(|port| units.answers(port, 1.0)) {
@@ -821,6 +880,65 @@ mod hardening_tests {
             msg.contains("is not installed"),
             "missing proxy binary must name missing binary, got: {msg}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: revert: undetected versioned proxy processes survive stop or trigger duplicate launches.
+    #[test]
+    fn found_and_stop_recognize_transient_unit_and_truncated_versioned_comm() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
+        #[derive(Default)]
+        struct StopUnits { calls: Mutex<Vec<String>>, termed: Mutex<Vec<i32>>, waited: AtomicUsize }
+        impl Runner for StopUnits {
+            fn run(&self, w: &[String]) -> (i32, String) {
+                self.calls.lock().unwrap().push(w.join(" "));
+                match w.first().map(String::as_str) {
+                    Some("stop") => (0, String::new()),
+                    Some("show") => (0, "LoadState=not-found\nActiveState=inactive\nSubState=dead\n".into()),
+                    _ => (1, "unexpected".into()),
+                }
+            }
+        }
+        impl Transient for StopUnits { fn run_transient(&self, _: &str, _: &str, _: &str, _: &str, _: &[String]) -> (i32, String) { (0, String::new()) } }
+        impl Answers for StopUnits { fn answers(&self, _: i64, _: f64) -> bool { false } }
+        impl Clock for StopUnits { fn now(&self) -> f64 { 0.0 } fn sleep(&self, _: f64) {} }
+        impl StopEffects for StopUnits {
+            fn term(&self, pid: i32) -> bool { self.termed.lock().unwrap().push(pid); true }
+            fn wait_gone(&self, _: u32, _: f64) -> bool { self.waited.fetch_add(1, Ordering::SeqCst); true }
+        }
+        let root = std::env::temp_dir().join(format!("proxy-found-14636-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (seat_dir, other_dir, proc_root) = (root.join("seat"), root.join("other"), root.join("proc"));
+        for d in [&seat_dir, &other_dir, &proc_root] { std::fs::create_dir_all(d).unwrap(); }
+        let (cfg, other_cfg) = (seat_dir.join("config.yaml"), other_dir.join("config.yaml"));
+        std::fs::write(&cfg, "port: 48317\n").unwrap();
+        std::fs::write(&other_cfg, "port: 48318\n").unwrap();
+        for (pid, comm, cmd, cg) in [
+            ("101", "cli-proxy-api.v", format!("/bin/cli-proxy-api.v8.1.40-helm.1\0-config\0{}\0", cfg.display()), Some("0::/fleet.slice/fleet-proxy-s1.service")),
+            ("102", "cli-proxy-api.v", format!("/bin/cli-proxy-api.v8.1.40-helm.1\0-config\0{}\0", cfg.display()), None),
+            ("103", "my-custom-proxy", format!("/opt/bin/my-custom-proxy-v99\0-config\0{}\0", cfg.display()), None),
+            ("104", "cat", format!("cat\0-config\0{}\0", cfg.display()), None),
+            ("105", "cli-proxy-api.v", format!("/bin/cli-proxy-api.v8.1.40-helm.1\0-config\0{}\0", other_cfg.display()), None),
+        ] {
+            let p = proc_root.join(pid);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(p.join("cmdline"), cmd).unwrap();
+            if let Some(cg) = cg { std::fs::write(p.join("cgroup"), format!("{cg}\n")).unwrap(); }
+        }
+        let rec: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "seat": "s1", "directory": seat_dir.to_string_lossy(), "proxy_exe": "/opt/bin/my-custom-proxy-v99",
+        })).unwrap();
+        let sv = serde_json::json!({"proxyaddr.units": ["morph-proxy@%s.service"]});
+        let setting = |k: &str| sv.get(k).cloned();
+        assert_eq!(found(&rec, &setting, &proc_root).unwrap(), vec![
+            ("101".into(), Some("fleet-proxy-s1.service".into())), ("102".into(), None), ("103".into(), None),
+        ]);
+        let units = StopUnits::default();
+        assert_eq!(stop(&rec, &setting, 5.0, &proc_root, &units, &units).unwrap(), 3);
+        assert!(units.calls.lock().unwrap().iter().any(|c| c == "stop -- fleet-proxy-s1.service"));
+        assert_eq!(*units.termed.lock().unwrap(), vec![102, 103]);
+        assert_eq!(units.waited.load(Ordering::SeqCst), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

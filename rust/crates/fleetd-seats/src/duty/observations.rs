@@ -1272,6 +1272,27 @@ impl SeatsDuty {
         out
     }
 
+    /// [`SeatsDuty::verdicts`] for a reader that prints the word or hands out work by it: a seat Fleet types its
+    /// messages into reads `Listening`, as `fleet seat state` and the Agents page say it
+    /// ([`crate::state::shown_with_reason`]). The bare word lost the reason, so the capacity board called an idle Devin
+    /// deaf and gave it no lanes.
+    pub fn verdicts_by_reason(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<String, String>> {
+        use crate::state::{LISTENING, NOT_LISTENING, TYPED_TO};
+        let mut out = self.verdicts(seats);
+        let unheard: Vec<String> = out.iter().filter(|(_, word)| matches!(word, Ok(w) if w == NOT_LISTENING)).map(|(seat, _)| seat.clone()).collect();
+        if unheard.is_empty() {
+            return out;
+        }
+        let (census, mut pass) = (self.walk_census_cached(), self.verdict_lazy_pass());
+        for seat in unheard {
+            let read = self.verdict_lazy_with_pass(&seat, &census, &self.proc_root, &mut pass);
+            if matches!(&read, Ok((v, _)) if v.state == NOT_LISTENING && v.reason == TYPED_TO) {
+                out.insert(seat, Ok(LISTENING.to_owned()));
+            }
+        }
+        out
+    }
+
     /// [`SeatsDuty::verdicts`] over a walk made by this call, for a caller that moves work on the answer (the handoff
     /// door, the daily dead-seat sweep, a review reroute): a seat started by hand inside the cache's ten seconds would
     /// read Gone there, and its rows would leave a live seat.
@@ -1900,13 +1921,8 @@ impl SeatsDuty {
         }
     }
 
-    /// A claim holder's word for a page. `fab work release --stale` frees the lease on this word, so it reads
-    /// [`SeatsDuty::holder_liveness_now`].
-    pub fn holder_liveness(&self, holder: &str, session: Option<&str>) -> Option<&'static str> {
-        self.holder_liveness_over(holder, session, self.walk_census_cached())
-    }
-
-    /// [`SeatsDuty::holder_liveness`] over a walk made by this call.
+    /// A claim holder's word for a page, over a walk made by this call. `fab work release --stale` frees the lease on
+    /// this word, so it never reads the cached walk.
     pub fn holder_liveness_now(&self, holder: &str, session: Option<&str>) -> Option<&'static str> {
         self.holder_liveness_over(holder, session, self.walk_census())
     }
@@ -2168,12 +2184,10 @@ mod acting_reads_walk_now_tests {
         // The page reads first, so its walk (no such process yet) is what the cache holds.
         let before = duty.verdicts(&names);
         assert_ne!(duty.programs(&names).remove("late-seat"), running);
-        assert_ne!(duty.holder_liveness("late-seat", None), Some("live"));
 
         claude(&proc_root, 4242, "late-seat");
         // Control: the page still answers from the cache, so the reads below are the ones that walked.
         assert_eq!(duty.verdicts(&names), before);
-        assert_ne!(duty.holder_liveness("late-seat", None), Some("live"));
 
         assert_eq!(duty.holder_liveness_now("late-seat", None), Some("live"), "a lease would be freed under a live holder");
         assert_eq!(duty.programs_now(&names).remove("late-seat"), running);
@@ -2233,7 +2247,7 @@ mod acting_reads_walk_now_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: live_set refresh_processes re-reads every seat record twice uncached from disk on every 5m tick
+    /// danger: revert: live_set refresh_processes re-reads every seat record twice uncached from disk on every 5m tick
     #[cfg(target_os = "linux")]
     #[test]
     fn refresh_processes_reuses_cached_seat_records_with_bounded_warm_rchar() {
@@ -2276,7 +2290,6 @@ mod acting_reads_walk_now_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: verdict_lazy_with_pass re-reads .roster.json and lineage once per unrecorded seat instead of sharing them in VerdictPass
     #[cfg(target_os = "linux")]
     #[test]
     fn verdict_lazy_with_pass_shares_roster_view_and_lineage_across_seats() {

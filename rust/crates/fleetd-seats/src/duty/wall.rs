@@ -509,11 +509,7 @@ impl SeatsDuty {
         if windows.next().is_some() || !at.is_finite() || at <= now { return None; }
         // Planner meters::bounds("money"): two missed probes. Older snapshots with
         // no measurement time can still date a watch park, never a REST.
-        let period = match settings.setting("moneyread.interval_s") {
-            Lookup::Value(n) => n.as_f64()?,
-            Lookup::Absent => 1800.0,
-            _ => return None,
-        };
+        let period = crate::walldoor::MONEYREAD_INTERVAL_S;
         if row["account"].as_str()?.trim().is_empty() || w["source"] != "measured" || w["used_percent"].as_f64()? != 100.0 {
             return None;
         }
@@ -670,6 +666,7 @@ impl SeatsDuty {
                             quiet: None,
                             tell: &tell,
                             hands: None,
+                            page: None,
                         };
                         lines.extend(door_record.tick_watches(&seams, now));
                     }
@@ -813,7 +810,7 @@ impl SeatsDuty {
                     }
                 };
                 let seams = crate::walldoor::Seams { lanes: &|seat| self.lane_rows_at(seat), tickets: &tickets,
-                    stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+                    stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None };
                 let wall = crate::walldoor::Wall { until, reading: &banner, since: now, meter: &|| Ok(until), login: None, refused_at: None };
                 let said = door.enter_pane(&seams, &seat, &wall, now, observed.as_deref());
                 if !door.held().is_some_and(|h| h.get(&seat).and_then(|r| r["until"].as_f64()) == Some(until)) {
@@ -993,10 +990,17 @@ impl SeatsDuty {
         let waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, asking: None });
         let hand_look = |seat: &str, at: f64| self.hand_look(&register, seat, meter, &rsettings, grace_s, at);
         let own_resume = |seat: &str, line: &str| self.wall_resume_as_kernel(seat, line);
+        let page = |seat: &str, text: &str, key: &str| -> Result<(), String> {
+            match self.seat_tell.as_ref() {
+                Some(tell) => tell(seat, text, key),
+                None => Err("no seat_tell is bound, so the seat is not told".to_owned()),
+            }
+        };
         let seams = crate::walldoor::Seams {
             waker: waker.as_ref().map(|w| w as &dyn crate::walldoor::Waker).or(seams.waker),
             resume: seams.resume.or(Some(&own_resume)),
             hands: if hands_on { seams.hands.or(Some(&hand_look)) } else { None },
+            page: Some(&page),
             ..*seams
         };
         lines.extend(self.guest_walls(door, now));
@@ -1494,6 +1498,7 @@ impl SeatsDuty {
             quiet: None,
             tell: &|_, _, _| {},
             hands: None,
+            page: None,
         };
         let login = wall_login(&record, &rsettings);
         let wall = crate::walldoor::Wall {
@@ -1539,7 +1544,7 @@ impl SeatsDuty {
         let settings = DutyRecipeSettings { global: &self.global_dir };
         let waker = DutyWaker { duty: self, register, host_name, host, settings: &settings, now, asking: None };
         let (lanes, tickets, tell) = (|_: &str| (vec![], None), |_: &str| (Some(vec![]), None), |_: &str, _: &str, _: &str| {});
-        let seams = crate::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None };
+        let seams = crate::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&waker), quiet: None, tell: &tell, hands: None, page: None };
         crate::walldoor::Door::new(&self.global_dir).tick_for(&seams, now, None)
     }
 }

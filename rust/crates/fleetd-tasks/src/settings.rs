@@ -154,12 +154,8 @@ pub const SHOW_COMMENT_COUNT: usize = 5;
 pub const PAGE_RETRY_S: f64 = 600.0;
 /// Hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
 pub const STALLED_IDLE_H: u64 = 6;
-/// Longest owner notice, in characters, a reader trusts.
-pub const NOTICE_MAX: usize = 240;
 /// Goal and task lines the morning report prints before naming how many more.
 pub const REPORT_ITEMS: usize = 12;
-/// Most bytes scanned per transcript window in the away quiet census.
-pub const CENSUS_MAX_SCAN_BYTES: u64 = 1 << 32;
 /// Latest door refusals `fleet q places` keeps and prints.
 pub const PLACES_BOOK_REFUSALS: usize = 40;
 /// Default hours from now that `fleet pause add` sets when `--due` is omitted.
@@ -212,11 +208,8 @@ pub const CLOSE_HOLD_H_DEFAULT: f64 = 24.0;
 /// Named default of [`Settings::stopped_seat_rows_h`].
 pub const STOPPED_SEAT_ROWS_H_DEFAULT: f64 = 24.0;
 
-/// The key and named default of [`Settings::new_seat_rows_h`] (the dead-seat sweep's never-started half): hours a seat
-/// whose record file stands may read Gone before the sweep hands its rows to their project lead.
-pub const NEW_SEAT_ROWS_H: &str = "tasks.new_seat_rows_h";
-/// Named default of [`Settings::new_seat_rows_h`].
-pub const NEW_SEAT_ROWS_H_DEFAULT: f64 = 24.0;
+/// Hours a seat whose record file stands may read Gone before the dead-seat sweep hands its rows to their project lead (the sweep's never-started half).
+pub const NEW_SEAT_ROWS_H: f64 = 24.0;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -275,10 +268,6 @@ pub struct Settings {
     /// `tasks.stopped_seat_rows_h`: hours a seat may read proven stopped (Asleep, Crashed, Saved only) with no live harness
     /// before the dead-seat sweep hands its open rows to their project lead (`handoff::dead_seat_sweep`); 0 turns that off.
     pub stopped_seat_rows_h: f64,
-    /// `tasks.new_seat_rows_h`: hours a seat whose record file stands may read Gone with no live harness (`custodyserve::slots_memo_at`
-    /// answers None) before the dead-seat sweep treats it as one that has run and hands its open rows to their project lead
-    /// (`handoff::not_started_past`); 0 turns that off. A seat added less than this ago and never started keeps its rows.
-    pub new_seat_rows_h: f64,
     /// `tasks.close_hold_h`: hours a proposed close keeps its row off the proposing seat's lists while nobody answers it.
     /// 0: the seat's own next comment puts the row back, as before.
     pub close_hold_h: f64,
@@ -319,6 +308,8 @@ pub struct Settings {
     /// `work.reap.abandon_days`: days an unpushed branch-held room or gone record waits before abandonment (0 off).
     pub reap_abandon_days: u64,
     pub reap_enabled: String,
+    /// `work.gc_rescue_dirty`: `"off"`, `"report"` (default), or `"on"`.
+    pub gc_rescue_dirty: String,
     pub reap_alarm_rooms: usize,
     /// `work.claim_leave_out`: `<checkout folder name>=<folder in it>` rows; a new lane room of that checkout starts without
     /// the folder (git sparse checkout).
@@ -342,10 +333,9 @@ pub struct Settings {
     pub asks_file: String,
     pub decisions_file: String,
     pub owner_names: Vec<String>,
-    /// `asks.refuse_pasted_command`: whether an ask whose text, --do or --where hands the owner a command to paste is
-    /// refused.
-    pub refuse_pasted_command: bool,
+    /// `asks.refuse_pasted_command`: whether an ask whose text, --do or --where hands the owner a command to paste is refused.
     pub card_read_back_s: u64,
+    pub refuse_pasted_command: bool,
     /// The routes that reader is asked on, in order: the aftlog's readers (`inject.aftlog_model`).
     pub card_readers: Vec<String>,
     pub citations: bool,
@@ -361,7 +351,6 @@ pub struct Settings {
     pub custody_headroom_floor_pct: f64,
     pub custody_any_project_seats: Vec<String>,
     pub capacity_provider_families: Vec<String>,
-    pub custody_lease_grace_s: u64,
     pub override_force_by: Vec<String>,
     pub lease_ttl_s: u64,
     /// `work.claim_ttl_max_s`: the ceiling on a `--ttl` wish. A wish over it is CUT to it and the claim's note says
@@ -378,20 +367,10 @@ pub struct Settings {
     /// Room retirement and peek.
     pub retire: Retire,
     pub chat_dir: String,
-    pub notice_file: String,
-    /// The longest notice, in characters, a reader trusts.
-    pub notice_max: usize,
-    pub notice_read_bytes: usize,
     pub prompt_door_prefix: String,
     pub whoami_dir: String,
     pub report_items: usize,
-    pub quiet_roots: Vec<String>,
     pub hook_homes: Vec<String>,
-    pub turn_marker: String,
-    pub ending_max_chars: usize,
-    pub census_max_scan_bytes: u64,
-    pub quiet_probe_bytes: u64,
-    pub quiet_probe_lines: usize,
     pub report_since_s: u64,
     pub check_inputs_max: usize,
     pub goalloop: Goalloop,
@@ -456,7 +435,7 @@ const HOOK_HOMES: [&str; 4] = [
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 13] = [
+pub const WORK_GC_FAB_KEYS: [&str; 14] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
     "work.gc_pins_since",
@@ -466,6 +445,7 @@ pub const WORK_GC_FAB_KEYS: [&str; 13] = [
     "work.reap.touch_idle_s",
     "work.gc_trash_dir",
     "work.gc_per_pass",
+    "work.gc_rescue_dirty",
     "work.reap.enabled",
     "work.reap.max_per_pass",
     "work.reap.abandon_days",
@@ -696,7 +676,6 @@ impl Settings {
                 "capacity.provider_families",
                 &["anthropic=claude", "codex=codex", "openai=codex", "devin=devin", "gemini-agy=antigravity", "xai=grok"],
             )?,
-            custody_lease_grace_s: 300,
             override_force_by: match v.get("override.force_by") {
                 Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
                     .iter()
@@ -781,7 +760,6 @@ impl Settings {
             mood_lead_seat: text(v, "mood.lead_seat", "")?,
             rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
             stopped_seat_rows_h: number(v, "tasks.stopped_seat_rows_h", STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
-            new_seat_rows_h: number(v, NEW_SEAT_ROWS_H, NEW_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
             seat_closes_own: switch(v, "tasks.seat_closes_own", true)?,
             close_hold_h: CLOSE_HOLD_H_DEFAULT,
             exception_priorities: GOAL_LEDGER_EXCEPTION_PRIORITIES.iter().map(|s| (*s).to_owned()).collect(),
@@ -802,6 +780,7 @@ impl Settings {
             gc_touch_idle_s: count(v, "work.reap.touch_idle_s", 86_400, 0, 30 * 86_400)? as i64,
             reap_abandon_days: count(v, "work.reap.abandon_days", 14, 0, 365)?,
             reap_enabled: choice(v, "work.reap.enabled", "on", &["off", "report", "on"])?,
+            gc_rescue_dirty: choice(v, "work.gc_rescue_dirty", "report", &["off", "report", "on"])?,
             reap_alarm_rooms: 900,
             claim_leave_out: list(v, "work.claim_leave_out", &[])?,
             old_lane_h: 2.0,
@@ -831,19 +810,10 @@ impl Settings {
             max_options: count(v, "decide.max_options", 9, 2, 50)? as usize,
             push_retry_s: DECIDE_PUSH_RETRY_S,
             chat_dir,
-            notice_file: file_name(v, "away.notice_file", "owner-notice")?,
-            notice_max: NOTICE_MAX,
-            notice_read_bytes: count(v, "away.notice_read_bytes", 8192, 1024, 1 << 20)? as usize,
             prompt_door_prefix: "owner-prompt:".to_owned(),
             whoami_dir: file_name(v, "owner.whoami_dir", "know-your-user")?,
             report_items: REPORT_ITEMS,
-            quiet_roots: list(v, "follow.quiet_roots", &[])?,
             hook_homes: list(v, "door.hook_homes", &HOOK_HOMES)?,
-            turn_marker: ".".to_owned(),
-            ending_max_chars: count(v, "away.ending_max_chars", 170, 1, 1 << 20)? as usize,
-            census_max_scan_bytes: CENSUS_MAX_SCAN_BYTES,
-            quiet_probe_bytes: count(v, "follow.quiet_probe_bytes", 1 << 20, 4096, 1 << 30)?,
-            quiet_probe_lines: count(v, "follow.quiet_probe_lines", 64, 1, 4096)? as usize,
             report_since_s: count(v, "follow.report_since_s", 86_400, 60, 31_536_000)?,
             check_inputs_max: count(v, "follow.check_inputs_max", 8, 0, 64)? as usize,
             goalloop: Goalloop {

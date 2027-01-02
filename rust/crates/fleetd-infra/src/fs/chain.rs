@@ -107,7 +107,18 @@ pub fn chain_path(path: &Path) -> PathBuf {
 }
 
 pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGuard> {
-    lock_bounded(path, deadline, poll, None)
+    let held = hold(path, deadline, poll)?;
+    if let Some((file, was)) = renumbered(path) {
+        let still = || (Volume::noted(path) == Some(was)).then_some(()).ok_or_else(|| io::Error::other("its volume witness changed"));
+        let proof = Remount { device: was.device, inode: was.inode, volume: was.volume, cursor: None };
+        renumber(path, &file, &held, proof, still).map_err(|why| {
+            let why = format!("{}: its disk has another device number than its append chain names, and the chain was not renumbered: {why}", path.display());
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })?;
+        eprintln!("fleetd: ledger {}: verified the same volume, its device was {}", path.display(), was.device);
+        note(path, &file);
+    }
+    Ok(held)
 }
 
 /// The lock alone: nothing beside it is read or renumbered.
@@ -124,22 +135,6 @@ fn hold(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGuard>
         Ok(file)
     }
     wait_lock(&sidecar(path, ".lock"), open, deadline, poll)
-}
-
-/// Like [`lock`], but the first holder's remount proof obeys the same byte limit as the ensuing read.
-pub fn lock_bounded(path: &Path, deadline: Instant, poll: Duration, max_bytes: Option<usize>) -> io::Result<LockGuard> {
-    let held = hold(path, deadline, poll)?;
-    if let Some((file, was)) = renumbered(path) {
-        let still = || (Volume::noted(path) == Some(was)).then_some(()).ok_or_else(|| io::Error::other("its volume witness changed"));
-        let proof = Remount { device: was.device, inode: was.inode, volume: was.volume, cursor: None };
-        renumber_bounded(path, &file, &held, proof, max_bytes, still).map_err(|why| {
-            let why = format!("{}: its disk has another device number than its append chain names, and the chain was not renumbered: {why}", path.display());
-            io::Error::new(io::ErrorKind::InvalidData, why)
-        })?;
-        eprintln!("fleetd: ledger {}: verified the same volume, its device was {}", path.display(), was.device);
-        note(path, &file);
-    }
-    Ok(held)
 }
 
 /// What tells a ledger from any other once its disk has another device number: `<ledger>.volume`, private, written by the
@@ -257,7 +252,7 @@ fn pack(
     out
 }
 
-/// While [`verify_tap_bounded`] streams the ledger in 64 KiB chunks, bytes `< offset` feed `prefix_hasher`
+/// While [`verify_tap`] streams the ledger in 64 KiB chunks, bytes `< offset` feed `prefix_hasher`
 /// directly in L1 cache (never buffered on the heap) and only bytes `>= offset` append into `tail`.
 /// When `(dev, ino)` does not match `(expected_dev, expected_ino)` or `offset > size`, `matched_identity`
 /// stays `false` and neither `prefix_hasher` nor `tail` accumulates bytes.
@@ -380,38 +375,29 @@ fn open_chain(chain_path: &Path) -> Result<Option<(File, std::fs::Metadata)>, St
 }
 
 pub fn verify(ledger: &File, ledger_path: &Path, chain_path: &Path) -> Result<Seal, String> {
-    verify_inner(ledger, ledger_path, chain_path, Sink::None, None)
+    verify_inner(ledger, ledger_path, chain_path, Sink::None)
 }
 
 /// `verify` that also hands back every ledger byte it hashed, in order: the file is covered end to end exactly once (the chain's records are checked contiguous from 0 and the unsealed suffix is hashed too), and the closing compares prove nothing moved while they were read, so the collected bytes ARE the verified file.
-pub(crate) fn verify_collect_bounded(
+pub(crate) fn verify_collect(
     ledger: &File,
     ledger_path: &Path,
     chain_path: &Path,
-    max_bytes: Option<usize>,
 ) -> Result<(Seal, Vec<u8>), String> {
     let mut bytes = Vec::new();
-    let seal = verify_inner(ledger, ledger_path, chain_path, Sink::All(&mut bytes), max_bytes)?;
+    let seal = verify_inner(ledger, ledger_path, chain_path, Sink::All(&mut bytes))?;
     Ok((seal, bytes))
 }
 
 /// Cold verification streaming verified bytes through a [`PrefixTap`]: bytes `< tap.offset` feed the prefix
 /// SHA-256 directly (never buffered on the heap) and only bytes `>= tap.offset` append into `tap.tail`.
-pub(crate) fn verify_tap_bounded(
+pub(crate) fn verify_tap(
     ledger: &File,
     ledger_path: &Path,
     chain_path: &Path,
     tap: &mut PrefixTap,
-    max_bytes: Option<usize>,
 ) -> Result<Seal, String> {
-    verify_inner(ledger, ledger_path, chain_path, Sink::Tap(tap), max_bytes)
-}
-
-pub(crate) fn check_size(size: u64, max_bytes: Option<usize>) -> Result<(), String> {
-    if let Some(max_bytes) = max_bytes.filter(|limit| size > *limit as u64) {
-        return Err(format!("ledger exceeds {max_bytes} byte limit"));
-    }
-    Ok(())
+    verify_inner(ledger, ledger_path, chain_path, Sink::Tap(tap))
 }
 
 fn verify_inner(
@@ -419,7 +405,6 @@ fn verify_inner(
     ledger_path: &Path,
     chain_path: &Path,
     mut sink: Sink<'_>,
-    max_bytes: Option<usize>,
 ) -> Result<Seal, String> {
     let meta = ledger.metadata().map_err(|e| format!("ledger stat: {e}"))?;
     if !owned_regular(&meta) {
@@ -427,7 +412,6 @@ fn verify_inner(
     }
     let ledger_stamp = identity(&meta);
     let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
-    check_size(size, max_bytes)?;
     // Size the sink once upfront (never grown by doubling): whole-file for `All`, tail-only for `Tap`.
     match &mut sink {
         Sink::None | Sink::Remount { .. } => {}
@@ -569,13 +553,7 @@ pub struct Remount<'a> {
 /// Only for a cold, exclusively locked ledger. Recheck the caller's fence immediately before
 /// publishing; never change the file, boundaries, links or seals. Retrying after the first rename
 /// proves the complete chain again, without rewriting it. The caller publishes its fence last.
-pub fn renumber(path: &Path, file: &File, lock: &LockGuard, was: Remount<'_>, check: impl FnMut() -> io::Result<()>) -> Result<(), String> {
-    renumber_bounded(path, file, lock, was, None, check)
-}
-
-fn renumber_bounded(
-    path: &Path, file: &File, lock: &LockGuard, was: Remount<'_>, max_bytes: Option<usize>, mut check: impl FnMut() -> io::Result<()>,
-) -> Result<(), String> {
+pub fn renumber(path: &Path, file: &File, lock: &LockGuard, was: Remount<'_>, mut check: impl FnMut() -> io::Result<()>) -> Result<(), String> {
     let chain = chain_path(path);
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if was.device == meta.dev() || was.inode != meta.ino() || was.cursor.is_some_and(|(size, ..)| size != meta.len()) || volume_id(file) != Some(was.volume) {
@@ -584,7 +562,7 @@ fn renumber_bounded(
     let mut digest = Sha256Running::new();
     let mut records = Vec::new();
     let sink = Sink::Remount { previous: (was.device, was.inode), digest: was.cursor.is_some().then_some(&mut digest), records: &mut records };
-    let seal = verify_inner(file, path, &chain, sink, max_bytes)?;
+    let seal = verify_inner(file, path, &chain, sink)?;
     let agrees = |(_, bytes, head)| digest.hexdigest() == bytes && crate::crypto::hex_encode(&seal.mark) == head;
     if !seal.holds(&meta) || !was.cursor.is_none_or(agrees) {
         return Err("retained ledger or chain head changed".into());
@@ -635,7 +613,7 @@ pub fn carried(path: &Path, deadline: Instant, poll: Duration) -> Result<Carried
     let was = (word(MAGIC.len()), word(MAGIC.len() + 8));
     let (mut digest, mut records) = (Sha256Running::new(), Vec::new());
     let sink = Sink::Remount { previous: was, digest: Some(&mut digest), records: &mut records };
-    let seal = verify_inner(&file, path, &chain, sink, None)?;
+    let seal = verify_inner(&file, path, &chain, sink)?;
     if !seal.holds(&meta) { return Err("ledger changed during causal verification".into()); }
     let (head, count) = (crate::crypto::hex_encode(&seal.mark), (seal.chain_size - MAGIC.len() as u64) / RECORD as u64);
     Ok(Carried { path: path.to_owned(), lock, seal, records, was, meta, volume: volume_id(&file), digest: digest.hexdigest(), head, count })

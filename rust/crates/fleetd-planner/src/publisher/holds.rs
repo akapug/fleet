@@ -285,7 +285,6 @@ mod tests {
         assert_eq!(walk["unread"], json!([]), "{walk}");
     }
 
-    /// danger: false-green: an unread account left out reads as a pool with nothing to lose.
     #[test]
     fn an_unread_account_is_counted_as_unread() {
         let (root, record) = produced("unread", morning(), "last@example.net");

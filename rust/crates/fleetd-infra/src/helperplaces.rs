@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// How many times its width a seat's working and parked helpers may reach together; 1 where a
 /// parked one holds a lane. Accepts a keyed words list
-/// (`["*=2", "qwen4=1", "fleet-demovc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > default 2) or a legacy scalar.
+/// (`["*=2", "qwen4=1", "fleet-demoxc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > default 2) or a legacy scalar.
 pub fn parked_x(holds_lane: bool, raw: &Value, seat: Option<&str>, family: Option<&str>, family_word: impl Fn(&str) -> String) -> f64 {
     if holds_lane {
         return 1.0;

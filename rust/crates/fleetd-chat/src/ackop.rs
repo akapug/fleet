@@ -249,15 +249,15 @@ pub fn evidence_words(ev: &[(String, String)]) -> String {
 }
 
 /// The row's own words for an ack answer: its text past the address lead (the leading `@names` and the `[ACT]`/`[FYI]`
-/// mark, `tags::lead_end`), laundered and clipped to 80 exactly as the note beside it is (`clip` + `launder`).
-fn row_words(m: &Row) -> String {
+/// mark, `tags::lead_end`), laundered and clipped to `most` as the note beside it is (`clip` + `launder`).
+fn row_words(m: &Row, most: usize) -> String {
     let cs: Vec<char> = rstr_or(m, "text", "").chars().collect();
-    clip(&crate::names::one_line(&cs[crate::tags::lead_end(&cs)..].iter().collect::<String>()), 80)
+    clip(&crate::names::one_line(&cs[crate::tags::lead_end(&cs)..].iter().collect::<String>()), most)
 }
 
 /// `{sender}: "{the row's words}"` for an ack answer; the sender alone when the row carries no words of its own.
 fn ack_row_label(m: &Row) -> String {
-    let words = row_words(m);
+    let words = row_words(m, 40);
     if words.is_empty() {
         launder(rstr_or(m, "from", "?"))
     } else {
@@ -383,7 +383,7 @@ fn render_relay_directive(
                     let ids = matches.into_iter().collect::<Vec<_>>().join(", ");
                     Err(format!("owner directive prefix {} is ambiguous: {ids}", py_repr(&json!(tid))))
                 }
-                _ => Err(format!("owner directive prefix {} is ambiguous", py_repr(&json!(tid)))),
+                _ => Err(format!("owner directive prefix {} is ambiguous — use more of it", py_repr(&json!(tid)))),
             };
         }
         let ident = if relays.contains_key(tid) {
@@ -393,7 +393,7 @@ fn render_relay_directive(
             match matches.len() {
                 1 => matches[0].clone(),
                 0 => return Err(format!("no relayed directive matches {}", py_repr(&json!(tid)))),
-                _ => return Err(format!("relayed directive prefix {} is ambiguous", py_repr(&json!(tid)))),
+                _ => return Err(format!("relayed directive prefix {} is ambiguous — use more of it", py_repr(&json!(tid)))),
             }
         };
         if let Some(rec) = relays.get(&ident) {
@@ -544,13 +544,18 @@ fn tasks_named(text: &str) -> BTreeSet<String> {
 
 struct Proof { words: String, said: String, tasks: BTreeSet<String>, read: bool, note: String, reply_to_asker: bool }
 
-/// The sentence the asker is sent and the one who acks is answered with.
+/// The tasks the ask names, where the proof was read and names none of them.
+fn names_other_tasks(ask: &Row, proof: &Proof) -> Option<String> {
+    let asked = tasks_named(rstr_or(ask, "text", ""));
+    (proof.read && !asked.is_empty() && asked.is_disjoint(&proof.tasks)).then(|| asked.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// The sentence the asker is sent. The one who acks is answered with it where the proof looks wrong ([`tell_asker`]).
 fn close_sentence(seat: &str, ask: &Row, proof: &Proof) -> String {
-    let (seat, asked) = (seat_label(seat), tasks_named(rstr_or(ask, "text", "")));
+    let seat = seat_label(seat);
     let mut text = format!("{seat} closed your ask {}: {}; {seat} chose this proof", row_id(ask), proof.said);
-    if proof.read && !asked.is_empty() && asked.is_disjoint(&proof.tasks) {
-        let asked: Vec<String> = asked.into_iter().collect();
-        text.push_str(&format!(" (your ask names {}, this does not)", asked.join(", ")));
+    if let Some(asked) = names_other_tasks(ask, proof) {
+        text.push_str(&format!(" (your ask names {asked}, this does not)"));
     }
     if !proof.note.is_empty() {
         text.push_str(&format!("; its note: \"{}\"", proof.note));
@@ -558,14 +563,21 @@ fn close_sentence(seat: &str, ask: &Row, proof: &Proof) -> String {
     text
 }
 
+fn for_outside(store: &ChatStore, seat: &str) -> bool { fleetd_infra::outside::writes_for(&store.global_dir, seat, None).is_some() }
+
 /// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their
-/// ask was closed, and with what. Returns the sentence sent (none for a helper's row), or the warning on failure.
+/// ask was closed, and with what. Returns what to add to the ack's answer (none for a helper's row), or the warning on
+/// failure: who was told, and the sentence itself where the proof did not read or names another task than the ask.
 fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proof, wake: Option<&WakePlane>) -> Result<Option<String>, String> {
     if crate::deliverable::is_helper_dm(ask) {
         return Ok(None);
     }
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
-    let (words, text) = (proof.words.as_str(), close_sentence(seat, ask, proof));
+    let words = proof.words.as_str();
+    let text = if for_outside(store, seat) {
+        let bare = Proof { words: String::new(), said: proof.words.clone(), tasks: proof.tasks.clone(), note: String::new(), ..*proof };
+        format!("{}; somebody from outside asked in its turn, so its words are not repeated here", close_sentence(seat, ask, &bare))
+    } else { close_sentence(seat, ask, proof) };
     let target_room = if room.starts_with(DM_PREFIX) && !crate::store::is_person_lane(room) { dm_room(asker) } else { room.to_string() };
     let res = (|| -> crate::error::Result<String> {
         let (seed, resolved, ts) = (crate::machinekey::ensure(&store.global_dir)?, store.resolve_dm_target(&target_room)?, now_ts());
@@ -600,7 +612,8 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proo
     match res {
         Ok(resolved) => {
             if let Some(plane) = wake { plane.notify_room(&resolved); }
-            Ok(Some(format!("fleet chat: @{} is told: {text}", launder(asker))))
+            let why = if proof.read && names_other_tasks(ask, proof).is_none() { String::new() } else { format!(": {text}") };
+            Ok(Some(format!("@{} is told{why}", launder(asker))))
         }
         Err(exc) => Err(format!(
             "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
@@ -763,7 +776,7 @@ impl Acker<'_> {
         let state = states.first().copied().unwrap_or("done");
         match self.ack_many(&tids, state, note, seat, session, evidence, wake, rows) {
             Err(e) => err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
-            Ok((results, skipped, told)) => self.lines(results, skipped, told, state, note, seat),
+            Ok((results, skipped, heard, warned)) => self.lines(results, skipped, &heard, warned, state, note, seat),
         }
     }
 
@@ -772,7 +785,7 @@ impl Acker<'_> {
         &self, tids: &[String], state: &str, note: Option<&str>, seat: &str, session: Option<&str>,
         evidence: EvidencePairs, wake: Option<&WakePlane>,
         record: Option<&crate::whose::RowReader>,
-    ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>), String> {
+    ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>, Vec<String>), String> {
         let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
         let scf = canonical(seat).unwrap_or_default();
         let gate = AckGate::for_seat(self.store, seat);
@@ -878,7 +891,7 @@ impl Acker<'_> {
         });
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
-        let (mut out, mut told) = (Vec::new(), Vec::new());
+        let (mut out, mut heard, mut warned) = (Vec::new(), Vec::new(), Vec::new());
         for (room, targets) in rooms {
             let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
             let ids: Vec<String> = targets.iter().map(row_id).collect();
@@ -907,8 +920,8 @@ impl Acker<'_> {
                 if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
                     let Some(proof) = &proof else { continue };
                     match tell_asker(self.store, seat, &room, m, proof, wake) {
-                        Ok(line) => told.extend(line.filter(|_| fresh.contains(&aid))),
-                        Err(warn) => told.push(warn),
+                        Ok(told) => heard.extend(told.filter(|_| fresh.contains(&aid))),
+                        Err(warn) => warned.push(warn),
                     }
                 }
             }
@@ -922,11 +935,11 @@ impl Acker<'_> {
                         from_state: "open",
                         to_state: "blocked",
                         by: seat,
-                        reason: note.as_deref().unwrap_or(""),
-                        key_detail: None,
+                        reason: if for_outside(self.store, seat) { "its reason is not repeated here, somebody from outside asked in its turn; ask it" } else { note.as_deref().unwrap_or("") },
+                        key_detail: note.as_deref(),
                     };
                     if let Err(exc) = tell_ask_state(self.store, &change, wake) {
-                        told.push(format!(
+                        warned.push(format!(
                             "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
                             short_id(&aid), launder(asker), launder(&exc)
                         ));
@@ -935,7 +948,7 @@ impl Acker<'_> {
             }
             out.push((room, targets, fresh, already));
         }
-        Ok((out, skipped, told))
+        Ok((out, skipped, heard, warned))
     }
 
     /// What each evidence pair is, read once for the call: a commit by its subject, a task by its title and state, a reply by its first words.
@@ -983,7 +996,8 @@ impl Acker<'_> {
                         Some((row, room)) => {
                             tasks.extend(tasks_named(rstr_or(&row, "text", "")));
                             reply_to_asker = self.reply_addressed_to(&row, asker, &room);
-                            format!("reply {v} {}", quoted(&row_words(&row)))
+                            // One written for somebody outside bears that mark; a quote of it would not.
+                            if fleetd_infra::outside::wished(&row).is_some() { format!("reply {v}") } else { format!("reply {v} {}", quoted(&row_words(&row, 80))) }
                         }
                         None => {
                             read = false;
@@ -1131,7 +1145,7 @@ impl Acker<'_> {
             let asker = rstr_or(target, "from", "").to_string();
             let proof = self.proof(evidence, &mine, rows, &asker);
             match tell_asker(self.store, seat, room, target, &proof, wake) {
-                Ok(told) => told.filter(|_| !already),
+                Ok(told) => told.filter(|_| !already).map(|told| format!("fleet chat: {told}")),
                 Err(warn) => Some(warn),
             }
         } else {
@@ -1143,7 +1157,7 @@ impl Acker<'_> {
     #[allow(clippy::type_complexity)]
     fn lines(
         &self, results: Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, skipped: Vec<Skip>,
-        told: Vec<String>, state: &str, note: Option<&str>, seat: &str,
+        heard: &[String], warned: Vec<String>, state: &str, note: Option<&str>, seat: &str,
     ) -> Answer {
         let lbl = state.to_uppercase();
         let targets: Vec<&Row> = results.iter().flat_map(|(_, t, _, _)| t.iter()).collect();
@@ -1162,27 +1176,26 @@ impl Acker<'_> {
         if written.is_empty() {
             let subject = if targets.len() == 1 { format!("fleet chat ack {}", short_id(&row_id(targets[0]))) } else { format!("fleet chat ack of {} rows", targets.len()) };
             lines.push(said(&subject, &format!("acked {lbl} by {}", seat_label(seat))));
-            return (lines, told, 0);
+            return (lines, warned, 0);
         }
         let rows = results.iter().filter(|(_, _, w, _)| !w.is_empty()).count();
-        let mut senders: Vec<String> = targets.iter().map(|m| launder(rstr_or(m, "from", "?"))).collect();
-        senders.sort();
-        senders.dedup();
         let what = if written.len() == 1 { short_id(written[0]) } else { format!("{} rows", written.len()) };
         let quoted = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": \"{}\"", clip(&crate::names::one_line(n), 80))).unwrap_or_default();
         let in_acks = if targets.len() > 1 { format!(" in {rows} ack{}", if rows == 1 { "" } else { "s" }) } else { String::new() };
         let already = if targets.len() > written.len() { format!(" ({} already acked)", targets.len() - written.len()) } else { String::new() };
-        let tail = format!(
-            " — {} watch{} it leave \u{60}fleet chat pending\u{60}",
-            senders.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(", "),
-            if senders.len() == 1 { "es" } else { "" }
-        );
+        let asked = [seat.to_owned()];
+        let wanted = |m: &&Row| crate::pending::waits_for_answer(m, &asked) || crate::pending::waits_for_read(m, &asked, &|t: &str| crate::needs_act::asks(self.settings, t));
+        let tail = if lbl == "DONE" && !targets.iter().any(wanted) {
+            " — asked nothing of you: a row that only tells needs no ack, reading it is enough".to_owned()
+        } else {
+            heard.iter().map(|h| format!("; {h}")).collect()
+        };
         let head = format!("fleet chat: acked {what} {lbl}{quoted}{in_acks}{already}");
         // The answer carries the row it closed, so a seat that acked the wrong id sees what it settled and not only
         // who sent it. ONE row names it on the answer itself; several get one short line each, at most 5.
         if targets.len() == 1 {
             lines.push(format!("{head}, {}{tail}", ack_row_label(targets[0])));
-            return (lines, told, 0);
+            return (lines, warned, 0);
         }
         lines.push(format!("{head}{tail}"));
         for (i, m) in targets.iter().enumerate().take(5) {
@@ -1190,7 +1203,7 @@ impl Acker<'_> {
                 if targets.len() > 5 && i == 4 { format!(" — and {} more", targets.len() - 5) } else { String::new() };
             lines.push(format!("fleet chat: acked {} {lbl}, {}{more}", short_id(&row_id(m)), ack_row_label(m)));
         }
-        (lines, told, 0)
+        (lines, warned, 0)
     }
 }
 

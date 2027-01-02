@@ -6,7 +6,7 @@
 //! that is free this moment, else an ordinary job.
 
 use crate::enter_merge::{Merger, Said};
-use crate::kinds::{Answer, Check, Fault, Oid, Place, Proof};
+use crate::kinds::{held, Answer, Check, Fault, Oid, Place, Proof};
 use crate::log::{Event, Log, Rows};
 use crate::project;
 use crate::seams::{Ask, For, Room, Run, Time};
@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -353,10 +353,6 @@ fn kind(check: &Check) -> &'static str {
     }
 }
 
-fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// How often the watch over the job looks.
 const LOOK: Duration = Duration::from_millis(200);
 /// How long a try waits for a room to spare.
@@ -397,9 +393,9 @@ impl Far {
                     let has = held(&has).clone();
                     if let Some(mut line) = greet(call, &word, &has) {
                         let mut free = held(&shared.free);
-                        // Counted (`at_once`) under the lock that puts it in line and says it was wanted: a room seen there is both.
-                        line._open = free.boxes.entry(line.on.clone()).or_insert_with(|| Site { lines: Arc::default() }).lines.clone();
                         if !free.shut {
+                            // Counted (`at_once`) under the lock that puts it in line and says it was wanted: a room seen there is both.
+                            line._open = free.boxes.entry(line.on.clone()).or_insert_with(|| Site { lines: Arc::default() }).lines.clone();
                             if idle {
                                 free.wanted_ms = time.now_ms();
                             }
@@ -1513,7 +1509,6 @@ mod tests {
         assert!(held(&toy.far.shared.free).lines.is_empty());
     }
 
-    /// danger: stuck: a line to a room that died sends the change to a cold ordinary job while another room stands free
     #[test]
     fn a_line_that_breaks_gives_the_change_to_the_next_free_room() {
         // Closed while it was free; and closed after it had heard the question and before it said a word.
@@ -1597,7 +1592,7 @@ mod tests {
         far.shared.over.store(true, Ordering::SeqCst);
     }
 
-    /// danger: stuck: a closed room that does not open again keeps every later check waiting and then on a cold job
+    /// danger: reached-people: a closed room that does not open again keeps every later check waiting and then on a cold job
     #[test]
     fn an_idle_job_of_rooms_ends_and_the_next_check_that_waits_starts_it_again() {
         let toy = toy("idle", 0);
@@ -1615,7 +1610,7 @@ mod tests {
         by_a_room(&toy, &far, 1);
     }
 
-    /// danger: stuck: a slow reopen after idle gets immediately re-killed before a room connects so later checks fall back to cold jobs
+    /// danger: reached-people: a slow reopen after idle gets immediately re-killed before a room connects so later checks fall back to cold jobs
     #[test]
     fn reopened_job_gets_fresh_idle_window_after_slow_reopen() {
         let toy = toy("slow_reopen", 0);
@@ -1672,7 +1667,6 @@ FAB_CACHE_HOME="$3/cache" exec python3 -I "$4" "$1" "$2" 1 1 one"#;
         by_a_room(&toy, &far, 2);
     }
 
-    /// danger: stuck: a room job that ignores SIGTERM during idle shutdown must be escalated to SIGKILL so rooms can reopen
     #[test]
     fn idle_job_ignoring_sigterm_is_killed_and_reopens() {
         let toy = toy("sigterm_ignored", 0);
@@ -1700,6 +1694,41 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
         far.shared.over.store(true, Ordering::SeqCst);
         assert!(said.len() == 2 && said.iter().all(|p| p.runner == "rooms:one" && p.answer == Answer::Passed), "{said:?}");
         assert_eq!(std::fs::read_to_string(toy.dir.join("starts")).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn room_connecting_while_shut_is_not_counted_or_recorded() {
+        let toy = toy("shut_connect", 0);
+        let _kill = KillPids(toy.dir.join("pids"));
+        let start = r#"trap '' TERM
+cd "$3"
+echo $$ >> pids
+printf '%s %s\n' "$1" "$2" > addr
+FAB_CACHE_HOME="$3/cache" python3 -I "$4" "$1" "$2" 1 1 one &
+p=$!
+while [ ! -f allow_exit ]; do sleep 0.02; done
+kill "$p" 2>/dev/null || true
+wait "$p" 2>/dev/null || true"#;
+        let far = with_job_script(&toy, Some(FREE_MS), start, Duration::from_secs(30));
+        // Advance clock so keep() sets free.shut = true and drops room `one`.
+        toy.jobs.0 .0.fetch_add(FREE_MS, Ordering::SeqCst);
+        crate::testwait::until("the idle job's room is shut", || held(&far.shared.free).shut && far.at_once().is_none());
+        let addr = std::fs::read_to_string(toy.dir.join("addr")).unwrap();
+        let mut parts = addr.split_whitespace();
+        let port: u16 = parts.next().unwrap().parse().unwrap();
+        let word = parts.next().unwrap();
+        let mut late = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        late.set_read_timeout(Some(PATIENCE)).unwrap();
+        late.write_all(format!("{word} two\n").as_bytes()).unwrap();
+        // Wait for the greet thread to finish handling and drop the refused line.
+        let mut buf = [0_u8; 1];
+        assert_eq!(late.read(&mut buf).unwrap(), 0, "refused room while shut must be closed");
+        assert!(
+            !held(&far.shared.free).boxes.contains_key("two"),
+            "room refused while shut must not be counted or recorded in free.boxes"
+        );
+        far.shared.over.store(true, Ordering::SeqCst);
+        std::fs::write(toy.dir.join("allow_exit"), b"").unwrap();
     }
 
     #[test]
@@ -2137,7 +2166,6 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
         });
     }
 
-    /// danger: stuck: a slow place in Far::run_each holds back an already-deciding fast place and is not called off.
     #[test]
     fn run_each_delivers_fast_place_first_and_calls_off_slow_neighbour() {
         let toy = toy("run_each", 0);

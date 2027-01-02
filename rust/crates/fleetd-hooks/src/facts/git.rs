@@ -1682,24 +1682,9 @@ pub(crate) enum GitRun {
     Failed,
 }
 
-/// `bin -C at` for a question fleet asks on its own behalf: the caller's `GIT_*` selection and the global config put aside, the
-/// repository's hooks, file monitor and `ext::` transport off, no optional lock taken and no missing object fetched.
+/// `bin -C at` for a question fleet asks on its own behalf: the caller's `GIT_*` selection and the global config put aside, the repository's hooks, file monitor and `ext::` transport off, no optional lock taken and no missing object fetched.
 pub(crate) fn hardened(bin: impl AsRef<std::ffi::OsStr>, at: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut cmd = Command::new(bin);
-    for (name, _) in std::env::vars_os() {
-        let n = name.to_string_lossy();
-        if n.starts_with("GIT_") && n != "GIT_CEILING_DIRECTORIES" {
-            cmd.env_remove(&name);
-        }
-    }
-    cmd.arg("-C")
-        .arg(at)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
-    cmd
+    fleetd_infra::git::hardened(bin, at)
 }
 
 pub(crate) fn run_git_bounded_ex(at: &str, args: &[&str], seconds: f64) -> GitRun {
@@ -2122,7 +2107,7 @@ fn read_outward_setting_until(ctx: &LiveFactContext) -> (Option<String>, Option<
 const OUTWARD_RULING_CACHE_MAX_ENTRIES: usize = 16;
 const OUTWARD_RULING_CACHE_MAX_BYTES: usize = 256 * 1024;
 
-type OutwardRulingKey = (PathBuf, usize, Vec<String>);
+type OutwardRulingKey = (PathBuf, Vec<String>);
 type OutwardRulingCache = StatCache<OutwardRulingKey, Value, (FileStamp, u32, u32)>;
 
 static OUTWARD_RULING_CACHE: OnceLock<Mutex<OutwardRulingCache>> = OnceLock::new();
@@ -2140,7 +2125,7 @@ fn outward_ruling_cache() -> &'static Mutex<OutwardRulingCache> {
 fn outward_ruling_evict_path(path: &Path) {
     if let Some(c) = OUTWARD_RULING_CACHE.get() {
         if let Ok(mut guard) = c.lock() {
-            guard.retain(|(p, _, _), _, _| p != path);
+            guard.retain(|(p, _), _, _| p != path);
         }
     }
 }
@@ -2152,12 +2137,11 @@ fn outward_ruling_stamp(meta: &fs::Metadata) -> ((FileStamp, u32, u32), bool) {
 }
 
 fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
-    use fleetd_chat::owner_cards::{filed_by_owner, DECISIONS_LEDGER, OWNER};
+    use fleetd_chat::owner_cards::{Cards, Ruling, DECISIONS_LEDGER};
     use fleetd_chat::settings::Settings as ChatSettings;
-    use fleetd_infra::ledger::{Bounds, Fault, Ledger};
+    use fleetd_infra::ledger::Bounds;
 
     const KEY: &str = "judge.outward_allowed";
-    const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
     let path = ctx.global_dir.join(DECISIONS_LEDGER);
     let pre_meta = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2174,18 +2158,12 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         }
         Ok(meta) => meta,
     };
-    let max_bytes = DEFAULT_MAX_BYTES;
 
     let chat_settings = ChatSettings::new(&ctx.global_dir);
-    let mut owner_names: BTreeSet<String> = fleetd_chat::needs_act::owner_names(&chat_settings)
-        .into_iter()
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    owner_names.insert(OWNER.to_owned());
+    let owner_names = fleetd_chat::needs_act::owner_names(&chat_settings);
 
     let (stamp, settled) = outward_ruling_stamp(&pre_meta);
-    let cache_key: OutwardRulingKey = (path.clone(), max_bytes, owner_names.iter().cloned().collect());
+    let cache_key: OutwardRulingKey = (path.clone(), owner_names);
     if settled {
         if let Ok(mut c) = outward_ruling_cache().lock() {
             if let Some(val) = c.get_matching(&cache_key, &stamp).cloned() {
@@ -2194,103 +2172,20 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         }
     }
 
-    let fmt_fault = |f: Fault| match f {
-        Fault::Read(why) => format!("cannot read {}: {why}", path.display()),
-        Fault::NotPrivate => format!("cannot read {}: not a private regular file", path.display()),
-        other => format!("cannot read {}: {other:?}", path.display()),
-    };
-    let mut ledger = match Ledger::open_bounded(path.clone(), Bounds::default(), Some(max_bytes)) {
-        Ok(l) => l,
-        Err(f) => return json!({ "status": "unread", "why": fmt_fault(f) }),
-    };
-    let tail = match ledger.read_bounded_jsonl(max_bytes) {
-        Ok(t) => t,
-        Err(f) => return json!({ "status": "unread", "why": fmt_fault(f) }),
-    };
-
-    let mut folded: BTreeMap<String, (Option<usize>, Map<String, Value>)> = BTreeMap::new();
-    for (seq, maybe_row) in tail.rows.into_iter().enumerate() {
-        let Some(row) = maybe_row else {
-            return json!({ "status": "unread", "why": format!("{} contains a non-object JSON line", path.display()) });
-        };
-        let kind = row.get("kind");
-        if !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
-            continue;
-        }
-        let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let has_verdict = row.get("verdict").is_some_and(Value::is_object);
-        let entry = folded.entry(id.to_owned()).or_insert_with(|| (None, Map::new()));
-        if has_verdict && entry.0.is_none() {
-            entry.0 = Some(seq);
-        }
-        entry.1 = row;
+    let mut cards = Cards::new(path.clone(), Bounds::default());
+    cards.set_owner_names(cache_key.1.iter().cloned());
+    cards.book.set_strict();
+    if let Err(why) = cards.book.read() {
+        return json!({ "status": "unread", "why": why });
     }
-
-    let mut newest: Option<(i64, u32, usize, Value)> = None;
-    for (card_id, (verdict_seq, row)) in folded {
-        if filed_by_owner(&row) {
-            continue;
-        }
-        let status = row.get("status").and_then(Value::as_str).unwrap_or("");
-        if !matches!(status, "decided" | "delivered") {
-            continue;
-        }
-        let Some(verdict) = row.get("verdict").and_then(Value::as_object) else {
-            continue;
-        };
-        let door_ok = verdict
-            .get("door")
-            .and_then(Value::as_str)
-            .is_some_and(|d| !d.trim().is_empty());
-        let by_ok = verdict
-            .get("by")
-            .and_then(Value::as_str)
-            .is_some_and(|b| owner_names.contains(&b.trim().to_lowercase()));
-        if !door_ok || !by_ok {
-            continue;
-        }
-        let Some(ts_str) = verdict.get("ts").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(ts) = UtcTimestamp::parse_rfc3339(ts_str).or_else(|| UtcTimestamp::parse_iso_utc(ts_str)) else {
-            continue;
-        };
-        let Some(auth) = verdict.get("authorize").and_then(Value::as_object) else {
-            continue;
-        };
-        if auth.get("kind").and_then(Value::as_str) != Some("settings")
-            || auth.get("key").and_then(Value::as_str) != Some(KEY)
-        {
-            continue;
-        }
-        let Some(action) = auth.get("action").and_then(Value::as_str) else {
-            continue;
-        };
-        let payload = match action {
-            "revert" => json!({ "status": "reverted", "card": card_id, "ts": ts_str }),
-            "set" => {
-                let Some(arr) = auth.get("value").and_then(Value::as_array) else {
-                    continue;
-                };
-                if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
-                    continue;
-                }
-                let words: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-                json!({ "status": "set", "card": card_id, "ts": ts_str, "words": words })
-            }
-            _ => continue,
-        };
-        let (secs, nanos) = ts.unix_parts();
-        let seq = verdict_seq.unwrap_or(0);
-        let key = (secs, nanos, seq);
-        if newest.as_ref().is_none_or(|(s, n, q, _)| key >= (*s, *n, *q)) {
-            newest = Some((secs, nanos, seq, payload));
-        }
+    if cards.book.unread() > 0 {
+        return json!({ "status": "unread", "why": format!("{} contains a non-object JSON line", path.display()) });
     }
-
-    let out = newest.map_or_else(|| json!({ "status": "none" }), |(_, _, _, v)| v);
+    let out = match cards.newest_ruling(KEY) {
+        None => json!({ "status": "none" }),
+        Some(Ruling { card, at, words: None, .. }) => json!({ "status": "reverted", "card": card, "ts": at }),
+        Some(Ruling { card, at, words: Some(words), .. }) => json!({ "status": "set", "card": card, "ts": at, "words": words }),
+    };
     if settled && out.get("status").and_then(Value::as_str) != Some("unread") {
         let post_ok = fs::symlink_metadata(&path)
             .ok()
@@ -2299,7 +2194,7 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         if post_ok {
             let approx_bytes = 128
                 + path.as_os_str().len()
-                + cache_key.2.iter().map(|s| s.capacity() + 24).sum::<usize>()
+                + cache_key.1.iter().map(|s| s.capacity() + 24).sum::<usize>()
                 + fleetd_infra::heap::HeapSize::heap_bytes(&out);
             if let Ok(mut c) = outward_ruling_cache().lock() {
                 c.put(cache_key, stamp, out.clone(), approx_bytes);
@@ -2334,12 +2229,11 @@ fn read_public_known(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
                     } else if doc["version"] != 1 {
                         unread = Some(format!("{}: unsupported visibility version", path.display()));
                     }
-                    let ttl = ctx.settings.get("judge.visibility_private_ttl_s").and_then(Value::as_u64);
                     for (slug, row) in repos {
                         let slug = slug.to_ascii_lowercase();
                         if said(row).as_deref() == Some("public") {
                             known.insert(slug);
-                        } else if visibility::fresh_private(row, ctx.now_epoch, ttl) {
+                        } else if visibility::fresh_private(row, ctx.now_epoch) {
                             private.insert(slug);
                         } else {
                             unknown.insert(slug);

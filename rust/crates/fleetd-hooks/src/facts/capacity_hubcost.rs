@@ -276,7 +276,7 @@ fn pa_server(program: &str, environ: &std::collections::BTreeMap<String, String>
     Value::Null
 }
 
-type BookSig = fleetd_infra::tail::StatKey;
+type BookSig = fleetd_infra::filecache::FileStamp;
 const BOOK_CACHE_MAX: usize = 4;
 
 struct CachedBook {
@@ -297,7 +297,7 @@ fn evict_book_cache(path: &Path) {
 
 fn cached_foreign_book(path: &Path, sig: BookSig) -> Result<Option<Arc<Value>>, ()> {
     let delta_path = crate::hubcost::book::book_delta_path(path);
-    let delta_sig = fleetd_infra::tail::stat_key(&delta_path).ok().flatten();
+    let delta_sig = fleetd_infra::filecache::stat_key(&delta_path).ok().flatten();
     let cache = BOOK_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Some(entry) = cache
         .lock()
@@ -320,8 +320,8 @@ fn cached_foreign_book(path: &Path, sig: BookSig) -> Result<Option<Arc<Value>>, 
         crate::hubcost::book::replay_book_delta(&mut doc, sig, &delta_path);
     }
     let doc = Arc::new(doc);
-    if fleetd_infra::tail::stat_key(path).ok().flatten() == Some(sig)
-        && fleetd_infra::tail::stat_key(&delta_path).ok().flatten() == delta_sig
+    if fleetd_infra::filecache::stat_key(path).ok().flatten() == Some(sig)
+        && fleetd_infra::filecache::stat_key(&delta_path).ok().flatten() == delta_sig
     {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         fleetd_infra::filecache::hold_newest(&mut held, BOOK_CACHE_MAX, CachedBook { path: path.to_path_buf(), sig, delta_sig, doc: Arc::clone(&doc) }, |a, b| a.path == b.path);
@@ -542,7 +542,7 @@ fn bound_book_entries(ctx: &LiveFactContext, rows: Map<String, Value>, programs:
 /// per asked key the cells [`crate::hubcost::book::add_judged`] picks, per asked family its one cell.
 fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let path = crate::hubcost::book_path(&ctx.global_dir, &ctx.settings);
-    let mut sig = match fleetd_infra::tail::stat_key(&path) {
+    let mut sig = match fleetd_infra::filecache::stat_key(&path) {
         Ok(Some(s)) => s,
         Ok(None) => {
             evict_book_cache(&path);
@@ -587,7 +587,7 @@ fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Valu
     // stamping `published::BOOKS`/`DOCS`; synchronize once on `write_guard()` and re-check.
     if crate::published::tracks_path(&path) {
         drop(crate::published::write_guard());
-        sig = match fleetd_infra::tail::stat_key(&path) {
+        sig = match fleetd_infra::filecache::stat_key(&path) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 evict_book_cache(&path);

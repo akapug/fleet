@@ -196,19 +196,21 @@ pub fn classify_hook_answer(answer: &str) -> &'static str {
 }
 
 /// The one readiness check install, reconcile and a follow share before `live` moves onto `rel`: [`release_ready`], then
-/// the release's own client asked through the hook socket the seats dial, judged by its parsed decision (an allow that must
+/// the release's own client asked its own cases ([`probe`]) through the hook socket the seats dial, judged by its parsed decision (an allow that must
 /// be allowed, a deny that must be denied; a call left unanswered fails). On a failure neither `live` nor a hub entry moves.
 pub fn certify_release(host: &mut dyn Host, rel: &Path, names: &[String], sock: &Path) -> Result<(), String> {
     release_ready(rel, names)?;
     let client = rel.join(CLIENT_REL).display().to_string();
-    for (name, cmd, want) in [("allow", "printf ok", "allow"), ("deny", "find / -name hook-probe-x", "deny")] {
+    let (cases, whose) = probe::cases_of(host, rel)?;
+    for (name, cmd, want) in &cases {
         let argv: Vec<String> = ["sh", "-c", HOOK_CERTIFY, "hook-certify"].iter().map(|w| (*w).to_owned())
             .chain([client.clone(), sock.display().to_string(), hook_envelope(name, cmd)])
             .collect();
         let (code, out) = host.run(&argv, rel);
         let got = if code != 0 && out.trim().is_empty() { "NO-ANSWER" } else { classify_hook_answer(out.trim()) };
-        if got != want {
-            return Err(format!("hook client {client} answered the {name} case {got}, want {want}"));
+        if got != want.as_str() {
+            let said: String = out.trim().chars().take(240).collect();
+            return Err(format!("hook client {client} answered the {name} case of {whose} probe {got}, want {want}; asked: {cmd}; it said: {said:?}"));
         }
     }
     Ok(())
@@ -480,6 +482,8 @@ fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state:
 
 pub(crate) fn is_sha(text: &str) -> bool { fleetd_infra::crypto::is_lower_hex(text, 40) }
 
+mod probe;
+pub use probe::{probe_cases_argv, probe_cases_json, PROBE_CASES_VERB};
 mod breakglass;
 pub use breakglass::{breakglass_ledger, open_intents, record_break_glass, RAN_OUT};
 use breakglass::{answer_run_out, asked_now, close_intent, newer_intent, urgency};
@@ -1044,7 +1048,11 @@ fn end_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
         held.extend(named_jobs(state));
         note.push_str(&release_follow_outputs::prune(&s.outputs, &s.scratch, &held));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        note.push_str(&release_follow_ready::step(s.ready_every_s, &mut |a, c| host.run(a, c), &s.repo, &s.scratch, &s.estate_root, &s.estate_root.join(LIVE_LINK), now));
+        let (said, page) = release_follow_ready::step(s.ready_every_s, &mut |a, c| host.run(a, c), &s.repo, &s.scratch, &s.estate_root, &s.estate_root.join(LIVE_LINK), now);
+        note.push_str(&said);
+        if let Some((key, body)) = page {
+            note.push_str(&page_lead(s, host, &key, &body).map_or_else(|e| format!("; page {key} reached nobody: {e}"), |()| format!("; paged {} ({key})", s.page_seat.trim())));
+        }
     }
     let line = line.map(|l| format!("{l}{note}")).map_err(|l| format!("{l}{note}"));
     match saved { Ok(()) => line, Err(e) => Err(match line { Ok(l) | Err(l) => format!("{l}; {e}") }) }
@@ -1556,6 +1564,13 @@ fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     })
 }
 
+/// So long before the flip may come its build begins: sooner, and what goes live is old by the rest of the interval.
+const PREBUILD_LEAD_S: u64 = 600;
+
+fn prebuild_from(s: &ReleaseFollowerSettings, state: &FollowState) -> u64 {
+    state.last_flip_at.map_or(0, |at| at.saturating_add(s.min_interval_s.saturating_sub(PREBUILD_LEAD_S)))
+}
+
 /// While the watch holds an ordinary follow, main's tip, or the head near it that [`listed_head`] prefers, is built (release.follow.prebuild_during_watch): its release
 /// build is submitted detached under the key the follow's own build replays and never waited on, so the watch keeps its tick
 /// rhythm and the flip after it replays a finished job. Nothing is staged, swapped or linked: one release is still judged at
@@ -1565,6 +1580,7 @@ fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
 #[allow(clippy::too_many_arguments)]
 fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, tip: &str, main: &str, main_behind: u64, now: u64) -> String {
     if !s.enabled || !s.prebuild_during_watch { return String::new(); }
+    if state.prebuild.is_none() && now < prebuild_from(s, state) { return String::new(); }
     if let Some(p) = &state.prebuild {
         return format!("; {} pre-built meanwhile ({})", short(&p.sha), p.job.as_deref().unwrap_or("already staged"));
     }
@@ -1706,7 +1722,8 @@ fn next_wake_deadline(
             .map_or(w.flip().saturating_add(bars.settle_s), |up| now.saturating_add(bars.settle_s.saturating_sub(up))));
         let next = w.flip().saturating_add(s.min_interval_s).max(w.health.latency.at.saturating_add(s.watch.answer_sample_s));
         let ends = w.armed_at.saturating_add(s.watch.window_s);
-        let due = settled.into_iter().chain([next, ends].into_iter().filter(|_| waits)).filter(|at| *at > now).min()?;
+        let build = state.prebuild.is_none().then(|| prebuild_from(s, state));
+        let due = settled.into_iter().chain([next, ends].into_iter().chain(build).filter(|_| waits)).filter(|at| *at > now).min()?;
         due - now
     } else {
         hold_left.filter(|_| waits)?

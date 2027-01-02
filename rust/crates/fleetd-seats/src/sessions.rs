@@ -72,16 +72,6 @@ impl Default for SessionConfig {
     }
 }
 
-impl SessionConfig {
-    /// Returns a config with `proc_root` overridden.
-    pub fn with_proc_root(proc_root: impl Into<PathBuf>) -> Self {
-        Self {
-            proc_root: proc_root.into(),
-            ..Self::default()
-        }
-    }
-}
-
 /// How a session identifier was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionVia {
@@ -632,7 +622,7 @@ mod tests {
         ));
         symlink(&rollout_target, proc.join("1234/fd/12")).unwrap();
 
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
 
         assert_eq!(
             harness_session(&home, 1234, "987654", &cfg),
@@ -661,7 +651,7 @@ mod tests {
         let proc = td.path.join("proc");
         fs::create_dir_all(home.join("sessions")).unwrap();
         fs::create_dir_all(&proc).unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
 
         // Absent: no session file for pid 4040
         assert_eq!(
@@ -722,7 +712,7 @@ mod tests {
         let proc = td.path.join("proc");
         fs::create_dir_all(home.join("sessions")).unwrap();
         fs::create_dir_all(proc.join("5000/ns")).unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
         let sid = "11111111-2222-3333-4444-555555555555";
 
         // No procStart in JSON -> admitted
@@ -813,7 +803,7 @@ mod tests {
         let proc = td.path.join("proc");
         fs::create_dir_all(proc.join("1235/fd")).unwrap();
         fs::create_dir_all(proc.join("1236/fd")).unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
 
         // Absent pid
         assert_eq!(codex_session(4040, &cfg), SessionLookup::Absent);
@@ -861,7 +851,7 @@ mod tests {
             target: vanishing_fd,
             unlinked: RefCell::new(false),
         };
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
         let outcome = codex_session_with_reader(7001, &cfg, &reader);
         assert!(
             matches!(outcome, SessionLookup::Unreadable(ref why) if why.contains("mid-read")),
@@ -895,7 +885,7 @@ mod tests {
             }
         }
 
-        let cfg = SessionConfig::with_proc_root("/proc");
+        let cfg = SessionConfig { proc_root: "/proc".into(), ..Default::default() };
 
         // Only EBADF fd -> Unreadable
         let bad_only = codex_session_with_reader(
@@ -988,7 +978,7 @@ mod tests {
             r#"{"pid":5000,"sessionId":"22222222-2222-3333-4444-555555555555"}"#,
         )
         .unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
         assert_eq!(
             own_pid(5000, &cfg),
             OwnPidLookup::Resolved(OwnPid {
@@ -1007,7 +997,7 @@ mod tests {
         let td = TempDir::new("own-pid-three-states");
         let proc = td.path.join("proc");
         fs::create_dir_all(proc.join("5001")).unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
 
         // Absent: no status file
         assert_eq!(own_pid(5001, &cfg), OwnPidLookup::Absent);
@@ -1063,7 +1053,7 @@ mod tests {
         let state = td.path.join("state");
         fs::create_dir_all(home.join("sessions")).unwrap();
         fs::create_dir_all(state.join("harness-sessions")).unwrap();
-        let cfg = SessionConfig::with_proc_root(td.path.join("noproc"));
+        let cfg = SessionConfig { proc_root: td.path.join("noproc").into(), ..Default::default() };
         let sid = "11111111-2222-3333-4444-555555555555";
         fs::write(
             home.join("sessions/1003.json"),
@@ -1111,7 +1101,7 @@ mod tests {
             proc.join("3000/fd/10"),
         )
         .unwrap();
-        let cfg = SessionConfig::with_proc_root(&proc);
+        let cfg = SessionConfig { proc_root: proc.clone(), ..Default::default() };
         assert!(matches!(
             codex_session(3000, &cfg),
             SessionLookup::Found(ref info) if info.session_id == "99999999-0000-0000-0000-000000000009"
@@ -1123,7 +1113,7 @@ mod tests {
         let td = TempDir::new("census-policy");
         let home = td.path.join("home");
         fs::create_dir_all(home.join("sessions")).unwrap();
-        let cfg = SessionConfig::with_proc_root(td.path.join("noproc"));
+        let cfg = SessionConfig { proc_root: td.path.join("noproc").into(), ..Default::default() };
         let sid = "11111111-2222-3333-4444-555555555555";
         let put = |pid: u32, body: String| {
             fs::write(home.join(format!("sessions/{pid}.json")), body).unwrap()
@@ -1243,7 +1233,7 @@ echo "[{\"wait\": \"$CV_LOCK_WAIT_S\"}]"
         assert_eq!(refused, Err(CV_BUSY.to_owned()));
     }
 
-    /// danger: stuck: uncached hook_session re-reads harness-sessions/<pid>.json on every verdict look
+    /// danger: revert: uncached hook_session re-reads harness-sessions/<pid>.json on every verdict look
     #[test]
     fn hook_session_caches_settled_session_file() {
         let dir = TempDir::new("hook-sess-cache");

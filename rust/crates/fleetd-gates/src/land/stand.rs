@@ -131,6 +131,7 @@ pub(super) use super::stand_orders::takes_orders;
 pub(super) use super::stand_orders::STOOD;
 pub(crate) use super::stand_orders::stood;
 pub(super) use super::stand_orders::hand_over;
+pub(super) use super::stand_orders::hand_over_taken;
 pub use super::stand_orders::try_out;
 pub(super) use super::stand_orders::Said;
 pub(super) use super::stand_orders::Heard;
@@ -217,6 +218,8 @@ pub(super) use super::stand_clerk::flagged_tail;
 pub(super) use super::stand_clerk::readers_elsewhere;
 pub(super) use super::stand_clerk::unread_empty_not_a_switch_note;
 pub(super) use super::stand_clerk::look_of;
+#[cfg(test)]
+pub(super) use super::stand_clerk::look_of_in;
 pub(super) use super::stand_clerk::run;
 #[cfg(test)]
 pub(super) use super::stand_clerk::read_first_line;
@@ -425,7 +428,7 @@ pub(super) mod test_bed {
             let (words, follow, tries) = (|_: &Proof| None, || Ok(()), |_: &Oid, _: &Path| Err(Fault("unused".into())));
             let $clerk = Clerk { home: $home, fab: Path::new("no-fab-here"), project: $project, desk: &desk, parts: &parts, words: &words, log: $log, store: $store,
                 rooms: None, orders: $orders, tell, say: $say, follow: &follow, hands: Mutex::default(), seen: Mutex::default(),
-                reds: Mutex::new(RedSaid::open($orders)), trees: &NoTrees, out: $out, tries: &tries, given_up: Mutex::default(), waiting_back: Mutex::default() };
+                reds: Mutex::new(RedSaid::open($orders)), trees: &NoTrees, out: $out, tries: &tries, given_up: Mutex::default(), waiting_back: Mutex::default(), unread_told: Mutex::default() };
         };
     }
     pub(super) use clerk;
@@ -536,6 +539,74 @@ pub(super) mod tests {
         assert!(unnamed == format!("look: not measured (no repository named); then say: fleet land read {tip} WORDS"), "{unnamed}");
     }
 
+    /// danger: lost-data: `assistant.command` words are argv elements — the catalog's `words` type takes any
+    /// non-empty string and `effective_command` only trims — but the ask renders them `join(" ")`ed into a shell
+    /// line, where `pa_hint.rs` gates the same render on a shell-safe charset. A configured word with shell
+    /// metacharacters lands live in every flagged-read ask; a program path with a space names a command that is
+    /// not there. Each word must go in shell-quoted (`fleetd_infra::shell::quote`), which leaves every ordinary
+    /// word byte for byte as it is.
+    #[test]
+    fn the_who_else_uses_clause_carries_each_word_as_one_shell_word() {
+        let root = scratch("look-of-users-quote");
+        let home = root.join("home");
+        let repo = root.join("mains").join("toy.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| git_at(&repo, args);
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "one\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let base = Oid::try_from(git(&["rev-parse", "HEAD"])).unwrap();
+        std::fs::write(repo.join("b"), "two\n").unwrap();
+        git(&["add", "b"]);
+        git(&["commit", "-q", "-m", "second"]);
+        let tip = Oid::try_from(git(&["rev-parse", "HEAD"])).unwrap();
+        let landing = home.join(desk::DIR);
+        std::fs::create_dir_all(&landing).unwrap();
+        let unread = serde_json::json!({"repo": repo, "main": "main", "since_ms": 0, "first": [], "last": [],
+            "families": [], "wide": 1, "hold_ms": 0, "due_ms": 0, "at_once": 1, "fill_ms": 0});
+        std::fs::write(landing.join("toy.json"), serde_json::json!({"project": {"name": "toy", "url": "/nowhere", "trunk": "main", "secrets": []}, "unread": unread}).to_string()).unwrap();
+
+        // A program whose path has a space, installed where the configured word names it: the word itself
+        // carries the '/', so the look-up checks the file, and PATH need hold nothing.
+        let spaced = root.join("my tools");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let prog = spaced.join("astool");
+        std::fs::write(&prog, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let none = std::ffi::OsString::new();
+        let tool = prog.display().to_string();
+        let said = look_of_in(&home, "toy", &base, &tip, &tip, Some(none.as_os_str()), &[tool.clone(), "pa".to_owned()]);
+        let clause = said.split("who else uses what it changes: ").nth(1)
+            .and_then(|rest| rest.split("; then say:").next())
+            .expect("the clause is there where the program resolves").to_owned();
+        // The clause, run as the shell a reader would run it, must reach the program: an unquoted path with a
+        // space splits and the command is not there.
+        let ran = std::process::Command::new("sh").arg("-c").arg(&clause).output().unwrap();
+        assert!(ran.status.success(), "the clause must run the configured call: {clause} -> {}", String::from_utf8_lossy(&ran.stderr));
+
+        // A word that begins with `~/` is found under the user's home: the ask names what was found, since a quoted
+        // `~` stays a `~` to the shell.
+        let said = look_of_in(&home, "toy", &base, &tip, &tip, Some(none.as_os_str()), &["~/my tools/astool".to_owned(), "pa".to_owned()]);
+        let clause = said.split("who else uses what it changes: ").nth(1)
+            .and_then(|rest| rest.split("; then say:").next()).unwrap().to_owned();
+        let ran = std::process::Command::new("sh").arg("-c").arg(&clause).output().unwrap();
+        assert!(ran.status.success(), "a program under the home must run as the ask names it: {clause} -> {}", String::from_utf8_lossy(&ran.stderr));
+
+        // A word carrying shell syntax is one word to the shell, never a second command.
+        let marker = root.join("marker");
+        let hostile = vec![tool, format!("pa; touch {}", marker.display())];
+        let said = look_of_in(&home, "toy", &base, &tip, &tip, Some(none.as_os_str()), &hostile);
+        let clause = said.split("who else uses what it changes: ").nth(1)
+            .and_then(|rest| rest.split("; then say:").next()).unwrap().to_owned();
+        let _ = std::process::Command::new("sh").arg("-c").arg(&clause).output().unwrap();
+        assert!(!marker.exists(), "a configured word must never become a second command in the ask: {clause}");
+    }
+
     /// danger: refusal: the words of a reading are words, never another order of this shell
     #[test]
     fn read_with_a_flag_as_its_words_is_usage_and_not_a_yes() {
@@ -599,7 +670,7 @@ pub(super) mod tests {
         assert_eq!(got, [Some("claude".into()), Some("gemini".into()), Some("qwen".into()), Some("deepseek".into()), None]);
     }
 
-    /// danger: false-green: a take-out or stays row emits synthetic comparison SHAs that exist in nobody's checkout
+    /// danger: reached-people: a take-out or stays row emits synthetic comparison SHAs that exist in nobody's checkout
     #[test]
     fn format_jobs_groups_by_verdict_names_only_jobs_and_never_emits_comparison_shas() {
         let test = TestId::try_from(["shop", "suite", "one"].map(String::from)).unwrap();
@@ -1072,7 +1143,7 @@ mod untaken_stale_tests {
         assert!(err.0.starts_with(words::NOT_YET) && err.0.contains("no process has stood for toy"), "{}", err.0);
     }
 
-    /// danger: stuck: flagged-read asks must honour land.read.pairs and rotate across eligible readers instead of flooding one seat
+    /// danger: reached-people: flagged-read asks must honour land.read.pairs and rotate across eligible readers instead of flooding one seat
     #[test]
     fn pick_flagged_reader_uses_pairs_and_round_robins() {
         let seats = vec![
@@ -1237,7 +1308,7 @@ mod untaken_stale_tests {
         let (seat, row) = first.tell.unwrap();
         assert!(seat.as_deref() == Some("gem-a") && row.contains(" — put-back: 1 file(s) as main held them; files: app/a"), "{row}");
         assert!(row.contains("read first: p, "), "the ask must name the project it reads: {row}");
-        let want = format!("look: not measured (no repository named); then say: fleet land read {tip} WORDS (or --no WHY)");
+        let want = format!("look: not measured (no repository named); then say: fleet land read {tip} WORDS (a fault found: --no WHY, which holds it; not read: --not-mine WHY)");
         assert!(row.contains(&want), "the ask must begin with the command that shows the whole change and say how to pass it on: {row}");
         let again = ask(t0 + 60_000);
         assert_eq!((again.said.as_str(), again.tell.is_none()), (first.said.as_str(), true), "one ask while it runs");
@@ -1278,7 +1349,7 @@ mod untaken_stale_tests {
         let stale = Picker::new(&root, &[], &seat_role);
         assert_eq!(left_out("ann", "claude", &three, &[], &stale), Vec::<String>::new());
 
-        // danger: stuck: a guest needs two families. One retracts its no, the second is silent.
+        // danger: reached-people: a guest needs two families. One retracts its no, the second is silent.
         let guest = Rows::open(&root.join("guest.jsonl")).unwrap();
         let guest_pick = Picker::new(&root, &[], &|_: &str| None);
         let c = Change { author_family: readers::UNKNOWN.into(), ..change.clone() };
@@ -2205,6 +2276,96 @@ mod innocent_reenter_notice_tests {
         assert_eq!([Some("codex"), None, None, None].map(|by| lands(80_000, None, by).len()), [1, 1, 1, 2], "one that was read arms it again");
     }
 
+
+
+    #[test]
+    fn a_reader_that_reads_nothing_for_fifteen_minutes_is_told_once() {
+        let root = scratch("told-once");
+        let (fh, orders, checkout) = (root.join("fleet"), root.join("orders"), root.join("toy"));
+        let (gl, seats) = (fh.join("_global"), fh.join("_global/fleetd-front/seats"));
+        for d in [&seats, &checkout, &orders] { std::fs::create_dir_all(d).unwrap(); }
+        let put = |p: PathBuf, v: serde_json::Value| std::fs::write(p, v.to_string()).unwrap();
+        put(gl.join("registry.json"), serde_json::json!({"version": 1, "projects": {"toy": {"path": checkout, "kind": "git"}}}));
+        put(gl.join("registry-authored.json"), serde_json::json!({"version": 1, "projects": {"toy": {"path": checkout}}}));
+        put(gl.join("settings.json"), serde_json::json!({"land.red_cap.lead": "lead-seat"}));
+        put(seats.join("lead-seat.json"), serde_json::json!({"seat": "lead-seat", "family": "claude", "project": "toy", "role": "lead"}));
+        let log = Rows::open(&root.join("log.jsonl")).unwrap();
+        let project: Project = toy_project(serde_json::json!({"reader_wait_ms": {"waited": 75_000}}));
+        let out_set: take_out::Settings = toy_out(true);
+        clerk!(clerk, &fh, &root, &orders, &log, &project, &out_set, &|_: &str| {});
+        // Asked at 1_000_000, 1_060_000, 1_120_000; each lands 80 s after its ask, past the wait of 75 s. The third
+        // lands at 1_200_000, 200 s (3 min 20 s) after the first, so the row's oldest is not yet 15 min old: nothing rings.
+        let lands = [(1u64, 1_000_000u64), (2, 1_060_000), (3, 1_120_000)];
+        let mut told: Vec<Heard> = Vec::new();
+        for (n, at) in lands {
+            let c = Change { id: ChangeId(format!("lane/w{n}")), project: "toy".into(), author: "waited".into(), author_family: "claude".into(), tip: oid(n + 1_000), base: oid(0), asked_at_ms: at,
+                read: None, through: None, message: None, because: None, request: None, read_first: false, reader: None };
+            let upto = log.append(at, Event::Asked(c.clone())).unwrap();
+            log.append(at + 80_000, Event::Landed(Landed::plain(c.id.clone(), "waited".into(), Place { commit: oid(n + 1_000), tree: oid(n + 1_100), parent: oid(n) }, at))).unwrap();
+            clerk.tell_outs_at(upto, at + 80_000).unwrap();
+            told = std::fs::read_dir(&orders).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("unread-in-a-row-waited-")).map(|e| serde_json::from_slice::<Heard>(&std::fs::read(e.path()).unwrap()).unwrap()).collect();
+        }
+        assert!(told.is_empty(), "the row's oldest is not yet 15 min old, so nothing rings");
+        // A fourth lands 16 min after the first: now the row's oldest is 15 min or older, and the lead is told once.
+        let (n, at) = (4u64, 1_960_000u64);
+        let c = Change { id: ChangeId(format!("lane/w{n}")), project: "toy".into(), author: "waited".into(), author_family: "claude".into(), tip: oid(n + 1_000), base: oid(0), asked_at_ms: at,
+            read: None, through: None, message: None, because: None, request: None, read_first: false, reader: None };
+        let upto = log.append(at, Event::Asked(c.clone())).unwrap();
+        log.append(at + 80_000, Event::Landed(Landed::plain(c.id.clone(), "waited".into(), Place { commit: oid(n + 1_000), tree: oid(n + 1_100), parent: oid(n) }, at))).unwrap();
+        clerk.tell_outs_at(upto, at + 80_000).unwrap();
+        told = std::fs::read_dir(&orders).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("unread-in-a-row-waited-")).map(|e| serde_json::from_slice::<Heard>(&std::fs::read(e.path()).unwrap()).unwrap()).collect();
+        assert_eq!(told.len(), 1, "told once when the row's oldest landed 15 min or more before this landing");
+        let line = &told[0].said.lines[0];
+        assert!(told[0].to.as_ref().is_some_and(|w| w.seat == "lead-seat") && !told[0].said.done && line.contains("4 changes of waited in a row"), "{line}");
+        // The notice names the changes of the row, the first three of which landed inside the 15 minutes.
+        assert!(line.contains("lane/w1") && line.contains("lane/w2") && line.contains("lane/w3"), "{line}");
+        // The notice is keyed on the FIRST commit of the row, so one silence is told once: a start again reads the same.
+        let names: Vec<String> = std::fs::read_dir(&orders).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("unread-in-a-row-waited-")).collect();
+        assert_eq!(names.len(), 1, "one notice, keyed on the first commit of the row: {names:?}");
+    // A change read AFTER its landing still ends the row of unread ones, so nothing rings: both doors of a late read,
+    // `fleet land read` naming the lane's tip and `fleet land unread` the commit on main.
+    {
+            // Both doors of a late read: `fleet land read` names the lane's tip, `fleet land unread` the commit on main.
+            for (tag, unread_door) in [("read-after", false), ("read-after-unread-door", true)] {
+            let root = scratch(tag);
+            let (fh, orders, checkout) = (root.join("fleet"), root.join("orders"), root.join("toy"));
+            let (gl, seats) = (fh.join("_global"), fh.join("_global/fleetd-front/seats"));
+            for d in [&seats, &checkout, &orders] { std::fs::create_dir_all(d).unwrap(); }
+            let put = |p: PathBuf, v: serde_json::Value| std::fs::write(p, v.to_string()).unwrap();
+            put(gl.join("registry.json"), serde_json::json!({"version": 1, "projects": {"toy": {"path": checkout, "kind": "git"}}}));
+            put(gl.join("registry-authored.json"), serde_json::json!({"version": 1, "projects": {"toy": {"path": checkout}}}));
+            put(gl.join("settings.json"), serde_json::json!({"land.red_cap.lead": "lead-seat"}));
+            put(seats.join("lead-seat.json"), serde_json::json!({"seat": "lead-seat", "family": "claude", "project": "toy", "role": "lead"}));
+            let log = Rows::open(&root.join("log.jsonl")).unwrap();
+            let project: Project = toy_project(serde_json::json!({"reader_wait_ms": {"waited": 75_000}}));
+            let out_set: take_out::Settings = toy_out(true);
+            clerk!(clerk, &fh, &root, &orders, &log, &project, &out_set, &|_: &str| {});
+            // Three landings, each past its wait and unread at landing time; the second is read after its landing.
+            let mut at = 0u64;
+            for (n, read) in [(1u64, None), (2, Some(("by-codex", "codex"))), (3, None)] {
+                at += 1_000_000;
+                let c = Change { id: ChangeId(format!("lane/w{n}")), project: "toy".into(), author: "waited".into(), author_family: "claude".into(), tip: oid(n + 1_000), base: oid(0), asked_at_ms: at,
+                    read: None, through: None, message: None, because: None, request: None, read_first: false, reader: None };
+                let upto = log.append(at, Event::Asked(c.clone())).unwrap();
+                log.append(at + 80_000, Event::Landed(Landed::plain(c.id.clone(), "waited".into(), Place { commit: oid(n + 2_000), tree: oid(n + 1_100), parent: oid(n) }, at))).unwrap();
+                if let Some((by, family)) = read {
+                    let read = if unread_door {
+                        let main = oid(n + 2_000);
+                        Event::ReadAfter { change: main.clone(), commits: vec![main], by: by.into(), family: family.into(), fix: None, why: String::new() }
+                    } else {
+                        Event::Read { tip: c.tip.clone(), by: by.into(), family: family.into(), said: None, why: None }
+                    };
+                    log.append(at + 80_000 + 1, read).unwrap();
+                }
+                clerk.tell_outs_at(upto, at + 80_000).unwrap();
+                let told = std::fs::read_dir(&orders).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("unread-in-a-row-waited-")).count();
+                assert_eq!(told, 0, "a read after the landing ends the row, so nothing rings ({tag}, change {n})");
+            }
+            }
+    }
+
+    }
+
     #[test]
     fn a_red_from_before_the_first_landing_is_told_plainly_and_its_cure_named_once() {
         let landed = |c: &str, k: u64| Landed::plain(ChangeId(c.into()), "ann".into(), Place { commit: oid(k), tree: oid(k + 100), parent: oid(k - 1) }, 1_000);
@@ -2408,5 +2569,80 @@ mod innocent_reenter_notice_tests {
         let got = seat_in(&home, Some("old-stand"));
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(got, "new-stand", "stand::seat must resolve old FLEET_CHAT_NAME through lineage");
+    }
+
+    #[test]
+    fn tell_unread_skips_cured_findings_preserves_ledger_on_write_error_and_keeps_stable_key() {
+        let root = scratch("tell-unread-bugs");
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        git_at(&store, &["init", "-q", "-b", "main"]);
+        std::fs::write(store.join("a.txt"), "one\n").unwrap();
+        let c1 = Oid::try_from(commit_all(&store, "add a")).unwrap();
+        std::fs::write(store.join("a.txt"), "two\n").unwrap();
+        let c2 = Oid::try_from(commit_all(&store, &format!("fix: cures {}", &c1.as_str()[..12]))).unwrap();
+        std::fs::write(store.join("b.txt"), "three\n").unwrap();
+        let c3 = Oid::try_from(commit_all(&store, "add b")).unwrap();
+        let _ = c2;
+
+        let (fh, orders) = (root.join("fleet"), root.join("orders"));
+        for d in [&fh, &fh.join(desk::DIR), &orders] { std::fs::create_dir_all(d).unwrap(); }
+        let log = Rows::open(&desk::log_of(&fh, "toy")).unwrap();
+        let settings = serde_json::json!({
+            "unread": {
+                "repo": store,
+                "main": "main",
+                "since_ms": 0,
+                "first": [],
+                "last": [],
+                "families": [["ann", "f"], ["cy", "g"]],
+                "wide": 10,
+                "hold_ms": 60_000,
+                "due_ms": 60_000,
+                "at_once": 50,
+                "fill_ms": 10_000
+            }
+        });
+        std::fs::write(fh.join(desk::DIR).join("toy.json"), settings.to_string()).unwrap();
+
+        let project: Project = toy_project(serde_json::json!({}));
+        let out_set: take_out::Settings = toy_out(false);
+        clerk!(clerk, &fh, &store, &orders, &log, &project, &out_set, &|_: &str| {});
+
+        // 1) A 5 h old finding on c1 whose cure c2 is ALREADY on main must NOT wake the lead.
+        let five_h_ago = Wall.now_ms() - 5 * 3_600_000;
+        log.append(five_h_ago, Event::ReadAfter {
+            change: c1.clone(), commits: vec![c1.clone()], by: "cy".into(), family: "g".into(), fix: None, why: "breaks A".into(),
+        }).unwrap();
+        clerk.tell_unread().unwrap();
+        assert!(saids_in(&orders).is_empty(), "already-cured finding c1 must not wake the lead: {:?}", saids_in(&orders));
+
+        // 2) A 5 h old uncured finding on c3: if writing unread-told.json fails, in-memory unread_told must NOT be poisoned.
+        log.append(five_h_ago, Event::ReadAfter {
+            change: c3.clone(), commits: vec![c3.clone()], by: "cy".into(), family: "g".into(), fix: None, why: "breaks B".into(),
+        }).unwrap();
+        let ledger_path = orders.join("unread-told.json");
+        std::fs::create_dir(&ledger_path).unwrap();
+        assert!(clerk.tell_unread().is_err(), "writing over a directory must error");
+        std::fs::remove_dir(&ledger_path).unwrap();
+        clerk.tell_unread().unwrap();
+        let first_saids = saids_in(&orders);
+        assert_eq!(first_saids.len(), 1, "retry after transient write error must still tell the lead: {first_saids:?}");
+        let key_at_5h = first_saids[0].0.clone();
+
+        // 3) If the ledger is lost an hour later, the row key stays the same so room dedup still holds.
+        let _ = std::fs::remove_file(&ledger_path);
+        for (stem, _) in &first_saids {
+            let _ = std::fs::remove_file(orders.join(format!("{stem}.said")));
+        }
+        clerk.unread_told.lock().unwrap().clear();
+        let six_h_ago = Wall.now_ms() - 6 * 3_600_000;
+        log.append(six_h_ago, Event::ReadAfter {
+            change: c3.clone(), commits: vec![c3.clone()], by: "cy".into(), family: "g".into(), fix: None, why: "breaks B".into(),
+        }).unwrap();
+        clerk.tell_unread().unwrap();
+        let second_saids = saids_in(&orders);
+        assert_eq!(second_saids.len(), 1, "{second_saids:?}");
+        assert_eq!(second_saids[0].0, key_at_5h, "dedup key must not change as age in hours ticks up");
     }
 }

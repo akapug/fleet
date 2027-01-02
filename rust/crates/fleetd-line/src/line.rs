@@ -11,8 +11,8 @@ use crate::{Keep, Rejoin, Agents, Callers, Console, Ground, Join, OwnHome, Refus
 use fleetd_chat::address::strip_code_spans;
 use fleetd_chat::settings::Settings;
 use fleetd_chat::store::ChatStore;
-use fleetd_infra::outside::MEMBERS_MAY_ASK;
-use fleetd_infra::roommark::{self, Known};
+use fleetd_infra::outside::{site_allows, SitePart, MEMBERS_MAY_ASK, OWNER_WRITES_THERE};
+use fleetd_infra::roommark::{self, Held, Known, FORGOTTEN};
 use fleetd_infra::time::now_epoch;
 use fleetd_seats::working::{Signs, Why};
 use fleetd_room::wire::{AgentView, ProjectView, Shown};
@@ -27,6 +27,15 @@ use std::time::{Duration, Instant};
 
 #[path = "waiting.rs"]
 mod waiting;
+
+/// What the home says of a message that stands there still.
+#[derive(Clone, Copy, PartialEq)]
+struct Stands {
+    /// He asks as ours do.
+    member: bool,
+    /// The owner of this Fleet typed it, signed in there.
+    his: bool,
+}
 
 /// So long after its work was over what an agent writes to a question still goes out.
 const FURTHER_S: i64 = 24 * 3600;
@@ -47,6 +56,9 @@ const PLACE_EVERY_S: i64 = 10;
 const RING_EVERY_S: i64 = 20;
 /// A program that is being started again is away for some seconds, and that is no news to anybody.
 const NOT_RUNNING_S: i64 = 60;
+
+/// Seconds a question may stand with its agent showing no work before whoever asked hears that it is not answered.
+const ANSWER_SILENT_S: i64 = 300;
 /// How often our roster is read: who joins or leaves the project is there, or gone, within a minute.
 const ROSTER_EVERY_S: i64 = 30;
 /// How often what stands at the home as ours is held against what we said, and so how often a list of ours is said again.
@@ -95,6 +107,7 @@ pub struct Line<'a, H: Home> {
     looked: i64,
     pub(crate) keep: Option<Keep>,
     pub(crate) rejoin: Option<Rejoin>,
+    pub(crate) back: Option<(crate::Key, crate::Own)>,
     /// The state is the new home's now.
     pub(crate) gone: bool,
     /// When the move endpoint was last read, and whether that was for a failed open or a moved reply.
@@ -111,6 +124,8 @@ pub struct Line<'a, H: Home> {
     /// When the state was written last, and whether it has moved since.
     written: i64,
     pub(crate) moved: bool,
+    /// What the home said of the owner's words counts no more, and that is not written down everywhere yet.
+    pub(crate) void: bool,
     pub(crate) ring: Option<Ring>,
     pub(crate) console: Option<Console>,
     pub(crate) desk: Desk,
@@ -144,7 +159,7 @@ impl<'a, H: Home> Line<'a, H> {
             // Its place and its debts belong to another address. The room says again what is open.
             state = State { home: join.url.clone(), gone: state.gone, ..State::default() };
         }
-        Line { join, home, store, disk, state, view: None, ours: Ours::default(), told: None, looked: 0, check_at: 0, seen: BTreeMap::new(), keep: None, rejoin: None, gone: false, move_asked: None, move_wanted: false, unsent: 0, hold: 0, waiting: BTreeMap::new(), written: 0, moved: false, ring: None, console: None, desk: Desk::default(), yes: None, refused: None, watch: None, rung: 0, unblanked: (0, 0), far: None, headline: None, morning: None, own_home: OwnHome::default() }
+        Line { join, home, store, disk, state, view: None, ours: Ours::default(), told: None, looked: 0, check_at: 0, seen: BTreeMap::new(), keep: None, rejoin: None, back: None, gone: false, move_asked: None, move_wanted: false, unsent: 0, hold: 0, waiting: BTreeMap::new(), written: 0, moved: false, void: false, ring: None, console: None, desk: Desk::default(), yes: None, refused: None, watch: None, rung: 0, unblanked: (0, 0), far: None, headline: None, morning: None, own_home: OwnHome::default() }
     }
 
     pub fn ringing(self, ring: Ring) -> Line<'a, H> {
@@ -206,24 +221,51 @@ impl<'a, H: Home> Line<'a, H> {
     }
 
     /// Every event passes here: whether its message still stands and in which words, what its mark says, then what it asks.
-    fn keep(&mut self, event: &Shown, now: i64) -> bool {
-        if let Some(new) = self.pressed(event) { return new; }
+    /// None: the roster could not be read. Leave the row and its cursor for the next connection.
+    fn keep(&mut self, event: &Shown, now: i64) -> Option<bool> {
         let about = event.target.as_ref().filter(|_| matches!(event.kind, Kind::Edit | Kind::Delete)).unwrap_or(&event.id);
         // The home shows no words of a deleted message, in no row about it.
         let gone = event.kind == Kind::Delete || (event.kind == Kind::Edit && event.body.is_none()) || event.look.as_ref().is_some_and(|l| l.deleted_by.is_some());
         let edited = event.kind == Kind::Edit || event.look.as_ref().is_some_and(|l| l.edited_at.is_some());
         let new = event.body.as_ref().and_then(Value::as_str).filter(|_| edited && !gone && self.state.holds(about));
+        let check = !event.work.is_empty() || new.is_some();
+        let known = if check { self.known() } else { Vec::new() };
+        // Resolve before touching cards, taking back words, or noting an edit. A readable
+        // roster that no longer confirms the visit is a refusal, not a reason to retry.
+        let visit = if check && self.moved_visitor(event, &known) {
+            let (200, Some(view)) = self.home.names() else { return None };
+            Some(view)
+        } else { None };
+        if let Some(new) = self.pressed(event) { return Some(new); }
         let kept = gone && self.state.take_back(about, self.unnoted(about));
-        if event.work.is_empty() && new.is_none() {
-            return kept;
-        }
-        let known = self.known();
+        if !check { return Some(kept); }
         let mut row = serde_json::to_value(event).unwrap_or_default();
-        let homes = self.homes(event, &known);
+        let homes = visit.is_none() && self.homes(event, &known);
         if homes {
             row["origin"]["caller"] = LOCAL_FLEET_ID.into();
         }
-        let seen = roommark::look(&row, &known);
+        let mut inbound = BTreeSet::new();
+        let seen = if let Some(view) = visit {
+            // Unknown is deliverable for legacy machines. Never downgrade a failed visit check to Unknown.
+            match self.visit_pin(event, now, &view) {
+                Some((pin, project)) => {
+                    let me = self.state.me.clone();
+                    self.moved |= self.state.follow_asked(project, &me);
+                    let seen = roommark::look(&row, &[pin]);
+                    if matches!(seen, roommark::Seen::Unaltered { .. }) && self.inbound_line() {
+                        for work in &event.work {
+                            if let WorkItem::Queued { agent_id, .. } = work {
+                                if self.granted(project, event, agent_id, now) { inbound.insert(agent_id.clone()); }
+                            }
+                        }
+                    }
+                    seen
+                }
+                None => roommark::Seen::Altered { why: "unconfirmed visit after a move" },
+            }
+        } else {
+            roommark::look(&row, &known)
+        };
         let fleet = row["origin"]["caller"].as_str().filter(|_| event.origin.via == "fleet");
         match (fleet, event.mark.as_ref().and_then(|mark| mark.get("key")).and_then(Value::as_str)) {
             (Some(fleet), Some(key)) => {
@@ -241,14 +283,14 @@ impl<'a, H: Home> Line<'a, H> {
             // Nobody is asked by it any more; what it ended is over all the same.
             let mut event = event.clone();
             event.work.retain(|work| !matches!(work, WorkItem::Queued { .. }));
-            return self.state.keep(&event, &seen, &self.ours, now) || kept;
+            return Some(self.state.keep(&event, &seen, &self.ours, now, &inbound) || kept);
         }
         if new.is_some() {
             self.note(about);
         }
         // What it asks anew first: an agent that still has the question owes one answer, to the words of now.
         let unnoted = if new.is_some() { self.unnoted(about) } else { vec![] };
-        let kept = self.state.keep(event, &seen, &self.ours, now);
+        let kept = self.state.keep(event, &seen, &self.ours, now, &inbound);
         if let Some(words) = new {
             // Also where that home lets one change what another asked. A message as it is now does not say who changed it.
             let by = Item { sort: Some(event.actor.sort.clone()), by: event.actor.id.clone(), project: event.project_id.clone(), voice: Voice::of(event), ..Item::default() };
@@ -259,7 +301,114 @@ impl<'a, H: Home> Line<'a, H> {
                 self.state.reword(about, words, &seen, &Voice::of(event), unnoted);
             }
         }
-        kept || new.is_some()
+        Some(kept || new.is_some())
+    }
+
+    /// The last roster can require a check, never satisfy it. A mark under a different id can also
+    /// arrive before the roster catches up. Neither is evidence for a new pin.
+    fn moved_visitor(&self, event: &Shown, known: &[Known]) -> bool {
+        if self.state.came.is_none() { return false; }
+        let caller = event.origin.caller.as_deref();
+        let key = event.mark.as_ref().and_then(|m| m.get("key")).and_then(Value::as_str);
+        self.view.as_ref().is_some_and(|v| {
+            v.agents.iter().any(|a| a.visit_until.is_some() && (a.id == event.actor.id || caller.is_some() && a.runs_on.as_deref() == caller))
+                || v.machines.iter().any(|m| m.old_fleet.is_some() && Some(m.fleet.as_str()) == caller)
+        }) || known.iter().any(|k| Some(k.key.as_str()) == key && Some(k.fleet.as_str()) != caller)
+    }
+
+    /// Resolve just this row at the authenticated destination of the signed move. Never cache the
+    /// binding: the visit, registration or local pin can disappear between two messages.
+    fn visit_pin<'v>(&self, event: &Shown, now: i64, view: &'v fleetd_room::wire::HomeView) -> Option<(Known, &'v ProjectView)> {
+        let came = self.state.came.as_ref()?;
+        let id = &came.new_project;
+        let caller = event.origin.caller.as_deref()?;
+        if event.actor.sort != ActorSort::Agent || event.origin.via != "fleet" || event.origin.by != fleetd_room::By::Key
+            || id.is_empty() || id != &event.project_id || id != &self.ours.project || self.state.home != self.join.url
+            || !self.join.url.starts_with("https://") || came.from.is_empty() || came.from == self.join.url
+            || caller.is_empty() || caller == LOCAL_FLEET_ID || caller == FORGOTTEN || caller == self.state.me || event.actor.id.is_empty() { return None; }
+        self.home.key_mark().filter(|mark| !mark.is_empty())?;
+        if view.me.id.is_empty() || view.me.id != self.state.me || view.me.sort != fleetd_room::Sort::Fleet
+            || view.me.by != fleetd_room::By::Key || view.me.via != "fleet" { return None; }
+        let project = &view.projects[wire::joined(&view.projects, &self.join.project)?];
+        if &project.id != id || view.projects.iter().filter(|p| &p.id == id).count() != 1 { return None; }
+        Self::visiting_agent(project, &event.actor.id, caller, now)?;
+        let machine = project.machines.iter().find(|m| m.fleet == caller)?;
+        let old = machine.old_fleet.as_deref()?;
+        // FORGOTTEN names no Fleet: a home that offers it as the old name of a move cannot pin a forgotten computer.
+        if old == FORGOTTEN { return None; }
+        let overlaps = |fleet: &str| fleet == old || fleet == caller;
+        if old == caller || project.machines.iter().filter(|m| overlaps(&m.fleet)
+            || m.old_fleet.as_deref().is_some_and(overlaps) || m.key == machine.key).count() != 1 { return None; }
+        let known = self.known();
+        // This key is pinned under no third name. Another key beside it is one its owner changes from.
+        if known.iter().any(|k| k.key == machine.key && !overlaps(&k.fleet)) { return None; }
+        // Nobody here ever said yes to this computer: then the word of the keeper that had let it in counts, in this project.
+        let Held::Known(mut pin) = Known::held(&known, &came.computers, caller, Some(old), &machine.key) else { return None };
+        caller.clone_into(&mut pin.fleet);
+        Some((pin, project))
+    }
+
+    fn visiting_agent<'v>(project: &'v ProjectView, id: &str, fleet: &str, now: i64) -> Option<&'v AgentView> {
+        let mut agents = project.agents.iter().filter(|a| a.id == id);
+        let agent = agents.next()?;
+        let now_ms = (now_epoch().max(now as f64) * 1000.0) as u64;
+        (agents.next().is_none() && agent.runs_on.as_deref() == Some(fleet) && agent.visit_until? > now_ms).then_some(agent)
+    }
+
+    /// No alternate caller list. Only the unchanged, generated owner-only line from this SELF move.
+    fn inbound_line(&self) -> bool {
+        let Some(came) = self.state.came.as_ref().filter(|c| c.from == SELF) else { return false };
+        let Some(word) = &came.inbound_line else { return false };
+        if !matches!(&self.join.callers, Callers::Named(list) if matches!(list.as_slice(), [(ActorSort::Person, owner)] if !owner.is_empty()))
+            || Join::read(word).as_ref().ok() != Some(self.join) { return false; }
+        let Ok(settings) = self.store.settings().try_snapshot() else { return false };
+        let words = settings.words("chat.join_rooms");
+        let mut lines = words.iter().filter_map(|w| Join::read(w).ok()).filter(|j| j.name == self.join.name);
+        lines.next().as_ref() == Some(self.join) && lines.next().is_none()
+    }
+
+    /// Called only with the very project and actor just verified by visit_pin. Neither a
+    /// name in the room nor a permission in the opposite direction is a grant to this seat.
+    fn granted(&self, project: &ProjectView, event: &Shown, target: &str, now: i64) -> bool {
+        let (Some(room), Some(fleet), Some(seat)) = (&event.room_id, &event.origin.caller, self.ours.seats.get(target)) else { return false };
+        if event.kind != Kind::Message || event.carried.is_some() || !Voice::of(event).first
+            || event.id.is_empty() || room.is_empty() || target.is_empty()
+            || !self.state.took_list || self.state.left_out.contains(seat)
+            || !self.told.as_ref().is_some_and(|(list, _)| list.get(seat) == Some(&None)) { return false; }
+        let mut rooms = project.rooms.iter().filter(|r| r.id == *room);
+        let Some(here) = rooms.next() else { return false };
+        if rooms.next().is_some() || here.away.is_some() || here.only.as_ref().is_some_and(|ids| !ids.iter().any(|id| id == target)) { return false; }
+        let Some(agent) = Self::visiting_agent(project, target, &self.state.me, now) else { return false };
+        // A changed placement must not redirect a grant to a different local seat. For an
+        // opaque agent id, the registered name must still resolve uniquely as it did in look().
+        if agent.id != *seat && (!agent.name.eq_ignore_ascii_case(seat) || project.agents.iter().any(|a|
+            a.id != target && a.runs_on == agent.runs_on && (a.id == *seat || a.name.eq_ignore_ascii_case(seat)))) { return false; }
+        let mut grants = project.moved_inbound.iter().filter(|g| g.fleet == *fleet && g.source == event.actor.id && g.target == target);
+        let Some(grant) = grants.next() else { return false };
+        grants.next().is_none() && grant.rooms.iter().filter(|id| *id == room).count() == 1
+    }
+
+    /// Revalidate waiting work (also after restart) with a new view, a current local pin,
+    /// and the actual words about to be handed over. None means wait, never a cached yes.
+    fn inbound_now(&self, item: &Item, now: i64) -> Option<bool> {
+        let Some(proof) = &item.inbound else { return Some(false) };
+        let (seat, event) = (&proof.seat, &proof.event);
+        if item.sort != Some(ActorSort::Agent) || event.actor.id != item.by || event.id != item.event
+            || item.voice != Voice::of(event) || item.typed_there || item.keeper_reply.is_some()
+            || event.project_id != item.project || event.room_id.as_ref() != Some(&item.room) || !item.keyed.is_empty()
+            || !event.work.iter().any(|w| matches!(w, WorkItem::Queued { id, agent_id } if id == &item.work && agent_id == &item.agent)) { return Some(false); }
+        let named = event.mentions.as_ref().is_some_and(|ids| ids.contains(&item.agent));
+        let back = item.back && event.work_id.as_ref().is_some_and(|over| self.state.asked.contains(over)
+            && event.work.iter().any(|w| matches!(w, WorkItem::Closed { id, agent_id } if id == over && agent_id == &item.by)));
+        if !named && !back { return Some(false); }
+        if self.ours.project.is_empty() { return None; }
+        let (200, Some(view)) = self.home.names() else { return None };
+        let Some((pin, project)) = self.visit_pin(event, now, &view) else { return Some(false) };
+        if !self.inbound_line() || !self.granted(project, event, &item.agent, now) || self.ours.seats.get(&item.agent) != Some(seat)
+            || self.standing()?.get(seat) != Some(&None) { return Some(false); }
+        let mut row = serde_json::to_value(event).unwrap_or_default();
+        row["body"] = item.asked.clone().into();
+        Some(matches!(roommark::look(&row, &[pin]), roommark::Seen::Unaltered { .. }))
     }
 
     pub(crate) fn known(&self) -> Vec<Known> {
@@ -296,8 +445,8 @@ impl<'a, H: Home> Line<'a, H> {
     fn note(&mut self, event: &str) {
         for item in self.state.items.iter_mut().filter(|i| i.event == event && i.row.is_none()) {
             let Some(seat) = self.ours.seats.get(&item.agent) else { continue };
-            let Some((row, at, let_in)) = rows::standing(&self.store, &self.join.name, &self.join.room, item) else { continue };
-            *item = Item { row: Some(row.clone()), at, let_in: (let_in || self.join.callers == Callers::Home).then_some(at), seat: seat.clone(), place: self.join.room.clone(), ..item.clone() };
+            let Some((row, at, let_in, typed_there)) = rows::standing(&self.store, &self.join.name, &self.join.room, item) else { continue };
+            *item = Item { row: Some(row.clone()), at, let_in: (let_in || item.inbound.is_some() || self.join.callers == Callers::Home).then_some(at), typed_there, seat: seat.clone(), place: self.join.room.clone(), ..item.clone() };
             self.state.stood.push_back(Stood { event: event.into(), place: self.join.room.clone(), row, at, ..Stood::default() });
         }
     }
@@ -347,7 +496,7 @@ impl<'a, H: Home> Line<'a, H> {
         if event.kind == Kind::Edit && !self.decided() {
             return Ok(None);
         }
-        let kept = self.keep(event, now);
+        let Some(kept) = self.keep(event, now) else { return Ok(None) };
         self.moved |= place.is_some();
         self.state.after = place.or(self.state.after.take());
         if kept {
@@ -379,7 +528,7 @@ impl<'a, H: Home> Line<'a, H> {
             return Ok(false);
         }
         for event in pages.iter().rev().flatten() {
-            self.keep(event, now);
+            if self.keep(event, now).is_none() { return Ok(false); }
         }
         self.state.after = after;
         // The line listens from after these pages on: what the rooms' own reads lack of them, nothing tells a second time.
@@ -394,11 +543,23 @@ impl<'a, H: Home> Line<'a, H> {
             return self.resume(now).map(drop);
         }
         let roster_due = now - self.looked >= ROSTER_EVERY_S;
+        let mut roster_look = false;
         if roster_due {
             self.looked = now;
-            if self.listed().is_some_and(|listed| now >= self.check_at || Some(&listed) != self.told.as_ref()) {
+            roster_look = (self.view.is_none() && self.state.waiting_agents()) || self.listed().is_some_and(|listed| now >= self.check_at || Some(&listed) != self.told.as_ref());
+            if roster_look {
                 self.look(now);
             }
+        }
+        // A closed site cannot finish registering agents. Consult the old keeper before waiting on them.
+        if self.state.can_return() {
+            self.ask_moved(now, self.move_wanted)?;
+            if self.gone { return Ok(()); }
+        }
+        // A successful look can leave only retired history unresolved. Pending speakers
+        // still need their own binding, including after a failed look or restart.
+        if self.state.waiting_agents() && (self.view.is_none() || self.state.pending_speakers().any(|id| self.state.waiting_for(id))) {
+            return Ok(());
         }
         self.ask_moved(now, self.move_wanted)?;
         if self.gone { return Ok(()); }
@@ -406,8 +567,9 @@ impl<'a, H: Home> Line<'a, H> {
         let decided = self.decided();
         if decided { self.turn_away(now)?; }
         self.ask_again(now)?;
+        self.ask_in_turn(now)?;
         self.follow_changes(now)?;
-        self.drain_said(now)?;
+        self.drain_said(now, roster_look)?;
         self.send(now)?;
         if self.gone { return Ok(()); }
         if decided {
@@ -457,6 +619,13 @@ impl<'a, H: Home> Line<'a, H> {
             let Some(at) = self.state.owed.iter().position(|owed| self.free(&owed.room, now)) else { break };
             let owed = self.state.owed[at].clone();
             let (status, posted, why) = self.home.post_said(&owed.room, &owed.post);
+            if self.state.can_return() && (status == 410 || why.contains("went back to its original computer")) {
+                // A closed site is not a refusal of the post. Keep its request id until the keeper answers.
+                self.wait_a_while(&owed.room, status, now);
+                self.move_wanted = true;
+                self.ask_moved(now, true)?;
+                break;
+            }
             if status >= 400 && why.split(": ").any(|part| part.starts_with("moved to ") && part.contains(", not stored here")) {
                 // A moved home did not store it. Only the signed word may change where this debt is sent.
                 self.wait_a_while(&owed.room, status, now);
@@ -511,9 +680,10 @@ impl<'a, H: Home> Line<'a, H> {
                 }
             } else if let Some((seat, id)) = owed.work.strip_prefix(say::WORK).and_then(|of| of.split_once(':')).filter(|_| refused) {
                 let room = self.state.rooms.get(&owed.room).map_or_else(|| owed.room.clone(), |name| rows::plain(name));
-                let why = if why.is_empty() { format!("the home refused it ({status})") } else { // Each of the home's words cleaned for a row of ours, and none of them lost.
-                    let said: Vec<String> = why.split(": ").map(|word| rows::plain(&word.replace('_', " "))).collect();
-                    format!("the home says \"{}\" ({status})", said.join(": ")) };
+                let why = if why.is_empty() { format!("the home refused it ({status})") } else {
+                    // The wire already bounded the reason. Quote it without turning its examples into calls.
+                    format!("the home says:\n{}\n({status})", rows::fenced(&why))
+                };
                 self.not_sent(seat, id, &room, &why, owed.post.said.body.as_deref().unwrap_or_default());
             } else if refused {
                 eprintln!("fleetd room line {}: the home refused post {:?} ({status})", self.join.name, owed.post.request_id);
@@ -586,21 +756,63 @@ impl<'a, H: Home> Line<'a, H> {
     }
 
     /// The ONE place that decides whether `item.by` sets `item.agent` to work, asked anew for every question at every look: a
-    /// list in the line's word, or where it has none the home of a project that the owner said yes to.
-    fn may_call(&self, item: &Item) -> bool {
+    /// list in the line's word, or where it has none the home of a project that the owner said yes to. And the owner himself where he
+    /// said that his own words from there count: what he typed there, and nothing else of his.
+    fn may_call(&self, item: &Item) -> bool { self.lets_ask(item) || self.his_word(item).is_some() }
+
+    fn lets_ask(&self, item: &Item) -> bool {
         self.join.callers.may_call(item.sort.as_ref(), &item.by) || self.home_decides(&item.project) && item.voice.may_ask(false)
+    }
+
+    /// The word of his setting by which `item` may be the owner's own: he bound to himself the account of who made the very key we ask
+    /// with, for this key or explicitly across that home, and it is that account's own message, typed, first and unchanged. Whether that home says of this very message that
+    /// it is the key's owner who signed in and typed it, [`Line::stands_there`] asks.
+    fn his_word(&self, item: &Item) -> Option<String> {
+        let (account, key) = self.state.made_by.as_ref()?;
+        let him = self.join.url != SELF && item.sort == Some(ActorSort::Person) && *account == item.by && self.home.key_mark().as_ref() == Some(key);
+        let typed = item.voice.first && item.voice.may_ask(false) && matches!(item.voice.via.as_str(), "page" | "discord");
+        let here = !self.ours.project.is_empty() && item.project == self.ours.project;
+        if !(him && typed && here) { return None; }
+        let held = self.yes.as_ref()?.words(OWNER_WRITES_THERE);
+        self.join.writes_there(&item.project, account, key).filter(|word| {
+            (!self.own_home.is(self.join) || held.contains(word)) && site_allows(SitePart::Write, &self.join.pair(&item.project), Some(word), &|key| self.yes.as_ref()?.lookup(key))
+        })
     }
 
     fn home_decides(&self, project: &str) -> bool {
         self.join.callers == Callers::Home && self.said_yes(MEMBERS_MAY_ASK, project)
     }
 
+    /// The first and later answers finish one SELF handoff. Its author gains no right to ask.
+    fn keeper_handoff(&self, item: &Item) -> bool {
+        item.keeper_reply.as_ref().is_some_and(|(row, owner)| {
+            item.ours && !item.keyed.is_empty() && item.row.as_ref() == Some(row) && item.place == self.join.room
+                && self.state.came.as_ref().is_some_and(|c| c.from == SELF && c.new_project == item.project)
+                && matches!(&self.join.callers, Callers::Named(list) if matches!(list.as_slice(), [(ActorSort::Person, id)] if id == owner))
+        })
+    }
+
     /// Whoever may not ask, or may no more: his question ends with one sentence, however it came, and its words go from our
     /// rows. Before our Fleet says that it has it, and before anybody is rung.
     fn turn_away(&mut self, now: i64) -> Result<(), String> {
-        let away: Vec<String> = self.state.items.iter().filter(|i| !self.may_call(i)).map(|i| i.event.clone()).collect();
+        // Neither settings that do not read nor a home that has not told us our project yet is a No to him.
+        let unsure = |i: &&Item| (self.yes.is_none() || self.ours.project.is_empty()) && i.voice.may_ask(false) && self.state.made_by.as_ref().is_some_and(|(who, _)| *who == i.by);
+        let moved = self.state.items.iter().any(|i| i.inbound.is_some()) && self.inbound_line();
+        let away: Vec<String> = self.state.items.iter().filter(|i| {
+            if i.inbound.is_some() { !moved } else { !self.may_call(i) && !unsure(i) && !self.keeper_handoff(i) }
+        }).map(|i| i.event.clone()).collect();
         for event in &away { self.turn_out(event); }
         if away.is_empty() { Ok(()) } else { self.save(now) }
+    }
+
+    /// Grants are per target. Unlike a rejection of the writer, losing one must not
+    /// erase the other seats' questions (or their replies) from this same message.
+    fn refuse_inbound(&mut self, item: &Item) {
+        if item.row.is_none() { self.note(&item.event); }
+        self.state.wait_again(&item.work);
+        self.state.owed.retain(|o| o.work != item.work);
+        self.state.over(&item.work);
+        self.state.owe(item.says(wire::closed(&item.work, &not_known(self.view.as_ref(), item))));
     }
 
     fn turn_out(&mut self, event: &str) {
@@ -647,6 +859,8 @@ impl<'a, H: Home> Line<'a, H> {
         // The home did not answer in this round: the next question does not wait for it as well.
         let mut silent = false;
         for item in ready {
+            let inbound = item.inbound.is_some();
+            if !inbound && !self.may_call(&item) { continue; }
             let waiting = self.state.items.iter().filter(|o| o.row.is_some() && now - o.at < LATE_S && o.agent == item.agent && o.asker == item.asker).count();
             let his = self.ours.seats.get(&item.agent).and_then(|seat| rows::his(&self.store, self.join.url == SELF, seat, &item));
             // One asker has its own `AT_ONCE`; the agent as a whole has `AT_ONCE_ALL` open rows at a time, from every room.
@@ -657,16 +871,26 @@ impl<'a, H: Home> Line<'a, H> {
             // A home that is away is no failed hand-over.
             let Some(mut names) = self.called(&item, now) else { return Ok(()) };
             names.answers = his.as_ref().and_then(|_| self.answered(&item));
-            let decides = self.home_decides(&item.project);
+            let word = self.his_word(&item);
+            let decides = !inbound && (self.home_decides(&item.project) || !self.lets_ask(&item));
             let could = !names.of_ours && item.voice.first && item.voice.may_ask(false) && item.project == self.ours.project;
             let member = could && self.said_yes(MEMBERS_MAY_ASK, &item.project);
             names.not_let_in = could && !member && his.is_none() && self.join.url != SELF;
-            if his.is_none() && (decides || member) {
+            if his.is_none() && (decides || member || word.is_some()) {
                 let stands = if silent { Err(0) } else { self.stands_there(&item) };
                 silent |= stands == Err(0);
                 match stands {
                     Ok(None) if decides => self.turn_out(&item.event),
-                    Ok(stands) => names.may_ask = (stands == Some(true)).then(|| self.join.pair(&item.project)),
+                    Ok(stands) => {
+                        names.may_ask = ((member || self.home_decides(&item.project)) && stands.is_some_and(|s| s.member)).then(|| {
+                            let pair = self.join.pair(&item.project);
+                            if self.yes.as_ref().is_some_and(|said| said.words(MEMBERS_MAY_ASK).contains(&pair)) { Some(pair) }
+                            else { self.site_proof(&item.project).map(|word| format!("site-work {word}")) }
+                        }).flatten();
+                        names.typed_there = word.filter(|_| stands.is_some_and(|s| s.his));
+                    }
+                    // A list here lets him ask as a guest, and a home that says nothing takes nothing from him.
+                    Err(_) if !decides && !member => {}
                     Err(status) => {
                         self.later(&item, &format!("the home does not say whether the message stands there ({status})"), now);
                         if let Some(held) = self.state.items.iter_mut().find(|i| i.work == item.work && i.tries > LOOK_TRIES) {
@@ -675,7 +899,7 @@ impl<'a, H: Home> Line<'a, H> {
                         }
                     }
                 }
-                if stands.is_err() || decides && stands == Ok(None) {
+                if stands.is_err() && (decides || member) || decides && stands == Ok(None) {
                     self.save(now)?;
                     continue;
                 }
@@ -684,12 +908,21 @@ impl<'a, H: Home> Line<'a, H> {
             if self.join.url == SELF && item.voice.first && item.voice.member && item.voice.typed {
                 names.may_ask = self.on_his_list(&item);
             }
+            if inbound {
+                // The ready list predates any refusals or recovered rows in this pass.
+                if !self.state.items.iter().any(|i| i.work == item.work && i.row.is_none()) { continue; }
+                match self.inbound_now(&item, now) {
+                    Some(true) => {}
+                    Some(false) => { self.refuse_inbound(&item); self.save(now)?; continue; }
+                    None => continue,
+                }
+            }
             let handed = match self.ours.seats.get(&item.agent).filter(|seat| standing.as_ref().is_none_or(|s| s.contains_key(*seat))) {
                 None => Handed::Never("the agent is not in its Fleet any more"),
                 Some(seat) => match rows::hand(&self.store, &self.join.name, &self.join.room, seat, &item, &names, his, self.state.local_limit_s().is_some_and(|limit| now - item.since > limit)) {
-                    Handed::Row(id, at, let_in) => {
+                    Handed::Row(id, at, let_in, typed_there) => {
                         self.seen.entry(self.join.room.clone()).or_default().await_from(at);
-                        let stands = Item { row: Some(id), at, let_in: (let_in || decides).then_some(now), seat: seat.clone(), place: self.join.room.clone(), ..item.clone() };
+                        let stands = Item { row: Some(id), at, let_in: (let_in || decides || inbound).then_some(now), typed_there, seat: seat.clone(), place: self.join.room.clone(), ..item.clone() };
                         if let Some(held) = self.state.items.iter_mut().find(|i| i.work == item.work) {
                             *held = stands.clone();
                         }
@@ -770,7 +1003,10 @@ impl<'a, H: Home> Line<'a, H> {
             // Whose message has other words now, and waits for an answer to those: what is written to its old rows is none to anything.
             let renewed = |s: &Stood| items.iter().any(|i| i.event == s.event && (i.changed || i.before.is_some()));
             let given: BTreeSet<&str> = self.state.stood.iter().filter(|s| s.place == place && s.holds == Holds::Asks && !renewed(s)).map(|s| s.row.as_str()).collect();
-            let over: Vec<&Answered> = self.state.answered.iter().filter(|a| a.item.place == place && self.may_call(&a.item)).collect();
+            let over: Vec<&Answered> = self.state.answered.iter().filter(|a| {
+                a.item.place == place && !self.state.waiting_for(&a.item.agent)
+                    && (self.may_call(&a.item) || (!a.rows.is_empty() && now - a.at < FURTHER_S && self.keeper_handoff(&a.item)))
+            }).collect();
             for rows::Found { work, words, row, at } in rows::answers(&self.store, &place, &here, &over, &given, self.seen.entry(place.clone()).or_default())? {
                 let from = Some(Stood { place: place.clone(), row: row.clone(), at, holds: Holds::Says, ..Stood::default() });
                 if let Some(at) = self.state.answered.iter().position(|a| a.item.work == work) {
@@ -820,9 +1056,10 @@ impl<'a, H: Home> Line<'a, H> {
     }
 
     /// Whoever asked hears once, under the question, that it is not answered where its agent has shown no work for
-    /// `chat.answer_silent_s`, or its program is known not to run, and why as far as that is known. The work stays open, and an answer goes as ever.
+    /// `ANSWER_SILENT_S`, or its program is known not to run, and why as far as that is known. The work stays open, and an
+    /// answer goes as ever.
     fn tell_quiet(&mut self, now: i64) -> Result<(), String> {
-        let limit = self.store.settings().int("chat.answer_silent_s");
+        let limit = ANSWER_SILENT_S;
         let Some(watch) = self.watch.clone().filter(|_| limit > 0) else { return Ok(()) };
         // What may be left without a word is nobody's wait.
         let gone_after = limit.min(NOT_RUNNING_S);
@@ -916,6 +1153,11 @@ impl<'a, H: Home> Line<'a, H> {
         }
         let (status, view) = self.home.names();
         let (me, person, mut projects, marks) = view.map(|view| (view.me.id, view.me.person, view.projects, view.reads_marks)).unwrap_or_default();
+        if self.state.waiting_agents() && (status != 200 || !self.state.took_list || me.is_empty()) {
+            if status != 200 { self.not_now(status, now); }
+            self.told = None;
+            return false;
+        }
         if !me.is_empty() && self.state.me != me {
             self.state.me.clone_from(&me);
             self.moved = true;
@@ -926,9 +1168,18 @@ impl<'a, H: Home> Line<'a, H> {
             return false;
         };
         self.move_wanted = false;
+        let made_by = person.clone().zip(self.home.key_mark());
+        if self.state.made_by != made_by {
+            (self.state.made_by, self.moved) = (made_by, true);
+            self.unbound();
+        }
         self.desk.his = person;
         self.desk.quiet = marks.iter().any(|mark| mark == "rung");
         let project = projects.swap_remove(ours);
+        if self.state.waiting_agents() && self.state.opens.as_ref().map(|o| &o.0) != Some(&project.id) {
+            self.told = None;
+            return false;
+        }
         if self.state.call_ends_after_hours != project.call_ends_after_hours {
             self.state.call_ends_after_hours = project.call_ends_after_hours;
             self.moved = true;
@@ -962,19 +1213,45 @@ impl<'a, H: Home> Line<'a, H> {
             None => alone && a.id != me,
         });
         self.ours.others.extend(others.iter().map(|a| a.id.clone()));
-        // Each seat stands for one of them: that of its id, else the first of its name.
         let mut free = standing.clone();
-        let is_id = |a: &&AgentView| standing.contains_key(&a.id);
+        let renamed = fleetd_seats::record::current_names(self.store.settings_root());
+        // The name a seat has now for a name the home says: the name itself, or the one the lineage gives a former name.
+        let now_of = |name: &str| renamed.get(&name.to_lowercase()).cloned().unwrap_or_else(|| name.to_owned());
+        let is_id = |a: &&AgentView| {
+            standing.contains_key(&a.id)
+                || (now_of(&a.id) != a.id && standing.keys().any(|seat| seat.eq_ignore_ascii_case(&now_of(&a.id))))
+        };
         let (by_id, by_name): (Vec<&AgentView>, Vec<&AgentView>) = here.into_iter().partition(is_id);
         for agent in by_id {
-            free.remove(&agent.id);
-            self.ours.seats.insert(agent.id.clone(), agent.id.clone());
+            let now = now_of(&agent.id);
+            let seat = standing
+                .keys()
+                .find(|seat| seat.as_str() == agent.id || (now != agent.id && seat.eq_ignore_ascii_case(&now)))
+                .cloned()
+                .unwrap_or_else(|| agent.id.clone());
+            free.remove(&seat);
+            self.ours.seats.insert(agent.id.clone(), seat);
         }
         for agent in by_name {
-            if let Some(seat) = free.keys().find(|s| s.eq_ignore_ascii_case(&agent.name)).cloned() {
+            let now = now_of(&agent.name);
+            let seat = free
+                .keys()
+                .find(|s| s.eq_ignore_ascii_case(&agent.name) || (now != agent.name && s.eq_ignore_ascii_case(&now)))
+                .cloned();
+            if let Some(seat) = seat {
                 free.remove(&seat);
                 self.ours.seats.insert(agent.id.clone(), seat);
             }
+        }
+        if !self.registered(&project, &me, now) {
+            self.ours = Ours::default();
+            self.told = None;
+            return false;
+        }
+        self.moved |= self.state.follow_asked(&project, &me);
+        if self.state.seats != self.ours.seats {
+            self.state.seats.clone_from(&self.ours.seats);
+            self.moved = true;
         }
         // Whom the home does not say to run on us, and no seat of ours stands for, may be another Fleet's: its work is left alone.
         self.ours.others.extend(project.agents.iter().filter(|a| a.runs_on.is_none() && !self.ours.seats.contains_key(&a.id)).map(|a| a.id.clone()));
@@ -1029,12 +1306,26 @@ impl<'a, H: Home> Line<'a, H> {
         // What an agent answers that is not let in would not come in either: it is not offered.
         let others = self.others().filter(|a| self.join.callers.may_call(Some(&ActorSort::Agent), &a.id));
         let works_for = self.ours.seats.get(&item.agent).and_then(|seat| self.told.as_ref()?.0.get(seat)?.clone()).filter(|of| !of.is_empty());
-        Some(Names { line: (self.join.project.clone(), self.join.host().to_owned()), works_for, call_ends_after_hours: self.state.call_ends_after_hours, room: room(&self.view).unwrap_or_else(|| item.room.clone()), project: self.view.as_ref().map_or_else(|| item.project.clone(), |v| v.name.clone()), others: others.filter_map(|a| call_word(&self.ours.calls, &a.id, &a.name)).map(str::to_owned).collect(), answers: None, of_ours: self.own_home.is(self.join), may_ask: None, not_let_in: false })
+        let private_room = self.view.iter().flat_map(|v| &v.rooms).find(|r| r.id == item.room).and_then(|r| r.only.as_ref().map(|_| item.room.clone()));
+        Some(Names { line: (self.join.project.clone(), self.join.host().to_owned()), works_for, call_ends_after_hours: self.state.call_ends_after_hours, room: room(&self.view).unwrap_or_else(|| item.room.clone()), project: self.view.as_ref().map_or_else(|| item.project.clone(), |v| v.name.clone()), others: others.filter_map(|a| call_word(&self.ours.calls, &a.id, &a.name)).map(str::to_owned).collect(), answers: None, of_ours: self.own_home.is(self.join), may_ask: None, typed_there: None, not_let_in: false, private_room })
     }
 
     /// The owner's yes to this very project at this very home, in the setting `key`, as the settings were read last.
+    pub(crate) fn site_proof(&self, project: &str) -> Option<String> {
+        if project.is_empty() || project != self.ours.project || self.own_home.is(self.join) { return None; }
+        let (who, key) = self.state.made_by.as_ref()?;
+        if self.home.key_mark().as_ref() != Some(key) { return None; }
+        self.join.writes_there(project, who, key)
+    }
+
     pub(crate) fn said_yes(&self, key: &str, project: &str) -> bool {
-        !project.is_empty() && self.yes.as_ref().is_some_and(|said| said.words(key).contains(&self.join.pair(project)))
+        let Some(said) = self.yes.as_ref().filter(|_| !project.is_empty()) else { return false };
+        let part = match key {
+            MEMBERS_MAY_ASK => SitePart::Ask,
+            crate::LOOK_KEY => SitePart::Look,
+            _ => return said.words(key).contains(&self.join.pair(project)),
+        };
+        site_allows(part, &self.join.pair(project), self.site_proof(project).as_deref(), &|k| crate::site_words(said, k))
     }
 
     /// Reads the settings, at every look, so that his press counts at once. -> whether it can be said now who may ask here:
@@ -1055,9 +1346,10 @@ impl<'a, H: Home> Line<'a, H> {
 
     /// The home, asked for this message by its id, says again that this writer typed these words this way, and that he may still
     /// ask for work. None: no; so is a message it does not show us, and a refusal. Some: whether he asks as ours do, for he
-    /// wrote it with these words; one that was changed, and a choice pressed on a card, is a guest's. Err: it gave no answer, or
+    /// wrote it with these words; one that was changed, and a choice pressed on a card, is a guest's; and whether it is the owner's own:
+    /// his Yes stands ([`Line::his_word`]), and the home says that the person who made our key is the one who typed it, signed in as himself. Err: it gave no answer, or
     /// none that is about the message, and that is no no.
-    fn stands_there(&self, item: &Item) -> Result<Option<bool>, u16> {
+    fn stands_there(&self, item: &Item) -> Result<Option<Stands>, u16> {
         let said = match self.home.message(&item.project, &item.event) {
             (200, Some(said)) => said,
             (status @ 400..=499, _) if !matches!(status, 408 | 425 | 429) => return Ok(None),
@@ -1070,7 +1362,11 @@ impl<'a, H: Home> Line<'a, H> {
             let same = is(&m["author_id"], &item.by) && is(&m["actor"]["sort"], "person") && words == Some(&item.asked);
             let now = |key: &str| (!m[key].is_null()).then(|| m[key].as_str().unwrap_or_default().to_owned());
             typed && same && m["deleted_at"].is_null() && Voice { role: now("role"), may_ask: now("may_ask"), ..item.voice.clone() }.may_ask(false)
-        }).map(|m| item.voice.first && m["edited_at"].is_null()))
+        }).map(|m| {
+            let (member, sign_in) = (item.voice.first && m["edited_at"].is_null(), &m["sign_in"]);
+            let signed = sign_in["yours"] == true && is(&sign_in["way"], &item.voice.via) && sign_in["since"].as_f64().is_some_and(|since| since > 0.0);
+            Stands { member, his: member && signed && self.his_word(item).is_some() }
+        }).filter(|stands| stands.his || self.lets_ask(item)))
     }
 
     /// Our own room hears once of a question that waits because its home does not answer.
@@ -1154,11 +1450,9 @@ impl Line<'_, Curl> {
                     }
                     "row" => match serde_json::from_value(data) {
                         Ok(row) => {
+                            let Some(kept) = self.take(id, &row, now())? else { return Ok(End::Cut(false)) };
                             if let Some(far) = &self.far { far.heard(Some(&row)); }
-                            match self.take(id, &row, now())? {
-                                Some(kept) => asked = kept,
-                                None => return Ok(End::Cut(false)),
-                            }
+                            asked = kept;
                         }
                         // Asked for again it would read no better, and what comes after it is held up by nothing.
                         Err(why) => {
@@ -1242,7 +1536,7 @@ pub(crate) fn keep_open(join: &Join, ground: &Ground, far: Option<&Arc<Far>>, he
                     Ok((url, key)) => {
                         let home = Curl { url, key: key.trim().to_owned() };
                         if let Some(far) = far { far.open(home.clone()); }
-                        Ok(Line::over(disk, join, home, store()).ringing(ground.ring.clone()).linking(ground.console.clone()).hearing(ground.refused.clone()).watching(ground.watch.clone()).following(ground.keep.clone(), ground.rejoin.clone()).shown(far.cloned()).saying(headline.cloned()).noting(morning.cloned()).with_own_home(ground.own_home.clone()))
+                        Ok(Line::over(disk, join, home, store()).ringing(ground.ring.clone()).linking(ground.console.clone()).hearing(ground.refused.clone()).watching(ground.watch.clone()).following(ground.keep.clone(), ground.rejoin.clone()).returning(ground.key.clone(), ground.own.clone()).shown(far.cloned()).saying(headline.cloned()).noting(morning.cloned()).with_own_home(ground.own_home.clone()))
                     }
                     Err(why) => {
                         Line::over(disk, join, Curl { url: join.url.clone(), key: String::new() }, store()).none_opens(now());
@@ -1268,7 +1562,7 @@ pub(crate) fn keep_open(join: &Join, ground: &Ground, far: Option<&Arc<Far>>, he
                     line.state.shut = true;
                     if let Err(why) = line.save(now()) { eprintln!("fleetd room line {}: {why}", join.name); }
                 }
-                if !line.gone && (!matches!(ended, Ok(End::Stopped)) || !line.stands()) { line.none_opens(now()); }
+                if line.gone { line.unbound(); } else if !matches!(ended, Ok(End::Stopped)) || !line.stands() { line.none_opens(now()); }
                 over = matches!(ended, Ok(End::NoRight | End::NoKey)) && line.state.stay != Stay::ForGood;
                 if over && line.state.stay == Stay::Visit {
                     tell_the_end(join, &line.store, true);

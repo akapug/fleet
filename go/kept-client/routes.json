@@ -1436,11 +1436,9 @@
       "doc": "The continuity snapshot <fleet home>/_global/now.md.",
       "reads": [
         "fleet now",
-        "fleet now show",
         "fleet now carry"
       ],
       "written_by": [
-        "fleet now capture",
         "fleet now carry"
       ]
     },
@@ -1571,7 +1569,7 @@
     "reflex": {
       "prefix": "fleet reflex",
       "writer": "new",
-      "doc": "The reflex files, one reflex-<slug>.md per reflex under <fleet home>/_global/reflexes (and <fleet home>/<project>/reflexes). This release's `fleet reflex` lists, adds, retires, smokes, audits and reads tune, so the old verb never runs.",
+      "doc": "The reflex files, one reflex-<slug>.md per reflex under <fleet home>/_global/reflexes (and <fleet home>/<project>/reflexes). This release's `fleet reflex` lists, adds, retires, audits and reads tune, so the old verb never runs.",
       "reads": [],
       "written_by": [
         "fleet reflex"
@@ -1764,7 +1762,6 @@
         "fab work stash",
         "fab work gc",
         "fab work reap",
-        "fab work repair-remote",
         "fab work clone"
       ],
       "doc": "Native lane leases in fabd/workverb.py (LeaseVerbs), served by the resident's work.claim|release|stash: one call each, under the claims flock every older writer took, on the chat dir's .claims.json that `fab work list` reads, so a lease the old code wrote releases with its token and no migration runs. Rooms are <root>-wt/<lane> on lane/<lane>, locked lease:<8 hex>. A release refuses another seat's lease, a wrong token, an occupied room and a dirty one (--park WIP-commits); a landed or unstarted room retires through fabd/workretire.py's preservation path and every branch stays. --stale frees an ended lease, or a holder whose recorded session is measured dead on this host, never from an occupied room. `fab work gc` is the resident's work.gc: dry by default; --apply moves a finished room and its registry record to work.gc_trash_dir, never a dirty, unpushed, occupied, pane-bound or leased room, a seat home or the shared checkout, and no branch. `fab work clone` (the kept client's native verb, cmd/fleet/current_workclone.go, in the caller's process) is a git clone born under the leak guard when its source is guarded (armed by the installer the source's own guard names), origin the source's own; --view REV a room with no bytes past the root, borrowing the retained mirror. Bare `fab work` prints the supported work verbs; unsupported legacy verbs have no route."
@@ -2467,7 +2464,7 @@
       "verb": "fleet reflex tune",
       "new_owner": "fleet-calibrate",
       "why": "A second keyword cutter beside the calibration pass, on the same store.",
-      "answered_by": "The fleet-calibrate timer labels each whisper fire by what the seat did next, narrows a rule's common word with a replay guard and an undo receipt, and records fires-v1, which reproduces steer-tune's pair-v3 fired block on the old writer's rows. `fleet reflex tune` reads the over-cap steers and fires-v1 here, and `--history` prints steer-tune's recorded series."
+      "answered_by": "The fleet-calibrate timer labels each whisper fire by what the seat did next, narrows a rule's common word with a replay guard and an undo receipt, and records fires-v1, which reproduces steer-tune's pair-v3 fired block on the old writer's rows. `fleet reflex tune` reads the over-cap steers here."
     },
     "fleet-cost-probe": {
       "verb": "fleet costprobe",
@@ -2642,7 +2639,6 @@
     "fab work stash": "new",
     "fab work gc": "new",
     "fab work reap": "new",
-    "fab work repair-remote": "new",
     "fab work clone": "new",
     "fab work": "new",
     "fab work install-guard": "new",
@@ -2831,8 +2827,6 @@
     "fleet handoff check": "new",
     "fleet handoff recover": "new",
     "fleet now": "new",
-    "fleet now capture": "new",
-    "fleet now show": "new",
     "fleet proc env": "new",
     "fleet seat list": "new",
     "fleet seat mood": "new",

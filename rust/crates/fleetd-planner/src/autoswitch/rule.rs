@@ -406,10 +406,8 @@ was switched\"); never start it again.";
 switched\"), never start it again, so its context and files carry on: {}.", named.join(", "))
 }
 
-/// Python's %g for the numbers the lines print.
-pub fn g(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
-}
+/// Python's %g for the numbers the lines print (see [`fleetd_infra::pyjson::num_word`]).
+pub use fleetd_infra::pyjson::num_word as g;
 
 pub fn short(at: Option<f64>) -> String {
     at.map_or("?".into(), |t| {

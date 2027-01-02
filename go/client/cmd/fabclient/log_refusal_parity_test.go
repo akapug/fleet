@@ -21,8 +21,6 @@ func TestGap4ExitForErrFormatsRefusedPrefix(t *testing.T) {
 		switch req["op"] {
 		case "job.get":
 			return map[string]any{"ok": false, "error": "PAYLOAD_CONFLICT", "detail": "key already used"}, true
-		case "node.list":
-			return map[string]any{"ok": false, "error": "DENIED", "detail": "no node.list grant"}, true
 		default:
 			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": fmt.Sprint(req["op"])}, true
 		}
@@ -37,14 +35,6 @@ func TestGap4ExitForErrFormatsRefusedPrefix(t *testing.T) {
 	}
 	if strings.TrimSpace(stderr) != "fab: REFUSED PAYLOAD_CONFLICT: key already used" {
 		t.Fatalf("job get refusal stderr = %q, want %q", stderr, "fab: REFUSED PAYLOAD_CONFLICT: key already used\n")
-	}
-
-	code, _, stderr = captureRun([]string{"nodes", "--client-root", rootDir})
-	if code != fabd.ExitRefused {
-		t.Fatalf("nodes refusal exit = %d, want %d; stderr=%q", code, fabd.ExitRefused, stderr)
-	}
-	if strings.TrimSpace(stderr) != "fab: REFUSED DENIED: no node.list grant" {
-		t.Fatalf("nodes refusal stderr = %q, want %q", stderr, "fab: REFUSED DENIED: no node.list grant\n")
 	}
 }
 

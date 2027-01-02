@@ -61,6 +61,33 @@ fn read_culture_settings_with_doc(
     read_file_shared(&resolve_culture_part(global, name, "settings", release_root)?).0
 }
 
+/// Every culture name that can carry a `culture <name>` source on this host, read from the same three places [`resolve_culture_dir`] resolves a name: the release's `culture/`, the fleet home's `cultures/` (the installed layer; skipped when `global` is None, no fleet home named) and the release's `contrib/cultures/` — `plain` never resolving from contrib, exactly as the resolver rules.
+pub fn culture_names(global: Option<&Path>, release_root: Option<&Path>) -> Vec<String> {
+    let rel = release_root.map(Path::to_path_buf).or_else(running_release_root);
+    let mut names = std::collections::BTreeSet::new();
+    // `plain_ok` marks the bases `resolve_culture_dir` lets `plain` resolve from; contrib is not one.
+    let mut take = |base: PathBuf, plain_ok: bool| {
+        let Ok(entries) = fs::read_dir(&base) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if path.is_dir() && catalog::is_valid_culture_name(&name) && (plain_ok || name != "plain") {
+                names.insert(name);
+            }
+        }
+    };
+    if let Some(r) = &rel {
+        take(r.join("culture"), true);
+    }
+    if let Some(g) = global {
+        take(g.join("cultures"), true);
+    }
+    if let Some(r) = &rel {
+        take(r.join("contrib").join("cultures"), false);
+    }
+    names.into_iter().collect()
+}
+
 pub const FLEET_USAGE: &str = "settings get [KEY] [--json] | (alone, or with --json: the choices a person makes, by group) | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT [--default] (KEY: the value set before; --default: the shipped one); a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 pub const FAB_USAGE: &str = "settings get [KEY] [--project P] [--json] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--default] [--project P] (KEY: the value set before; --default: the shipped one); a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
@@ -1884,5 +1911,63 @@ mod ledger_stream_tooth {
             delta < len * 2,
             "single lookup over fresh racy settings.json ({len} B) read {delta} B; resolve_culture_dir must reuse own_doc instead of re-reading settings.json"
         );
+    }
+}
+
+#[cfg(test)]
+mod culture_names {
+    use super::*;
+
+    fn tree(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("g5products-culture-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn every_dir_the_resolver_would_answer_is_named_and_nothing_else() {
+        let d = tree("all");
+        let release = d.join("release");
+        let global = d.join("_global");
+        for dir in [
+            release.join("culture").join("plain"),
+            release.join("culture").join("arc"),
+            release.join("contrib").join("cultures").join("arc"),
+            release.join("contrib").join("cultures").join("night-shift"),
+            // A culture this host installed under the fleet home's `cultures/`, likewise in no hand list.
+            global.join("cultures").join("installed-culture"),
+            // `plain` in contrib resolves nothing — the resolver never looks there for it — so it lists none
+            // of its own; the `culture/plain` dir above is what names it.
+            release.join("contrib").join("cultures").join("plain"),
+            // A name the catalog grammar refuses, and a plain file, are not cultures.
+            release.join("contrib").join("cultures").join("Not A Culture!"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(release.join("contrib").join("cultures").join("a-file"), "not a dir").unwrap();
+
+        let names = culture_names(Some(&global), Some(&release));
+        assert_eq!(
+            names,
+            vec!["arc".to_owned(), "installed-culture".to_owned(), "night-shift".to_owned(), "plain".to_owned()],
+            "the release's culture/, the home's cultures/ and the release's contrib/cultures/, deduplicated"
+        );
+        // The same name standing in two bases is ONE culture.
+        assert_eq!(names.iter().filter(|n| *n == "arc").count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plain_in_contrib_alone_names_no_plain_and_no_global_skips_the_home_layer() {
+        let d = tree("plain");
+        let release = d.join("release");
+        std::fs::create_dir_all(release.join("contrib").join("cultures").join("plain")).unwrap();
+        // No `culture/plain`, no home layer asked: contrib's `plain` resolves nothing, so nothing is named.
+        assert!(culture_names(None, Some(&release)).is_empty());
+        // With the home layer asked and it carrying `plain`, the name resolves from there.
+        let global = d.join("_global");
+        std::fs::create_dir_all(global.join("cultures").join("plain")).unwrap();
+        assert_eq!(culture_names(Some(&global), Some(&release)), vec!["plain".to_owned()]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

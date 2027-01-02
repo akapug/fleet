@@ -2090,16 +2090,18 @@ fn admin_door(conf: &Conf) -> Result<(PathBuf, Option<String>), crate::client_cl
 
 /// Ask fabd to add one project for its first test (admin.project.onboard, server.rs op_member_onboard). `seat` is the
 /// member the front proved (fleetd-land right.rs member_of) and `box_root` the box's shared fab client root, whose login
-/// gets the four rights of a test there. The op is fixed here, so a caller can ask fabd for nothing else by this way.
+/// gets the four rights of a test there; `origin` is where the registered checkout says its main is, sent only as
+/// project_config::first_test_origin takes it. The op is fixed here, so a caller can ask fabd for nothing else by this way.
 /// Whether the project is new; Err is what fabd, or the way to it, said.
-pub fn onboard_member_project(fleet_home: &Path, box_root: &Path, project: &str, seat: &str, reserved_prefix: &str) -> Result<bool, String> {
+pub fn onboard_member_project(fleet_home: &Path, box_root: &Path, project: &str, seat: &str, reserved_prefix: &str, origin: Option<&str>) -> Result<bool, String> {
     let conf = load_settings(fleet_home)?;
     let key = box_root.join("id_ed25519.pub");
     let text = read_text_opt(&key).map_err(|e| format!("reading {}: {e}", key.display()))?.unwrap_or_default();
     let login = text.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     if login.is_empty() { return Err(format!("the box has no shared fab login ({} is not there). Next: an admin enrolls one", key.display())); }
     let (sock, token) = admin_door(&conf).map_err(|r| r.said)?;
-    let body = Map::from_iter([("project", project), ("seat", seat), ("login", login.as_str()), ("reserved_prefix", reserved_prefix)].map(|(k, v)| (k.to_owned(), json!(v))));
+    let body = Map::from_iter([("project", project), ("seat", seat), ("login", login.as_str()), ("reserved_prefix", reserved_prefix)]
+        .into_iter().chain(origin.filter(|o| crate::project_config::first_test_origin(o)).map(|o| ("origin", o))).map(|(k, v)| (k.to_owned(), json!(v))));
     let answer = crate::client_cli::admin_rpc(&sock, token, "admin.project.onboard", body).map_err(|r| r.said)?;
     Ok(answer["onboarded"] == true || answer["result"]["onboarded"] == true)
 }

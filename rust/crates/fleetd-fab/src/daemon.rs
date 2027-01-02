@@ -791,14 +791,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 crate::engine::parse_overflow_keeps(v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::hot_quota::MODES_SETTING => {
-                crate::hot_quota::parse_modes(v)?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
-            crate::hot_quota::HEADROOM_GB_SETTING => {
-                v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB"))?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
             "placement.disk_overflow" | "disk_overflow" => {
                 // The node's overflow work volume (its rendered disk policy's work role) may take a job the hot tier
                 // refuses, its room made there; off (engine DEFAULT_DISK_OVERFLOW), admission judges the hot tier alone.
@@ -2620,7 +2612,6 @@ reserve = {{ threads = 4, ram_gb = 64, situational = {{ {fields}, until = 324721
     }
 
     /// A box taken out of the inventory takes no new work from the next reload, as it takes none after a restart.
-    // danger: stuck: jobs are sent to a box that was taken out, until fabd is restarted.
     #[test]
     fn a_box_the_inventory_drops_has_no_cores_until_it_is_named_again() {
         with_inventory(|svc, path| {
@@ -2639,7 +2630,6 @@ reserve = {{ threads = 4, ram_gb = 64, situational = {{ {fields}, until = 324721
         });
     }
 
-    // danger: stuck: an inventory file cut short takes every box from work at once.
     #[test]
     fn the_last_box_an_inventory_drops_has_no_cores_either() {
         with_inventory(|svc, path| {

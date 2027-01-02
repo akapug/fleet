@@ -18,12 +18,8 @@ fn utc_seconds_str(epoch_s: f64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
-pub fn clock_hm(epoch_s: f64) -> String { format!("{}Z", &utc_seconds_str(epoch_s)[11..16]) }
+pub use fleetd_infra::time::{clock_day_hm, clock_hm};
 pub fn clock_hms(epoch_s: f64) -> String { format!("{}Z", &utc_seconds_str(epoch_s)[11..19]) }
-pub fn clock_day_hm(epoch_s: f64) -> String {
-    let s = utc_seconds_str(epoch_s);
-    format!("{} {}Z", &s[5..10], &s[11..16])
-}
 
 fn fmt_g(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 { format!("{}", v.round() as i64) }

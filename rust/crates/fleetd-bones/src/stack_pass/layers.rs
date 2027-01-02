@@ -87,15 +87,6 @@ pub struct LandPace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverdueSwitch { pub product: String, pub key: String, pub why: String }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineOffSwitch {
-    pub project: String,
-    pub key: String,
-    pub since: i64,
-    pub why: Option<String>,
-    pub overdue: bool,
-}
-
 /// The default-off switch census over the shipped catalogs against live settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DefaultOffCensus {
@@ -105,7 +96,6 @@ pub struct DefaultOffCensus {
     /// The whole reading where they do not (a box that does not build fleet): a plain fact with no bar.
     pub plain: Option<String>,
     pub overdue: Vec<OverdueSwitch>,
-    pub engine: Vec<EngineOffSwitch>,
     pub source: String,
     /// Which tree the census read: the catalogs this binary shipped with.
     pub tree: String,
@@ -700,6 +690,7 @@ impl<T> Taken<T> {
 pub struct SourceCost {
     pub source: &'static str,
     pub cpu_ms: f64,
+    pub wall_ms: f64,
     pub read_bytes: Option<u64>,
 }
 
@@ -1325,10 +1316,6 @@ impl LayerReads {
         self.debt_now(self.bound.default_off, &self.default_off, "default-off census", now)
     }
 
-    fn engine_overdue_now(&self) -> usize {
-        self.default_off.as_ref().and_then(|t| t.good.as_ref()).map_or(0, |c| c.1.engine.iter().filter(|o| o.overdue).count())
-    }
-
     /// The wake consumes exactly the same two readings as the work layer, never the unrelated lane census.
     pub(super) fn settings_counts(&self, now: f64) -> [Option<u64>; 2] {
         [self.owed_now(now).ok().map(|o| o.n), self.off_now(now).ok().map(|c| c.overdue.len() as u64)]
@@ -1447,13 +1434,12 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         Ok(o) => StackItem::new("settings owed", if o.n == 0 { LayerState::Ok } else { LayerState::Broken }, format!("{} owed ({})", o.n, tree_words(&o.tree)), "0 owed"),
     };
     const DEFAULT_OFF_NAMES_MAX: usize = 8;
-    let engine_overdue = reads.engine_overdue_now();
     let default_off = match reads.off_now(now) {
         Err(why) => unread("default-off switches", why, "0 overdue"),
         Ok(DefaultOffCensus { plain: Some(plain), source, tree, .. }) => {
             StackItem::new("default-off switches", LayerState::Ok, format!("{plain} ({source}; {})", tree_words(tree)), "-")
         }
-        Ok(c) if c.overdue.is_empty() && engine_overdue == 0 => StackItem::new(
+        Ok(c) if c.overdue.is_empty() => StackItem::new(
             "default-off switches",
             LayerState::Ok,
             format!("{} switches, none overdue; {} ({}; {})", c.switches, c.judged, c.source, tree_words(&c.tree)),
@@ -1469,39 +1455,10 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             } else {
                 String::new()
             };
-            let engine_named = c.engine.iter().take(DEFAULT_OFF_NAMES_MAX)
-                .map(|o| {
-                    let who = if o.project.is_empty() {
-                        o.key.clone()
-                    } else {
-                        format!("{} {}", o.project, o.key)
-                    };
-                    format!(
-                        "{who} (off since {}; {}{})",
-                        ago_words(now - o.since as f64),
-                        o.why.as_deref().unwrap_or("no reason"),
-                        if o.overdue { ", overdue" } else { "" },
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            let engine_more = if c.engine.len() > DEFAULT_OFF_NAMES_MAX {
-                format!(" and {} more", c.engine.len() - DEFAULT_OFF_NAMES_MAX)
-            } else {
-                String::new()
-            };
-            let engine = if c.engine.is_empty() {
-                String::new()
-            } else if named.is_empty() {
-                format!("engine: {engine_named}{engine_more}")
-            } else {
-                format!("; engine: {engine_named}{engine_more}")
-            };
-            let overdue_n = c.overdue.len() + engine_overdue;
             StackItem::new(
                 "default-off switches",
                 LayerState::Broken,
-                format!("{} of {} overdue: {named}{more}{engine}; {} ({}, {})", overdue_n, c.switches, c.judged, c.source, tree_words(&c.tree)),
+                format!("{} of {} overdue: {named}{more}; {} ({}, {})", c.overdue.len(), c.switches, c.judged, c.source, tree_words(&c.tree)),
                 "0 overdue",
             )
         }
@@ -1538,12 +1495,14 @@ pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
 pub(super) fn timed<T>(costs: &mut Vec<SourceCost>, source: &'static str, read: impl FnOnce() -> T) -> T {
     let from = fleetd_infra::proc::thread_cpu();
     let mark = fleetd_infra::proc::thread_read_mark();
+    let began = std::time::Instant::now();
     let got = read();
+    let wall_ms = 1000.0 * began.elapsed().as_secs_f64();
     // The read delta closes before the second CPU read: a schedstat read's own rchar lands on the next io
     // snapshot, so it stays out of this source's bytes and inside the next one's mark.
     let read_bytes = fleetd_infra::proc::thread_read_delta(mark);
     if let (Some(from), Some(to)) = (from, fleetd_infra::proc::thread_cpu()) {
-        costs.push(SourceCost { source, cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), read_bytes });
+        costs.push(SourceCost { source, cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), wall_ms, read_bytes });
     }
     got
 }
@@ -1600,6 +1559,8 @@ impl<S, F: Fn() -> S + Send> Body for Look<S, F> {
         let default_off = self.sources.default_off.as_ref().map(|f| timed(&mut costs, "default_off", || f(&s, at)));
         costs.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms));
         for c in &costs {
+            let ms = |ms: f64| fleetd_infra::time::safe_duration_secs(ms / 1000.0);
+            ctx.note_part(c.source, &crate::clock::Spent { cpu: ms(c.cpu_ms), wall: ms(c.wall_ms), read: c.read_bytes });
             if let Some(bytes) = c.read_bytes {
                 ctx.note_read(c.source, bytes);
             }

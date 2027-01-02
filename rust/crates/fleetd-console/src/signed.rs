@@ -499,7 +499,7 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
         hid = true;
     }
     // The Guards page's pending owner-gated store edits, his machines and the homes it joined: a visitor reads how many, never ids, names or text.
-    for key in ["store_edits", "machines", "members", "looks", "own_talk", "sign_in"] {
+    for key in ["store_edits", "machines", "members", "looks", "own_talk", "typed_there", "sign_in"] {
         if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut(key)) {
             // Of the homes only those he has something to answer for.
             let count = list.as_array().map_or(0, |rows| rows.iter().filter(|row| row["own"] != true).count());
@@ -642,15 +642,6 @@ pub(crate) fn probe(data: &mut PageData, own: Option<&str>) {
     for v in data.facts.values_mut() { every_string(v, &|s| no_address(s) | crate::home_path::said(s, own)); }
 }
 
-/// The owner's session for the unit tests of pages: the cookie "fleet_owner=owner".
-#[cfg(test)]
-pub(crate) struct SignedIn;
-
-#[cfg(test)]
-impl crate::http::OwnerAuthority for SignedIn {
-    fn valid_owner_session(&self, token: &str) -> bool { token == "owner" }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,7 +767,6 @@ mod tests {
         assert_eq!(cut("pid 9 `run --as me 'now'` is `busy`"), "pid 9 `\u{2026}` is `busy`");
     }
 
-    /// danger: false-green: unsigned /work and /burndown pass through `signed::hide` before drawing;
     /// stripping `task_health` aggregate count/trend lines hid the health line on live unsigned pages,
     /// while `task_health.why` error text (including single-token paths) must still stay redacted.
     #[test]

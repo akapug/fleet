@@ -19,6 +19,7 @@ const HTML_ROWS_SHOWN: usize = 20;
 /// How many settings one page of a list shows: what answers his words, best first, and a whole area.
 const FOUND_SHOWN: usize = 20;
 const AREA_SHOWN: usize = 40;
+const ASKS_SHOWN: usize = 5;
 /// The most characters a row takes of what a setting says of itself; its own page has the whole.
 const SAYS_MAX: usize = 180;
 const FEED_SHOWN: usize = 8;
@@ -35,9 +36,9 @@ const NOT_YET: &str = "not recorded yet";
 const NOT_READ: &str = "not read";
 const SIGNING_LIMIT: &str = "A signature shows that a record was not altered after it was written. It does not show that the work was right, safe or approved.";
 const LIMITS: &[&str] = &[
-    "A record says what one box saw and that the record is still as it was written. It does not say the work was right, harmless or approved.",
-    "A seat's record of its tool calls holds what a model asked to run and what came back to it; what a command then did on the machine is the machine's own record (a job's), which names its job id.",
-    "A record counts for someone outside only from the moment someone else first held a piece of it. Today every copy another box holds belongs to the same owner as the box it watches, and every seat runs as the same login, so these records show nothing yet to an outsider.",
+    "A record says what one computer saw and that the record is still as it was written. It does not say the work was right, harmless or approved.",
+    "An agent's record of its tool calls holds what a model asked to run and what came back to it; what a command then did on the computer is the computer's own record (a job's), which names its job id.",
+    "A record counts for someone outside only from the moment someone else first held a piece of it. Today every copy another computer holds belongs to the same owner as the computer it watches, and every agent runs as the same login, so these records show nothing yet to an outsider.",
 ];
 
 /// The address of `/sessions` with its tray cut to `max` sessions (`console.tray_max`), each once. The page and the form that
@@ -264,6 +265,7 @@ fn extract_settings(doc: &Value, product: &str) -> Vec<SettingRow> {
 fn setting_change(door: Option<&str>, key: &str, here: &str) -> String {
     match door {
         None => String::new(),
+        Some(_) if crate::guards_page::asked_at(key).is_some() => crate::guards_page::asked_at(key).map_or_else(String::new, |(at, _)| format!(r#"<a class="pill" href="{at}">change it here</a>"#)),
         Some(_) => match setting_grant(key) {
             Some(_) if fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().entry(key).is_some_and(|e| e.get("choice").is_some()) => format!(r#"<a class="pill" href="/choices#choice-{}">change on Choices</a>"#, esc(key)),
             Some(grant) => format!("<small>Changed by an agent that holds {}</small>", esc(&grant)),
@@ -513,16 +515,24 @@ pub(crate) fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<Str
     let all = |lines: String| if lines.is_empty() { r#"<p class="sub">None.</p>"#.to_owned() } else { lines };
     let areas = || format!("<h2>All settings, by area</h2>{}", all(area_lines(list("areas"), false, product)));
     let settings = |n: u64| format!("{n} setting{}", if n == 1 { "" } else { "s" });
+    let words: Vec<String> = look.words.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect();
+    let asks = data.facts.get("asks").and_then(Value::as_array).into_iter().flatten().filter_map(|ask| {
+        let word = |n: usize| ask[n].as_str().unwrap_or("");
+        let said = format!("{} {}", word(1), word(2)).to_lowercase();
+        words.iter().all(|w| said.contains(w.as_str())).then(|| format!(r#"<tr><td><a href="{}">{}</a></td><td>{}</td></tr>"#, word(0), word(1), word(3)))
+    }).take(ASKS_SHOWN).collect::<String>();
+    let asks = if asks.is_empty() || words.is_empty() { String::new() } else { format!(r#"<h2>On Guards</h2><div class="scroll"><table class="cols keys"><tr><th>What it asks</th><th>Now</th></tr>{asks}</table></div>"#) };
     let body = if !look.words.is_empty() {
         let more = if count("matched") > list("rows").len() as u64 { r#"<p class="sub">Only the best of them are listed. More words find it sooner.</p>"# } else { "" };
-        if rows.is_empty() { format!(r#"<h2>Nothing for {}</h2><p class="sub">Try other words, or open an area.</p>{}"#, esc(look.words), areas()) }
-        else { format!("<h2>{} for {}{}</h2>{rows}{more}", settings(count("matched")), esc(look.words), if count("matched") > 1 { ", the best first" } else { "" }) }
+        if rows.is_empty() && !asks.is_empty() { asks }
+        else if rows.is_empty() { format!(r#"<h2>Nothing for {}</h2><p class="sub">Try other words, or open an area.</p>{}"#, esc(look.words), areas()) }
+        else { format!("{asks}<h2>{} for {}{}</h2>{rows}{more}", settings(count("matched")), esc(look.words), if count("matched") > 1 { ", the best first" } else { "" }) }
     } else if look.changed || !look.area.is_empty() {
         let of = if look.area.is_empty() { "All areas" } else { look.area };
         format!(r#"<h2>{}{}: {}</h2><p class="sub"><a href="/settings{}">All areas</a></p><div id="{}">{}</div>"#,
-            esc(of), if look.changed { ", changed on this machine" } else { "" }, settings(count("matched")), if fab { "?product=fab" } else { "" }, esc(&area_id(of, look.changed)), all(rows))
+            esc(of), if look.changed { ", changed on this computer" } else { "" }, settings(count("matched")), if fab { "?product=fab" } else { "" }, esc(&area_id(of, look.changed)), all(rows))
     } else {
-        format!("<h2>Changed on this machine: {}</h2>{}{}", count("not_default"), all(area_lines(list("areas"), true, product)), areas())
+        format!("<h2>Changed on this computer: {}</h2>{}{}", count("not_default"), all(area_lines(list("areas"), true, product)), areas())
     };
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
     // The switch says what it switches to: a bare product word beside a count reads as a second list.
@@ -654,10 +664,10 @@ fn command_words(text: &str) -> String {
 fn agents_word(n: u64) -> &'static str { if n == 1 { "agent" } else { "agents" } }
 
 fn draw_signing_agents(seats: Option<&Value>, clock: &Clock<'_>) -> String {
-    let title = r#"<h2 id="agents">What your agents did <small>last 24 hours, from each seat&#39;s record of its tool calls</small></h2>"#;
-    let Some(seats) = seats else { return format!(r#"{title}<p class="notice warn">UNKNOWN: seat notary logs are not bound to this console.</p>"#); };
+    let title = r#"<h2 id="agents">What your agents did <small>last 24 hours, from each agent&#39;s record of its tool calls</small></h2>"#;
+    let Some(seats) = seats else { return format!(r#"{title}<p class="notice warn">UNKNOWN: agent notary logs are not bound to this console.</p>"#); };
     match sv(seats, "state") {
-        "no reader" => return format!(r#"{title}<p>Not recorded yet. Each seat&#39;s record of its tool calls is read by <code>fleet notary digest SEAT</code>, which is not in this release yet; this section fills in when it is.</p>"#),
+        "no reader" => return format!(r#"{title}<p>Not recorded yet. Each agent&#39;s record of its tool calls is read by <code>fleet notary digest SEAT</code>, which is not in this release yet; this section fills in when it is.</p>"#),
         "reading" => return format!(r#"{title}<p class="sub">Not read yet: {}.</p>"#, esc(match sv(seats, "why") { "" => "reading", w => w })),
         "ok" => {}
         other => return format!(r#"{title}<p class="notice warn">{}: {}</p>"#, esc(other), esc(sv(seats, "why"))),
@@ -685,7 +695,7 @@ fn draw_signing_agents(seats: Option<&Value>, clock: &Clock<'_>) -> String {
         look_feed::folded(&format!("Nothing written down in the last 24 hours: {}.", names.join(", ")))
     };
     // Two counts, never a share: a seat without a model proxy can keep the record too, through its hooks.
-    let kept = format!(r#"<p class="sub">{} {} keep{} this record. Seats with a model proxy: {}. Read {}.</p>"#, rows.len(), agents_word(rows.len() as u64), if rows.len() == 1 { "s" } else { "" }, count_words(seats, "proxied"), clock.say(seats.get("read_at")));
+    let kept = format!(r#"<p class="sub">{} {} keep{} this record. Agents with a model proxy: {}. Read {}.</p>"#, rows.len(), agents_word(rows.len() as u64), if rows.len() == 1 { "s" } else { "" }, count_words(seats, "proxied"), clock.say(seats.get("read_at")));
     format!("{title}{table}{idle_h}{kept}")
 }
 
@@ -730,10 +740,10 @@ fn draw_signing_agent(row: &Value) -> String {
         }).collect();
         let more = jobs.len().saturating_sub(sh.len());
         let mp = if more > 0 { format!(r#"<p class="sub">and {} more, each named in the record by its entry number.</p>"#, count_commas(more as u64)) } else { String::new() };
-        format!("<p>{} of these calls ran as a job on this machine, which keeps its own record of what the job then did; the newest {}:</p><ul>{named}</ul>{mp}", count_commas(jobs.len() as u64), sh.len())
+        format!("<p>{} of these calls ran as a job on this computer, which keeps its own record of what the job then did; the newest {}:</p><ul>{named}</ul>{mp}", count_commas(jobs.len() as u64), sh.len())
     };
     format!(
-        r#"{check}<p>In the last 24 hours this seat&#39;s agents asked to run <b>{}</b> things, and <b>{}</b> results came back. <span class="sub">{span}</span></p><ul><li>What they asked for: {}</li><li>Nothing was blocked: every call is recorded, and none is blocked.</li><li>Results that say the call was refused or failed: <b>{}</b>{}</li><li>Calls that touched a key or environment file: <b>{}</b>{}</li></ul>{worth_h}{jobs_h}<p class="sub">The kinds, the flags and &quot;worth a look&quot; are a sorter&#39;s opinion (plain rules, then the local embedder); the entry numbers and what they hold are the record.</p>"#,
+        r#"{check}<p>In the last 24 hours this agent and its helpers asked to run <b>{}</b> things, and <b>{}</b> results came back. <span class="sub">{span}</span></p><ul><li>What they asked for: {}</li><li>Nothing was blocked: every call is recorded, and none is blocked.</li><li>Results that say the call was refused or failed: <b>{}</b>{}</li><li>Calls that touched a key or environment file: <b>{}</b>{}</li></ul>{worth_h}{jobs_h}<p class="sub">The kinds, the flags and &quot;worth a look&quot; are a sorter&#39;s opinion (plain rules, then the local embedder); the entry numbers and what they hold are the record.</p>"#,
         count_words(d, "calls"), count_words(d, "results"), esc(&kinds),
         len_words(d, "failed"), if failed.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, failed)) },
         len_words(d, "touching_secrets"), if secrets.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, secrets)) }
@@ -756,15 +766,15 @@ fn draw_signing_kinds(seats: Option<&Value>, transport: Option<&Value>, chat: Op
                 let head = st.get("witnessed_seq").filter(|v| !v.is_null()).map_or_else(|| witnessed(st, clock), |w| { let ws = val_text(w); format!("entry {} at {}", link_n(&ws, &format!("/signing?entry={}:{ws}#record", qenc(seat))), clock.say(st.get("witnessed_at"))) });
                 let cnt = st.get("entries").filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |e| link_n(&val_text(e), &format!("/signing?tab=agents#seat-{seat}")));
                 let ch = match chk { SeatCheck::Altered(_) => "1", SeatCheck::Clear => "0", SeatCheck::Unread(_) => "not checked" };
-                rows.push((format!("{}&#39;s record of its tool calls", esc(seat)), cnt, esc(words), format!("box {}", esc(sv(r, "box"))), r.get("begins").filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| clock.say(Some(v))), head, ch.into()));
+                rows.push((format!("{}&#39;s record of its tool calls", esc(seat)), cnt, esc(words), format!("computer {}", esc(sv(r, "box"))), r.get("begins").filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| clock.say(Some(v))), head, ch.into()));
             }
         } else {
-            rows.push(("Seats&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no seat keeps a record of its tool calls yet".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
+            rows.push(("Agents&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no agent keeps a record of its tool calls yet".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
         }
     } else {
         let st = seats.map_or("not bound", |s| match sv(s, "state") { "" => "UNKNOWN", w => w });
-        let sub = seats.map_or("seat notary logs are not bound to this console", |s| match sv(s, "why") { "" => "no reason was given", w => w });
-        rows.push(("Seats&#39; records of their tool calls".into(), NOT_READ.into(), esc(st), esc(sub), NOT_READ.into(), NOT_READ.into(), "not checked".into()));
+        let sub = seats.map_or("agent notary logs are not bound to this console", |s| match sv(s, "why") { "" => "no reason was given", w => w });
+        rows.push(("Agents&#39; records of their tool calls".into(), NOT_READ.into(), esc(st), esc(sub), NOT_READ.into(), NOT_READ.into(), "not checked".into()));
     }
     rows.push(("Paid test runs".into(), NOT_YET.into(), NOT_YET.into(), format!(r#"fleet keeps no receipt for a paid test run yet; when kept here it reads &quot;{}&quot;"#, esc(SIGNED_STRENGTH)), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     let chat_rows = chat.and_then(|c| if sv(c, "state") == "reading" { Some("reading".into()) } else { u64_val(c, &["rows"]).map(|n| n.to_string()) }).unwrap_or_else(|| NOT_READ.into());
@@ -840,7 +850,7 @@ impl Signing<'_> {
             None => say("the rule records", "not bound to this console"),
             _ => {}
         }
-        for (what, doc) in [("the seat keys", self.identity), ("the chat transport", self.transport)] {
+        for (what, doc) in [("the agent keys", self.identity), ("the chat transport", self.transport)] {
             match doc { None => say(what, "not bound to this console"), Some(d) => if let Some(why) = d.get("refused").and_then(Value::as_str) { say(what, why); } }
         }
         out
@@ -933,14 +943,14 @@ impl Signing<'_> {
         } else {
             format!(r#"{chat}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.transport.map_or("chat.transport is not bound to this console", |t| sv(t, "refused"))))
         };
-        let keys = r#"<h2 id="identity">Seat keys <small>which key a caller could read, not which seat it is: every seat is one login</small></h2>"#;
+        let keys = r#"<h2 id="identity">Agent keys <small>which key a caller could read, not which agent it is: every agent is one login</small></h2>"#;
         let keys = if let Some(id) = self.identity.filter(|i| i.get("refused").and_then(Value::as_str).is_none()) {
             let word = |k: &str| id.get(k).filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| esc(&val_text(v)));
             let refused = match id.get("refused").and_then(Value::as_object) { None => NOT_READ.into(), Some(m) if m.is_empty() => "none".into(), Some(m) => m.iter().map(|(k, v)| format!("{k} {}", val_text(v))).collect::<Vec<_>>().join(", ") };
             // The gate counts in its process (fleetd-seats identity_admin.rs `identity_stats`), so the count starts with it.
-            format!("{keys}<dl><dt>A call with no key</dt><dd>{}</dd><dt>Seats enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{} <small>since fleet&#39;s service last started</small></dd><dt>Refused</dt><dd>{}</dd></dl>", match id.get("mode").and_then(Value::as_str) { Some("enforce") => "is refused".into(), Some("report") => "is let through and counted".into(), Some("off") => "is let through, unchecked".into(), _ => word("mode") }, word("seats_enrolled"), word("proved"), esc(&refused))
+            format!("{keys}<dl><dt>A call with no key</dt><dd>{}</dd><dt>Agents enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{} <small>since fleet&#39;s service last started</small></dd><dt>Refused</dt><dd>{}</dd></dl>", match id.get("mode").and_then(Value::as_str) { Some("enforce") => "is refused".into(), Some("report") => "is let through and counted".into(), Some("off") => "is let through, unchecked".into(), _ => word("mode") }, word("seats_enrolled"), word("proved"), esc(&refused))
         } else {
-            format!(r#"{keys}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.identity.map_or("seat identity stats are not bound to this console", |i| sv(i, "refused"))))
+            format!(r#"{keys}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.identity.map_or("agent identity stats are not bound to this console", |i| sv(i, "refused"))))
         };
         format!("{keys}{chat}")
     }
@@ -979,7 +989,7 @@ impl Signing<'_> {
 
     fn log(&self, query: &Map<String, Value>) -> String {
         let receipts = r#"<section id="part-receipts" class="part" data-part="receipts"><h2 id="native-records">Receipts fab kept</h2><p class="sub" data-part-wait>Not read yet; <a href="/signing?part=receipts#native-records">ask for them here</a>.</p></section>"#;
-        let title = r#"<h2 id="activity">What happened on this machine <small>newest first; not signed</small></h2>"#;
+        let title = r#"<h2 id="activity">What happened on this computer <small>newest first; not signed</small></h2>"#;
         let body = match self.events {
             None => r#"<p class="notice warn">Not known: this page is not connected to the list of what happened on this computer.</p>"#.to_owned(),
             Some(ev) if sv(ev, "state") != "ok" => format!(r#"<p class="notice warn">{}: {}</p>"#, esc(sv(ev, "state")), esc(sv_any(ev, &["path", "why"]))),
@@ -1020,7 +1030,7 @@ fn asked_record(data: &PageData, snap: Option<&Value>, query: &Map<String, Value
 }
 
 /// The page's sections; the menu's table (crate::navplan) draws them as its one strip.
-pub(crate) const SIGNING_TABS: [(&str, &str); 6] = [("now", "Now"), ("agents", "Agents"), ("proves", "What it shows"), ("keys", "Keys and chat"), ("rules", "Rules"), ("log", "Machine log")];
+pub(crate) const SIGNING_TABS: [(&str, &str); 6] = [("now", "Now"), ("agents", "Agents"), ("proves", "What it shows"), ("keys", "Keys and chat"), ("rules", "Rules"), ("log", "Computer log")];
 
 /// The Signing page: the answer and the newest events on one screen, each kind of record behind its own tab, and a named
 /// record alone above them.

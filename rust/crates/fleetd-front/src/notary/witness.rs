@@ -33,7 +33,6 @@ const MAX_WITNESS_SEAT_LINE_BYTES: usize = 16 << 20;
 const MAX_WITNESS_SEAT_ROWS_BYTES: usize = 4 << 20;
 const MAX_WITNESS_SEAT_ROWS: usize = 4096;
 const MAX_WITNESS_SEAT_BATCHES: usize = 8;
-const WITNESS_TAIL_HASH_BYTES: usize = 4096;
 /// Trailing bytes read by `probe_cold_large_log` before cold-scanning a multi-MiB `notary.jsonl`.
 const COLD_TAIL_PROBE_BYTES: u64 = 64 * 1024;
 /// Periodic cadence for automatic witnessing of hook-recorded non-proxy seats (`< 2 min` witnessed head target).
@@ -556,10 +555,8 @@ fn valid_user(s: &str) -> bool {
 }
 
 fn expand_tilde(raw: &str) -> String {
-    match raw.strip_prefix("~/") {
-        Some(rest) => std::env::var("HOME").map_or_else(|_| raw.to_owned(), |h| format!("{h}/{rest}")),
-        None => raw.to_owned(),
-    }
+    let home = std::env::var("HOME").ok();
+    fleetd_infra::fs::configwrite::tilde_path(raw, home.as_deref().map(Path::new), fleetd_infra::fs::configwrite::TILDE_SLASH_NO_BARE).to_string_lossy().into_owned()
 }
 
 fn resolve_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -1175,15 +1172,7 @@ fn open_regular_notary_log(log_path: &Path) -> Result<(std::fs::File, u64, u64),
 }
 
 fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let tail_len = usize::try_from(end_offset.min(WITNESS_TAIL_HASH_BYTES as u64))
-        .unwrap_or(WITNESS_TAIL_HASH_BYTES);
-    let start = end_offset.saturating_sub(tail_len as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = [0u8; WITNESS_TAIL_HASH_BYTES];
-    file.read_exact(&mut buf[..tail_len])?;
-    Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
+    fleetd_infra::crypto::tail_sha256(file, end_offset)
 }
 
 /// Read the next non-blank JSON row of a notary log, skipping blank lines: `pos` moves past every
@@ -3244,7 +3233,7 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// danger: stuck: cold witness passes re-read multi-MiB notary logs from byte 0 when unreachable, already caught up, or holding a RefusedGap
+    /// danger: refusal: cold witness passes re-read multi-MiB notary logs from byte 0 when unreachable, already caught up, or holding a RefusedGap
     #[cfg(target_os = "linux")]
     #[test]
     fn cold_large_log_probes_witness_before_full_scan_and_preserves_refused_gap() {
@@ -3417,7 +3406,7 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: witness-refused closed rotated segment is rescanned from byte 0 every 60s pass
+    /// danger: refusal: witness-refused closed rotated segment is rescanned from byte 0 every 60s pass
     #[cfg(target_os = "linux")]
     #[test]
     fn closed_segment_witness_refusal_avoids_rescan_until_segment_or_witness_changes() {

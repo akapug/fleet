@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+// Walk box-wish without a box: a repository "at GitHub", a stand-in for the site that hands out its code and takes work, and the
+// box's own two repositories, with git and curl as they are. The site is an older one, which knows no wish at /wish/base and gives
+// few reasons, and then the one of the update.
+//   fab test -- contrib/box/walk-wish
+const {execFileSync, execFile} = require("child_process"), fs = require("fs"), http = require("http"), os = require("os"), path = require("path"), assert = require("assert");
+const at = fs.mkdtempSync(path.join(os.tmpdir(), "wish-")), home = path.join(at, "state"), hub = path.join(at, "hub"), WISH = path.join(__dirname, "box-wish");
+const env = {PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", BOX_PROJECT: "toy", BOX_PROJECT_ID: "proj:acme/toy", BOX_ROOM_KEY: path.join(at, "key")};
+for (const who of ["AUTHOR", "COMMITTER"]) Object.assign(env, {["GIT_" + who + "_NAME"]: "t", ["GIT_" + who + "_EMAIL"]: "t@example.invalid"});
+const git = (cwd, ...a) => execFileSync("git", a, {cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]}).trim();
+const put = (dir, files) => { for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), {recursive: true}); fs.writeFileSync(path.join(dir, f), text); } };
+// The site answers in this process, so nothing that asks it may hold it up.
+const run = (cwd, bin, ...a) => new Promise((done) => execFile(bin, a, {cwd, env}, (e, out, err) => done({code: e ? e.code : 0, said: (out + err).trim()})));
+
+const site = {asked: [], given: [], status: 200, answer: {number: 7, url: "https://github.com/acme/toy/pull/7", state: "open"}, packed: null, byWish: null};
+const server = http.createServer((asked, answer) => {
+  const url = new URL(asked.url, "http://x"), body = [];
+  assert.equal(asked.headers.authorization, "Bearer a-made-up-key");
+  asked.on("data", (d) => body.push(d)).on("end", () => {
+    const json = (status, words) => answer.writeHead(status, {"content-type": "application/json"}).end(JSON.stringify(words));
+    site.asked.push(asked.method + " " + url.pathname + (url.searchParams.has("wish") ? " " + url.searchParams.get("wish") : ""));
+    if (url.pathname === "/wish/base") {
+      assert.equal(url.searchParams.get("project"), "proj:acme/toy");
+      if (site.status !== 200) return json(site.status, site.answer);
+      const hub = site.byWish?.[url.searchParams.get("wish")] ?? path.join(at, "hub"), now = git(hub, "rev-parse", "HEAD");
+      if (url.searchParams.get("have") === now) return answer.writeHead(204).end();
+      return answer.end(site.packed ?? execFileSync("git", ["archive", "--format=tar.gz", "--prefix=acme-toy/", "HEAD"], {cwd: hub, env}));
+    }
+    site.given.push(JSON.parse(Buffer.concat(body)));
+    json(site.status, site.answer);
+  });
+});
+
+(async () => {
+  await new Promise((up) => server.listen(0, "127.0.0.1", up));
+  env.BOX_ROOM_URL = `http://127.0.0.1:${server.address().port}/`;
+  fs.writeFileSync(env.BOX_ROOM_KEY, "Authorization: Bearer a-made-up-key\n");
+  // What stands at GitHub: a trunk of another name, line ends that .gitattributes would change, an ignored file, a program.
+  fs.mkdirSync(hub); git(hub, "init", "-q", "-b", "trunk");
+  put(hub, {"index.html": "<h1>hello</h1>\n", "old.txt": "old", "dos.txt": "a\r\nb\r\n", ".gitattributes": "* text=auto\n", ".gitignore": "kept/\n", "kept/x": "x", "run.sh": "#!/bin/sh\n"});
+  fs.chmodSync(path.join(hub, "run.sh"), 0o755);
+  git(hub, "-c", "core.autocrlf=false", "add", "-f", "."); git(hub, "commit", "-qm", "start");
+  // The box as fleet-box lays it.
+  const bare = path.join(home, "toy.git"), folder = path.join(home, "toy");
+  fs.mkdirSync(path.join(home, ".fleet/_global"), {recursive: true});
+  git(home, "init", "-q", "--bare", "-b", "main", bare); git(home, "init", "-q", "-b", "main", folder);
+  put(folder, {"README.md": "# toy\n"}); git(folder, "add", "."); git(folder, "commit", "-qm", "start"); git(folder, "remote", "add", "origin", bare); git(folder, "push", "-qu", "origin", "main");
+  const wish = (...a) => run(folder, WISH, ...a), step = (what) => console.log("OK " + what);
+
+  assert.deepEqual(await wish("start"), {code: 0, said: ""});
+  const text = fs.readFileSync(path.join(home, ".fleet/_global/box-wish.md"), "utf8");
+  assert.match(text, /&& box-wish base ID$/m);
+  site.status = 409; site.answer = {error: "repo_not_linked"};
+  assert.deepEqual(await wish("base"), {code: 1, said: "No GitHub repository is connected to this project."});
+  const none = await wish("base", "e0-none");
+  assert.equal(none.code, 1); assert.match(none.said, /^No GitHub repository is connected to this project\.\nMake what they ask for here all the same: on a lane of .*\/toy, and commit it\./);
+  site.status = 502; site.answer = {error: "github_app_not_installed"};
+  assert.match((await wish("base", "e0-none")).said, /App is not on the project's repository yet\..*puts it there\.\nMake nothing now, /);
+  site.answer = {error: "github_failed"};
+  assert.match((await wish("base", "e0-none")).said, /Try again in a minute: box-wish base e0-none$/);
+  assert.match((await wish("base", "../main")).said, /letters, digits and - only/);
+  assert.equal(git(bare, "for-each-ref", "--format=%(refname)"), "refs/heads/main");
+  step("a project without a repository says so, before any work");
+
+  site.status = 200; site.answer = {number: 7, url: "https://github.com/acme/toy/pull/7", state: "open"};
+  assert.match((await wish("base")).said, /is here, as of/);
+  git(folder, "fetch", "-q", "origin");
+  assert.equal(git(folder, "rev-parse", "origin/github^{tree}"), git(hub, "rev-parse", "HEAD^{tree}"));
+  assert.equal(git(folder, "rev-parse", "HEAD"), git(folder, "rev-parse", "origin/github"));
+  assert.deepEqual(await wish("base"), {code: 0, said: ""});
+  step("the code stands here byte for byte, in the agents' folder too, and is fetched once");
+
+  // As box-wish.md says it, and then as "base ID" itself does.
+  const tree = path.join(home, "wish-e1-abc");
+  const laid = await wish("base", "e1-abc");
+  assert.match(laid.said, /^The code for this wish is here, as the branch wish\/e1-abc\.\n1\. cd .*\/toy && git fetch -q origin && git worktree add \.\.\/wish-e1-abc wish\/e1-abc && /); assert.match(laid.said, /\n4\. git push origin wish\/e1-abc\n/);
+  git(folder, "fetch", "-q", "origin"); git(folder, "worktree", "add", "-q", tree, "wish/e1-abc");
+  assert.equal(git(tree, "rev-parse", "HEAD"), git(folder, "rev-parse", "origin/github"));
+  put(tree, {"new ä.txt": "new", "run.sh": "#!/bin/sh\necho\n"}); fs.rmSync(path.join(tree, "old.txt"));
+  git(tree, "add", "-A"); git(tree, "commit", "-qm", "Swap the files\n\nThe old one was old.");
+  // GitHub goes on meanwhile, and so does the branch here: the work still names what it began on.
+  const began = git(hub, "rev-parse", "HEAD");
+  put(hub, {"later.txt": "later"}); git(hub, "add", "."); git(hub, "commit", "-qm", "later");
+  assert.match((await wish("base")).said, /is here, as of/);
+  const pushed = await run(tree, "git", "push", "origin", "wish/e1-abc");
+  assert.equal(pushed.code, 0);
+  assert.match(pushed.said, /remote: Pull request 7 stands: https:\/\/github.com\/acme\/toy\/pull\/7/);
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  assert.deepEqual(site.given, [{project: "proj:acme/toy", base: began, title: "Swap the files", body: "The old one was old.", agent: "box", work_id: "e1-abc", files: [
+    {path: "new ä.txt", mode: "100644", content: b64("new")}, {path: "old.txt", mode: "100644", deleted: true}, {path: "run.sh", mode: "100755", content: b64("#!/bin/sh\necho\n")}]}]);
+  step("a push hands in the work by itself, with the commit it began on");
+
+  site.status = 403; site.answer = {error: "caller_push_unverified", reason: "The person who wrote this wish has no right to push."};
+  assert.deepEqual(await run(tree, WISH, "out", "e1-abc"), {code: 1, said: "The person who wrote this wish has no right to push."});
+  site.status = 503; site.answer = {error: "room_failed"};
+  assert.match((await run(tree, WISH, "out", "e1-abc")).said, /Try again in a minute: box-wish out e1-abc/);
+  step("a refusal is said in the site's words, and one that may pass later with the way to ask again");
+
+  const before = site.given.length;
+  git(folder, "push", "-q", "origin", "main:refs/heads/plain");
+  git(folder, "worktree", "add", "-q", "-b", "wish/e2-none", path.join(home, "none"), "origin/github");
+  assert.match((await run(folder, "git", "push", "origin", "wish/e2-none")).said, /changes nothing/);
+  git(folder, "checkout", "-q", "--orphan", "alone"); git(folder, "commit", "-qm", "alone"); git(folder, "branch", "wish/e3-alone");
+  assert.match((await run(folder, "git", "push", "origin", "wish/e3-alone")).said, /does not begin at the repository's code/);
+  git(folder, "push", "-q", "origin", ":wish/e3-alone");
+  const big = path.join(home, "big");
+  git(folder, "worktree", "add", "-q", "-b", "wish/e4-big", big, "origin/github"); put(big, {big: "x".repeat((1 << 20) + 1)}); git(big, "add", "."); git(big, "commit", "-qm", "big");
+  assert.match((await run(big, "git", "push", "origin", "wish/e4-big")).said, /larger than 1 MiB/);
+  assert.equal(site.given.length, before);
+  step("another branch, a wish without a change, one that begins elsewhere and one too large hand in nothing");
+
+  // Work of the box's own on main is never overwritten.
+  const own = path.join(home, "own");
+  git(folder, "worktree", "add", "-q", "-b", "own", own, "origin/main"); put(own, {own: "own"}); git(own, "add", "."); git(own, "commit", "-qm", "own"); git(own, "push", "-q", "origin", "own:main");
+  const mine = git(bare, "rev-parse", "main");
+  site.status = 200; put(hub, {"later.txt": "later still"}); git(hub, "commit", "-qam", "later still");
+  site.packed = Buffer.from("not an archive");
+  assert.deepEqual(await wish("base"), {code: 1, said: "The site hands out no code yet, or it did not arrive whole."});
+  site.packed = null;
+  assert.match((await wish("base")).said, /is here, as of/);
+  assert.equal(git(bare, "rev-parse", "main"), mine);
+  assert.equal(git(bare, "rev-parse", "github^{tree}"), git(hub, "rev-parse", "HEAD^{tree}"));
+  assert.deepEqual(fs.readdirSync(home).filter((f) => f.startsWith(".wish-")), []);
+  step("a damaged answer changes nothing, and main keeps what was done here");
+
+  // The site of the update: the wish names another repository of the project, and each refusal brings its reason.
+  const other = path.join(at, "other"), was = git(bare, "for-each-ref", "refs/heads/github", "refs/heads/main"), far = path.join(home, "wish-e9-far");
+  fs.mkdirSync(other); git(other, "init", "-q"); put(other, {"far.txt": "far"}); git(other, "add", "."); git(other, "commit", "-qm", "far");
+  site.byWish = {"e9-far": other};
+  for (const error of ["github_app_not_installed", "github_app_may_not", "repo_not_linked"]) {
+    site.status = 409; site.answer = {error, reason: "An owner puts it right. Nothing was written to GitHub. The room says so under the wish."};
+    const far = await wish("base", "e9-far");
+    assert.equal(far.code, 1); assert.ok(far.said.startsWith(site.answer.reason + (error === "repo_not_linked" ? "\nMake what they ask for here" : "\nMake nothing now")), far.said);
+    assert.deepEqual(await run(tree, WISH, "out", "e1-abc"), {code: 1, said: site.answer.reason});
+  }
+  site.status = 200; site.answer = {number: 8, url: "https://github.com/acme/far/pull/8", state: "open"};
+  assert.match((await wish("base", "e9-far")).said, /is here, as the branch wish\/e9-far\.$/m);
+  assert.equal(site.asked.at(-1), "GET /wish/base e9-far");
+  const count = site.asked.length;
+  assert.match((await wish("base", "e9-far")).said, /is here, as the branch wish\/e9-far\.$/m); assert.equal(site.asked.length, count);
+  git(folder, "fetch", "-q", "origin"); git(folder, "worktree", "add", "-q", far, "wish/e9-far");
+  assert.deepEqual(fs.readdirSync(far).sort(), [".git", "far.txt"]);
+  put(far, {"far.txt": "farther"}); git(far, "commit", "-qam", "Farther");
+  assert.equal((await wish("base")).said, "");
+  assert.match((await run(far, "git", "push", "origin", "wish/e9-far")).said, /Pull request 8 stands/);
+  const gave = site.given.at(-1);
+  assert.deepEqual([gave.base, gave.work_id, gave.files.map((f) => f.path)], [git(other, "rev-parse", "HEAD"), "e9-far", ["far.txt"]]);
+  assert.equal(git(bare, "for-each-ref", "refs/heads/github", "refs/heads/main"), was);
+  step("a wish for another repository begins at that one's code, and a reason is said as the site gives it");
+
+  delete env.BOX_PROJECT_ID;
+  assert.equal((await wish("start")).code, 0);
+  assert.equal(fs.existsSync(path.join(bare, "hooks/post-receive")), false);
+  step("a box without a site has no such hook");
+  server.close(); fs.rmSync(at, {recursive: true, force: true});
+})().catch((e) => { console.error(e); process.exit(1); });

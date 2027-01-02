@@ -355,7 +355,7 @@ func readNext(table *routeTable, product string, words []string) string {
 // A word under the group that is itself a verb is not a room (`fleet chat read --room R`), one lone word keeps the
 // nearest-spelling answer, and a word within the near-spelling distance of a served verb is a MISTYPED VERB, not a
 // room: `fleet chat raed 7` keeps its own answer rather than being told to post, which would write where a read was
-// meant (fleet-demozb-claude-32 on the first cut). Only a word no served verb is near is a room.
+// meant (fleet-demobc-claude-32 on the first cut). Only a word no served verb is near is a room.
 func roomTextNext(table *routeTable, product string, words []string) string {
 	_, domain := table.domainOf(product, words)
 	if domain.Prefix == "" {
@@ -798,7 +798,7 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	on := wayOn(commandWords, asksHelp(words))
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
-	} else if unknown && product == "fleet" && len(commandWords) > 2 && commandWords[0] == "config" && !strings.HasPrefix(commandWords[1], "-") {
+	} else if unknown && product == "fleet" && len(commandWords) > 2 && (commandWords[0] == "config" || commandWords[0] == "setting") && !strings.HasPrefix(commandWords[1], "-") {
 		key := ""
 		for _, w := range commandWords[2:] {
 			if !strings.HasPrefix(w, "-") {
@@ -869,6 +869,15 @@ func (t *routeTable) readElsewhere(product string, args []string) string {
 		return ""
 	}
 	verb, _ := t.route(other, args)
+	if verb == "fleet chat read" && len(args) > 2 && slices.ContainsFunc(args[2:], func(a string) bool {
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return false
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		return name == "caught-up" || name == "deliver" || name == "output"
+	}) {
+		return ""
+	}
 	words := strings.Fields(verb)
 	switch words[len(words)-1] {
 	case "show", "get", "list", "read", "status", "history", "search", "log", "logs":

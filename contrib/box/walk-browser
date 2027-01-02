@@ -1,0 +1,369 @@
+#!/bin/bash
+# Walk the door "browser" of box-door: a box with tmux, BOX_TOOLS="browser", no Orca and no model (a list of models is all its
+# start asks for). In the box runs a stand-in for the site, which speaks down the box's line, and a small form as the agent's
+# page. Run as `walk` is run (see its head), without BOX_MODEL_URL:
+#   fab test --require probe=own-kernel --require docker=socket --cores 2:4 --memory-gb 12 --wall-min 25 --artifact box-browser \
+#     -- own-kernel -r -- contrib/box/in-machine contrib/box/walk-browser
+# The pictures of the page a person sees, at a phone's width and a computer's, come back in box-browser/.
+set -u
+cd "$(dirname "$0")" || exit 1
+out=$(cd ../.. && pwd)/box-browser
+mkdir -p "$out"
+# Every step ends by itself and is named first, so a walk that stops says where.
+step() { echo "== $(date +%T) $1"; }
+step build
+timeout 600 docker build --network none --progress=plain --build-arg TOOLS=browser -t box-b . >/tmp/b.log 2>&1 || { tail -40 /tmp/b.log; exit 1; }
+cat >/tmp/site.mjs <<'E'
+import http from "node:http"; import fs from "node:fs"; import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+const SITE = 7999, TOY = 8123, FAKE = 8124, at = "http://127.0.0.1:" + SITE, toy = "http://127.0.0.1:" + TOY + "/";
+const wsAccept = (socket, req) => socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64") + "\r\n\r\n");
+function wsSend(socket, data, op = 1) {
+  const n = data.length, head = n < 126 ? Buffer.from([128 | op, n]) : n < 65536 ? Buffer.from([128 | op, 126, n >> 8, n & 255]) : Buffer.alloc(10);
+  if (n >= 65536) { head[0] = 128 | op; head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2); }
+  socket.write(Buffer.concat([head, data]));
+}
+function wsRead(socket, message, closed) {
+  let held = Buffer.alloc(0);
+  socket.on("error", () => {}).on("close", closed).on("data", (d) => {
+    held = Buffer.concat([held, d]);
+    for (;;) {
+      if (held.length < 2) return;
+      let n = held[1] & 127, p = 2;
+      if (n === 126) { if (held.length < 4) return; n = held.readUInt16BE(2); p = 4; }
+      else if (n === 127) { if (held.length < 10) return; n = Number(held.readBigUInt64BE(2)); p = 10; }
+      if (held.length < p + 4 + n) return;
+      const mask = held.subarray(p, p + 4), body = Buffer.from(held.subarray(p + 4, p + 4 + n)), op = held[0] & 15;
+      for (let i = 0; i < n; i++) body[i] ^= mask[i % 4];
+      held = held.subarray(p + 4 + n);
+      if (op === 8) return void socket.end();
+      if (op === 1 || op === 2) message(body, op === 1);
+    }
+  });
+}
+
+if (process.argv[2] === "serve") {
+  // The model server the box asks at its start, the agent's page, and the site.
+  http.createServer((q, r) => {
+    if (q.url.startsWith("/v1/models")) return void r.end(JSON.stringify({ data: [{ id: "stand-in" }] }));
+    r.setHeader("content-type", "text/html; charset=utf-8");
+    r.end('<title>toy</title><meta name="viewport" content="width=device-width"><body style="font:40px sans-serif;margin:40px"><h1>Sign in</h1>' +
+      '<form onsubmit="o.textContent=\'Hello \'+n.value;return false"><input id="n" aria-label="Name" style="font:inherit"> <button id="go" style="font:inherit">Send</button></form><p id="o"></p><p><input id="pw" type="password" aria-label="Secret" style="font:inherit"></p><div style="height:2000px"></div>');
+  }).listen(TOY, "127.0.0.1");
+  // Stands for a session's stream and writes down what reaches it.
+  const fake = http.createServer();
+  fake.on("upgrade", (req, socket) => { wsAccept(socket, req); wsRead(socket, (b) => fs.appendFileSync("/tmp/fake.log", b + "\n"), () => {}); });
+  fake.listen(FAKE, "127.0.0.1");
+  let line, next = 0;
+  const calls = new Map(), tell = (f) => line?.write(JSON.stringify(f) + "\n");
+  const heard = (text) => {
+    const said = JSON.parse(text), call = calls.get(said.id);
+    if (!call) return;
+    if (said.status) call.head(said.status, said.headers);
+    if (said.b !== undefined) { const b = Buffer.from(said.b, "base64"); tell({ id: said.id, got: (call.got += b.length) }); call.body(b, said.text, said.more); }
+    if (said.end) { calls.delete(said.id); call.end(said.code); }
+  };
+  const open = (req, ws, call, b) => {
+    const id = "c" + ++next;
+    calls.set(id, call);
+    tell({ open: id, door: req.headers["x-door"] ?? "browser", method: req.method, path: req.url, headers: req.headers["content-type"] ? { "content-type": req.headers["content-type"], "content-length": req.headers["content-length"] } : {}, ws, ...(b?.length ? { b: b.toString("base64") } : {}) });
+    return id;
+  };
+  const site = http.createServer(async (req, res) => {
+    if (!line) return void res.writeHead(503).end("no line");
+    const b = Buffer.concat(await req.toArray());
+    open(req, false, { got: 0, head: (s, h) => res.writeHead(s, h), body: (x) => res.write(x), end: () => res.end() }, b);
+  });
+  site.on("upgrade", (req, socket) => {
+    if (req.headers.upgrade === "box-door") {
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: box-door\r\nConnection: Upgrade\r\n\r\n");
+      line = socket;
+      let rest = "";
+      const words = new TextDecoder();
+      // As the computer's end does: a line that ends is over, else it stays half open.
+      socket.on("end", () => socket.destroy()).on("data", (d) => { const lines = (rest + words.decode(d, { stream: true })).split("\n"); rest = lines.pop(); lines.forEach(heard); })
+        .on("error", () => {}).on("close", () => { if (line === socket) line = undefined; for (const [id, c] of calls) { calls.delete(id); c.end(); } });
+      return;
+    }
+    let pieces = [], up = false;
+    const id = open(req, true, { got: 0, head: (s) => { if (s === 101) { up = true; wsAccept(socket, req); } else socket.end("HTTP/1.1 " + s + " No\r\nConnection: close\r\n\r\n"); },
+      body: (x, text, more) => { pieces.push(x); if (!more) { if (up) wsSend(socket, Buffer.concat(pieces), text ? 1 : 2); pieces = []; } }, end: () => socket.end() });
+    wsRead(socket, (b, text) => tell({ id, b: b.toString("base64"), text }), () => { if (calls.delete(id)) tell({ id, end: true, code: 1000 }); });
+  });
+  // Else an idle socket ends just as the walk uses it again, and a fetch fails with nothing wrong in the box.
+  site.keepAliveTimeout = 120_000;
+  site.listen(SITE, "127.0.0.1");
+} else {
+  let reds = 0;
+  const ok = (what, good, seen = "") => { console.log((good ? "OK " : "RED ") + what + (seen === "" ? "" : ": " + String(seen).slice(0, 300))); if (!good) reds++; };
+  const wait = (ms) => new Promise((n) => setTimeout(n, ms));
+  const until = async (f, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = await f(); if (v || Date.now() > end) return v; await wait(200); } };
+  const ab = (args, env = {}) => { try { return execFileSync("agent-browser", args, { encoding: "utf8", timeout: 40000, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] }).trim(); } catch (e) { return "ERR " + e.stdout + e.stderr; } };
+  const text = () => ab(["get", "text", "#o"]);
+  const value = () => ab(["get", "value", "#n"]);
+  const spot = (sel, env) => JSON.parse(ab(["get", "box", sel, "--json"], env)).data;
+  const get = async (path, init) => { try { const r = await fetch(at + path, { ...init, signal: AbortSignal.timeout(15000) }); return { status: r.status, text: await r.text() }; } catch (e) { return { status: 0, text: e.message + " " + (e.cause?.code ?? "") }; } };
+  const pages = async () => { try { return JSON.parse((await get("/pages")).text).pages; } catch { return []; } };
+  const done = async (session) => JSON.parse((await get("/done", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session }) })).text).done;
+  const ask = (words, env = {}) => {
+    const t = Date.now(), p = spawn("box-door", ["ask", words], { env: { ...process.env, ...env } });
+    const a = { said: "" };
+    p.stdout.on("data", (d) => (a.said += d));
+    a.end = new Promise((n) => p.on("close", (code) => n({ code, s: (Date.now() - t) / 1000, said: a.said.trim().split("\n").at(-1) })));
+    return a;
+  };
+  const person = (session, pacing = true) => {
+    const s = new WebSocket(at.replace("http", "ws") + "/live?session=" + encodeURIComponent(session));
+    const p = { s, frames: 0, types: new Set(), url: "", closed: false, opened: false, pacing };
+    s.onopen = () => (p.opened = true);
+    s.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      p.types.add(m.type);
+      if (m.type === "frame") { p.frames++; p.last = m; if (p.pacing) s.send(JSON.stringify({ type: "ack", seq: m.seq })); }
+      if (m.type === "url") p.url = m.url;
+      if (m.type === "tabs") p.url = m.tabs.find((t) => t.active)?.url ?? p.url;
+    };
+    s.onclose = () => (p.closed = true);
+    s.onerror = () => {};
+    p.send = (m) => s.send(JSON.stringify(m));
+    p.click = (b) => { for (const eventType of ["mousePressed", "mouseReleased"]) p.send({ type: "input_mouse", eventType, x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2), button: "left", clickCount: 1 }); };
+    p.type = (words) => { for (const c of words) { p.send({ type: "input_keyboard", eventType: "keyDown", key: c, text: c }); p.send({ type: "input_keyboard", eventType: "keyUp", key: c }); } };
+    return p;
+  };
+
+  await until(async () => (await get("/pages")).status === 200, 60000);
+  const front = await get("/");
+  ok("GET / is the page", front.status === 200 && front.text.includes("Done, your turn") && front.text.includes("The agent sees what you type here"), front.status + " " + front.text.length + " bytes");
+  ok("GET /pages with no page open is an empty list", JSON.stringify(await pages()) === "[]", JSON.stringify(await pages()));
+  ok("ask with no page open ends at once", (await ask("x").end).code === 2);
+  console.log(ab(["open", toy]));
+  let t = Date.now();
+  let p = await until(async () => { const l = await pages(); return l.length && l; }) || [];
+  ok("GET /pages has the session", p.length === 1 && p[0].session === "default" && p[0].url === toy && p[0].asks === null, JSON.stringify(p));
+  ok("Done with nobody waiting says so", (await done("default")) === false);
+
+  const a = ask("Please sign in", { FLEET_CHAT_NAME: "box-qwen" });
+  p = await until(async () => { const l = await pages(); return l[0]?.asks && l; });
+  ok("ask shows on /pages", p?.[0].asks.who === "box-qwen" && p[0].asks.words === "Please sign in", JSON.stringify(p));
+  const me = person("default");
+  ok("a real frame arrives", await until(() => me.frames > 0 && me.last.data.startsWith("/9j/")), me.frames + " frame, " + me.last?.data.length + " base64, " + JSON.stringify(me.last?.metadata));
+  me.click(spot("#n")); me.type("Robin");
+  ok("the typed name is on the page", await until(() => value() === "Robin"), value());
+  me.click(spot("#go"));
+  ok("the agent reads the answer", await until(() => text() === "Hello Robin"), text());
+  ok("only pictures and where the page is go to the person", [...me.types].every((t) => ["frame", "status", "tabs", "url"].includes(t)), [...me.types].join());
+  ok("Done is taken", (await done("default")) === true);
+  let e = await a.end;
+  ok("ask ends on Done with 0", e.code === 0, e.said);
+
+  // The room hears it from the program: with what an agent's own window has, so as the agent.
+  const win = await until(() => execFileSync("sh", ["-c", "for p in $(pgrep -f -- ' --standalone'); do grep -qz '^FLEET_CHAT_NAME=' /proc/$p/environ && { cat /proc/$p/environ; break; }; done; true"], { encoding: "utf8" }), 60000);
+  const agent = Object.fromEntries(win.split("\0").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  ok("an agent's window names it and its room", agent.FLEET_CHAT_NAME?.startsWith("box-") && agent.FLEET_CHAT_ROOM === "box", agent.FLEET_CHAT_NAME + " in " + agent.FLEET_CHAT_ROOM);
+  const rows = (words) => { try { return execFileSync("fleet", ["chat", "read", "--room", "box", "--last", "40"], { encoding: "utf8", env: { ...process.env, ...agent } }).split("\n").filter((l) => l.includes(words)); } catch (e) { return []; } };
+  // Fleet starts each agent with a word of its own, under which agent-browser keeps that agent's pages apart.
+  const mine = (agent.AGENT_BROWSER_NAMESPACE ??= "a" + JSON.parse(fs.readFileSync(process.env.HOME + "/.fleet/_global/keys/" + agent.FLEET_CHAT_NAME + ".json", "utf8")).public_key_hex.slice(0, 16)) + "/default";
+  ab(["open", toy + "mine"], agent);
+  p = await until(async () => { const l = await pages(); return l.length === 2 && l; }) || [];
+  ok("an agent's page under its own word is listed beside the other, with the agent's name", p.some((x) => x.session === mine && x.url === toy + "mine" && x.who === agent.FLEET_CHAT_NAME), JSON.stringify(p));
+  const its = person(mine);
+  ok("and is seen", await until(() => its.frames > 0 && its.url === toy + "mine"), its.frames + " frame, " + its.url);
+  its.s.close();
+  const short = { ...agent, BOX_ASK_S: "4" };
+  e = await ask("Please solve the captcha", short).end;
+  const row = rows("Please solve the captcha");
+  ok("the room hears it once, by the agent's name", row.length === 1 && row[0].includes(agent.FLEET_CHAT_NAME) && row[0].includes('I need a person on my web page: "Please solve the captcha". Press Files, then "Agent\'s page".'), row.join(" | "));
+  await ask("Please solve the captcha", short).end;
+  ok("asked again in the same words, the room hears nothing more", rows("Please solve the captcha").length === 1 && e.code === 1, rows("Please solve the captcha").length);
+  await ask("Please choose a plan", short).end;
+  ok("other words are said", rows("Please choose a plan").length === 1, rows("Please choose a plan").join(" | "));
+  // A stand-in for fleet with two people's questions in the room, one of them to another agent.
+  fs.mkdirSync("/tmp/hosted", { recursive: true });
+  const asked = [["q1", agent.FLEET_CHAT_NAME], ["q2", agent.FLEET_CHAT_NAME], ["q3", agent.FLEET_CHAT_NAME + "-other"]].map(([id, to]) => JSON.stringify({ id, from: "room-relay", text: "@" + to + " From somebody" }));
+  fs.writeFileSync("/tmp/hosted/fleet", "#!/bin/sh\n[ \"$2\" = read ] && cat <<'R' || echo \"$@\" >>/tmp/hosted/said\n" + asked.join("\n") + "\nR\n", { mode: 0o755 });
+  await ask("Please read this", { ...short, PATH: "/tmp/hosted:" + process.env.PATH }).end;
+  const sent = fs.readFileSync("/tmp/hosted/said", "utf8").trim();
+  ok("the words go to the person who asked last, as an answer", sent.startsWith("chat post --room box --reply-to q2 -- I need a person") && !sent.includes("\n"), sent);
+  fs.mkdirSync("/tmp/nofleet", { recursive: true });
+  fs.writeFileSync("/tmp/nofleet/fleet", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const dumb = ask("Please sign in again", { ...agent, PATH: "/tmp/nofleet:" + process.env.PATH });
+  await until(() => dumb.said.includes("could not be told"), 15000);
+  ok("a post that fails is told to the agent", dumb.said.includes("Say there yourself"), dumb.said);
+  p = await until(async () => { const l = await pages(); return l.some((x) => x.asks) && l; }) || [];
+  ok("the asking stands at that agent's page alone", p.length === 2 && p.every((x) => !!x.asks === (x.session === mine)), JSON.stringify(p));
+  ok("a Done at another's page is not its Done", (await done("default")) === false);
+  ok("and the asking goes on until Done", (await done(mine)) === true && (await dumb.end).code === 0 && rows("Please sign in again").length === 0);
+  ab(["close"], agent);
+  await until(async () => (await pages()).length === 1);
+
+  e = await ask("nobody will come", { BOX_ASK_S: "4" }).end;
+  ok("ask ends by itself when nobody comes", e.code === 1 && e.s >= 4 && e.s < 9, e.code + " after " + e.s + " s, " + e.said);
+  ok("and leaves nothing on the page", (await pages())[0].asks === null);
+
+  t = Date.now();
+  for (let i = 0; i < 20; i++) await pages();
+  ok("twenty askings for /pages are cheap", Date.now() - t < 2000, Date.now() - t + " ms");
+
+  const before = ab(["session", "list", "--json"]);
+  for (const name of ["ghost", "../default", ""]) {
+    const g = person(name);
+    await until(() => g.closed);
+    ok("an unknown session " + JSON.stringify(name) + " gets nothing", !g.opened && g.frames === 0);
+  }
+  ok("and nothing was started for it", ab(["session", "list", "--json"]) === before, ab(["session", "list", "--json"]));
+  ok("another path gets nothing", (await get("/done")).status === 404 && (await get("/x")).status === 404 && (await get("//[")).status !== 200);
+  ok("a Done nobody can read ends nothing", JSON.parse((await get("/done", { method: "POST", body: "{" })).text).done === false);
+
+  const file = process.env.HOME + "/.agent-browser/default.stream", port = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, String(FAKE));
+  const f = person("default");
+  await until(() => f.opened);
+  for (const m of [{ type: "input_mouse", n: 1 }, { type: "command", action: "evaluate" }, { type: "stream_status" }, { type: "input_keyboard" }, { type: "input_touch" }, { type: "config", maxFps: 5 }, { type: "ack", seq: 1 }, {}]) f.send(m);
+  f.s.send("not json");
+  f.s.send(new TextEncoder().encode('{"type":"input_mouse","binary":1}'));
+  await wait(1500);
+  fs.writeFileSync(file, port);
+  f.s.close();
+  const got = fs.readFileSync("/tmp/fake.log", "utf8").trim().split("\n").map((l) => JSON.parse(l).type);
+  ok("only the listed types are passed on", got.join() === "input_mouse,input_keyboard,input_touch,config,ack", got.join());
+
+  me.send({ type: "input_mouse", eventType: "mouseWheel", x: 600, y: 500, deltaX: 0, deltaY: 300 });
+  ok("the wheel scrolls", await until(() => ab(["eval", "scrollY"]) === "300"), ab(["eval", "scrollY"]));
+  ab(["eval", "scrollTo(0,0)"]);
+  const touch = (eventType, y) => me.send({ type: "input_touch", eventType, touchPoints: y === undefined ? [] : [{ x: 600, y }] });
+  touch("touchStart", 600); for (let y = 550; y >= 250; y -= 50) { await wait(30); touch("touchMove", y); } touch("touchEnd");
+  ok("a finger drawn up scrolls", await until(() => Number(ab(["eval", "scrollY"])) > 100), ab(["eval", "scrollY"]));
+  await wait(1000); ab(["eval", "scrollTo(0,0)"]);
+  ab(["fill", "#n", ""]); me.click(spot("#n")); me.type("ab");
+  me.send({ type: "input_keyboard", eventType: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+  me.send({ type: "input_keyboard", eventType: "char", text: "é x" });
+  me.send({ type: "input_keyboard", eventType: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  ok("Delete, a pasted text and Enter work", await until(() => text() === "Hello aé x"), text());
+
+  const two = person("default");
+  await until(() => two.frames > 0);
+  let [m0, t0] = [me.frames, two.frames];
+  ab(["eval", "document.body.style.background='#fdd'"]);
+  ok("two people see it at once", await until(() => me.frames > m0 && two.frames > t0), (me.frames - m0) + " and " + (two.frames - t0));
+  two.s.close();
+
+  const slow = person("default", false);
+  await until(() => slow.frames > 0);
+  for (const c of ["#dfd", "#ddf", "#fff", "#fdd", "#fff"]) { ab(["eval", "document.body.style.background='" + c + "'"]); await wait(300); }
+  ok("one who does not acknowledge gets one picture and stays", slow.frames === 1 && !slow.closed, slow.frames + " frame, closed " + slow.closed);
+  slow.s.close();
+
+  const busy = spawn("agent-browser", ["wait", "9000"], { stdio: "ignore" });
+  await wait(500);
+  t = Date.now();
+  p = await pages();
+  const during = person("default");
+  await until(() => during.frames > 0);
+  ok("while the agent's command waits, the page is listed and seen", p.length === 1 && during.frames > 0 && Date.now() - t < 5000, (Date.now() - t) + " ms, " + JSON.stringify(p));
+  during.s.close();
+  await new Promise((n) => (busy.exitCode === null ? busy.on("close", n) : n()));
+
+  m0 = me.frames;
+  ab(["tab", "new", toy + "second"]);
+  ok("the agent changes tab, the person follows", await until(() => me.url === toy + "second" && me.frames > m0), me.url);
+  ok("/pages names the new address", await until(async () => (await pages())[0]?.url === toy + "second"));
+  me.click(spot("#n")); me.type("T");
+  ok("and input goes to the new tab", await until(() => value() === "T"), value());
+
+  const r = ask("still here after a restart");
+  await until(async () => (await pages())[0]?.asks);
+  const doors = () => execFileSync("ps", ["-eo", "pid,args"], { encoding: "utf8" }).split("\n").filter((l) => /node \S*\/box-door$/.test(l)).map((l) => parseInt(l));
+  const old = doors();
+  for (const pid of old) process.kill(pid);
+  p = await until(async () => doors().some((d) => !old.includes(d)) && (await pages())[0]?.asks && (await pages()), 20000);
+  ok("box-door starts again and the asking is still there", p?.[0].asks.words === "still here after a restart", old + " -> " + doors());
+  ok("the person's picture ended with the old one", await until(() => me.closed));
+  ok("Done ends it", (await done("default")) && (await r.end).code === 0);
+
+  const c = ask("closed under it");
+  await until(async () => (await pages())[0]?.asks);
+  const look = person("default");
+  await until(() => look.frames > 0);
+  ab(["close"]);
+  ok("the agent closes its browser: the person's picture ends", await until(() => look.closed, 15000), [...look.types].join());
+  ok("and the list is empty", await until(async () => (await pages()).length === 0));
+  e = await c.end;
+  ok("and ask ends", e.code === 2 && e.s < 20, e.code + " after " + e.s + " s, " + e.said);
+
+  const term = await get("/windows", { headers: { "x-door": "terminal" } }), app = await get("/", { headers: { "x-door": "app" } });
+  ok("the door terminal answers as before", term.status === 200 && term.text.includes('"shell"'), term.text);
+  ok("the door app answers as before", app.status === 502 && app.text === '{"error":"no_app"}', app.status + " " + app.text);
+  ok("a door nobody knows gets nothing", (await get("/windows", { headers: { "x-door": "other" } })).status === 404);
+
+  // A person with a browser of their own, on the page itself. Its sockets stand elsewhere, so box-door does not list it.
+  const own = { AGENT_BROWSER_SOCKET_DIR: "/tmp/person" };
+  console.log(ab(["open", toy]));
+  const last = ask("Please type your name and press Send");
+  await until(async () => (await pages())[0]?.asks);
+  for (const [w, h] of [[390, 844], [1280, 900]]) {
+    ab(["fill", "#n", ""]); ab(["eval", "o.textContent=''"]);
+    ab(["set", "viewport", String(w), String(h)], own);
+    ab(["open", at + "/"], own);
+    const shot = () => ab(["eval", "shot.naturalWidth > 0 && !el('ask').hidden"], own) === "true";
+    ok("at " + w + " px the page shows picture and asking", await until(shot, 15000));
+    const onPicture = (sel) => { const t = spot(sel), r = spot("#shot", own); return [String(Math.round(r.x + (t.x + t.width / 2) / 1280 * r.width)), String(Math.round(r.y + (t.y + t.height / 2) / 720 * r.height))]; };
+    const press = (sel) => { const [x, y] = onPicture(sel); ab(["mouse", "move", x, y], own); ab(["mouse", "down"], own); ab(["mouse", "up"], own); };
+    press("#n");
+    await wait(300);
+    ab(["click", "#type"], own); ab(["keyboard", "type", "Robin " + w], own);
+    ok("at " + w + " px typing in the field arrives", await until(() => value() === "Robin " + w), value());
+    press("#go");
+    ok("at " + w + " px a press on the picture sends it", await until(() => text() === "Hello Robin " + w), text());
+    ok("at " + w + " px nothing is wider than the screen", ab(["eval", "document.documentElement.scrollWidth <= innerWidth"], own) === "true", ab(["eval", "[innerWidth, document.documentElement.scrollWidth].join()"], own));
+    await wait(500);
+    ab(["screenshot", "/tmp/door-" + w + ".png", "--full"], own);
+  }
+  // Pasted at once: into the field below the picture, and on the picture itself, into a normal field and a password field.
+  const long = (n) => "abcdefghij".repeat(n / 10);
+  const into = {
+    field: (words) => ab(["eval", "type.value = " + JSON.stringify(words) + "; type.dispatchEvent(new Event('input')); 0"], own),
+    picture: (words) => ab(["eval", "(() => { shot.focus(); const d = new DataTransfer(); d.setData('text', " + JSON.stringify(words) + "); document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true })); })()"], own),
+  };
+  for (const [what, words] of [["40 characters", long(40)], ["1,500 characters", long(1500)], ["umlauts and an emoji", "Grüße äöü 🙂 ende"]]) {
+    for (const [sel, kind] of [["#n", "a normal field"], ["#pw", "a password field"]]) {
+      for (const [way, paste] of Object.entries(into)) {
+        ab(["fill", sel, ""]); ab(["eval", "type.value = typed = ''; 0"], own);
+        const t = spot(sel), r = spot("#shot", own);
+        ab(["mouse", "move", String(Math.round(r.x + (t.x + t.width / 2) / 1280 * r.width)), String(Math.round(r.y + (t.y + t.height / 2) / 720 * r.height))], own);
+        ab(["mouse", "down"], own); ab(["mouse", "up"], own);
+        await wait(300);
+        paste(words);
+        const whole = () => ab(["eval", "document.querySelector('" + sel + "').value === " + JSON.stringify(words)]) === "true";
+        ok(what + " pasted on the " + way + " arrive whole in " + kind, await until(whole, 20000), ab(["eval", "document.querySelector('" + sel + "').value.length"]) + " of " + words.length);
+      }
+    }
+  }
+  ab(["click", "#done"], own);
+  e = await last.end;
+  ok("their Done ends the asking", e.code === 0, e.said);
+  ok("and the page says so", await until(() => ab(["get", "text", "#told"], own).includes("agent goes on")), ab(["get", "text", "#told"], own));
+  ab(["close"], own); ab(["close"]);
+  console.log(reds ? reds + " RED" : "all OK");
+  process.exit(reds ? 1 : 0);
+}
+E
+n=browser-box
+step start
+timeout 60 docker rm -f $n >/dev/null 2>&1
+timeout 60 docker create --name $n --network none --memory 3g -v browser-state:/state -e BOX_MODEL_URL=http://127.0.0.1:8123/v1 -e BOX_TOOLS=browser \
+  -e BOX_DOOR=http://127.0.0.1:7999/line --entrypoint tini box-b -- sh -c 'node /tmp/site.mjs serve & exec fleet-box' >/dev/null || exit 1
+timeout 60 docker cp /tmp/site.mjs $n:/tmp/site.mjs && timeout 60 docker start $n >/dev/null || exit 1
+x() { timeout 500 docker exec $n "$@"; }
+for _ in $(seq 120); do timeout 10 docker logs $n 2>&1 | grep -q 'agents are starting' && break; sleep 1; done
+timeout 10 docker logs $n 2>&1 | tail -4
+step check
+x node /tmp/site.mjs check; rc=$?
+step "after the check, which ended $rc"
+echo "--- what an agent's window has"
+x bash -c 'for p in $(pgrep -f "bin/opencode|opencode --standalone" | head -1); do tr "\0" "\n" </proc/$p/environ | grep -E "^(HOME|XDG_RUNTIME_DIR|FLEET_[A-Z_]*=|AGENT_BROWSER|TMUX)" | sed "s/\(KEY[A-Z_]*=\).*/\1.../" | cut -c1-120; done; tmux ls; grep -c "box-door ask" /state/.fleet/_global/box.md'
+x sh -c 'tail -n 5 /state/.fleet/_global/box-door.log'
+for w in 390 1280; do timeout 60 docker cp "$n:/tmp/door-$w.png" "$out/" ; done
+ls -l "$out"
+timeout 60 docker rm -f $n >/dev/null
+exit $rc

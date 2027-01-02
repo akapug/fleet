@@ -647,7 +647,7 @@ use super::tests::{knobs, temp_dir, PrefixFixture, plant_pid};
         }
     }
 
-    // danger: stuck: a Workflow helper that keeps writing turns after an earlier journal result/failed row was marked dead forever.
+    // danger: reached-people: a Workflow helper that keeps writing turns after an earlier journal result/failed row was marked dead forever.
     /// When the helper's transcript is newer than the Workflow journal (past META_SLACK_S), the helper is still alive.
     #[test]
     fn a_workflow_helper_written_after_its_journal_result_stays_alive() {

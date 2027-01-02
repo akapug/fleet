@@ -50,13 +50,14 @@ pub fn pass(store: &Path, say: &(dyn Fn(&str) + Sync)) {
 /// The hourly thread, on the scope of the engine that spawned it so it ends with it. `store` is the `.git` of the
 /// one project this engine stands for. `rooms` is the land-rooms folder of this project's engine (its `.git/land-rooms`
 /// when the settings name no other); `log` is this project's landing log, the one that says what landed and what was
-/// refused. Nice: it yields a contended core to the door (`isolation::background`, the level every background thread
-/// here takes), and the git it runs inherits that. `wait` wakes immediately on stop.
+/// refused; `trunk` is the name of its main. Nice: it yields a contended core to the door (`isolation::background`, the
+/// level every background thread here takes), and the git it runs inherits that. `wait` wakes immediately on stop.
 pub fn forever<'scope, 'env>(
     s: &'scope Scope<'scope, 'env>,
     store: &'env Path,
     rooms: &'env Path,
     log: &'env Path,
+    trunk: &'env str,
     over: &'env (dyn Fn() -> bool + Sync),
     wait: &'env (dyn Fn(Duration) + Sync),
     say: &'env (dyn Fn(&str) + Sync),
@@ -70,7 +71,7 @@ pub fn forever<'scope, 'env>(
         while !over() {
             pass(store, say);
             if passes % 24 == 0 {
-                tidy(rooms, log, store, say);
+                tidy(rooms, log, store, trunk, say);
             }
             passes = passes.wrapping_add(1);
             if over() {
@@ -89,7 +90,7 @@ pub fn forever<'scope, 'env>(
 /// holding the commit. A tip that still waits, is held read-first, or was refused keeps its mark, so its author may
 /// enter it again. Nothing outside the engine's own `.git` is touched, and no ref but `refs/asked` is ever written or
 /// taken.
-pub fn tidy(rooms: &Path, log: &Path, store: &Path, say: &(dyn Fn(&str) + Sync)) {
+pub fn tidy(rooms: &Path, log: &Path, store: &Path, trunk: &str, say: &(dyn Fn(&str) + Sync)) {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let asked_cut = now_ms.saturating_sub(ASKED_KEEP_MS);
     let mut taken = 0usize;
@@ -108,14 +109,14 @@ pub fn tidy(rooms: &Path, log: &Path, store: &Path, say: &(dyn Fn(&str) + Sync))
             }
         }
     }
-    match asked_marks(store) {
+    match landed_marks(store, trunk) {
         Err(why) => say(&format!("the tip marks of {} could not be read: {why}", store.display())),
         Ok(marks) => {
             let settled = settled_tips(log);
             let gone: Vec<&str> = marks
                 .iter()
                 .map(|tip| tip.as_str())
-                .filter(|tip| settled.get(*tip).is_some_and(|at| *at < asked_cut) && on_main(store, tip))
+                .filter(|tip| settled.get(*tip).is_some_and(|at| *at < asked_cut))
                 .collect();
             if !gone.is_empty() {
                 match delete_marks(store, &gone) {
@@ -136,9 +137,15 @@ pub fn tidy(rooms: &Path, log: &Path, store: &Path, say: &(dyn Fn(&str) + Sync))
     }
 }
 
-/// The tips that hold a mark under `refs/asked`, by the ref's own name.
-fn asked_marks(store: &Path) -> Result<Vec<Oid>, String> {
-    let ran = git(store, &["for-each-ref".as_ref(), "--format=%(refname)".as_ref(), "refs/asked".as_ref()])?;
+/// The tips that hold a mark under `refs/asked` and that main holds (a landing can be taken out again, so the log's word
+/// alone is not the proof), in one git call. Main is `refs/remotes/origin/TRUNK`, as the door writes it before each push
+/// (`enter_merge.rs` `ready_for_hooks`): a landing copy has no `refs/heads/main`. A store without it takes nothing away.
+fn landed_marks(store: &Path, trunk: &str) -> Result<Vec<Oid>, String> {
+    let main = format!("--merged=refs/remotes/origin/{trunk}");
+    let ran = git(store, &["for-each-ref".as_ref(), main.as_ref(), "--format=%(refname)".as_ref(), "refs/asked".as_ref()])?;
+    if !ran.ok() {
+        return Err(ran.err_text().trim().to_owned());
+    }
     let mut tips = Vec::new();
     for line in ran.out_text().lines() {
         let Some(tip) = line.strip_prefix("refs/asked/") else { continue };
@@ -170,13 +177,6 @@ fn settled_tips(log: &Path) -> HashMap<String, u64> {
         }
     }
     settled
-}
-
-/// Whether `store`'s main holds `tip` (a landing can be taken out again, so the log's word alone is not the proof).
-/// A store with no `refs/heads/main` proves nothing, and the mark stays: keeping is the safe side. The exit status is
-/// the answer, not the spawn: `git` returns Ok even when merge-base says "not an ancestor" with exit 1.
-fn on_main(store: &Path, tip: &str) -> bool {
-    git(store, &["merge-base".as_ref(), "--is-ancestor".as_ref(), tip.as_ref(), "refs/heads/main".as_ref()]).map(|ran| ran.ok()).unwrap_or(false)
 }
 
 /// Takes the marks of `tips` in one `git update-ref --stdin`.

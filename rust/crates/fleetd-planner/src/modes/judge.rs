@@ -1301,7 +1301,7 @@ pub fn has_multi_pool(pools: &[Pool], s: &Settings) -> bool {
 ///
 /// The seats whose walls count are the pool's own — `declared_seats` the board names on the line, else the pool's
 /// members, else the family's spenders (`mine`). Reading only `mine` read no wall at all on the live free devin meter:
-/// its room names `demofc` in `declared_seats` while the memos carry no spender under that name, so the
+/// its room names `demogc` in `declared_seats` while the memos carry no spender under that name, so the
 /// walls listed "none" though the record held one.
 pub(super) fn free_share_of(rooms: &[&Pool], mine: &[&Spender], root: &std::path::Path, _s: &Settings, now: f64) -> Option<FreeShare> {
     let mut free = rooms.iter().filter(|p| p.room.get("meter").and_then(Value::as_str) == Some(FREE_METER)).peekable();

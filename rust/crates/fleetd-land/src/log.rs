@@ -325,24 +325,80 @@ impl fmt::Debug for Entry {
     }
 }
 
+thread_local! {
+    /// The test names the checkpoint in hand on this thread has met, by their number ([`names_once`]): the
+    /// first holder writes the three words and each later one its number, as [`LandedRef`] does for rows.
+    static TESTS: RefCell<Option<TestNames>> = const { RefCell::new(None) };
+}
+
+/// The names met inside one checkpoint: by the holder's place and by their number, and the count that
+/// numbers them. The writer counts each name it writes whole and the reader counts each it reads, in the
+/// same order, so a number means the same test on both sides.
+#[derive(Default)]
+struct TestNames {
+    next: u64,
+    by_holder: HashMap<usize, u64>,
+    held: HashMap<u64, Arc<[String; 3]>>,
+}
+
+/// The number of a test the checkpoint in hand on this thread has already written whole, or `None` when it
+/// has not: the holder that gets `None` writes the three words, and the number after it names them.
+pub(crate) fn test_number(name: &Arc<[String; 3]>) -> Option<u64> {
+    TESTS.with(|t| {
+        let mut borrowed = t.borrow_mut();
+        let names = borrowed.as_mut()?;
+        let holder = Arc::as_ptr(name) as usize;
+        if let Some(n) = names.by_holder.get(&holder) {
+            return Some(*n);
+        }
+        let n = names.next;
+        names.next += 1;
+        names.by_holder.insert(holder, n);
+        None
+    })
+}
+
+/// Records a test a checkpoint's words named, for the numbers that follow it on this thread.
+pub(crate) fn test_recorded(name: Arc<[String; 3]>) {
+    TESTS.with(|t| {
+        if let Some(names) = t.borrow_mut().as_mut() {
+            let n = names.next;
+            names.next += 1;
+            names.held.insert(n, name.clone());
+            names.by_holder.insert(Arc::as_ptr(&name) as usize, n);
+        }
+    });
+}
+
+/// The test a checkpoint's number names, read back on the thread that read its words.
+pub(crate) fn test_named(n: u64) -> Option<Arc<[String; 3]>> {
+    TESTS.with(|t| {
+        let names = t.borrow();
+        names.as_ref().and_then(|names| names.held.get(&n).cloned())
+    })
+}
+
 /// Shared handle to a [`Landed`] inside a log [`Entry`]. Cloning bumps the `Arc` count and allocates nothing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LandedRef(Entry);
 
 thread_local! {
-    /// The landings the checkpoint in hand on this thread has named so far, by their row's number ([`landings_once`]).
+    /// The landings the checkpoint in hand on this thread has named so far, by their row's number ([`names_once`]).
     static NAMED: RefCell<Option<HashMap<u64, Entry>>> = const { RefCell::new(None) };
 }
 
-/// Runs `io`, the write or the read of one checkpoint: three folds in it keep every landing, so the first holder
-/// writes the row and each later one its number.
-pub(crate) fn landings_once<T>(io: impl FnOnce() -> T) -> T {
+/// Runs `io`, the write or the read of one checkpoint, with every repeated name it meets written once: the
+/// landings, so the first holder writes the row and each later one its number, and the test names, which a day
+/// names 650,000 times (kinds.rs:167).
+pub(crate) fn names_once<T>(io: impl FnOnce() -> T) -> T {
     struct Ends;
     impl Drop for Ends {
         fn drop(&mut self) {
+            TESTS.with(|t| t.borrow_mut().take());
             NAMED.with(|n| n.borrow_mut().take());
         }
     }
+    TESTS.with(|t| *t.borrow_mut() = Some(TestNames::default()));
     NAMED.with(|n| *n.borrow_mut() = Some(HashMap::new()));
     let _ends = Ends;
     io()
@@ -1208,11 +1264,13 @@ struct BoundedMap<V> {
     cap: usize,
     /// By path, with when it was last asked for.
     entries: std::collections::HashMap<PathBuf, (std::time::Instant, std::sync::Arc<CacheSlot<V>>)>,
+    /// Paths a live reader still holds, by how many hold them.
+    held: std::collections::HashMap<PathBuf, u32>,
 }
 
 impl<V> BoundedMap<V> {
     fn new(cap: usize) -> Self {
-        Self { cap, entries: std::collections::HashMap::new() }
+        Self { cap, entries: std::collections::HashMap::new(), held: std::collections::HashMap::new() }
     }
 
     fn slot(&mut self, path: &Path) -> std::sync::Arc<CacheSlot<V>> {
@@ -1224,7 +1282,7 @@ impl<V> BoundedMap<V> {
         let slot = std::sync::Arc::new(Mutex::new(None));
         self.entries.insert(path.to_path_buf(), (now, std::sync::Arc::clone(&slot)));
         while self.entries.len() > self.cap {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
+            let Some(oldest) = self.entries.iter().filter(|(p, _)| !self.held.contains_key(p.as_path())).min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
                 break;
             };
             self.entries.remove(&oldest);
@@ -1236,13 +1294,8 @@ impl<V> BoundedMap<V> {
 impl<S: Default + Send + 'static> IncrementalCache<S> {
     pub(crate) fn new(cap: usize) -> Self {
         let inner = std::sync::Arc::new(Mutex::new(BoundedMap::<S>::new(cap)));
-        fleetd_infra::heap::sweep_shared(&inner, |held| held.entries.retain(|_, (t, _)| t.elapsed() < fleetd_infra::filecache::IDLE));
+        fleetd_infra::heap::sweep_shared(&inner, |held| held.entries.retain(|p, (t, _)| held.held.contains_key(p.as_path()) || t.elapsed() < fleetd_infra::filecache::IDLE));
         Self { inner }
-    }
-
-    /// A cache of its own, held by the one reader that owns it and dropped with it.
-    pub(crate) fn owned(cap: usize) -> Self {
-        Self { inner: std::sync::Arc::new(Mutex::new(BoundedMap::<S>::new(cap))) }
     }
 
     #[cfg(test)]
@@ -1252,6 +1305,20 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
 
     pub(crate) fn clone(&self) -> Self {
         Self { inner: std::sync::Arc::clone(&self.inner) }
+    }
+
+    pub(crate) fn hold(&self, path: &Path) {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner).held.entry(path.to_path_buf()).or_default() += 1;
+    }
+
+    pub(crate) fn release(&self, path: &Path) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = inner.held.get_mut(path) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                inner.held.remove(path);
+            }
+        }
     }
 
     /// Refreshes `path`'s cached state (0-parse on unchanged stat + probes, delta-only on append, full rebuild on
@@ -2436,7 +2503,7 @@ mod tests {
         }
     }
 
-    // danger: stuck: the engine's readers wait for its log: a fold that makes it no shorter is never kept, and a day of rounds
+    // danger: reached-people: the engine's readers wait for its log: a fold that makes it no shorter is never kept, and a day of rounds
     // that write one answer a test and name hundreds of tests a landing grows without end; or a shorter one says something else
     #[test]
     fn a_folded_day_of_rounds_is_short_and_says_the_same() {
@@ -2499,7 +2566,7 @@ mod tests {
         assert!(folded < 4 << 20, "{folded} bytes of {long}");
     }
 
-    // danger: stuck: landing stands still, and a red is let through: each round writes an answer for each of 17,000 tests and the log is
+    // danger: reached-people: landing stands still, and a red is let through: each round writes an answer for each of 17,000 tests and the log is
     // read whole at every start, so in days no engine starts in the memory it has; or what is left out of it held a red
     #[test]
     fn rounds_of_17_000_answers_leave_a_short_log_that_says_the_same_of_every_test() {
@@ -2605,7 +2672,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // danger: stuck: landing stands still: every search reads the log whole, and with a copy of every row for each the engine
     // held 4 to 5 GB over a log of 200 MB and grew until its box swapped
     #[test]
     fn readers_of_one_log_share_its_rows() {
@@ -2664,7 +2730,6 @@ mod tests {
         dir
     }
 
-    // danger: false-green: default Rows::open must write compact rows directly (no setting) while every reader handles both legacy and compact rows
     #[test]
     fn default_open_writes_compact_rows_and_reads_both_legacy_and_compact() {
         use crate::seams::Choose;
@@ -2775,6 +2840,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // or compaction silently drops chosen test order, inputs overrides, core_ms, or last_green/open_reds fidelity
     #[test]
     fn compact_journal_733_passing_and_2_red_under_10kb_and_10_rows_with_exact_replay() {
         let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
@@ -2845,7 +2911,7 @@ mod tests {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 ..Touched::default()
-            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demonc".into(), h2.clone(), 200) };
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demopc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),
@@ -3096,7 +3162,6 @@ mod tests {
         assert_eq!(read, [Answer::Failed, Answer::Passed]);
     }
 
-    // danger: false-green: IncrementalCache in heads::say fails to decode compact catalog-indexed or PassedBatch rows on cold or delta scans
     #[test]
     fn heads_say_incremental_cache_reads_compact_rows_identically_to_legacy() {
         let (t1, t2, t3) = (test_id("h_one"), test_id("h_two"), test_id("h_three"));
@@ -3172,7 +3237,7 @@ mod tests {
         Event::Beat { tally: None, part: "behind".into(), round: 1, did: "ended".into(), ended: Some(Ended { asked, answered: asked }) }
     }
 
-    // danger: false-green: a round is called whole, or a change is taken out, on passes that only the killed engine ever held.
+    // danger: reached-people: a round is called whole, or a change is taken out, on passes that only the killed engine ever held.
     // What a kill leaves is what the file holds then, cut anywhere in its last write
     #[test]
     fn a_kill_at_any_byte_leaves_no_row_that_rests_on_a_pass_that_is_not_there() {
@@ -3203,7 +3268,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // danger: false-green: the append of a pass answered that it is kept, the disk was full when it was written, and once there is
     // room again a round is called whole without it
     #[test]
     fn a_pass_the_full_disk_did_not_take_is_written_before_any_later_row() {
@@ -3238,7 +3302,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // danger: stuck: landing stands still: the box loses its power in a write, a page of it reads as zeros, and no engine starts on the
+    // danger: reached-people: landing stands still: the box loses its power in a write, a page of it reads as zeros, and no engine starts on the
     // log again, because the rows after the hole are taken for those of a later write
     #[test]
     fn a_hole_in_a_write_of_passes_given_at_different_times_ends_the_log_there() {
@@ -3345,7 +3409,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // danger: false-green: folding a mixed legacy+compact log drops catalog entries or corrupts PassedBatch replay
+    // danger: lost-data: folding a mixed legacy+compact log drops catalog entries or corrupts PassedBatch replay
     #[test]
     fn fold_of_mixed_legacy_and_compact_log_writes_compact_and_preserves_clocks() {
         const HOUR: u64 = 3_600_000;
@@ -3459,7 +3523,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: when a live writer appends while a multi-second scan runs, cur.read_to overtakes pre-scan stamp.len,
     /// causing the next reader to see stamp.len == cur.read_to with cur.stamp != stamp and rescan a 500 MB log from byte 0 forever
     #[test]
     fn incremental_cache_does_not_rescan_from_zero_when_append_lands_during_scan() {
@@ -3550,6 +3613,7 @@ mod tests {
         }
     }
 
+    // bumping mtime/ctime and busting heads_cache / IncrementalCache on the next read.
     #[test]
     fn rows_open_on_clean_log_preserves_stamp_and_still_trims_torn_tail() {
         let dir = std::env::temp_dir().join(format!("land-log-noop-trunc-{}", std::process::id()));
@@ -3735,7 +3799,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    // danger: false-green: Phase 1 readers must decode digest-table + RLE read_runs/input_runs rows identically to full rows
     #[test]
     fn phase1_readers_decode_digest_table_listed_and_passed_batch() {
         let dir = temp_log_dir("land-digest-rle-read");
@@ -3929,7 +3992,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: false-green: malformed digest-table rows must fail closed rather than silently dropping reads or inputs
     #[test]
     fn compact_digests_fail_closed_on_malformed_wire() {
         let p1 = test_place(850, 1);

@@ -1,5 +1,6 @@
 //! What stands on the sheet of one call, and the files the sheets are kept in.
 
+use super::heard::CallKey;
 use super::text::normalize_sentence;
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use serde::{Deserialize, Serialize};
@@ -42,14 +43,6 @@ impl TurnSource {
         *self == Self::Page
     }
 
-    /// The origin of a row the voice writes in its own name about words from here: of a call it is on none of his rails.
-    pub(crate) fn seat_origin(self) -> &'static str {
-        match self {
-            Self::Page => "web",
-            Self::Phone => "voice-front",
-        }
-    }
-
     /// The origin of a row that carries his words from here.
     pub(crate) fn origin(self) -> &'static str {
         match self {
@@ -58,10 +51,18 @@ impl TurnSource {
         }
     }
 
+    /// The origin of a row the voice writes in its own name about words from here: of a call it is on none of his rails.
+    pub(crate) fn seat_origin(self) -> &'static str {
+        match self {
+            Self::Page => "web",
+            Self::Phone => "voice-front",
+        }
+    }
+
     /// How the voice's own rows quote him.
     pub(crate) fn he_said(self) -> &'static str {
         match self {
-            Self::Page => "He said",
+            Self::Page => "He said on his signed-in page",
             Self::Phone => "He said by phone",
         }
     }
@@ -98,6 +99,9 @@ pub(crate) struct CallTurn {
     /// take this row too, and "that" would mean both.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answers: String,
+    /// She ran a command for these words of his.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked: bool,
 }
 
 impl CallTurn {
@@ -124,16 +128,12 @@ pub(crate) struct CallItem {
     pub num: usize,
     pub about: String,
     pub what: String,
-    pub lookup_key: String,
     pub when_ms: u64,
     pub state: ItemState,
     pub result: Option<String>,
     pub source: String,
     pub turn_id: String,
     pub row_id: Option<String>,
-    /// The answer was read to him by code with nothing held back.
-    #[serde(default)]
-    pub read_whole: bool,
 }
 
 /// A question that was out when the console stopped.
@@ -145,8 +145,14 @@ pub(crate) struct OpenQuestion {
     pub about: String,
     /// The Call window it was asked with.
     pub window: Option<String>,
-    /// The private lane it was asked in; none: the room.
-    pub room: Option<String>,
+    /// The browser call it was asked in, by the page's own name; empty when it came typed or by phone.
+    pub call: String,
+}
+
+impl OpenQuestion {
+    pub(super) fn asked_in(&self) -> CallKey {
+        CallKey::new(self.window.as_deref(), &self.call)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,17 +164,9 @@ pub(crate) struct SentOrder {
     pub row_id: Option<String>,
 }
 
-/// The words two orders are compared by. "Tell him to stop" names nobody, so said twice it may mean two: it has none.
-/// By phone the same words are another order: neither stands for the other.
-pub(crate) fn order_key(utterance: &str, via: TurnSource) -> String {
-    let norm = normalize_sentence(utterance);
-    let words: Vec<&str> = norm.split(' ').collect();
-    let nobody = words.windows(2).any(|w| matches!(w[0], "tell" | "ask" | "let" | "have" | "to") && matches!(w[1], "him" | "her" | "them" | "it"));
-    match via {
-        _ if nobody || norm.is_empty() => String::new(),
-        TurnSource::Page => norm,
-        TurnSource::Phone => format!("phone|{norm}"),
-    }
+/// What two orders are compared by: the agent and his words. By phone the same words are another order: neither stands for the other.
+pub(crate) fn order_key(seat: &str, words: &str, via: TurnSource) -> String {
+    format!("{seat}|{}{}", if via == TurnSource::Phone { "phone|" } else { "" }, normalize_sentence(words))
 }
 
 /// The agent he is on a straight line with: until he comes back, his words go to it and to nobody else.
@@ -180,6 +178,9 @@ pub(crate) struct Line {
     /// Which way he asked for it, and the Call window he asked with: words that come another way are not meant for it.
     pub via: TurnSource,
     pub window: Option<String>,
+    /// When a call began that is with it from the start; 0: he asked for it in the call.
+    #[serde(default)]
+    pub since_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,6 +201,11 @@ pub(crate) struct CallRecord {
     /// is posted for them, also not by the server after this one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub by_call: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<String, String>,
+    /// The latest browser call name known per window on this sheet ("" is the page's own window, a Call window its id): the last name that opened or came with words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub latest_calls: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<Line>,
 }
@@ -218,6 +224,8 @@ impl CallRecord {
             quiet_turns: Vec::new(),
             recent_orders: Vec::new(),
             by_call: Default::default(),
+            names: Default::default(),
+            latest_calls: Default::default(),
             line: None,
         }
     }
@@ -288,8 +296,9 @@ pub(super) fn read_call_file(path: &Path) -> Option<CallRecord> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Clears all but the newest `keep`. One with a folder `<id>.review` beside it is kept for the tests, however old.
 pub(super) fn prune_old_call_files(dir: &Path, keep: usize) {
-    for old in list_call_files(dir).into_iter().skip(keep) {
+    for old in list_call_files(dir).into_iter().skip(keep).filter(|old| !old.with_extension("review").is_dir()) {
         let id = old.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         // The sheet and its markers.
         for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -304,16 +313,4 @@ pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
-}
-
-pub(crate) fn age_words(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs} s")
-    } else if secs < 3600 {
-        format!("{} min", secs / 60)
-    } else if secs < 86_400 {
-        format!("{} h", secs / 3600)
-    } else {
-        format!("{} d", secs / 86_400)
-    }
 }

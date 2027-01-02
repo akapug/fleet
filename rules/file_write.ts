@@ -64,7 +64,6 @@ export const descriptor: RungDescriptor = {
     "friction.bypass_prefix",
     "payload:session_id",
     "clock.time",
-    "setting:judge.stale_git_lock_min_age_s",
     "git.lock_held",
     "disk.held",
     "git.worktree",
@@ -79,6 +78,7 @@ export const descriptor: RungDescriptor = {
 
 const ABSTAIN: Verdict = { kind: "abstain" };
 const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
+const STALE_GIT_LOCK_MIN_AGE_S = 600;
 /** `mcp__` prefix: an MCP server's tool (mcp_call.rs, the host's reading of the same shape). */
 const MCP_PREFIX = "mcp__";
 /** The keys an MCP call's written text arrives in (mcp_call.rs `TEXT_KEYS`, kept in step by the MCP write test). */
@@ -2179,7 +2179,7 @@ function staleGitLock(host: Host, path: string, cwd: string | null): string | nu
   if (!held.exists) return null;
   if (held.kind !== "file" || held.size) return null;
   const now = host.fact("clock.time");
-  const minAge = Math.trunc(Number(host.fact("setting", "judge.stale_git_lock_min_age_s")));
+  const minAge = STALE_GIT_LOCK_MIN_AGE_S;
   if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < minAge) return null;
   return host.fact("git.lock_held", absolute, gitdir);
 }
@@ -2216,7 +2216,7 @@ function diskWrite(host: Host, command: ShellRead["commands"][number], cwd: stri
         kind: "refuse",
         reason: "The guard cannot name every path `" + program + "` writes from `" + target.text + "`: spell the " +
           "destination and each source out, or copy one file at a time.",
-        name: descriptor.id,
+        name: "unread-disk",
       });
       if (unnamed !== null) return unnamed;
       continue;
@@ -2229,7 +2229,7 @@ function diskWrite(host: Host, command: ShellRead["commands"][number], cwd: stri
         reason: "Destructive disk write: " + program + " cannot be checked against the hub's mounted disks (the mount " +
           "table or a mounted device's /sys entry is unreadable), so it is refused; the hub's recovery is its owner's. " +
           "Ask the operator to make this change.",
-        name: descriptor.id,
+        name: "unread-disk",
       });
       if (unread !== null) return unread;
       continue;
@@ -2927,7 +2927,7 @@ function foldersOf(c: ShellCommand, callCwd: string | null): readonly (string | 
 
 /** Refusal for a relative write whose folder could not be determined: after a `cd DIR` to a folder that cannot be said, or
  *  (`hidden`) in a call with a form that hides where the shell is after its `cd`. Never blames the seat's checkout. */
-function unknownCdRefusal(cdDir: string, target: string, mayStay: boolean, hidden = false): Verdict | null {
+function unknownCdRefusal(cdDir: string, target: string, mayStay: boolean, hidden = false, name = "file-write"): Verdict | null {
   const stay = mayStay
     ? " Without `&&`, a failed `cd` would also leave the command in the starting folder."
     : "";
@@ -2939,7 +2939,7 @@ function unknownCdRefusal(cdDir: string, target: string, mayStay: boolean, hidde
         "its own, its cd chained with `&&`, or name the file by its whole path."
       : "I could not tell which folder cd " + cdDir + " went to, so I cannot check where writing " + target +
       " lands." + stay + " Name the folder directly (or create it with `mktemp -d <dir>/name.XXXXXX`) and chain with `&&`.",
-    name: "file-write",
+    name,
   });
 }
 
@@ -3643,7 +3643,8 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
           const root = stands({ kind: "refuse", reason: "Destructive removal of host or repository root: " + path + "." + SCRATCH_NEXT, name: "destructive-path" });
           if (root !== null) return root;
         }
-        const lost = unknownCdRefusal(unknownCd, path, mayStay);
+        // What removes is no mere write: the owner may turn the one down and keep the other.
+        const lost = unknownCdRefusal(unknownCd, path, mayStay, false, removal || ["rm", "rmdir", "truncate"].includes(program) ? "unread-delete" : "file-write");
         if (lost !== null) return lost;
       }
       // What is left of them has a folder: a relative one gets here only past its refusal, and no folder is guessed for it.

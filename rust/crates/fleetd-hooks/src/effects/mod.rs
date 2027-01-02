@@ -184,7 +184,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "whisper_after", phase: Phase::After, args: &[("rendered", Arg::Json)] },
     // Pinned always-on rules delivered at SessionStart for a headless helper or agy subagent: stamps seen-state after
     // `sessionstart_boundary` so a later opening `agy:PreInvocation` wake does not deliver the same rules twice.
-    OpSpec { op: "session_pinned", phase: Phase::After, args: &[("session", Arg::Text), ("digest", Arg::Text)] },
+    OpSpec { op: "session_pinned", phase: Phase::After, args: &[("session", Arg::Text), ("digest", Arg::Text), ("context_stamp", Arg::TextOrAbsent)] },
     OpSpec { op: "memory_stamp_write", phase: Phase::Claim, args: &[("path", Arg::Text), ("expect", Arg::TextOrNull), ("text", Arg::Text)] },
     // PreCompact's capture and a carried fold's consumption, written once the answer has left (crate::powercompact).
     OpSpec { op: "powercompact_precompact", phase: Phase::After, args: &[("capture", Arg::Json)] },
@@ -251,13 +251,6 @@ pub struct ValidatedEffect {
 impl ValidatedEffect {
     pub fn phase(&self) -> Phase {
         spec(&self.op).map_or(Phase::After, |s| s.phase)
-    }
-
-    pub fn to_value(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("op".into(), Value::String(self.op.clone()));
-        map.insert("args".into(), Value::Object(self.args.clone()));
-        Value::Object(map)
     }
 
     /// Validate a JSON `{op, args}` value against [`DECLARED_EFFECTS`].

@@ -55,6 +55,7 @@ writes! {
             CHAT_READ "/api/owner/chat/read" [] Chat
             CHAT_SIGNS "/api/owner/chat/signs" ["room"] Chat
             CHAT_QUIET "/api/owner/chat/quiet" ["room", "agent"] Chat
+            CHAT_TAKE_BACK "/api/owner/chat/take-back" ["room", "id"] Chat
             CHAT_VOTE "/api/owner/chat/vote" ["room"] Chat
             DM "/api/owner/dm" ["seat", "text"] Chat
             MELD_OPEN "/api/owner/meld/open" ["topic"] Chat
@@ -106,6 +107,7 @@ writes! {
         PROJECTS_TEAM "/api/owner/projects/team" ["name"] SetSetting
         REBOOT_PLAN "/api/owner/reboot-plan" ["action"] RunAgent
         REVOKE "/api/owner/revoke" special SignIn
+        ROOM_MOVE "/api/owner/room/move" ["action"] SetSetting
         SEAT "/api/owner/seat" ["seat", "action"] RunAgent
         SEAT_RENAME "/api/owner/seat/rename" ["seat", "new"] RunAgent
         SETTINGS "/api/owner/settings" ["key"] SetSetting

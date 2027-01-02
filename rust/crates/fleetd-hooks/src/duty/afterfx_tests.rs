@@ -360,7 +360,17 @@ export function judge(_facts: any, _host: any) {
 
         // External append must be preserved on next compaction (invalidates/tails index safely).
         let ext_k = "external_done_key";
-        assert!(crate::settle::afterfx::mark(&journal_root, ext_k, "tok_ext", "done", None));
+        assert!(crate::settle::afterfx::mark_queued_indexed(
+            &journal_root,
+            ext_k,
+            "tok_ext",
+            "done",
+            None,
+            &crate::settle::afterfx::Syncer::new(),
+            &std::sync::Mutex::new(()),
+            |_| {}
+        )
+        .is_some());
         t += Duration::from_secs(65);
         ep += 65.0;
         for j in 0..140usize {

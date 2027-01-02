@@ -200,17 +200,6 @@ impl ProductionRuleHost {
                     None,
                 );
             }
-            if let Some(hold) = fleetd_tasks::brief::no_cure_hold(Some(self.config.global_dir.as_path()), row) {
-                return (
-                    Vec::new(),
-                    Some(format!(
-                        "[fleet row-guard] {id} ends: {}; do not start a helper on it — its owner closes it with `fab task close {id} --because`. {}",
-                        hold.why(),
-                        fleetd_tasks::actuator::NEW_ROW
-                    )),
-                    None,
-                );
-            }
         }
         // A helper that only reads/cites rows (or targets no open row) takes no reservation and blocks no worker.
         if is_reader || judged_rows.is_empty() {

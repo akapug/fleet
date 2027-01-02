@@ -23,7 +23,8 @@
 //! the readings `fleet seat status` prints as `[behind: runs X, installed Y]`.
 
 use crate::bodies::{on, read_record, text, words, write_record, Emitted, Pass, Seams, Worker};
-use crate::relaunchwatch::LivePass;
+use crate::relaunchwatch::{live_seat_readers, LivePass};
+use crate::seatreaders::SeatReaders;
 use crate::{relaunchqueue, SeatsDuty};
 use fleetd_bones::clock::Mount;
 use fleetd_bones::Bones;
@@ -34,8 +35,6 @@ use std::sync::Arc;
 
 /// The record this pass keeps under `<fleet global>/.state/`.
 pub const RECORD: &str = "seat-harness.json";
-/// The `fleet q` projection reading this pass's record and queued relaunches.
-pub const PROJECTION: &str = crate::relaunchwatch::HARNESS_PROJECTION;
 pub const TICK: &str = "timer:kernel:tick:seat-harness";
 /// The event every ask, refusal and reading is filed as.
 pub const EVENT: &str = "seat.stale_binary";
@@ -391,29 +390,10 @@ pub fn readings(global: &Path) -> BTreeMap<String, Value> {
     doc.get("readings").and_then(Value::as_object).cloned().unwrap_or_default().into_iter().collect()
 }
 
-pub trait Readers: Send {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { None }
-    /// Stat-cached seat record read (default delegates directly to `register.get_map`).
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
-        Ok(register.get_map(seat)?.map(Arc::new))
-    }
-    fn family(&self, record: &Map<String, Value>) -> Option<String>;
-    fn mains(&self, seat: &str) -> Vec<i64>;
-    /// Same as `mains`, reusing the already-read seat record instead of re-reading it from disk.
-    fn mains_for(&self, seat: &str, _record: &Map<String, Value>) -> Vec<i64> {
-        self.mains(seat)
-    }
-    /// Share the pass's vendor-comm set and state root so `Live` does not re-read all seat records inside `walk_census`.
-    fn set_pass_context(&self, _vendored: BTreeSet<String>, _state_root: PathBuf) {}
-    /// Stat-cached read of `seat-harness.json`.
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> {
-        read_record(path)
-    }
-    /// Drop stale cache entries for seats no longer in the register and clear pass-local census.
-    fn finish_pass(&self, _active_seats: &BTreeSet<String>) {}
+/// What the version pass reads of the machine beyond the nine the version and memory passes share
+/// ([`crate::seatreaders::SeatReaders`]): the pid's mapped binary and fleet's CLI install root.
+pub trait Readers: SeatReaders {
     fn exe(&self, pid: i64) -> Option<String>;
-    /// The process's identity: its starttime in clock ticks (one ask per process, not per look).
-    fn starttime(&self, pid: i64) -> Option<u64>;
     /// Where fleet installs its CLIs (`$HOME`).
     fn home(&self) -> PathBuf;
 }
@@ -700,17 +680,9 @@ impl Live {
     }
 }
 
-impl Readers for Live {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { self.pass.enter_pass() }
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> { self.pass.seat_record(register, seat) }
-    fn family(&self, record: &Map<String, Value>) -> Option<String> { LivePass::family(record) }
-    fn mains(&self, seat: &str) -> Vec<i64> { self.pass.mains(seat) }
-    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> { self.pass.mains_for(seat, record) }
-    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) { self.pass.set_pass_context(vendored, state_root); }
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> { self.pass.read_state_record(RECORD, path) }
-    fn finish_pass(&self, active_seats: &BTreeSet<String>) { self.pass.finish_pass(active_seats); }
-    fn starttime(&self, pid: i64) -> Option<u64> { self.pass.starttime(pid) }
+live_seat_readers!(RECORD);
 
+impl Readers for Live {
     fn exe(&self, pid: i64) -> Option<String> {
         std::fs::read_link(self.pass.duty.proc_dir().join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned())
     }

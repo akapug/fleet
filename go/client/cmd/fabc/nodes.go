@@ -80,7 +80,8 @@ const jobFlags = `job flags:
                                       --cores-max and --cores-exact; to time at N cores use taskset
   --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host;
                                       FAB_REQUIRE=KIND=VALUE[,KIND=VALUE] adds to it, for every job of the shell
-  --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
+  --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s on a full node it runs
+                                      (fab settings get node.pin_patience_s)
                                       on the best node that fits, and the job's placement_note says "ran on X, not
                                       NODE"; a recipe that needs NODE (a node cache,
                                       timing, hardware A/B) says --host NODE --strict WHY, the one form that holds it
@@ -94,6 +95,8 @@ const jobFlags = `job flags:
                                       a job gets it only this way, unless its project sets fab.docker_requires_ask false
                                       a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs
                                       user namespaces; --require probe=own-kernel runs the command in a small machine that has them
+                                      (there bwrap --unshare-net does not cut the internet: test a network wall with
+                                      -- own-kernel -n -- CMD, and start what must not be reached inside CMD)
                                       a Playwright test needs none: --require browser=chromium_headless_shell-1217 places the
                                       job where that build is installed (the number is in Playwright's "Executable doesn't
                                       exist" path); the job uses it and installs nothing

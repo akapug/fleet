@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn read_at_expires_stale_warm_chat_samples_and_honors_window_zero() {
         let metrics = PageMetrics::new(32);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let mut settings = ConsoleSettings {
             page_start_grace_s: 60.0,
             page_window_s: 1800.0,
@@ -503,18 +503,17 @@ mod tests {
         metrics.note_listener_refusal();
         let settings = ConsoleSettings::default();
         let g = ok_gauges();
-        let page = read_at(Some(&g), &metrics, &settings, metrics.started_at_s() + 1.0);
+        let page = read_at(Some(&g), &metrics, &settings, fleetd_infra::time::now_epoch() + 1.0);
         assert_eq!(page.facts["console"]["listener_refusals"], json!(2), "{:?}", page.facts);
         assert!(crate::health_page::draw(&page, &serde_json::from_value(json!({"tab": "speed"})).unwrap()).contains("Listener refusals"), "the count must be drawn, not only in facts");
     }
 
-    /// danger: false-green: a gauge never sampled is not "not known"; one that had a sample and lost it still is.
     #[test]
     fn a_new_front_lists_no_unsampled_gauge_as_not_known() {
         let metrics = PageMetrics::new(32);
         let mut g = ok_gauges();
         (g.0.hook_samples_ms, g.0.total_calls, g.0.hook_calls) = (Vec::new(), 0, 0);
-        let mut page = read_at(Some(&g), &metrics, &ConsoleSettings::default(), metrics.started_at_s() + 1.0);
+        let mut page = read_at(Some(&g), &metrics, &ConsoleSettings::default(), fleetd_infra::time::now_epoch() + 1.0);
         assert_eq!(page.facts["status"], "UNKNOWN", "{:?}", page.facts);
         // The one line left is the readiness check, which this bare page has not bound.
         assert_eq!(crate::health_page::counts(&page), (0, 1), "{:?}", page.facts);
@@ -531,7 +530,7 @@ mod tests {
     #[test]
     fn a_hook_gauge_with_no_sample_names_the_window_and_whether_anything_is_held() {
         let metrics = PageMetrics::new(32);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let settings = ConsoleSettings { page_window_s: 1800.0, ..Default::default() };
         let mut g = ok_gauges();
         g.0.hook_samples_ms.clear();
@@ -551,7 +550,7 @@ mod tests {
     #[test]
     fn a_hook_p95_over_its_bar_is_a_reason_only_with_enough_calls_behind_it() {
         let metrics = PageMetrics::new(32);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let settings = ConsoleSettings::default(); // health_hook_p95_ms = 100.0
 
         // 20 calls whose p95 is 200 ms: under the 100-sample minimum, no reason (healthy).
@@ -647,7 +646,7 @@ mod hardening_tests {
     #[test]
     fn read_at_fails_closed_on_non_finite_bars_and_clamps_infinite_window() {
         let metrics = PageMetrics::new(32);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let gauges = FixedHealth(FrontGaugesSnapshot {
             pid: 7,
             uptime_s: 60,

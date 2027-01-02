@@ -4,7 +4,7 @@ This page is for you if several agents work on one project and their finished ch
 
 The usual way is tests first: a pull request waits for its checks, and a merge queue tests changes, alone or in groups, before they go in. With a long test suite and many changes, that wait becomes the narrow place. Fleet can turn the order around:
 
-1. **In front of `main`: a quick look at the merge.** Your change is merged with the newest `main` and the result is built or type-checked, not tested. When a project enables grouping (`"door":{"together":N}` with `N` above 1 in its engine file; off by default, where each change is checked alone), eligible plain changes waiting together share one look.
+1. **In front of `main`: a quick look at the merge.** Your change is merged with the newest `main` and the result is built or type-checked where the project has a quick check, not tested. Each change is checked alone by default.
 2. **Behind `main`: the tests.** They run on the newest `main`, over and over. If ten changes came in meanwhile, one run covers all ten.
 3. **A test turns red: the engine looks for the change that did it.** It runs that one test again, then on `main` without each suspect, until one change is proven.
 4. **That change goes out by itself, in most cases.** The others stay. Its author hears which test, why, and how to bring it back. Sometimes the author is quicker with a cure, or somebody asks for the change to be taken out.
@@ -73,7 +73,7 @@ fleet projects add "$PWD" --name demo --apply
 
 Nothing else is to be started. One that was here before, or that you had put back, takes it with `--tests behind` in the same line. The repository's `main` must be pushed to `origin`.
 
-**Try it with a change that breaks a test.** Make a branch with `git switch -c try-red`, change a line that one of your tests checks, then `git commit -am "break one test"` and `fleet land enter`. After that, do nothing: it goes out by itself, in our walk after a little over half a minute. `fleet land heads` then says that nobody has judged the take-out; nothing waits for that. In our last walk the test was seen red after 5 seconds and the change was out again after 35; the good changes that came before it stayed. Half a minute of that is on purpose: with one computer, the engine lets so much time pass between two failures of the same test before it blames a change, so that a short hiccup of the machine takes nobody out. Up to version 0.1.10 it was two minutes. For a longer pause, write `"engine":{"out":{"apart_ms":120000}}` into the engine's file, `_global/land/NAME.json` under the fleet home. When we blocked a network port that a test needs, no change went out.
+**Try it with a change that breaks a test.** Make a branch with `git switch -c try-red`, change a line that one of your tests checks, then `git commit -am "break one test"` and `fleet land enter`. After that, do nothing: it goes out by itself, in our walk after a little over half a minute. `fleet land heads` then says that nobody has judged the take-out; nothing waits for that. In our last walk the test was seen red after 5 seconds and the change was out again after 35; the good changes that came before it stayed. Half a minute of that is on purpose: with one computer, the engine lets so much time pass between two failures of the same test before it blames a change, so that a short hiccup of the machine takes nobody out. When we blocked a network port that a test needs, no change went out.
 
 **A reader who never saw Fleet did it too.** An agent of another maker, with a running Fleet, this page and a small Python project, followed the steps twice from an empty home, each time as a new session that knew nothing of the last. The second time it had the words you read here. Both times the bad change went out by itself, 132 and 142 seconds after it was sent in or had reached `main` (the pause was still two minutes), and within four minutes of the agent's start. Nobody helped. The first time it had made up its own branch and its own edit, because this page did not say what to type.
 
@@ -86,6 +86,6 @@ Nothing else is to be started. One that was here before, or that you had put bac
 - `fleetd` starts the engine and starts it again when it ends. What the engine says is in `~/.fleet/_global/land/demo.engine.log`.
 - To go back to tests first: `fleet projects add "$PWD" --name demo --tests before --apply`
 
-**With a second computer** the second failure must come from the other one, and the two must still be half a minute apart. While that computer is away, a bad change stays on `main` until it is back or somebody takes it out.
+**With two or more computers added to Fab** the two failures must also come from different ones, and still be half a minute apart. While only one of them answers, a bad change stays on `main` until another is back or somebody takes it out.
 
 **Not walked yet:** a remote on another computer or at GitHub. Without a list of your tests, Fleet treats your whole test command as one test, so it names the change but not the single test.

@@ -38,6 +38,8 @@ pub(crate) struct OwnerRow {
     pub(crate) to: Option<String>,
     /// What that message was sent from, as his own page names it.
     pub(crate) device: Option<String>,
+    /// The joined home where he typed it, signed in there (`ownerwords::typed_there`), and not in this console.
+    pub(crate) there: Option<String>,
     /// A DM he typed in the console: only he and that seat are shown its words.
     pub(crate) private: bool,
     /// Whom the words are from when no trusted source gives them to a person: such a prompt backs nothing.
@@ -49,6 +51,11 @@ pub(crate) struct OwnerRow {
 }
 
 impl OwnerRow {
+    /// Proven his, and every name on it is one of his.
+    pub(crate) fn is_his(&self, owners: &[String]) -> bool {
+        self.not_his.is_none() && self.speakers.iter().map(|s| s.to_lowercase()).all(|s| matches!(s.as_str(), "owner" | "default") || owners.contains(&s))
+    }
+
     /// A record line as a prompt; None without an id.
     pub(crate) fn of(m: &Map<String, Value>) -> Option<Self> {
         let id = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
@@ -65,6 +72,7 @@ impl OwnerRow {
                 Some(d) if d == SentFrom::Hub.word() => Some("the computer fleet runs on".to_owned()),
                 _ => m.get("device_name").and_then(Value::as_str).map(str::to_owned),
             },
+            there: fleetd_infra::ownerwords::typed_there(m).map(str::to_owned),
             private: fleetd_infra::ownerwords::private(m),
             phoned: fleetd_infra::ownerwords::phoned_to(m).is_some(),
             to: fleetd_infra::ownerwords::sent_to(m).map(str::to_owned),
@@ -139,13 +147,15 @@ const NEWS_FOR_S: f64 = 600.0;
 /// How much of the record's end holds the words of one such while.
 const RECENT_BYTES: u64 = 256 * 1024;
 
+/// Whether he typed this row: no other person's word, and none that nobody typed.
+fn his(m: &Map<String, Value>, r: &OwnerRow, owners: &[String]) -> bool {
+    r.is_his(owners) && m.get("speaker").is_none_or(|s| s.is_string() || s.is_array() || s.is_null())
+}
+
 /// The length of what he said to an agent in this row, or None where it says nothing to one: no person's typed word, another
 /// person's, a slash command alone or pasted text alone.
 fn said(m: &Map<String, Value>, r: &OwnerRow, owners: &[String]) -> Option<usize> {
-    let his = |s: &String| matches!(s.to_lowercase().as_str(), "owner" | "default") || owners.contains(&s.to_lowercase());
-    if r.not_his.is_some() || !r.speakers.iter().all(his) || m.get("speaker").is_some_and(|s| !s.is_string() && !s.is_array() && !s.is_null()) {
-        return None;
-    }
+    if !his(m, r, owners) { return None; }
     let words = fleetd_infra::ownerwords::strip_pasted(&r.text);
     let words = words.trim();
     let command = words.starts_with('/') && !words.contains(char::is_whitespace);
@@ -156,7 +166,34 @@ fn epoch(at: &str) -> Option<f64> {
     UtcTimestamp::parse_iso_utc(at).map(|at| at.as_unix_f64())
 }
 
-pub fn tell_lead(store: &ChatStore, row: &Map<String, Value>, now: f64) -> Result<bool, String> {
+/// A row just written to the record of his words, by whichever door: where he is now follows from it, and the lead of the
+/// agent he wrote to hears of it. -> what of the two could not be done.
+pub fn he_wrote(store: &ChatStore, row: &Map<String, Value>, now: f64) -> Result<(), String> {
+    let (there, told) = (he_is_there(store, row), tell_lead(store, row, now));
+    match (there, told) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(why), Ok(_)) => Err(format!("his away mark was not moved: {why}")),
+        (Ok(()), Err(why)) => Err(format!("the lead was not told he wrote to an agent: {why}")),
+        (Err(one), Err(two)) => Err(format!("his away mark was not moved: {one}; the lead was not told he wrote to an agent: {two}")),
+    }
+}
+
+/// A word proven his ends the away mark or sets it ([`crate::owneraway::he_wrote`]), at a pane as in the console. Only his newest
+/// word says where he is: one that reaches the record late, behind a newer one, moves nothing.
+fn he_is_there(store: &ChatStore, row: &Map<String, Value>) -> Result<(), String> {
+    let settings = store.settings();
+    let owners = crate::needs_act::owner_names(&settings);
+    let proven = |m: &Map<String, Value>| OwnerRow::of(m).filter(|r| his(m, r, &owners)).and_then(|r| Some((epoch(&r.at)?, r)));
+    let Some((at, r)) = proven(row) else { return Ok(()) };
+    for line in recent(&crate::ackop::owner_record_path(store, &settings))?.split(|b| *b == b'\n') {
+        let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else { continue };
+        if proven(&m).is_some_and(|(then, _)| then > at) { return Ok(()); }
+    }
+    let door = r.seat.as_deref().map_or_else(|| crate::owneraway::OWNER_RAILS[0].to_owned(), |seat| format!("{}{seat}", crate::owneraway::PROMPT_DOOR_PREFIX));
+    crate::owneraway::he_wrote(&store.chat_dir, &crate::ownerproof::owner_label(&settings), &door, &r.text, at)
+}
+
+fn tell_lead(store: &ChatStore, row: &Map<String, Value>, now: f64) -> Result<bool, String> {
     let settings = store.settings();
     let (global, owners) = (store.fleet_global(), crate::needs_act::owner_names(&settings));
     let Some(r) = OwnerRow::of(row) else { return Ok(false) };

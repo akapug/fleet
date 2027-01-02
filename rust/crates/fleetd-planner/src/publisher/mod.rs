@@ -1516,7 +1516,7 @@ mod tests {
             assert_eq!((read.remaining_pct.is_some(), read.forecast.known), (true, filled == 1), "{filled} filled: {p}");        }
     }
 
-    // danger: stuck: an account that was there and is gone reads as never set up, and nobody is told its pool is unread.
+    // danger: reached-people: an account that was there and is gone reads as never set up, and nobody is told its pool is unread.
     #[test]
     fn only_a_pool_that_never_stood_is_left_out() {
         assert!(none_set_up(None, false, false), "a reader that ran and named nothing");
@@ -1530,7 +1530,7 @@ mod tests {
         }
     }
 
-    // danger: false-green: an account that was read before is told as "none yet" because its reader is off.
+    // danger: reached-people: an account that was read before is told as "none yet" because its reader is off.
     #[test]
     fn a_meter_switched_off_hides_no_account_that_stood() {
         let root = std::env::temp_dir().join(format!("g5-meters-none-{}", std::process::id()));

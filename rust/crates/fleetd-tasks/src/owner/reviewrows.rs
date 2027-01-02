@@ -9,24 +9,6 @@ pub(crate) type Rows = BTreeMap<String, Value>;
 /// 40 or 64 lowercase hex digits.
 pub(super) use fleetd_infra::crypto::is_full_sha as full_tip;
 
-/// Resolve against all rows, including ended ones. Even an exact id may prefix a second id.
-#[cfg(test)]
-pub(crate) fn resolve<'a>(rows: &'a Rows, prefix: &str) -> Result<&'a Value, String> {
-    use std::ops::Bound::{Included, Unbounded};
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        return Err("a row id is required".into());
-    }
-    let mut hits = rows.range::<str, _>((Included(prefix), Unbounded)).take_while(|(id, _)| id.starts_with(prefix));
-    let Some((_, row)) = hits.next() else {
-        return Err(format!("no row {prefix} (fab dispatch list)"));
-    };
-    match hits.count() {
-        0 => Ok(row),
-        more => Err(format!("{prefix} is ambiguous: {} rows start with it", more + 1)),
-    }
-}
-
 const ROW_FIELDS: &[&str] = &[
     "id", "ts", "recipient", "lane", "slot", "tip", "kind", "sender", "deadline_s", "supersedes", "chain_root",
     "repo_id", "repo_root", "task", "status", "superseded_by", "polarity", "verdict_ref", "reviewed_tip",
@@ -545,9 +527,10 @@ mod tests {
         for id in ["a", "ab", "ac", "b"] {
             apply_event(&mut rows, &json!({"id":id, "recipient":"seat-x", "status":"closed"}));
         }
-        assert_eq!(resolve(&rows, "  ab ").unwrap()["id"], "ab");
-        assert_eq!(resolve(&rows, " ").unwrap_err(), "a row id is required");
-        assert_eq!(resolve(&rows, " A ").unwrap_err(), "no row A (fab dispatch list)");
-        assert_eq!(resolve(&rows, "a").unwrap_err(), "a is ambiguous: 3 rows start with it");
+        let book = super::super::dispatch::Book::from_rows_for_test(rows);
+        assert_eq!(book.resolve_owned("  ab ").unwrap()["id"], "ab");
+        assert_eq!(book.resolve_owned(" ").unwrap_err(), "a row id is required");
+        assert_eq!(book.resolve_owned(" A ").unwrap_err(), "no row A (fab dispatch list)");
+        assert_eq!(book.resolve_owned("a").unwrap_err(), "a is ambiguous: 3 rows start with it");
     }
 }

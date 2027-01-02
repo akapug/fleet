@@ -27,7 +27,7 @@ Work still running in the background is not lost — the old process stays as th
 (`fleet seat fold note <text>` per result, then `fleet seat fold done`). `fleet seat fold <seat> --switch --dry-run`
 says which move it would make and why, and changes nothing. Where `--switch` refuses without `--dry-run`,
 `fleet seat fold <seat>` then `fleet seat relaunch <seat> --session <fold>` is the way.
-Your first turn on the fold names the old session and tells you to re-arm your waiter; do that, then carry on. Where
+Your first turn on the fold names the old session; do what it says, then carry on. Where
 fleet's notice-and-stash box types for you, a person in the pane gets a notice and a short grace period.
 
 To look without moving anything: `fleet seat fold <seat> --dry-run`. Everything else — targets, recipes, line ranges,

@@ -717,7 +717,6 @@ mod carry_default_teeth {
         assert!(b["detail"].as_str().unwrap_or("").contains("opted out"), "case-insensitive false must read opted out: {b}");
     }
 
-    /// danger: stuck: CarrySnapshot::load pins 4+ MiB raw scores.jsonl in FILE_CACHE and reparses every JSONL line on every /seats build
     #[cfg(target_os = "linux")]
     #[test]
     fn carry_snapshot_caches_parsed_scores_without_pinning_file_cache_and_invalidates_on_append() {

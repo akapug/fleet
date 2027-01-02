@@ -64,7 +64,7 @@ fn owned(premise: Option<&str>) -> bool {
 #[derive(Default)]
 struct NativeHistory {
     path: PathBuf,
-    stamp: Option<fleetd_infra::tail::StatKey>,
+    stamp: Option<fleetd_infra::filecache::FileStamp>,
     slot: Option<(fleetd_infra::ledger_resume::LedgerCursor, BTreeMap<String, Value>)>,
 }
 
@@ -82,8 +82,8 @@ impl NativeHistory {
     fn rows(&mut self, path: &Path, now: f64, fresh_s: f64) -> Vec<Value> {
         // The producer appends whole lines. Also catch same-length rewrites inside the cursor's
         // head and tail windows. The fold itself opens no-follow even on an unchanged tick.
-        let stamp = fleetd_infra::tail::stat_key(path).ok().flatten();
-        if self.path != path || !self.stamp.zip(stamp).is_some_and(|(old, new)| old == new || new.size > old.size) {
+        let stamp = fleetd_infra::filecache::stat_key(path).ok().flatten();
+        if self.path != path || !self.stamp.zip(stamp).is_some_and(|(old, new)| old == new || new.len > old.len) {
             self.slot = None;
         }
         self.path = path.to_owned();

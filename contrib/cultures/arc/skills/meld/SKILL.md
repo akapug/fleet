@@ -48,6 +48,9 @@ references/rounds.md at your first round: the exact forms, what the pack holds a
   missing. **QA meld**: its strict kind, before it reaches people: references/feedback.md.
 - **ER meld, Emergency Resolution**: a recurring failure blocks work now. Hunt across the system, converge on each repair,
   restore service beside the cause. It never permits skipping a check: references/er.md.
+- **Seam meld**: one fault where two experts' areas meet, and neither side alone explains or cures it. Ask
+  `fleet expert who <path or words>` for each side; invite those two only, and let other experts rest. Each says what its
+  side promises the other. It ends when both name one cause and one of them has the cure: a commit, or a task row it owns.
 - **Coordinate meld**: sharing hardware, a rollout order, a handoff: `--kind coordinate`, with no converge switch and no `--tip`. Each invited seat
 closes with one plain `[DONE]` and no MELD OUTCOME; the room closes when all have. A stall wakes only the seats that owe
 DONE (30 m stall, 24 h abandon).

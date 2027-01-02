@@ -30,7 +30,6 @@ const POLICY_KEYS: [&str; 6] = [
 
 const CLAIM_KEYS: [&str; 1] = ["custody.any_project_seats"];
 
-const SLOTS_MEMO_VERSION: u64 = 1;
 
 const WIDTHS: [(&str, u64); 7] = [
     ("kimi", 1),
@@ -117,6 +116,7 @@ fn map_bit_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     })
 }
 
+/// `row` as a custody reading carries it: every field, and of its comments only those the admission still reads — the block/handoff/unblock events of [`row_block::comment_events`], and a HOLD/DROP mark or its lift ([`crate::actuator::mark_comment`], for `row_hold_or_drop`).
 fn admission_body(row: &crate::ledger::Row) -> Map<String, Value> {
     let mut out = Map::new();
     for (key, value) in row {
@@ -136,12 +136,10 @@ fn admission_body(row: &crate::ledger::Row) -> Map<String, Value> {
 }
 
 /// Whether the custody reading keeps `comment`: it says something to the admission — a block, handoff or unblock
-/// event, a row end-verdict or its lift, or a HOLD/DROP mark or its lift.
+/// event, or a HOLD/DROP mark or its lift.
 fn admission_comment(comment: &Value) -> bool {
     !fleetd_bones::row_block::comment_events(comment).is_empty()
-        || comment.get("text").and_then(Value::as_str).is_some_and(|t| {
-            crate::brief::verdict_comment(t) || crate::actuator::mark_comment(t)
-        })
+        || comment.get("text").and_then(Value::as_str).is_some_and(crate::actuator::mark_comment)
 }
 
 impl Estate {
@@ -1091,13 +1089,19 @@ fn slots_memo_in(
     now: f64,
     memo_s: f64,
 ) -> (Option<Value>, Option<String>, &'static str) {
-    let (doc, at) = match named_slots_memo(root, dir, seat) {
-        Ok(read) => read,
-        Err((why, state)) => return (None, Some(why), state),
+    let Some(path) = resolve_slots_memo_path(root, dir, seat) else {
+        return (None, Some(format!("the resident slots memo for {seat} did not read")), "other");
     };
-    match at {
-        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some((*doc).clone()), None, "fresh"),
-        _ => (
+    match crate::lane_census::read_slots_memo(&path, seat, 65_536) {
+        Ok(crate::lane_census::SlotsMemoRead::Absent) => (None, Some(format!("no resident slots memo for {seat}")), "missing"),
+        Err(_) => (None, Some(format!("the resident slots memo for {seat} did not read")), "other"),
+        Ok(crate::lane_census::SlotsMemoRead::WrongSeat) => (None, Some(format!("the resident slots memo for {seat} names another seat")), "other"),
+        Ok(crate::lane_census::SlotsMemoRead::Named { doc, v_ok: true, at: Some(at), .. })
+            if at >= 0.0 && crate::lane_census::memo_fresh(now - at, memo_s) =>
+        {
+            (Some((*doc).clone()), None, "fresh")
+        }
+        Ok(crate::lane_census::SlotsMemoRead::Named { .. }) => (
             None,
             Some(format!("the resident slots memo for {seat} is stale")),
             "stale",
@@ -1109,42 +1113,21 @@ fn slots_memo_in(
 /// seat (fleetd-planner seatlive.rs drops a seat whose harness is gone, so its memo stops moving). None: no memo, one that
 /// does not read, names another seat or is not v1, so the moment is UNKNOWN.
 pub fn slots_memo_at(root: &Path, seat: &str) -> Option<f64> {
-    named_slots_memo(root, None, seat).ok().and_then(|(_, at)| at).filter(|at| at.is_finite() && *at >= 0.0)
+    let path = resolve_slots_memo_path(root, None, seat)?;
+    match crate::lane_census::read_slots_memo(&path, seat, 65_536).ok()? {
+        crate::lane_census::SlotsMemoRead::Named { v_ok: true, at: Some(at), .. } if at.is_finite() && at >= 0.0 => Some(at),
+        _ => None,
+    }
 }
 
-/// A slots memo doc that names its seat, with its `at` when the doc is v1.
-type NamedMemo = (std::sync::Arc<Value>, Option<f64>);
-
-/// The seat's slots memo doc when it reads as an object naming this seat, with its `at` when the doc is v1; Err: why it did not, and the memo state word (`missing` or `other`).
-fn named_slots_memo(root: &Path, dir: Option<&Path>, seat: &str) -> Result<NamedMemo, (String, &'static str)> {
+fn resolve_slots_memo_path(root: &Path, dir: Option<&Path>, seat: &str) -> Option<PathBuf> {
     if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
-        return Err((format!("the resident slots memo for {seat} did not read"), "other"));
+        return None;
     }
-    let path = match dir {
+    Some(match dir {
         Some(dir) => crate::lane_census::slots_memo_file(dir, seat),
         None => crate::lane_census::slots_memo_path(root, &crate::resident::values_arc(root), seat),
-    };
-    let doc: Option<std::sync::Arc<Value>> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
-        .ok()
-        .and_then(|(bytes, _)| json::decode(&bytes).ok())
-        .filter(|d: &Value| d.is_object())
-        .map(std::sync::Arc::new);
-    let Some(doc) = doc else {
-        return Err(if std::fs::symlink_metadata(&path).is_ok() {
-            (format!("the resident slots memo for {seat} did not read"), "other")
-        } else {
-            (format!("no resident slots memo for {seat}"), "missing")
-        });
-    };
-    if !doc["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)) {
-        return Err((format!("the resident slots memo for {seat} names another seat"), "other"));
-    }
-    let at = if fleetd_infra::json::py_eq_int(doc.get("v"), SLOTS_MEMO_VERSION as i64) {
-        doc["at"].as_f64()
-    } else {
-        None
-    };
-    Ok((doc, at))
+    })
 }
 
 pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>, Option<String>) {
@@ -2075,6 +2058,31 @@ mod hardening_w3_tests {
         assert!(doc.is_none() && state_word == "missing", "a deleted memo must answer missing, got {state_word}");
     }
 
+    #[test]
+    fn slots_memo_and_lane_census_share_skew_freshness_law() {
+        let root = std::env::temp_dir().join(format!("g5-custody-skew-18623-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = state.join("stopguard-slots-lead.json");
+        let write_at = |at: f64| {
+            std::fs::write(&path, json!({"v": 1, "seat": "lead", "at": at, "free": 2, "subagents": {"session_id": "s1"}}).to_string()).unwrap();
+        };
+        // Slight negative skew (-5 s: written during a pass whose clock was taken earlier) is fresh in both readers.
+        write_at(1005.0);
+        assert_eq!(slots_memo(&root, "lead", 1000.0, 300.0).2, "fresh");
+        assert!(crate::lane_census::session_from_memo(&path, "lead", 1000.0, 300.0, 65_536).unwrap().is_some());
+        // A full minute ahead (-60 s) is stale in both readers.
+        write_at(1060.0);
+        assert_eq!(slots_memo(&root, "lead", 1000.0, 300.0).2, "stale");
+        assert!(crate::lane_census::session_from_memo(&path, "lead", 1000.0, 300.0, 65_536).unwrap().is_none());
+        // Negative epoch stamp is rejected by both readers.
+        write_at(-1.0);
+        assert_eq!(slots_memo(&root, "lead", 10.0, 300.0).2, "stale");
+        assert!(crate::lane_census::session_from_memo(&path, "lead", 10.0, 300.0, 65_536).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn seed_outbox_fixture(tag: &str, rows: usize) -> (PathBuf, PathBuf, PathBuf, PathBuf, f64) {
         let dir = std::env::temp_dir().join(format!("g5-custody-w3-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2265,7 +2273,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demovc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demoxc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2277,7 +2285,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demovc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demoxc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2307,19 +2315,6 @@ mod hardening_w3_tests {
     #[test]
     fn advisor_refuses_the_rows_the_start_doors_hold() {
         let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("advisor-hold", 0);
-        // The project's authored team names lead-seat its lead, so `no_cure_hold` can name it through the
-        // estate's global exactly as the offer judge does.
-        std::fs::create_dir_all(dir.join("repo")).unwrap();
-        std::fs::write(
-            global.join("registry-authored.json"),
-            json!({"version": 1, "projects": {"proj": {
-                "path": dir.join("repo").to_string_lossy(),
-                "team": {"v": 1, "members": [{"seat": "lead-seat", "family": "claude", "role": "lead"}]},
-            }}})
-            .to_string(),
-        )
-        .unwrap();
-        let comment = |by: &str, text: &str| json!({"by": by, "at": t, "text": text});
         let row = |id: &str, extra: Value| {
             let mut r = json!({"id": id, "project": "proj", "status": "open", "owner": "alice",
                 "title": format!("advisor hold {id}"), "priority": "P1", "refs": [], "ts": "2026-12-30T00:00:00Z"});
@@ -2329,24 +2324,13 @@ mod hardening_w3_tests {
             r
         };
         let rows = [
-            // The row's owner ended it: held for every seat the doors offer it to.
-            row("task/1", json!({"comments": [comment("alice", "NO CURE. end the row.")]})),
-            // The project lead ended it: the hold needs the global to name the lead.
-            row("task/2", json!({"comments": [comment("lead-seat", "NO CURE. end the row with this as the reason.")]})),
             // Stood down until tomorrow: the `standdown` field rides the reading already; the advice must ask it.
             row("task/3", json!({"standdown": {"by": "alice", "ts": t, "reason": "waiting on the owner", "until": t + 86400.0}})),
-            // The lead's later GO takes its own end back: still OK.
-            row("task/4", json!({"comments": [
-                comment("lead-seat", "NO CURE. end the row."),
-                comment("lead-seat", "GO — the owner asked for it after all."),
-            ]})),
-            // A bystander's NO CURE has no say over the row: still OK.
-            row("task/5", json!({"comments": [comment("seat-bystander", "NO CURE. end the row now")]})),
             // A HOLD: comment mark holds the row for the doors (`row_hold_or_drop`); plain chatter beside it
             // still does not ride the reading.
             row("task/6", json!({"comments": [
-                comment("alice", "just chatter about the row"),
-                comment("alice", "HOLD: waiting on the owner"),
+                {"by": "alice", "at": t, "text": "just chatter about the row"},
+                {"by": "alice", "at": t, "text": "HOLD: waiting on the owner"},
             ]})),
         ];
         let mut lines = String::new();
@@ -2361,12 +2345,6 @@ mod hardening_w3_tests {
         let domain = Domain { state_root, chat_dir };
         let custody = Custody::open(&global, &domain, &st);
 
-        for (id, by) in [("task/1", "alice"), ("task/2", "lead-seat")] {
-            let got = custody.advise("alice", id);
-            assert_ne!(got["state"].as_str(), Some("OK"), "{by}'s verdict must hold {id}: {got}");
-            let why = got["why"].as_str().unwrap_or("");
-            assert!(why.contains("ends the row") && why.contains(by), "the hold names who ended it: {got}");
-        }
         let down = custody.advise("alice", "task/3");
         assert_ne!(down["state"].as_str(), Some("OK"), "a stood-down row is not OK: {down}");
         assert!(down["why"].as_str().is_some_and(|w| w.contains("stood down")), "the why names the stand-down: {down}");
@@ -2374,19 +2352,8 @@ mod hardening_w3_tests {
         assert_ne!(marked["state"].as_str(), Some("OK"), "a HOLD:-marked row is not OK: {marked}");
         assert!(marked["why"].as_str().is_some_and(|w| w.contains("hold")), "the why names the mark: {marked}");
 
-        for id in ["task/4", "task/5"] {
-            let got = custody.advise("alice", id);
-            assert_eq!(got["state"].as_str(), Some("OK"), "{id} must still advise OK: {got}");
-        }
-
-        // The kept body carries the verdict comment (the hold's evidence) and no plain one; task/6 keeps its
-        // HOLD mark and drops the chatter beside it.
+        // task/6 keeps its HOLD mark and drops the chatter beside it.
         let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
-        let kept = &store_doc["bodies"]["row"]["task/1"]["comments"];
-        assert!(
-            kept.as_array().is_some_and(|c| c.iter().any(|m| m["text"] == "NO CURE. end the row.")),
-            "the verdict comment rides the reading: {kept}"
-        );
         let marked_kept = &store_doc["bodies"]["row"]["task/6"]["comments"];
         assert_eq!(
             marked_kept.as_array().map(Vec::len),

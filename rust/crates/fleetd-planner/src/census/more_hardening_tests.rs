@@ -62,7 +62,6 @@ use super::*;
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: finished subagent transcripts must not stay pinned in the 16 MiB raw
     /// PLANNER_TAIL_CACHE (evicting active subagents across 300+ finished children) nor force
     /// fresh Census callers to re-read multi-MiB dead tails.
     #[test]
@@ -215,7 +214,6 @@ use super::*;
         assert!(asked_told(&[], &live));
     }
 
-    /// danger: stuck: agy_is_running reads full 64 KiB tail_bytes upfront on every cold AGY child transcript instead of probing 4 KiB -> 16 KiB -> tail_bytes
     #[test]
     fn agy_is_running_probes_progressively_before_full_tail_bytes() {
         let dir = std::env::temp_dir().join(format!("census-agy-prog-{}", std::process::id()));
@@ -258,7 +256,7 @@ use super::*;
         );
     }
 
-    /// danger: stuck: `helper_door_rows` called uncached `finished_record` on every silent finished subagent on
+    /// danger: reached-people: `helper_door_rows` called uncached `finished_record` on every silent finished subagent on
     /// every warm call, re-reading 1,000+ `.meta.json` files per seat tick instead of consulting `self.settled`.
     #[test]
     fn helper_door_rows_skips_rereading_settled_finished_metas_on_warm_calls() {
@@ -317,7 +315,6 @@ use super::*;
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: `holders()` skipped running subagents even when `self.tails` already held their live shell
     /// and never cached aged parent-owned shells while any running subagent was skipped, re-scanning finished
     /// transcripts on every tick until blowing `subagent_cap.count_budget_s`.
     #[test]
@@ -424,7 +421,6 @@ use super::*;
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a Claude helper stopped by TaskStop in the parent transcript keeps holding a free-place slot until age-out; SendMessage revives it.
     #[test]
     fn taskstop_in_parent_ends_claude_helper_and_send_message_revives_it() {
         use std::io::Write as _;
@@ -486,7 +482,7 @@ use super::*;
         let _ = fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: a helper whose background command started >64 KiB back must still count live+waiting in Census
+    // danger: reached-people: a helper whose background command started >64 KiB back must still count live+waiting in Census
     // across end_turn via the shared incremental BgStartStore (no wider tail), and release incrementally on append.
     #[test]
     fn bg_start_beyond_64k_holds_in_census_and_releases_incrementally() {
@@ -679,7 +675,6 @@ use super::*;
     }
 
     #[cfg(target_os = "linux")]
-    // danger: stuck: Census holds private ParentStopStore and BgStartStore separate from helperdoor's process-wide caches, double-scanning up to 64 MiB parent transcripts per seat in planner-seatlive and re-scanning cold in every lane-fill-nudge / lane-end Census::default().
     #[test]
     fn census_shares_parent_stop_and_bg_start_caches_with_helperdoor() {
         use std::io::Write as _;

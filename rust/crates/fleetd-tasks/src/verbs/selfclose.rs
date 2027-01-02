@@ -240,6 +240,87 @@ fn commit_exists(git: &Git, repo: &Path, sha: &str) -> bool {
     fleetd_infra::revlist_cache::commit_exists(repo, sha, check)
 }
 
+pub(super) struct Elsewhere {
+    pub sha: String,
+    pub project: String,
+    /// When the commit was made in that checkout, epoch seconds: the landing a SEEN must be younger than.
+    pub landed_at: f64,
+}
+
+/// One checkout a cited commit may stand in beside the live-release one: the folder, the trunk branch its `<repo>@<branch>`
+/// spec names (None: the checkout's own answer, [`on_main`]), and the registered project that owns it (None: `--repo` named
+/// a folder no project registers, which [`landed_elsewhere`] refuses rather than reads).
+struct Candidate {
+    dir: PathBuf,
+    branch: Option<String>,
+    project: Option<String>,
+}
+
+fn candidates(call: &Call<'_>) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    if let Some(named) = call.repo.filter(|r| !r.is_empty()) {
+        out.push(Candidate { dir: PathBuf::from(named), branch: None, project: crate::custodyserve::project_key(call.root, Some(named)) });
+    }
+    if let Some(project) = call.project {
+        for (dir, branch) in commitproof::project_extra_repos(call.root, project, call.union_fab_home) {
+            out.push(Candidate { dir, branch: Some(branch), project: Some(project.to_owned()) });
+        }
+    }
+    out
+}
+
+/// Whether two paths are one checkout: the same real path, or the same git common dir (a lane worktree of the other).
+fn same_checkout(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (crate::vcs::common_of(a), crate::vcs::common_of(b)) {
+        (Some((_, ca)), Some((_, cb))) => ca == cb,
+        _ => false,
+    }
+}
+
+fn landed_elsewhere(call: &Call<'_>, git: &Git, tok: &str, skip: &Path) -> Result<Option<Elsewhere>, String> {
+    let live_project = crate::custodyserve::project_key(call.root, skip.to_str());
+    let mut off_main: Option<(Candidate, String)> = None;
+    for cand in candidates(call) {
+        if same_checkout(&cand.dir, skip) {
+            continue;
+        }
+        if cand.branch.is_none() && live_project.is_some() && cand.project.as_deref() == live_project.as_deref() {
+            continue;
+        }
+        let Ok(full) = commitproof::resolve(&cand.dir, tok, git) else { continue };
+        let on_main = match cand.branch.as_deref() {
+            Some(branch) => {
+                ancestor(git, &cand.dir, &full, &format!("refs/heads/{branch}"))
+                    || ancestor(git, &cand.dir, &full, &format!("refs/remotes/origin/{branch}"))
+            }
+            None => on_main(git, call.root, &cand.dir, &full),
+        };
+        if !on_main {
+            if off_main.is_none() {
+                off_main = Some((cand, full));
+            }
+            continue;
+        }
+        let Some(project) = cand.project else {
+            return Err(format!("`{tok}` stands in {} which no registered project owns", cand.dir.display()));
+        };
+        let Some(landed_at) = liveseen::commit_time(git, &cand.dir, &full) else {
+            return Err(format!("whether `{tok}` is newer than the row is UNKNOWN ({} cannot read when it was made)", cand.dir.display()));
+        };
+        return Ok(Some(Elsewhere { sha: full, project, landed_at }));
+    }
+    // A folder that is no registered project is refused (the row's KEEP), by name, never read past.
+    if let Some((cand, full)) = off_main {
+        let where_in = cand.project.map_or_else(|| format!("{}", cand.dir.display()), |p| format!("{} ({p})", cand.dir.display()));
+        let short: String = full.chars().take(10).collect();
+        return Err(format!("`{tok}` ({short}) is on no main of {where_in}: a commit of another project closes on that project's main"));
+    }
+    Ok(None)
+}
+
 fn named_elsewhere(call: &Call<'_>, own_repo: Option<&str>, git: &Git, live: &str) -> bool {
     let Some(named) = call.repo.filter(|r| !r.is_empty()).map(Path::new) else { return false };
     let chat = commitproof::chat_row_tokens(&call.chat_dir, &call.cited);
@@ -381,11 +462,24 @@ fn verify_live_in(
     });
     let chat_tokens = commitproof::chat_row_tokens(&call.chat_dir, &call.cited);
     let mut shas: Vec<String> = Vec::new();
+    let mut elsewhere: Vec<Elsewhere> = Vec::new();
+    let mut own_judged: Option<String> = None;
     for tok in call.cited.iter().filter(|tok| !chat_tokens.contains(*tok)) {
-        let full = commitproof::resolve(&repo, tok, git)
-            .map_err(|_| format!("`{tok}` is not a valid commit in this repository"))?;
-        if !shas.contains(&full) {
-            shas.push(full);
+        match commitproof::resolve(&repo, tok, git) {
+            Ok(full) => {
+                if !shas.contains(&full) {
+                    shas.push(full);
+                }
+            }
+            Err(_) => match landed_elsewhere(call, git, tok, &repo) {
+                Ok(Some(hit)) => {
+                    if !elsewhere.iter().any(|e| e.sha == hit.sha) {
+                        elsewhere.push(hit);
+                    }
+                }
+                Ok(None) => return Err(format!("`{tok}` is not a valid commit in this repository")),
+                Err(why) => return Err(why),
+            },
         }
     }
     if own_reverted {
@@ -402,10 +496,11 @@ fn verify_live_in(
         let own_full = commitproof::resolve(&repo, own_sha, git)
             .map_err(|_| format!("the row's observed commit `{own_sha}` is not in this live-release repository"))?;
         if !shas.contains(&own_full) && own_is_row(&repo, &own_full, git, call.row, id) {
+            own_judged = Some(own_full.clone());
             shas.push(own_full);
         }
     }
-    if shas.is_empty() {
+    if shas.is_empty() && elsewhere.is_empty() {
         return Err("no commit is cited and the row records none".into());
     }
     for sha in &shas {
@@ -429,9 +524,28 @@ fn verify_live_in(
             None => return Err(format!("whether {short} is newer than {id} is UNKNOWN")),
         }
     }
-    let since = went_live(git, &repo, estate, &shas, live)
-        .ok_or_else(|| "when the commit went live is UNKNOWN (no release in the estate reads as holding it)".to_owned())?;
-    Ok(LiveProof { shas, live: live.to_owned(), since, repo })
+    for hit in &elsewhere {
+        let short: String = hit.sha.chars().take(10).collect();
+        if hit.landed_at < created.floor() {
+            return Err(format!("{short} predates {id}: it cannot be this row's work.{}", abandon_way(call.root, call.row, id)));
+        }
+    }
+    let estate_since = (!shas.is_empty()).then(|| went_live(git, &repo, estate, &shas, live)).flatten();
+    let landed_floor = (!elsewhere.is_empty()).then(|| elsewhere.iter().map(|e| e.landed_at).fold(f64::MIN, f64::max));
+    let since = match (estate_since, landed_floor) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => {
+            return Err("when the commit went live is UNKNOWN (no release in the estate reads as holding it)".to_owned());
+        }
+    };
+    let proof_shas: Vec<String> = shas
+    .iter()
+    .filter(|sha| Some(*sha) != own_judged.as_ref().filter(|_| !elsewhere.is_empty()))
+    .cloned()
+    .chain(elsewhere.iter().map(|e| e.sha.clone()))
+    .collect();
+    Ok(LiveProof { shas: proof_shas, live: live.to_owned(), since, repo })
 }
 
 fn on_main(git: &Git, root: &Path, repo: &Path, sha: &str) -> bool {
@@ -587,6 +701,8 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
     let repo = resolve_repo(call, own.map(|(r, _)| r), &git, &live)?;
     let chat_tokens = commitproof::chat_row_tokens(&call.chat_dir, &call.cited);
     let mut shas: Vec<String> = Vec::new();
+    let mut elsewhere: Vec<Elsewhere> = Vec::new();
+    let mut own_judged: Option<String> = None;
     let mut missing: Vec<String> = Vec::new();
     for tok in call.cited.iter().filter(|tok| !chat_tokens.contains(*tok)) {
         match commitproof::resolve(&repo, tok, &git) {
@@ -595,11 +711,17 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
                     shas.push(full);
                 }
             }
-            Err(_) => {
-                missing.push(format!(
+            Err(_) => match landed_elsewhere(call, &git, tok, &repo) {
+                Ok(Some(hit)) => {
+                    if !elsewhere.iter().any(|e| e.sha == hit.sha) {
+                        elsewhere.push(hit);
+                    }
+                }
+                Ok(None) => missing.push(format!(
                     "a valid commit in this repository (`{tok}` is not a commit here; if it is a chat message id, cite it as `chat:{tok}`)"
-                ));
-            }
+                )),
+                Err(why) => missing.push(why),
+            },
         }
     }
     if own_reverted {
@@ -615,14 +737,15 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
     } else if let Some((_, own_sha)) = own {
         let own_full = commitproof::resolve(&repo, own_sha, &git).ok()?;
         if !shas.contains(&own_full) && own_is_row(&repo, &own_full, &git, call.row, id) {
+            own_judged = Some(own_full.clone());
             shas.push(own_full);
         }
     }
     let mut waits: Option<String> = None;
     let mut since = None;
-    if shas.is_empty() {
+    if shas.is_empty() && elsewhere.is_empty() {
         if missing.is_empty() {
-            if call.inline_seen.and_then(|(_, note)| crate::text::seen_tail(note)).is_some_and(|tail| !hexes(tail).is_empty()) {
+            if call.inline_seen.and_then(|(_, note)| crate::text::seen_tail(note)).is_some_and(|tail| hexes(tail).iter().any(|t| commitproof::resolve(&repo, t, &git).is_ok())) {
                 return Some(Err(format!("{id} is not closed. {BEFORE_SEEN}")));
             }
             missing.push("a commit of this row (none is cited and the row records none)".into());
@@ -656,9 +779,21 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
                             None => missing.push(format!("whether {short} is newer than the row is UNKNOWN")),
                         }
                     }
+                    for hit in &elsewhere {
+                        let short: String = hit.sha.chars().take(10).collect();
+                        if hit.landed_at < created.floor() {
+                            missing.push(format!("a commit newer than the row ({short} predates {id})"));
+                        }
+                    }
                 }
             }
-            since = went_live(&git, &repo, &estate, &shas, &live);
+            let estate_since = (!shas.is_empty()).then(|| went_live(&git, &repo, &estate, &shas, &live)).flatten();
+            let landed = (!elsewhere.is_empty()).then(|| elsewhere.iter().map(|e| e.landed_at).fold(f64::MIN, f64::max));
+            since = match (estate_since, landed) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
             if since.is_none() {
                 missing.push("when the commit went live is UNKNOWN (no release in the estate reads as holding it)".into());
             }
@@ -689,19 +824,42 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
     }
     if waits.is_none() && missing.is_empty() {
         let since = since?;
+        let proof_shas: Vec<String> = shas
+        .iter()
+        .filter(|sha| Some(*sha) != own_judged.as_ref().filter(|_| !elsewhere.is_empty()))
+        .cloned()
+        .chain(elsewhere.iter().map(|e| e.sha.clone()))
+        .collect();
+        let found_in: Vec<String> = elsewhere.iter().map(|e| e.project.clone()).collect();
+        let mut base = json!({"sha": proof_shas[0], "shas": proof_shas, "live": live});
+        if !found_in.is_empty() {
+            base["found_in"] = Value::Array(found_in.into_iter().map(Value::from).collect());
+        }
+        let with = |extra: Vec<(&str, Value)>| {
+            let mut value = base.as_object().unwrap().clone();
+            for (key, val) in extra {
+                value.insert(key.to_owned(), val);
+            }
+            Value::Object(value)
+        };
         let (value, look_event) = if let Some((seen_by, seen_at)) = seen {
-            (json!({"sha": shas[0], "shas": shas, "live": live, "seen_by": seen_by, "seen_at": seen_at}), None)
+            (with(vec![("seen_by", json!(seen_by)), ("seen_at", json!(seen_at))]), None)
         } else if let Some((ns_by, ns_at, event)) = not_seen_event {
             (
-                json!({"sha": shas[0], "shas": shas, "live": live, "not_seen_by": ns_by, "not_seen_at": ns_at, "look_event": event}),
+                with(vec![("not_seen_by", json!(ns_by)), ("not_seen_at", json!(ns_at)), ("look_event", json!(event))]),
                 Some(event),
             )
         } else {
             return None;
         };
-        return Some(Ok(Judged { value, shas, since, repo, look_event }));
+        return Some(Ok(Judged { value, shas: proof_shas.clone(), since, repo, look_event }));
     }
-    let close = ready_command(&Map::from_iter([("id".to_owned(), json!(id))]), shas.first().map(String::as_str), Some(SEEN_BLANK), None);
+    let close = ready_command(
+        &Map::from_iter([("id".to_owned(), json!(id))]),
+        shas.first().map(String::as_str).or_else(|| elsewhere.first().map(|e| e.sha.as_str())),
+        Some(SEEN_BLANK),
+        None,
+    );
     let look = format!(
         "fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'"
     );
@@ -887,6 +1045,9 @@ mod tests {
         assert!(why.contains("work commit") && why.contains("before SEEN:"), "{why}");
         assert!(!why.contains("--abandon") && !why.contains("fab task close") && !why.contains("FULL-SHA"), "{why}");
         assert!(super::super::close::faults_the_note(&why), "would append a guessed Ready command: {why}");
+        // A job number is hex too, and no commit: nothing landed, so the way out without one is still named.
+        let job = close("SEEN: I ran `fab job log job_07128f8022f9b738dffc5c59`, it said \"ok\"").err().unwrap();
+        assert!(job.contains("--abandon") && !job.contains(BEFORE_SEEN), "{job}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

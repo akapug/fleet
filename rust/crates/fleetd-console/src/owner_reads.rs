@@ -3,10 +3,11 @@
 //! Every file read uses `fleetd_infra::fs::open_no_follow` with an explicit byte bound and
 //! propagates errors rather than failing open. Secrets and credentials are never echoed.
 
-use crate::backing::{read_cached_bounded_bytes, read_json_document, ReadError};
+use crate::backing::{read_cached_bounded_bytes, read_json_document, read_json_document_bytes, ReadError};
 use crate::settings::ConsoleSettings;
 use crate::decisions::DecisionStore;
-use fleetd_chat::rows::read_checked;
+use crate::pages_b2::sv as s_of;
+use fleetd_chat::rows::read_checked_render;
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::configwrite;
@@ -44,26 +45,19 @@ const REBOOT_PRESETS: [(&str, &str, &str); 3] = [
 pub(crate) struct ToggleSpec {
     pub(crate) name: &'static str,
     pub(crate) key: &'static str,
-    pub(crate) on_str: Option<&'static str>,
     default_bool: bool,
-    default_str: Option<&'static str>,
     producers: &'static [&'static str],
 }
 
-pub(crate) const TOGGLES: [ToggleSpec; 13] = [
-    ToggleSpec { name: "headline", key: "away.ending_mode", on_str: Some("headline"), default_bool: false, default_str: Some("headline"), producers: &["hooks:away"] },
-    ToggleSpec { name: "stop_ending", key: "away.ending_enforced", on_str: None, default_bool: true, default_str: None, producers: &["hooks:away"] },
-    ToggleSpec { name: "notifications", key: "alive.notifications", on_str: None, default_bool: false, default_str: None, producers: &["owner-notify"] },
-    ToggleSpec { name: "mood", key: "alive.mood", on_str: None, default_bool: true, default_str: None, producers: &["seats:verbs", "bones:mood"] },
-    ToggleSpec { name: "teammates", key: "alive.teammates", on_str: None, default_bool: false, default_str: None, producers: &["bones:feedback"] },
-    ToggleSpec { name: "statusline", key: "alive.statusline", on_str: None, default_bool: false, default_str: None, producers: &["seat-hooks"] },
-    ToggleSpec { name: "feedback", key: "alive.feedback", on_str: None, default_bool: true, default_str: None, producers: &["queue-pull"] },
-    ToggleSpec { name: "culture_store", key: "inject.enabled", on_str: None, default_bool: true, default_str: None, producers: &["hooks:whisper"] },
-    ToggleSpec { name: "actuators", key: "actuators.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
-    ToggleSpec { name: "actuators.learn", key: "actuators.learn.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
-    ToggleSpec { name: "actuators.repeat_ask", key: "actuators.repeat_ask.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
-    ToggleSpec { name: "actuators.friction", key: "actuators.friction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
-    ToggleSpec { name: "actuators.compaction", key: "actuators.compaction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["hooks:compaction"] },
+pub(crate) const TOGGLES: [ToggleSpec; 8] = [
+    ToggleSpec { name: "notifications", key: "alive.notifications", default_bool: false, producers: &["owner-notify"] },
+    ToggleSpec { name: "mood", key: "alive.mood", default_bool: true, producers: &["seats:verbs", "bones:mood"] },
+    ToggleSpec { name: "teammates", key: "alive.teammates", default_bool: false, producers: &["bones:feedback"] },
+    ToggleSpec { name: "statusline", key: "alive.statusline", default_bool: false, producers: &["seat-hooks"] },
+    ToggleSpec { name: "feedback", key: "alive.feedback", default_bool: true, producers: &["queue-pull"] },
+    ToggleSpec { name: "culture_store", key: "inject.enabled", default_bool: true, producers: &["hooks:whisper"] },
+    ToggleSpec { name: "actuators", key: "actuators.enabled", default_bool: true, producers: &["actuators:learn"] },
+    ToggleSpec { name: "actuators.compaction", key: "actuators.compaction.enabled", default_bool: true, producers: &["hooks:compaction"] },
 ];
 
 pub const UNREAD_SWITCHES: [&str; 3] = ["actuators.learn", "actuators.repeat_ask", "actuators.friction"];
@@ -96,30 +90,41 @@ pub(crate) fn read_api(store: &DecisionStore, path: &str, param: &str) -> Option
     Some(res)
 }
 
+/// The owner-door words a bounded read's failure reads as; `read_regular` and `read_json_opt` share them
+/// (`NotFound` is each caller's own `Ok(None)`, never a word here).
+fn read_failure_words(path: &Path, max_bytes: usize, e: ReadError) -> String {
+    match e {
+        ReadError::TooLarge => format!("{} exceeds {max_bytes} byte limit", path.display()),
+        ReadError::Io(inner) if inner.contains("not a regular file") => {
+            format!("{} is not a regular file", path.display())
+        }
+        other => format!("cannot read {}: {other}", path.display()),
+    }
+}
+
 pub(crate) fn read_regular(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     match read_cached_bounded_bytes(path, max_bytes) {
         Ok(arc) => Ok(Some(arc.to_vec())),
         Err(ReadError::NotFound) => Ok(None),
-        Err(ReadError::TooLarge) => Err(format!("{} exceeds {max_bytes} byte limit", path.display())),
-        Err(ReadError::Io(e)) if e.contains("not a regular file") => {
-            Err(format!("{} is not a regular file", path.display()))
-        }
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        Err(e) => Err(read_failure_words(path, max_bytes, e)),
     }
 }
 
 pub(crate) fn read_json_opt(path: &Path, max_bytes: usize) -> Result<Option<(Value, Vec<u8>)>, String> {
-    let Some(bytes) = read_regular(path, max_bytes)? else { return Ok(None) };
-    let val: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("{} invalid JSON: {e}", path.display()))?;
-    Ok(Some((val, bytes)))
+    match read_json_document_bytes(path, max_bytes) {
+        Ok((val, bytes)) => Ok(Some((val, bytes.to_vec()))),
+        Err(ReadError::NotFound) => Ok(None),
+        Err(ReadError::Shape(why)) => Err(format!("{} invalid JSON: {why}", path.display())),
+        Err(e) => Err(read_failure_words(path, max_bytes, e)),
+    }
 }
 
 pub(crate) fn read_settings_map(store: &DecisionStore) -> Result<Map<String, Value>, String> {
     let path = store.global_dir().join("settings.json");
     match read_json_opt(&path, store.max_bytes())? {
         None => Ok(Map::new()),
-        Some((Value::Object(mut map), _)) => {
+        Some((Value::Object(map), _)) => {
+            let mut map = fleetd_infra::settings_until::until_view(&map, fleetd_infra::time::now_epoch());
             fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::settings_read::shipped_fleet_json());
             Ok(map)
         }
@@ -171,10 +176,6 @@ pub(crate) fn valid_word_token(s: &str) -> bool {
     !b.is_empty() && b.len() <= 64 && b[0].is_ascii_alphanumeric()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         && !s.contains("..")
-}
-
-fn s_of<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
 /// The inventory's rows by id and its revision. The inventory is stored as a map by short name (`fleet accounts set`; 28
@@ -1013,7 +1014,7 @@ fn read_task_notes(store: &DecisionStore, raw_id: &str) -> Result<Value, (u16, S
     let meld = if let Some(num) = tid.strip_prefix("task/").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
         let project = row.get("project").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("fleet");
         let room = format!("{project}-{num}");
-        let checked = read_checked(&ChatStore::new(store.chat_dir(), store.state_root()).with_settings_root(store.global_dir()), &room);
+        let checked = read_checked_render(&ChatStore::new(store.chat_dir(), store.state_root()).with_settings_root(store.global_dir()), &room);
         let total = checked.rows.len();
         let lines: Vec<Value> = checked.rows[total.saturating_sub(20)..].iter().map(|r| {
             json!({"id": r.get("id").cloned().unwrap_or(Value::Null), "ts": r.get("ts").cloned().unwrap_or(Value::Null),
@@ -1036,9 +1037,8 @@ pub(crate) fn toggle_rows<'s>(settings: &Map<String, Value>, product: Option<&Pr
 fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool, ()>, cat_default: Option<Value>) -> Value {
     // No override saved: the catalog entry's own default is the switch's state; the compiled-in
     // value is only the fallback when the catalog cannot be read.
-    let raw = settings.get(spec.key).cloned().or(cat_default).unwrap_or_else(|| spec.default_str.map_or(Value::Bool(spec.default_bool), |s| json!(s)));
-    let enabled = if let Some(on_str) = spec.on_str { raw.as_str().map(|s| s == on_str).ok_or(()) }
-    else { raw.as_bool().ok_or(()).and_then(|b| if spec.name.starts_with("actuators.") { ga.map(|g| b && g) } else { Ok(b) }) };
+    let raw = settings.get(spec.key).cloned().or(cat_default).unwrap_or(Value::Bool(spec.default_bool));
+    let enabled = raw.as_bool().ok_or(()).and_then(|b| if spec.name.starts_with("actuators.") { ga.map(|g| b && g) } else { Ok(b) });
     match enabled {
         Ok(en) => json!({"key": spec.key, "value": raw, "enabled": en, "status": "observed", "producer": spec.producers}),
         Err(()) => json!({"key": spec.key, "value": Value::Null, "enabled": Value::Null, "status": "UNKNOWN"}),

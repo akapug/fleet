@@ -1,5 +1,76 @@
 use super::*;
 
+// danger: lost-data: neither a named file nor a replay of the previous carry is this fold's delivery.
+#[test]
+fn missing_lane_18766_is_not_rescued_by_the_intended_carry() {
+    let dir = std::env::temp_dir().join(format!("g5-lane-18766-{}", std::process::id()));
+    let front = dir.join("front");
+    for p in [store_dir(&dir), store_dir(&front)] { std::fs::create_dir_all(p).unwrap(); }
+    std::fs::write(dir.join(".state/panetyped.jsonl"), "").unwrap();
+    let now = fleetd_infra::time::now_epoch().floor();
+    let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(now as i64 - 120, 0).unwrap().to_string();
+    let tp = dir.join("sess.jsonl");
+    let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"f","timestamp":stamp});
+    let summary = json!({"type":"user","uuid":"sum","timestamp":stamp,"isCompactSummary":true,"message":{"content":"See sess.saved.carry.full.txt"}});
+    let witness = "WITNESS: session=sess epoch=2";
+    let full = "Your open lanes, read from git just now:\n- blue-long in /work/blue-long: nothing unsaved\n- blue in /work/blue: one change";
+    let short = full.lines().take(2).collect::<Vec<_>>().join("\n");
+    let hook = |text: &str| json!({"type":"attachment","timestamp":stamp,"attachment":{"type":"hook_additional_context","hookEvent":"SessionStart","hookName":"SessionStart:compact","content":[text]}});
+    let old = hook(&format!("{full}\nWITNESS: session=sess epoch=1"));
+    std::fs::write(store_dir(&dir).join("sess.saved.carry.full.txt"), full).unwrap();
+    std::fs::write(store_dir(&dir).join("sess.manifest.json"), json!({"seat":"synthetic", "transcript_path":tp}).to_string()).unwrap();
+    let score = json!({"seat":"synthetic","session_id":"sess","fold_id":"f","scored_at":now-110.0,"status":"ok",
+        "alignment":{"pre_lanes":["blue-long","blue"],"receipt":fleetd_seats::carry::fold_receipt(witness)},
+        "fidelity":{"obligations_known":true,"obligations_kept":0,"obligations_total":0,"relayed_kept":0,"relayed_total":0}});
+    std::fs::write(store_dir(&front).join("scores.jsonl"), format!("{score}\n")).unwrap();
+    let check = |text: &str| {
+        let current = hook(&format!("{text}\n{witness}"));
+        std::fs::write(&tp, format!("{boundary}\n{summary}\n{old}\n{current}\n")).unwrap();
+        run(&front, &dir, &Knobs::of(&|_| Value::Null), &|| Some(Vec::new()), now).unwrap()
+    };
+    let lost = check(&short);
+    assert_eq!(lost["state"], "bad", "{lost}");
+    assert!(lost["owed"][0]["what"][0].as_str().unwrap().contains("(blue)"));
+    let settings = BTreeMap::from([("seats.integrator_seat".into(), json!("lead"))]);
+    let env = crate::settle::record::Env { global_dir: &dir, state_root: &front, settings: &settings, home: None };
+    let chat = front.join("chat");
+    let store = fleetd_chat::store::resolve_chat_store(&dir, Some((&chat, &front)));
+    let room = |to: &str| store.room_path(&fleetd_chat::store::dm_room(to));
+    let unread = on_delivery(&env, &score, "missing-file", Some(&chat));
+    assert_eq!(unread["state"], "unknown");
+    assert!(unread["line"].as_str().unwrap().contains("not read: its transcript does not open"));
+    // Fault injection: substituting the intended file for the received text falsely clears both lanes.
+    let intended = std::fs::read_to_string(store_dir(&dir).join("sess.saved.carry.full.txt")).unwrap();
+    let whole = check(&intended);
+    assert_eq!(whole["state"], "good", "{whole}");
+    assert_eq!(whole["owed"], json!([]));
+    let complete = on_delivery(&env, &score, tp.to_str().unwrap(), Some(&chat));
+    assert_eq!(complete["state"], "good", "{complete}");
+    assert!(!room("synthetic").exists() && !room("lead").exists());
+    let named = format!("{short}\nMore open lanes: blue-long blue");
+    assert_eq!(check(&named)["state"], "good");
+    let clipped = crate::powercompact::lanes::beside_rows(&named, &[], "", named.len() - 1);
+    assert!(clipped.len() < named.len());
+    assert_eq!(check(&clipped)["state"], "bad");
+    assert_eq!(check(&format!("{short}\n\nMore open lanes: blue"))["state"], "bad");
+    check(&short);
+    let mut staged = score.clone();
+    staged["asked_at"] = json!(now - 121.0);
+    let effect = crate::effects::ValidatedEffect::from_value(&json!({"op":crate::powercompact::SCORE,"args":{"row":staged,"transcript":tp}})).unwrap();
+    let scores = store_dir(&front).join("scores.jsonl");
+    std::fs::write(&scores, "").unwrap();
+    for _ in 0..2 { crate::powercompact::settle_score(&env, Some(&chat), &effect, std::time::Duration::ZERO); }
+    let logged: Value = serde_json::from_slice(&std::fs::read(scores).unwrap()).unwrap();
+    assert_eq!(logged["check"]["state"], "bad", "{logged}");
+    assert_eq!(logged["check"]["notified"], json!(["synthetic", "lead"]), "{logged}");
+    for to in ["synthetic", "lead"] {
+        let rows = std::fs::read_to_string(room(to)).unwrap();
+        assert_eq!(rows.lines().count(), 1);
+        assert!(rows.contains("1 of 2 open lanes missing (blue)") && !rows.contains("one change"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // danger: lost-data: a failed pending read must not certify that no promises were lost.
 #[test]
 fn retention_18232_daily_verdict_distinguishes_empty_unknown_and_loss() {
@@ -134,7 +205,7 @@ fn compact_identity_collision_reply_marks() {
 }
 
 
-// danger: false-green: a later healthy helper fold must not overwrite an earlier failing short fold's id, timestamp, session, or line ratio.
+// danger: lost-data: a later healthy helper fold must not overwrite an earlier failing short fold's id, timestamp, session, or line ratio.
 #[test]
 fn helper_pass_attributes_short_fold_not_later_healthy_fold() {
     let dir = std::env::temp_dir().join(format!("g5-pc-helper-attr-{}", std::process::id()));
@@ -390,7 +461,7 @@ fn helper_orders_reworded_boundary_lines_still_count_returned() {
         "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
         "COUNT MODE: write no prose between tool calls.",
         "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.",
-        "Ask your parent (a person too): fleet dm demord-claude 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.",
+        "Ask your parent (a person too): fleet dm demotd-claude 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.",
     ];
     let dropped = ["Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers."];
     for (seat, sess, agent, ord, back) in [
@@ -414,4 +485,49 @@ fn helper_orders_reworded_boundary_lines_still_count_returned() {
     assert!(short && all.of == 3 && all.whole == 2 && all.lines == (9, 12), "expected 4+4+1=9 of 12 lines back: lines={:?} findings={findings:?}", all.lines);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["seat"].as_str(), Some("seat-drop"), "{findings:?}");
+}
+
+#[test]
+fn held_turns_with_a_known_boundary_offset_reads_only_its_span() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("g5-held-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pad = format!("{}\n", json!({"type":"progress","pad":"p".repeat(4000)}));
+    let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"fold-x",
+        "timestamp":"2026-12-31T00:00:00Z",
+        "compactMetadata":{"preservedMessages":{"uuids":["keep-1"]}}}).to_string() + "\n";
+    let mut body = String::new();
+    let mut written = 0u64;
+    while written < 10 * 1024 * 1024 {
+        body.push_str(&pad);
+        written += pad.len() as u64;
+    }
+    let off = body.len() as u64;
+    body.push_str(&boundary);
+    while body.len() < 20 * 1024 * 1024 {
+        body.push_str(&pad);
+    }
+    let make = |name: &str| {
+        let p = dir.join(name);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        p
+    };
+    let cold_path = make("cold.jsonl");
+    let hint_path = make("hint.jsonl");
+    let r0 = fleetd_infra::proc::thread_read_mark();
+    let (cold_kept, cold_replayed) = held_turns(&cold_path, "fold-x", None);
+    let cold_read = fleetd_infra::proc::thread_read_delta(r0).unwrap_or(0);
+    let r1 = fleetd_infra::proc::thread_read_mark();
+    let (hint_kept, hint_replayed) = held_turns(&hint_path, "fold-x", Some(off));
+    let hint_read = fleetd_infra::proc::thread_read_delta(r1).unwrap_or(0);
+    assert!(cold_kept.contains("keep-1"), "the boundary's preserved words are held: {cold_kept:?}");
+    assert_eq!((hint_kept, hint_replayed), (cold_kept, cold_replayed), "the hint changes no answer");
+    eprintln!("held_turns 20 MiB, boundary 10 MiB deep: cold={cold_read} B hinted={hint_read} B");
+    assert!(
+        hint_read + (4 << 20) < cold_read,
+        "hinted held_turns read {hint_read} B vs cold {cold_read} B — the known offset must size the window, not the bound"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

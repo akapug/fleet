@@ -61,6 +61,3 @@ pub fn is_protected(path: &Path, fences_list: &[PathBuf]) -> bool {
 pub fn refusal(path: &Path, configured: Option<&[String]>) -> Option<String> {
     is_protected(path, &fences(configured)).then(|| format!("PROTECTED {} ({PROTECTED_PATHS_KEY})", path.display()))
 }
-
-/// Guard a removal/move site: returns `Err("PROTECTED <path> (gc.protected_paths)")` when blocked.
-pub fn guard(path: &Path, configured: Option<&[String]>) -> Result<(), String> { refusal(path, configured).map_or(Ok(()), Err) }

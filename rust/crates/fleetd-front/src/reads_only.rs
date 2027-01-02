@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 const OPS: &[&str] = &["chat.read", "chat.rooms", "chat.search", "seats.list", "session.whoami", "task.health", "task.list", "task.show", "team.read"];
 /// Of `cli.run`, without the product's name, and how many words may follow: `seat mood NAME` reads, `seat mood set WORD` writes.
 const WORDS: &[(&str, usize)] = &[
-    ("capacity board", 0), ("land where", 8), ("projects", 0), ("projects list", 1), ("projects say", 0), ("q lands", 0), ("q main", 0), ("q stack", 0),
+    ("capacity board", 0), ("land where", 8), ("projects", 0), ("projects list", 1), ("projects say", 1), ("q lands", 0), ("q main", 0), ("q stack", 0),
     ("release follow status", 0), ("release proofs", 0), ("seat board", 0), ("seat helpers", 1), ("seat list", 0), ("seat mood", 1), ("seat who", 1), ("team", 1),
 ];
 /// The options that choose what is read, and of these the ones whose next word is their value.

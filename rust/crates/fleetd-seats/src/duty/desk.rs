@@ -34,15 +34,17 @@ const START_SHARE: f64 = 0.5;
 /// What one home's move needs before the flip's pass would be cut short: no home is begun with less left.
 const PASS_RESERVE: Duration = Duration::from_secs(60);
 
+fn is_same_seat(duty: &SeatsDuty, seat: &str, name: &str) -> bool {
+    name.eq_ignore_ascii_case(seat) || matches!(duty.current_name_of()(name), Some(Ok(now)) if now.eq_ignore_ascii_case(seat))
+}
+
 /// Why fleet leaves `seat`'s home at `path` unread, or None when it is judged as any other.
 fn unread(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path) -> Option<&'static str> {
     if super::observations::is_remote_node(record) { return Some("its home is on another node"); }
     if !record.contains_key(super::expertwake::MARK) { return None; }
     let under_seats = path.parent().and_then(Path::file_name).is_some_and(|n| n == "seats");
     let leaf = path.file_name().and_then(|n| n.to_str());
-    let own_tree = under_seats && leaf.is_some_and(|n| {
-        n == seat || matches!(duty.current_name_of()(n), Some(Ok(now)) if now.eq_ignore_ascii_case(seat))
-    });
+    let own_tree = under_seats && leaf.is_some_and(|n| is_same_seat(duty, seat, n));
     (!own_tree).then_some("an expert in a folder that is not its own tree")
 }
 
@@ -79,8 +81,9 @@ fn ask(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path, w
         let (mains, helpers) = census.rows.iter().filter(|r| own.contains(&r.pid)).partition::<Vec<_>, _>(|r| when != When::Start && !r.child);
         desk::Harness { mains: mains.iter().map(|r| r.pid).collect(), helpers: helpers.iter().map(|r| r.pid).collect() }
     };
+    let same_seat = |name: &str| is_same_seat(duty, seat, name);
     let turn_over = || when != When::Release || turn_over(duty, seat, record, &duty.walk_census_cached(), &mut duty.beacon_facts_pass());
-    Some(desk::refresh(&Ask { turn_over: &turn_over, settings: &settings, global_dir: &duty.global_dir, seat, record, path, proc_root: &duty.proc_root, shared: &shared, harness: &harness, when, dry,
+    Some(desk::refresh(&Ask { turn_over: &turn_over, settings: &settings, global_dir: &duty.global_dir, seat, same_seat: &same_seat, record, path, proc_root: &duty.proc_root, shared: &shared, harness: &harness, when, dry,
         until: until.map_or(end, |u| u.min(end)) }))
 }
 

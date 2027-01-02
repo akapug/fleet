@@ -162,7 +162,7 @@ fn standing_project(duty: &SeatsDuty, folder: &str, seat: &str) -> Option<String
 }
 
 fn seat_of(topic: &str) -> String {
-    format!("expert-{}", crate::expert_demotb::slug(topic))
+    format!("expert-{}", crate::expert_demovb::slug(topic))
 }
 
 fn renamed_expert_seat(duty: &SeatsDuty, topic: &str, sid: &str) -> Option<String> {
@@ -493,12 +493,22 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         }
     };
     let warmth = match crate::expert_fork::read_warmth(&transcript, now, k.ask_warm_ttl_s, false) { Ok(w) => w, Err(why) => return refuse(why) };
-    // Claude Code finds a session by the folder it is resumed from: explicit --cwd, else the conversation's own.
-    let mut cwd = match asked_cwd.clone().or_else(|| warmth.cwd.clone()).or_else(|| said("session_cwd").or_else(|| said("repo")).map(str::to_owned)).filter(|d| Path::new(d).is_dir()) {
+    let seat = renamed_expert_seat(duty, &topic, &sid).unwrap_or_else(|| seat_of(&topic));
+    // Claude Code finds a session by the folder it is resumed from: explicit --cwd, else the conversation's own, else the
+    // folder the seat record names (where a moved seat's record points), else session_cwd or repo — but only where
+    // warmth.cwd is None, never in place of a folder the conversation itself names.
+    let record_worktree = duty.register().get_map(&seat).ok().flatten()
+        .and_then(|rec| rec.get("worktree").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_owned))
+        .filter(|d| Path::new(d).is_dir());
+    let mut cwd = match asked_cwd.clone()
+        .or_else(|| warmth.cwd.clone().filter(|d| Path::new(d).is_dir()))
+        .or(record_worktree)
+        .or_else(|| warmth.cwd.is_none().then(|| said("session_cwd").or_else(|| said("repo")).map(str::to_owned)).flatten())
+        .filter(|d| Path::new(d).is_dir())
+    {
         Some(d) => d,
         None => return refuse(format!("the folder session {sid} ran in is not there")),
     };
-    let seat = renamed_expert_seat(duty, &topic, &sid).unwrap_or_else(|| seat_of(&topic));
     // A pack nobody has asked yet begins a conversation of its own under a new id: Claude Code keeps a resumed one on
     // the tools its transcript began with, and a pack began with none of today's.
     let born = if warmth.last_request.is_none() { match experts::pack_text(&transcript) { Ok(text) => text, Err(why) => return refuse(why) } } else { None };
@@ -509,7 +519,8 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     // A thin memory is no expert: refused before anything starts. Where cv was found to hold nothing, there is nothing to fill.
     let born_tokens = born.as_ref().map(|text| (text.len() / 4) as i64);
     let holds_nothing = row.get("recall").and_then(|r| r.get("found")).and_then(Value::as_i64) == Some(0);
-    let thin_memory = born_tokens.filter(|t| *t < k.seed_floor_tokens && !holds_nothing).map(|tokens| {
+    let of_subject = row.get("recall").and_then(|r| r.get("subject")).and_then(Value::as_bool) == Some(true);
+    let thin_memory = born_tokens.filter(|t| *t < k.seed_floor_tokens && !holds_nothing && !of_subject).map(|tokens| {
         let words: Vec<&str> = row.get("recall").and_then(|r| r.get("words")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let words = if words.is_empty() { "W1,W2".to_owned() } else { format!("{},MORE", words.join(",")) };
         let repo = said("repo").map(|r| format!(" --repo {r}")).unwrap_or_default();
@@ -545,7 +556,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
             if let Some(repo) = repo_trusted {
                 cwd = repo.to_owned();
             } else {
-                match duty.pane_trust_refusal(home_path, Path::new(&trust_dir), None) {
+                match duty.pane_trust_refusal(home_path, Path::new(&trust_dir), None, None) {
                     Ok(Some(why)) => return refuse(why),
                     Err(err) => return refuse(format!("its folder trust did not read: {err}")),
                     Ok(None) => {}
@@ -602,7 +613,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         turn.push_str(note);
     }
     let run_sid = if born.is_some() { crate::fold::uuid4() } else { sid.clone() };
-    let memory_file = crate::expert_demotb::path(&duty.global_dir, &topic);
+    let memory_file = crate::expert_demovb::path(&duty.global_dir, &topic);
     if born.is_some() {
         turn = format!("FIRST read {} whole, in parts small enough that nothing is cut: it is your memory, and this conversation holds it from then on.\n\n{turn}", memory_file.display());
     }
@@ -631,7 +642,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     if let (Some((room, _)), true) = (&own_room, trust_at.is_some()) {
         let made = crate::seattree::plan_room_make(room).and_then(|plan| crate::seattree::make_room(&plan));
         if let Err(why) = made { return refuse(format!("its own folder {room} could not be made ({why}); name one with --cwd")); }
-        match duty.pane_trust_refusal(home_path, Path::new(room), None) {
+        match duty.pane_trust_refusal(home_path, Path::new(room), None, None) {
             Ok(None) => {}
             Ok(Some(why)) => return refuse(why),
             Err(err) => return refuse(format!("its folder trust did not read: {err}")),
@@ -679,7 +690,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         return refuse(format!("could not cap {seat} at width {EXPERT_WIDTH}: {why}"));
     }
     if let Some(text) = &born {
-        if let Err(why) = crate::expert_demotb::keep(&duty.global_dir, &topic, text) { return refuse(why); }
+        if let Err(why) = crate::expert_demovb::keep(&duty.global_dir, &topic, text) { return refuse(why); }
     }
     let (prev_config_home, prev_state, prev_transcript, prev_born_of) = (
         row.get("config_home").cloned(),
@@ -965,7 +976,6 @@ mod tests {
         (root, duty)
     }
 
-    // danger: stuck: an expert woken for a goal that never ends itself runs for ever unless its window stops it.
     #[test]
     fn an_awake_expert_is_stopped_once_its_window_has_passed() {
         let (root, duty) = duty_over("sleep", true, Census::default());
@@ -1002,10 +1012,10 @@ mod tests {
         let again = run(&["expert-land", "--stays"]);
         assert!(again.rc == 0 && again.lines.join(" ").contains("no expert"), "{:?}", again.lines);
         width(json!(["claude=16", "expert-land=8"]));
-        let renamed = run(&["--rename", "expert-land", "fleet-demolc-expert", "--apply"]);
+        let renamed = run(&["--rename", "expert-land", "fleet-demomc-expert", "--apply"]);
         assert_eq!(renamed.rc, 0, "{:?}", renamed.lines);
-        assert_eq!(duty.register().get_map("fleet-demolc-expert").unwrap().unwrap()["session"], json!(SID));
-        assert_eq!(widths(), json!(["claude=16", "fleet-demolc-expert=8"]), "{:?}", renamed.lines);
+        assert_eq!(duty.register().get_map("fleet-demomc-expert").unwrap().unwrap()["session"], json!(SID));
+        assert_eq!(widths(), json!(["claude=16", "fleet-demomc-expert=8"]), "{:?}", renamed.lines);
         let _ = std::fs::remove_dir_all(root);
 
     }
@@ -1330,7 +1340,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // danger: stuck: a wake whose own `seat add` is refused wakes nobody, ever.
+    // danger: refusal: a wake whose own `seat add` is refused wakes nobody, ever.
     #[test]
     fn a_wake_records_its_seat_through_the_ordinary_add() {
         let (root, duty) = duty_over("adds", false, Census::default());
@@ -1434,7 +1444,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // danger: stuck: opening an expert in a folder its login home does not trust strands the pane on Claude Code's trust page
+    // danger: login: opening an expert in a folder its login home does not trust strands the pane on Claude Code's trust page
     #[test]
     fn an_open_in_an_untrusted_folder_refuses_before_opening_a_pane_and_names_a_trusted_one() {
         let (root, duty) = duty_over("untrusted-open", false, Census::default());
@@ -1827,7 +1837,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // danger: stuck: when session-experts.json says awake but the seat record lost its expert mark, sleep_ended_experts must stop the seat instead of silently removing awake
+    // danger: reached-people: when session-experts.json says awake but the seat record lost its expert mark, sleep_ended_experts must stop the seat instead of silently removing awake
     #[test]
     fn an_awake_row_whose_seat_record_lost_its_expert_mark_is_stopped_not_forgotten() {
         let (root, duty) = duty_over("missing-mark", true, Census::default());
@@ -1843,7 +1853,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // danger: stuck: a resume of a marked expert seat must preserve its expert mark so sleep_ended_experts still stops it at until
     #[test]
     fn a_resume_of_a_marked_expert_seat_keeps_its_expert_mark() {
         let (root, duty, _host) = launchable_expert_estate("resume-keeps-mark");
@@ -1859,7 +1868,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // danger: stuck: calling sleep_ended_experts with global_dir instead of fleetd-front state_root silently dropped awake without finding or stopping the seat
+    // danger: reached-people: calling sleep_ended_experts with global_dir instead of fleetd-front state_root silently dropped awake without finding or stopping the seat
     #[test]
     fn sleep_ended_experts_refuses_global_dir_when_front_seats_exist() {
         let (root, duty) = duty_over("wrong-root", true, Census::default());
@@ -1876,30 +1885,30 @@ mod tests {
         let (root, duty, _host) = launchable_expert_estate("start-log-asker");
         let log_path = duty.state_root.join("seats/expert-land.relaunch.log");
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demohd-expert", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demokd-expert", |call| open(&duty, call, &words));
         assert_eq!(opened["rc"], json!(0), "open must succeed: {opened}");
         let log_after_open = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_open.contains("fleet seat start by fleet-demohd-expert:"),
+            log_after_open.contains("fleet seat start by fleet-demokd-expert:"),
             "start log must name the asker of fleet seat start: {log_after_open:?}"
         );
 
         let resume_words: Vec<String> = ["seat", "resume", "expert-land", "--no-first-turn"].iter().map(|w| (*w).to_owned()).collect();
-        let resumed = super::super::as_kernel("fleet-demonc", |call| {
+        let resumed = super::super::as_kernel("fleet-demopc", |call| {
             super::start::seat_start_verb(&duty, call, &resume_words, &resume_words[2..], StartMode::Resume)
         });
         assert_eq!(resumed["rc"], json!(0), "resume must succeed: {resumed}");
         let log_after_resume = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_resume.contains("fleet seat resume by fleet-demonc:"),
+            log_after_resume.contains("fleet seat resume by fleet-demopc:"),
             "start log must name the asker of fleet seat resume: {log_after_resume:?}"
         );
 
-        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demolc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
+        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demomc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
         assert_eq!(relaunched.rc, 0, "relaunch must succeed: {relaunched:?}");
         let log_after_relaunch = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_relaunch.contains("asked by fleet-demolc-expert"),
+            log_after_relaunch.contains("asked by fleet-demomc-expert"),
             "start log must name the asker of fleet seat relaunch: {log_after_relaunch:?}"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -2058,7 +2067,7 @@ mod tests {
             "the renamed expert is told to claim its own seat, not the old one: {said}"
         );
         assert!(
-            !said.contains("fab work claim expert-demosb"),
+            !said.contains("fab work claim expert-demotb"),
             "the first turn must not send the renamed expert to the old expert-<topic> seat: {said}"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -2071,7 +2080,7 @@ mod tests {
         let row = json!({"topic": "codex-land", "domain": "codex-land", "harness": "codex", "repo": root.join("repo")});
         std::fs::write(duty.global_dir.join(experts::FILE), json!({(sid): row}).to_string()).unwrap();
         let words = ["codex-land", "--goal", "explain the queue", "--apply"].map(str::to_owned);
-        let answer = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
+        let answer = super::super::as_kernel("fleet-demopc", |call| open(&duty, call, &words));
         assert_eq!(answer["rc"], json!(1), "{answer}");
         assert!(answer.to_string().contains("without a bound seat, Fleet cannot verify this session is in the native store for codex; nothing was started"), "{answer}");
         assert!(host.starts.lock().unwrap().is_empty());
@@ -2087,9 +2096,9 @@ mod tests {
         #[cfg(unix)]
         { std::fs::set_permissions(&codex_bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap(); }
         let (repo, codex_sid) = (root.join("repo"), "c0de0000-0000-4000-8000-000000000077");
-        let mut seat = json!({"seat": "fleet-demobc-codex", "harness": "vendor-cli", "family": "codex", "cli": "codex", "model": "gpt-6.3-astra", "worktree": repo, "pane_host": "orca", "session": codex_sid}).as_object().unwrap().clone();
-        record::put_map(&duty.register(), "fleet-demobc-codex", &mut seat).unwrap();
-        std::fs::write(duty.global_dir.join(experts::FILE), json!({(codex_sid): {"domain": "codex-land", "topic": "codex-land", "harness": "codex", "seat": "fleet-demobc-codex", "repo": repo}}).to_string()).unwrap();
+        let mut seat = json!({"seat": "fleet-democc-codex", "harness": "vendor-cli", "family": "codex", "cli": "codex", "model": "gpt-6.3-astra", "worktree": repo, "pane_host": "orca", "session": codex_sid}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "fleet-democc-codex", &mut seat).unwrap();
+        std::fs::write(duty.global_dir.join(experts::FILE), json!({(codex_sid): {"domain": "codex-land", "topic": "codex-land", "harness": "codex", "seat": "fleet-democc-codex", "repo": repo}}).to_string()).unwrap();
 
         let posted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let posted_ref = Arc::clone(&posted);
@@ -2100,13 +2109,13 @@ mod tests {
         let words: Vec<String> = ["codex-land", "--goal", "SECRET_GOAL_TOKEN_9911 explain the queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
 
         let until = record::now_epoch() + 3600.0;
-        crate::wake::rest::mark(&duty.global_dir, "fleet-demobc-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
-        let held = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
+        crate::wake::rest::mark(&duty.global_dir, "fleet-democc-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
+        let held = super::super::as_kernel("fleet-demopc", |call| open(&duty, call, &words));
         assert!(held["rc"] == json!(0) && held.to_string().contains("row waits") && held.to_string().contains(&record::epoch_ts(until).unwrap()), "{held}");
         assert!(host.starts.lock().unwrap().is_empty() && posted.lock().unwrap().len() == 1 && posted.lock().unwrap()[0].contains("SECRET_GOAL_TOKEN_9911"));
 
-        std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demobc-codex")).unwrap();
-        let started = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
+        std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-democc-codex")).unwrap();
+        let started = super::super::as_kernel("fleet-demopc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(started["rc"] == json!(0) && starts.len() == 1 && !starts[0].line.contains("SECRET_GOAL_TOKEN_9911"), "{started}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);
@@ -2126,7 +2135,7 @@ mod tests {
         std::fs::write(duty.global_dir.join(experts::FILE), json!({(agy_sid): {"domain": "agy-land", "topic": "agy-land", "harness": "antigravity", "seat": "fleet-agy", "repo": repo, "config_home": toy_home}}).to_string()).unwrap();
         duty.bind_expert_chat(Arc::new(|target, _, _, _| Ok(experts::ExpertPosted { row_id: "123456789abc".into(), room: format!("dm-{target}") })), Arc::new(|_| Ok(None)));
         let words: Vec<String> = ["agy-land", "--goal", "AGY_GOAL_SECRET check build", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demonc", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demopc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(opened["rc"] == json!(0) && starts.len() == 1 && starts[0].line.contains("--conversation") && starts[0].line.contains(agy_sid) && !starts[0].line.contains("AGY_GOAL_SECRET"), "{opened}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);

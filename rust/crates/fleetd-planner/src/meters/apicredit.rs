@@ -12,7 +12,7 @@
 //! $6.45 of a $200 month; a pure daily cap would never admit one). Spend draws the bank down, below zero on a burst.
 //!
 //! THE GATE is read at row start only, never mid-row: the spawn door (`capacity::Inputs::door` / `limit`) answers 0 lanes and
-//! the idle-seat wake reads no free lane (`reading::headroom`) while the banked allowance or the balance left is under the
+//! the idle-seat wake reads no free lane (`reading::headroom_at`) while the banked allowance or the balance left is under the
 //! reserve. A key whose spend does not read (no ledger, an unpriced model in the cycle) is gated too: an unread meter is
 //! never room. The capacity board prints one line per key.
 //!
@@ -1042,6 +1042,20 @@ impl Credit {
             Ok(a) => a.gated.clone(),
             Err(why) => Some(format!("api credit {key} UNKNOWN ({why}): an unread meter is never room")),
         }
+    }
+
+    pub fn remaining(&self, seat: &str, family: Option<&str>) -> Option<f64> {
+        let key = self.key_of(seat, family)?;
+        if self.broken.contains_key(key) {
+            return None;
+        }
+        let own = self.accounts.get(key)?.as_ref().ok()?.remaining;
+        let Some((name, held)) = self.shared.get(key) else { return Some(own) };
+        let mut spent = 0.0;
+        for (_, got) in self.accounts.iter().filter(|(k, _)| self.shared.get(*k).is_some_and(|(n, _)| n == name)) {
+            spent += got.as_ref().ok()?.spent;
+        }
+        Some(own.min((*held - spent).max(0.0)))
     }
 
     /// Whether a `fallback_of=` key names `seat` (its own key, else its family's, as [`Credit::gate`] binds it) and, if so,

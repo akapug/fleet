@@ -568,7 +568,8 @@ impl Plan {
                     img.insert("dev".into(), json!(new.0));
                     img.insert("ino".into(), json!(new.1));
                     img.insert("off".into(), json!(off));
-                    img.insert("base".into(), json!(0));
+                    let at = |key: &str| row.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    img.insert("base".into(), json!(off.saturating_sub(at("off").saturating_sub(at("base")))));
                     img.remove("ct");
                     let key = key.as_ref().map_or(Value::Null, |k| json!(k));
                     img.insert("rid".into(), key.clone());
@@ -1178,6 +1179,12 @@ pub(crate) fn rowhome_rooms_of(store: &ChatStore, reference: &str) -> BTreeMap<S
     found
 }
 
+/// Maximum age (seconds) a dark family may pin size-cap rotation before giving way to the disk journal.
+const DARK_HOLD_MAX_S: f64 = 86_400.0;
+/// Rooms larger than `HOLD_BACKSTOP_MULT * room_size_cap_bytes` stop honoring paused-seat holds so
+/// `/dev/shm` cannot grow without bound (active beacon holds and journal-proven `mark.n` still hold).
+const HOLD_BACKSTOP_MULT: u64 = 4;
+
 fn rested_seats(store: &ChatStore, _settings: &Settings, now: f64) -> BTreeSet<String> {
     let dir = fleetd_seats::lifecycle::rest_dir(store.settings_root());
     let Ok(rd) = fs::read_dir(&dir) else {
@@ -1191,7 +1198,11 @@ fn rested_seats(store: &ChatStore, _settings: &Settings, now: f64) -> BTreeSet<S
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
         };
-        if crate::look::rest_of(store, stem, now).0 {
+        // Only a bounded rest (`until: Some(...)`) holds live room rotation: an open-ended /
+        // permanently rested seat (`until: None`) has no return time and would pin the room at
+        // offset 0 forever while all flushed rows are already safe in the disk journal.
+        let (resting, until) = crate::look::rest_of(store, stem, now);
+        if resting && until.is_some() {
             out.insert(stem.to_lowercase());
         }
     }
@@ -1215,7 +1226,7 @@ fn frozen_seats(store: &ChatStore, _settings: &Settings) -> BTreeSet<String> {
     out
 }
 
-fn dark_families(store: &ChatStore) -> BTreeSet<String> {
+fn dark_families(store: &ChatStore, now: f64) -> BTreeSet<String> {
     let raw_pw = store.fleet_global().join(".state").join("proxywatch.json");
     let Ok(pw_path) = fleetd_infra::fs::shared_target(&raw_pw) else {
         return BTreeSet::new();
@@ -1243,7 +1254,12 @@ fn dark_families(store: &ChatStore) -> BTreeSet<String> {
             None | Some(Value::Null) => state != Some("UNKNOWN"),
             _ => false,
         };
-        if is_dark {
+        let stale = rec
+            .get("since")
+            .and_then(Value::as_str)
+            .and_then(fleetd_infra::time::parse_ts_epoch)
+            .is_some_and(|since| now - since > DARK_HOLD_MAX_S);
+        if is_dark && !stale {
             out.insert(family.to_lowercase());
         }
     }
@@ -1278,7 +1294,7 @@ fn seat_in_family(seat_lower: &str, row: &Map<String, Value>, dark: &BTreeSet<St
 fn paused_seats(store: &ChatStore, settings: &Settings, rows: &Map<String, Value>, now: f64) -> Vec<String> {
     let mut named = rested_seats(store, settings, now);
     named.extend(frozen_seats(store, settings));
-    let dark = dark_families(store);
+    let dark = dark_families(store, now);
     let mut out = Vec::new();
     for (seat, val) in rows {
         let Some(row) = val.as_object() else {
@@ -1315,6 +1331,7 @@ fn sessions_of(val: &Value) -> Vec<Option<String>> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hold_offset(
     store: &ChatStore,
     settings: &Settings,
@@ -1323,8 +1340,13 @@ fn hold_offset(
     ino: u64,
     rows: &Map<String, Value>,
     cutoff: Option<Instant>,
+    include_paused: bool,
 ) -> Result<Option<u64>> {
-    let held_seats = paused_seats(store, settings, rows, crate::look::epoch_now());
+    let held_seats = if include_paused {
+        paused_seats(store, settings, rows, crate::look::epoch_now())
+    } else {
+        Vec::new()
+    };
     let mut chains: Vec<Vec<PathBuf>> = Vec::new();
     let mut chain_paths: Vec<PathBuf> = Vec::new();
     for seat in &held_seats {
@@ -1390,12 +1412,18 @@ fn hold_offset(
     Ok(earliest)
 }
 
-fn cut_point(offsets: &[u64], size: u64, hold: Option<u64>) -> (usize, u64) {
+fn cut_point(offsets: &[u64], size: u64, cap: u64, hold: Option<u64>) -> (usize, u64) {
     let mut cut = offsets.len() / 2;
+    if cap > 0 && size > cap.saturating_mul(2) && !offsets.is_empty() {
+        let target = size.saturating_sub(cap);
+        if let Some(pos) = offsets.iter().position(|&off| off >= target) {
+            cut = cut.max(pos);
+        }
+    }
     if let Some(h) = hold {
         if !offsets.is_empty() {
-            let half_off = offsets.get(cut).copied().unwrap_or(size);
-            let keep = half_off.min(h);
+            let cut_off = offsets.get(cut).copied().unwrap_or(size);
+            let keep = cut_off.min(h);
             cut = offsets
                 .iter()
                 .position(|&off| off >= keep)
@@ -1618,7 +1646,7 @@ fn cut_held(
     }
 
     let row_starts: Vec<u64> = row_spans.iter().map(|&(s, _, _)| s).collect();
-    let (want_cut, _) = cut_point(&row_starts, data.len() as u64, hold);
+    let (want_cut, _) = cut_point(&row_starts, data.len() as u64, store.room_size_cap_bytes, hold);
     // Never cut past the journal-proven prefix `mark.n`, and always keep at least one row.
     let cut = want_cut.min(mark.n);
     if cut == 0 || cut >= rows.len() {
@@ -1766,6 +1794,7 @@ fn cut_room(
     if failed {
         return false;
     }
+    let include_paused = st.len() <= cap.saturating_mul(HOLD_BACKSTOP_MULT);
     let hold = match hold_offset(
         store,
         settings,
@@ -1774,6 +1803,7 @@ fn cut_room(
         st.ino(),
         &rows,
         Some(Instant::now() + bound),
+        include_paused,
     ) {
         Ok(h) => h,
         Err(_) => return false,

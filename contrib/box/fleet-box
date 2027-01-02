@@ -1,0 +1,388 @@
+#!/bin/bash
+# The one command of the box: the server, a project, its team of agents in windows. It stays in front until the server ends.
+#   /team.json      a file with the team, read at the first start (box-team says what stands in it); without it, two builders
+#   BOX_TEAM        the same words themselves, where no file can be laid in (none)
+#   BOX_MODEL_URL   the model server, http://HOST:PORT/v1 (needed). One under ${BOX_ROOM_URL}/projects/$BOX_PROJECT_ID/ is
+#                   that project's own model at the room's site, and is asked with the room's key; every other one is asked without a key
+#   BOX_PROJECT_ID  what the room's site calls the project (none)
+#   BOX_MODEL       its model's name (else the first one it lists)
+#   BOX_FAMILY      who made the model (qwen)
+#   BOX_PROJECT     the project's folder is /state/$BOX_PROJECT, its room has the same name (box)
+#   BOX_BRIDGE      a folder with a chat bridge, agent-runner.mjs and its config.json (none)
+#   BOX_WINDOWS     the program that holds the agents' windows, one of them: tmux, orca or herdr (tmux)
+#   BOX_TOOLS       tools the project wants beside its agents, "browser gh"; `box-tool` lists what can be had (none)
+#   BOX_ROOM_URL    the address of a shared room this box joins by one line it opens itself (none); its agents
+#                   answer there under the names they have here
+#   BOX_ROOM_CALLERS  who of that room may call them, "github:mia,agent/ID" by the ids its home writes (everyone: whom that home lets)
+#   BOX_ROOM_KEY    a file with the one line "Authorization: Bearer KEY", best on a mount in memory (/run/box/room.key)
+#   BOX_FENCE       a file: the box waits until box-fence has built its wall and the file says so (none)
+#   BOX_DOOR        where the box's host takes the line of box-door, by which the project's page shows windows and app (none)
+#   BOX_CONSOLE_PORT  the implementation of Fleet's web page inside the box; 0 takes any free one (7433)
+set -euo pipefail
+# The base's own entry shows nothing a command prints, so what a person reads goes to the container's screen by its first process.
+if { : >>/proc/1/fd/1; } 2>/dev/null; then exec 3>>/proc/1/fd/1; else exec 3>&1; fi
+tell() { printf '%s\n' "$@" >&3; }
+[ -z "${BOX_FENCE:-}" ] || { net=$(readlink /proc/self/ns/net); until case "$(cat "$BOX_FENCE" 2>/dev/null)" in "$net" | "$net $(cat /sys/class/net/eth0/iflink)") true ;; *) false ;; esac; do sleep 0.2; done; }
+box=${HOSTNAME:-box}   # docker's own name for this container: the commands on the screen can be copied as they are
+[ -n "${BOX_MODEL_URL:-}" ] || { tell 'No model address. Add it to docker run, before the name of the image: -e BOX_MODEL_URL=http://HOST:PORT/v1'; exit 1; }
+family=${BOX_FAMILY:-qwen}
+state=$HOME/.fleet/_global
+project=${BOX_PROJECT:-box} folder=${BOX_PROJECT:-box}
+# Out of a pack: the project it names, in the folder it had.
+[ -n "${BOX_PROJECT:-}" ] || [ ! -e "$state/box-project" ] || read -r project folder <"$state/box-project"
+work=$HOME/$folder
+say() { local t=$(( ($(date +%s%N) - began) / 100000000 )); printf 'box: %d.%d s: %s\n' $((t / 10)) $((t % 10)) "$*"; }
+began=$(date +%s%N)
+
+[ -w "$HOME" ] || { tell "The folder $HOME belongs to another user: boxes built before the non-root change ran as root. Once, with your volume's name in place of box:" \
+  '  docker run --rm -u 0 -v box:/state --entrypoint chown fleet-box -R agent: /state'; exit 1; }
+umask 077   # the server starts only in a folder that is its own
+mkdir -p "$state/fleetd-front"
+exec >>"$state/box.log" 2>&1
+say "begins at $(date +%s)"
+windows=${BOX_WINDOWS:-tmux}
+case $windows in
+  tmux) ;;
+  orca | herdr)
+    if ! command -v "$windows" >/dev/null && ! command -v "$windows-ide" >/dev/null; then
+      tell "This image has no $windows. It is fetched now, once for this container; --build-arg TOOLS=$windows puts it into the image."
+      box-tool "$windows" || { tell "$windows could not be fetched. The end of $state/box.log says why; without BOX_WINDOWS the box takes tmux."; exit 1; }
+    fi ;;
+  *) tell "BOX_WINDOWS is tmux, orca or herdr, not $windows."; exit 1 ;;
+esac
+tell "Fleet in a box: starting the server and the agents."
+[ "$(findmnt -nT "$HOME" -o TARGET)" != / ] ||
+  tell "No volume on $HOME: the talk, the tasks and the work are lost when this container is removed. Start it with -v box:$HOME to keep them."
+
+room_key=${BOX_ROOM_KEY:-/run/box/room.key}
+# The model of a project at its room's own site takes the key of its room, and no other server is given it. OpenCode reads it
+# from a file of its own, in memory: it stands in no setting, no environment and nothing that is kept.
+model_key=/dev/shm/box-model.key
+BOX_MODEL_URL=$BOX_MODEL_URL node -e '
+  const {BOX_MODEL_URL, BOX_ROOM_URL, BOX_PROJECT_ID} = process.env, [from, to] = process.argv.slice(1), fs = require("fs");
+  fs.rmSync(to, {force: true});
+  // Told as addresses, not as text: the same computer and port, and the path of this one project.
+  if (!BOX_PROJECT_ID || !URL.canParse(BOX_MODEL_URL) || !URL.canParse(BOX_ROOM_URL ?? "")) process.exit(0);
+  const model = new URL(BOX_MODEL_URL), room = new URL(BOX_ROOM_URL);
+  const door = room.pathname.replace(/\/$/, "") + "/projects/" + encodeURIComponent(BOX_PROJECT_ID) + "/";
+  if (model.origin !== room.origin || model.username || model.password || !model.pathname.startsWith(door)) process.exit(0);
+  let key; try { key = /^Authorization: Bearer (\S+)/.exec(fs.readFileSync(from, "utf8"))[1]; } catch {}
+  if (!key) { console.error("This box was given no key for its model."); process.exit(1); }
+  fs.writeFileSync(to, key, {mode: 0o600});
+' "$room_key" "$model_key" 2>&3 || exit 1
+[ -e "$model_key" ] || model_key=''
+
+# What this box is, asked again at each start: the model server may have moved since the last one.
+BOX_MODEL_URL=$BOX_MODEL_URL BOX_MODEL=${BOX_MODEL:-} BOX_MODEL_KEY=$model_key BOX=$box node -e '
+  const url = process.env.BOX_MODEL_URL.replace(/\/$/, ""), end = Date.now() + 30000, wanted = process.env.BOX_MODEL;
+  const stop = (...why) => { console.error([...why, "No agent was started. When it is right: docker rm " + process.env.BOX + ", then docker run again."].join("\n")); process.exit(1); };
+  const file = process.env.BOX_MODEL_KEY, headers = file ? {authorization: "Bearer " + require("fs").readFileSync(file, "utf8")} : {};
+  const check = "Check, on the computer that runs docker: does  curl " + url + "/models  print a list?";
+  const ask = async () => {
+    for (;;) {
+      let r, body, why;
+      // A server that is slow or still loading gets the whole 30 s; one that answers something else is not asked again.
+      try { r = await fetch(url + "/models", {headers, signal: AbortSignal.timeout(Math.max(1, end - Date.now()))}); body = await r.text(); }
+      catch (e) { why = e.name === "TimeoutError" ? "no answer" : e.cause?.code ?? e.cause?.message ?? e.message; }
+      if (body !== undefined && r.status < 500) {
+        // The door of a project says in plain words why it may not be asked.
+        if (file && !r.ok) { let said; try { said = JSON.parse(body).error.message; } catch {} if (said) stop(said); }
+        if (r.status === 401 || r.status === 403) stop("The model server at " + url + " wants a key (HTTP " + r.status + "). This box works with one that needs none.");
+        try { const {data} = JSON.parse(body); if (Array.isArray(data)) return data; } catch {}
+        stop("Something answers at " + url + ", but not with a list of models (HTTP " + r.status + "). The address mostly ends in /v1.", check);
+      }
+      if (Date.now() + 1000 > end) stop("The model server at " + url + " does not answer, asked for 30 s (" + (why ?? "HTTP " + r.status) + ").", check,
+        "If it does: localhost and 127.0.0.1 mean this container here. Give the address of the computer, and let the model server listen on it.");
+      await new Promise((next) => setTimeout(next, 1000));
+    }
+  };
+  if (!URL.canParse(url) || !/^https?:/.test(url)) stop("BOX_MODEL_URL is not an address: " + url + ". It looks like http://HOST:PORT/v1");
+  console.error("Asking the model server at " + url + " ...");
+  ask().then((data) => {
+    const m = wanted ? data.find((d) => d.id === wanted) : data[0];
+    if (!m) stop("The model server at " + url + " has no model " + (wanted || "at all") + ". It lists: " + (data.map((d) => d.id).join(", ") || "none"));
+    const limit = {context: m.max_model_len ?? m.context_length ?? 32768, output: 8192};
+    // An agent that goes on in its old session asks for the model of that day by its name, and falls silent where the server of
+    // today calls its own another way: so each name this box ever had stands for the one it has now.
+    let had = []; try { had = Object.keys(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).provider.local.models); } catch {}
+    const models = Object.fromEntries([m.id, ...had.filter((n) => n !== m.id)].map((n) => [n, {id: m.id, name: m.id, tool_call: true, limit}]));
+    // Every tool stands in every request, so what cannot work here is off. "question" waits for ever for somebody at the window; "websearch"
+    // asks there first which service it may use, and gives up after a minute; of sessions, worktrees and MCP resources Fleet has its own
+    // or there are none; the plugin "skill" holds two skills about OpenCode itself. Timed jobs do work here, and their long description
+    // is read only by the helper that sets them. Without "execute" the tools of an MCP server a person adds are offered one by one.
+    const off = ["tool.question", "tool.websearch", "tool.session-interrupt", "tools", "tools.mcp-events", "tools.mcp-resources", "skill"];
+    const agent = {explore: {description: "reads and searches the code, changes nothing"}, general: {description: "any other piece of work, several at once"},
+      schedule: {mode: "subagent", description: "sets, lists, pauses or deletes what is to happen later or again and again: a reminder, a job each morning",
+        permission: {execute: "allow", "automation*": "allow"}}};
+    // Only this server: else an agent that starts before it is loaded asks a hosted model of OpenCode, and the talk leaves the box.
+    console.log(JSON.stringify({model: "local/" + m.id, small_model: "local/" + m.id, share: "disabled", enabled_providers: ["local"],
+      plugins: off.map((name) => "-opencode." + name), permission: {execute: "deny", "automation*": "deny"}, agent,
+      instructions: [process.env.HOME + "/.fleet/_global/box.md", process.env.HOME + "/.fleet/_global/box-wish.md"],
+      provider: {local: {npm: "@ai-sdk/openai-compatible", name: "Local", options: {baseURL: url, apiKey: file ? "{file:" + file + "}" : "none"},
+        models}}}));
+  });
+' "$state/box-model.json" 2>&3 >"$state/box-model.new"
+mv "$state/box-model.new" "$state/box-model.json"
+model=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).model.slice(6)' "$state/box-model.json")
+tell "The model server answers. The model is $model."
+# What it may use, not what the whole computer has: nproc and free show that one, and an agent told people of 48 processors and 1 TB.
+read -r quota period </sys/fs/cgroup/cpu.max || quota=max
+read -r memory </sys/fs/cgroup/memory.max || memory=max
+cpus=$(nproc) size='no limit of its own'
+[ "$quota" = max ] || cpus=$(((quota + period - 1) / period))
+[ "$memory" = max ] || size="$((memory >> 30)) GB"
+export OMP_NUM_THREADS=$cpus   # nproc says this number, and with it whoever asks it how many to start
+cat >"$state/box.md" <<WORDS
+You work in a container of the project's own. It may use $cpus processors and memory: $size; free, top and /proc show the whole computer, which is not yours.
+What Fleet asks of you for itself (your face, your brief, a service, a refused setting) is no matter of the room: write of it there only when somebody asks.
+WORDS
+[ -z "${BOX_DOOR:-}" ] || cat >>"$state/box.md" <<'WORDS'
+People of the project can look at your window, a shell, and what answers on 127.0.0.1:3000. Start something there only when somebody asks to see a page or an app: on that port, in a tmux session of its own so that it goes on after your turn, and say so.
+They can also see the web page you have open with agent-browser, and click and type in it. When a page needs a person (a sign-in, a captcha, a choice that is theirs): leave it open and run  box-door ask "what they should do"  with a time limit of 10 minutes on the command. It tells the room by itself, and ends when they pressed Done; then look at the page again. Never ask anybody for a password in the room: they type it on the page.
+WORDS
+trap 'tell "The start failed. The end of $state/box.log:" "$(tail -n 6 "$state/box.log")"' EXIT
+# Read when the server starts, so it stands in the file before the first one.
+[ -e "$state/settings.json" ] || [ -z "${BOX_CONSOLE_PORT:-}" ] || echo "{\"console.port\": $BOX_CONSOLE_PORT}" >"$state/settings.json"
+# This server was asked without anybody's key, or with the project's own: no person's plan pays for its answers, so whoever is let
+# in may ask its agents for work. The word is the family's, for every agent of it, so none that a person signs in for is opened, nor
+# a model that nobody runs themselves: such a server only passes on somebody's plan. The box keeps its own word apart in box-shares
+# and earns it anew at each start: before the server runs it is taken out again where the server or the model of today is another.
+# What the owner wrote or took out is his, and stays.
+take_back() {
+  earned=${1,,} own=$state/box-shares
+  case "$earned ${2,,}" in *claude* | *codex* | *gemini* | *grok* | *gpt-[0-9]*) earned='' ;; esac
+  [ ! -e "$own" ] || [ "$(cat "$own")" = "$earned" ] || box-pack take_back "$state/settings.json"
+}
+share() {
+  [ -n "$earned" ] && [ ! -e "$own" ] && ! grep -qs '"seat.shared_families"' "$state/settings.json" || return 0
+  echo "$earned" >"$own"   # first the mark, so that a box killed here leaves no word that looks like the owner's
+  fleet settings set seat.shared_families --add "$earned" --because "the box has a model server of its own, no person's plan" >/dev/null 2>&1 || rm "$own"
+}
+take_back "$family" "$model"
+box-setup start
+if [ "$windows" = orca ]; then
+  # Nobody has a link at the start: box-look makes one for the person who asks. A box that was killed leaves its lock behind.
+  orca-ide serve --reclaim-stale-lock --yes || true
+  orca-ide serve --bind 0.0.0.0 --port "${BOX_LOOK_PORT:-6768}" --refuse-public --no-pairing >>"$state/box-orca.log" 2>&1 &
+  for _ in $(seq 100); do orca-ide status 2>/dev/null | grep -q 'runtimeReachable: true' && break; sleep 0.2; done
+  say "Orca answers"
+fi
+if [ "$windows" = herdr ]; then
+  # Its headless server holds the panes the agents run in; it starts before fleetd and ends with the box.
+  herdr server >>"$state/box-herdr.log" 2>&1 &
+  for _ in $(seq 100); do herdr pane list >/dev/null 2>&1 && break; sleep 0.2; done
+  herdr pane list >/dev/null 2>&1 || { tail -n 6 "$state/box-herdr.log"; exit 1; }
+  say "herdr answers"
+fi
+# It reads BOX_ROOM_URL as it starts: this box was started by the project that the room is of, so whom that home calls a member of
+# the project is one of ours here (docs/security.md). No setting can say so.
+fleetd >>"$state/fleetd-front/box-server.log" 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null; wait "$server"' TERM INT
+until fleet settings get seats.pane_host >/dev/null 2>&1; do
+  kill -0 "$server" 2>/dev/null || { tail -n 40 "$state/fleetd-front/box-server.log"; exit 1; }
+  sleep 0.2
+done
+say "the server answers"
+
+put() { fleet settings set "$1" "$2" --because "the box has no window and a model server of its own" --replace >/dev/null; }
+put seats.pane_host "$windows"
+# An agent comes back in the program its own record names, the one it was made in, and a box may have changed that since.
+for a in $(fleet seat list --json | node -p 'JSON.parse(require("fs").readFileSync(0)).seats.filter((s) => /^(tmux|orca|herdr)$/.test(s.pane_host) && s.pane_host !== process.argv[1]).map((s) => s.seat).join(" ")' "$windows"); do
+  fleet seat set "$a" --pane-host "$windows"
+done
+# After a start Fleet waits 90 s for a desktop's window program to restore its windows. Here none comes back with its program.
+put fleet_wake.boot_settle_s 2
+put bones.seat_wake.look_s 5
+# Nobody sits at these windows, so an agent that dies by itself is started again.
+put seats.supervise_hosts "[\"$windows\"]"
+# And nobody types here, so words left in an agent's input line hold a question up for one minute, not two.
+put seats.left_words_min 1
+put seats.vendor_cli_bin "[\"opencode=$(command -v opencode)\"]"
+# The page docs/which-agent-runs-best-where.md, "OpenCode with your own model server": the free models off, or OpenCode
+# sometimes begins with a hosted one before it has read ours.
+put seats.vendor_cli_cmd '["opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p \"$OC/config\" && export OPENCODE_CONFIG_DIR=\"$OC/config\" XDG_DATA_HOME=\"$OC/data\" XDG_STATE_HOME=\"$OC/state\" XDG_CACHE_HOME=\"$OC/cache\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_CONFIG_CONTENT=\"$(cat $HOME/.fleet/_global/box-model.json)\" && exec {bin} --standalone --auto"]'
+put seats.vendor_cli_login_check "[\"opencode=curl -s -m 8 -o /dev/null ${BOX_MODEL_URL%/}/models\"]"
+# A hosted model is called MAKER/NAME, some have :SIZE behind it, and Cloudflare's begin with @.
+put seats.vendor_cli_model_regex '["opencode=[A-Za-z0-9@][A-Za-z0-9._:/@+-]*"]'
+say "the model is $model"
+# Whether Fleet can use that name is asked of the Fleet in here, before any agent and with nothing made.
+probe=$(fleet seat add "box-probe-$family" --harness vendor-cli --cli opencode --family "$family" --model "$model" --dry-run 2>&1) || true
+if [[ $probe = *'is not valid identity metadata'* ]]; then
+  echo "$probe"; trap - EXIT
+  tell "Fleet cannot use a model of that name. It takes up to 100 letters, digits and . _ : / @ + -, and the first is a letter, a digit or @." \
+    "Let the model server call it another way, or name another of its models: -e BOX_MODEL=NAME" "No agent was started. When it is right: docker rm $box, then docker run again."
+  kill "$server"; wait "$server" || true
+  exit 1
+fi
+
+share
+
+if [ ! -d "$work/.git" ]; then
+  mkdir -p "$work"
+  git init -q --bare -b main "$work.git"
+  git init -q -b main "$work"
+  git -C "$work" config user.name box
+  git -C "$work" config user.email box@example.invalid
+  printf '# %s\n' "$project" >"$work/README.md"
+  git -C "$work" add README.md
+  git -C "$work" commit -qm 'start'
+  git -C "$work" remote add origin "$work.git"
+  git -C "$work" push -qu origin main
+fi
+BOX_PROJECT=$folder box-wish start || tell 'This box could not be set up to hand in work for GitHub: box.log says why.'
+cd "$work"
+# A big repository may be taken in part (a test that fails on main): what is left is said, and
+# the box goes on where the project stands.
+fleet projects add "$work" --name "$project" --apply || { fleet projects list | grep -qw -- "$project" && say "the project is in, but not all of its setup: the lines above"; }
+say "the project is $project"
+# The project's tests run as Fab's jobs, here, beside the agents.
+fab init-local </dev/null >/dev/null || say "Fab did not start: this box cannot run the project's tests"
+
+# Once: after it the team is changed in Fleet, and agents that have been here are brought back by Fleet itself.
+back=''
+if [ -e "$state/box-team" ]; then back=1; else
+  team=/team.json
+  [ -z "${BOX_TEAM:-}" ] || { team=$(mktemp); printf '%s' "$BOX_TEAM" >"$team"; }
+  # Out of a pack: the agents it names, so that each goes on in its old session.
+  [ ! -e "$state/box-restore-team.json" ] || back=1 team=$state/box-restore-team.json
+  [ -e "$team" ] || { team=$(mktemp); echo '{"members": [{"role": "builder"}, {"role": "builder"}]}' >"$team"; }
+  tell "The team:"
+  BOX_FAMILY=$family box-team apply "$team" "$project" "$work" | sed 's/^/  /' >&3
+  # A pack of a computer may hold more projects than this one.
+  for team in "$state"/box-restore-more/*.json; do
+    [ -e "$team" ] || continue
+    other=$(basename "$team" .json) folder=$HOME/$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).folder' "$team")
+    if [ ! -d "$folder/.git" ] || ! fleet projects add "$folder" --name "$other" --apply; then tell "The project $other could not be set up here; its agents stay out."; continue; fi
+    BOX_FAMILY=$family box-team apply "$team" "$other" "$folder" | sed 's/^/  /' >&3
+  done
+  touch "$state/box-team"
+fi
+read -ra agents <<<"$(fleet seat list --json | node -p 'JSON.parse(require("fs").readFileSync(0)).seats.map((s) => s.seat).join(" ")')"
+# Fleet asks an agent without a face to claim one. In a room that is a chore it tells people of, and once somebody of the room
+# has asked it something it may not: so each has one before the room is joined.
+faces=('[■_■]' '(•‿•)' '{◕ᴗ◕}' '<°_°>' '|^_^|' '(¬‿¬)' '[ˆ_ˆ]' '{•_•}')
+for i in "${!agents[@]}"; do
+  [ -z "${faces[i]:-}" ] || FLEETD_KEY_FILE=$state/keys/${agents[i]}.json fleet seat face "${faces[i]}" >/dev/null 2>&1 || say "${agents[i]} has a face already, or gets none now"
+done
+if [ -n "${BOX_BRIDGE:-}" ]; then
+  # The bridge writes in the room under a name and key of its own, and only that name may write another system's words.
+  sender=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).fleetSender' "$BOX_BRIDGE/config.json")
+  key=$state/unit-keys/$sender.service.json
+  [ -e "$key" ] || fleet unit enrol "$sender.service" --name "$sender" --apply
+  put chat.foreign_posters "[\"$sender\"]"
+  FLEETD_KEY_FILE=$key node "$BOX_BRIDGE/agent-runner.mjs" --config "$BOX_BRIDGE/config.json" >>"$state/box-bridge.log" 2>&1 &
+  say "the bridge is started as $sender"
+fi
+# After "pack open": the open tasks are filed again, once.
+box-pack restore | while read -r line; do say "$line"; done
+# Fleet opens the line to the shared room itself; the room's key goes into its vault. Each start brings a key of its own,
+# so the line of the start before ends first. The room is asked here too, so that what is wrong stands on the screen.
+joined=$(mktemp -u) keeper=$state/unit-keys/room-key.service.json
+give_key() {
+  local how=put
+  fleet settings revert chat.join_rooms --because "its key is of the start before" --default || true
+  if [ ! -e "$keeper" ]; then
+    # A name that may put a key into the vault, which no agent here may.
+    put units.grants '["events.append","tool_secrets.put"]' && fleet unit enrol room-key.service --name room-key --apply || return 1
+    fleet settings revert units.grants --because "only the keeper of the room's key needed it" --default >/dev/null || return 1
+  fi
+  ! fleet secrets list | grep -qw room-line-home || how=rotate
+  # A box is made for its room, so whom that home lets may call its agents, unless it was given a shorter list.
+  sed -n 's/^Authorization: Bearer //p' "$room_key" | tr -d '\r\n' | FLEETD_KEY_FILE=$keeper fleet secrets "$how" room-line-home &&
+    put chat.join_rooms "[\"$project=${BOX_ROOM_URL%/} key=home room=$project callers=${BOX_ROOM_CALLERS:-everyone}\"]"
+}
+join() {
+  local got why was='' given='' now
+  while kill -0 "$server" 2>/dev/null; do
+    now=$(cksum "$room_key" 2>/dev/null) || true
+    got=$(curl -q -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Fleet-Core: 1' -H "@$room_key" "${BOX_ROOM_URL%/}/v1/home" 2>/dev/null) || true
+    if [ -z "$now" ]; then why='This box was given no key for its room.'
+    elif [ "$got" = 200 ]; then
+      if [ "$now" = "$given" ] || give_key; then given=$now why='The room is open to this box.'
+      else why='This Fleet could not open the line to its room: box.log in its folder says why.'; fi
+    elif [ "$got" = 000 ] || [ -z "$got" ]; then why="The room at $BOX_ROOM_URL does not answer."
+    elif [[ $got = 5* ]]; then why="The room at $BOX_ROOM_URL is there, and cannot serve this box yet (HTTP $got)."
+    else why="The room at $BOX_ROOM_URL does not let this box in (HTTP $got)."
+    fi
+    [ "$why" = "$was" ] || tell "$why"
+    was=$why
+    if [ "$got" = 200 ] && [ -n "$given" ]; then touch "$joined"; sleep 60; else rm -f "$joined"; sleep 2; fi
+  done
+}
+# The code of the repository connected to this project, looked at again every few minutes; a project without one has nothing here.
+follow() {
+  local said was=''
+  while kill -0 "$server" 2>/dev/null; do
+    if [ -e "$joined" ]; then
+      said=$(BOX_WISH_REPO=$work.git box-wish base 2>&1) || true
+      [ -z "$said" ] || [ "$said" = "$was" ] || tell "$said"
+      was=${said:-$was}
+      sleep 300
+    else sleep 2; fi
+  done
+}
+if [ -n "${BOX_ROOM_URL:-}" ]; then
+  join &
+  [ -z "${BOX_PROJECT_ID:-}" ] || follow &
+fi
+[ -z "${BOX_DOOR:-}" ] || while kill -0 "$server" 2>/dev/null; do BOX_WORK=$work box-door >>"$state/box-door.log" 2>&1 || true; sleep 2; done &
+# The page of the windows (port 7681). It listens in the box alone; an address's ?arg=NAME reaches "box-door window", which knows
+# what it may open. Beside box-door and not under it, so that one that starts again finds the port as it was.
+[ -z "${BOX_DOOR:-}" ] || while kill -0 "$server" 2>/dev/null; do BOX_WORK=$work ttyd -p 7681 -i lo -W -a -t disableLeaveAlert=true "$(command -v box-door)" window >/dev/null 2>&1 || true; sleep 5; done &
+say "up: ${agents[*]}"
+trap - EXIT
+tell "The agents are starting; it says Ready when they are. The first answer can take a minute or two." \
+  "$(BOX=$box box-look --how "${agents[0]}")"
+
+# The tools this project names, and those somebody added to an earlier container of this box: fetched while the agents work.
+(
+  # shellcheck disable=SC2086 # names, one word each
+  missing=$(box-tool --missing ${BOX_TOOLS:-})
+  [ -n "$missing" ] || exit 0
+  tell "Tools on their way, the agents need not wait: ${missing//$'\n'/ }"
+  for t in $missing; do
+    if out=$(box-tool "$t" 2>&1); then tell "Tools: ${out##*box-tool: }"; else tell "Tools: $t could not be fetched, $state/box.log says why"; fi
+    echo "$out"
+  done
+  tell 'Tools: that was all'
+) &
+
+# Ready: its window shows the program with its model, and its first turn is over: what is asked inside a turn waits for its
+# end, and each step of a turn waits for the model server. A team that comes back has it behind it.
+# One that was told to rest never gets there, so nobody waits long for a last one.
+ready='' reads='' by=$(($(date +%s) + 180))
+while kill -0 "$server" 2>/dev/null && [ "$(date +%s)" -lt "$by" ] && [ "$(wc -w <<<"$ready")" -lt "${#agents[@]}" ]; do
+  for a in "${agents[@]}"; do
+    [[ " $ready " != *" $a "* ]] && pane=$(box-look --text "$a" 2>/dev/null) || continue
+    # The last one is its window's own line; those above it are of turns that are over.
+    grep 'Build.* · ' <<<"$pane" | tail -n 1 | grep -qvE 'No provider|unavailable' || continue
+    if [ -n "$back" ] || grep -qE 'Build · .* · ([0-9]+m )?[0-9.]+m?s( |$)' <<<"$pane"; then
+      [ -n "$ready" ] || by=$(($(date +%s) + 60))
+      ready="$ready $a"
+      [[ " $reads " != *" $a "* ]] || tell "$a has read in."
+    elif [[ " $reads " != *" $a "* ]]; then
+      reads="$reads $a" by=$(($(date +%s) + 300))
+      tell "$a is up and reads in."
+    fi
+  done
+  sleep 1
+done
+if kill -0 "$server" 2>/dev/null; then
+  for a in "${agents[@]}"; do
+    if [[ " $ready " = *" $a "* ]]; then continue
+    elif [[ " $reads " = *" $a "* ]]; then tell "$a is up, and the model server has not answered it to the end."
+    else tell "$a is not up." "  If it was not told to rest or to stop:  docker exec $box fleet seat list"
+    fi
+  done
+fi
+# A box that is to join a room is ready when it is in it.
+while [ -n "$ready" ] && [ -n "${BOX_ROOM_URL:-}" ] && [ ! -e "$joined" ] && kill -0 "$server" 2>/dev/null; do sleep 1; done
+if [ -n "$ready" ]; then
+  say "ready:$ready"
+  read -r a _ <<<"$ready"
+  tell "Ready:$ready. The first answer can take a minute or two." "  Say something:   docker exec $box fleet chat post --room $project '@$a What is 17 times 3?'" \
+    "  Read the answer:  docker exec $box fleet chat read --room $project" \
+    "  Begin each message with the @name of the one you mean: they share the room, and two can take the same work."
+fi
+wait "$server"

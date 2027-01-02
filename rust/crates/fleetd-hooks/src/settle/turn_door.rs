@@ -9,8 +9,8 @@
 //!
 //! WHAT IS BYTE-EXACT, AND WHY THE GATE IS WHAT IT IS. The latch is
 //! [`super::posture::presence_state`]/`write_presence` over the same
-//! `<chat_dir>/<room>.presencecount.<seat_key>.<s8>` file the presence stop writes; the flag and
-//! notice are [`super::posture`]'s. The provenance classifier is
+//! `<chat_dir>/<room>.presencecount.<seat_key>.<s8>` file the presence stop writes; the flag
+//! is [`super::posture`]'s. The provenance classifier is
 //! [`super::owner_provenance::Ledgers::human_user_record`] — `owner_prompt_identity` (OWNER) then
 //! `owner_typed_command` (COMMAND) — over the SAME bounded tail read, including its cursor
 //! identity. The pointer's record carries NO `hook_event_name` filter (the hook's own event is
@@ -26,6 +26,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value};
 
+use fleetd_infra::transcript::tail_stat_ns as stat_ns;
 use super::owner_provenance::{Ledgers, OWNER_PROMPT_SOURCES};
 use super::posture;
 use crate::effects::ValidatedEffect;
@@ -48,8 +49,8 @@ pub(crate) enum Door {
     /// No seat yet (`seatwho.posture_seat` empty), or the latch could not be read/held. NOTHING
     /// was settled and the `door` cursor MUST NOT advance — a later event retries.
     Transient,
-    /// The posture write returned an outcome the door does not advance over (`refused`, or a
-    /// notice that failed to read back). The flag/latch is unchanged; the cursor holds.
+    /// The posture write returned an outcome the door does not advance over (`refused`).
+    /// The flag/latch is unchanged; the cursor holds.
     NoPart(String),
     /// The posture write succeeded and the latch's `door` cursor advanced to this record's identity.
     Applied { word: String, detail: Option<String> },
@@ -184,7 +185,7 @@ fn prepare(
 }
 
 /// `commit()`: under the session lock, re-read the latch, re-check the cursor, then write the
-/// flag/notice and advance `door`. A latch that is UNKNOWN/unheld is TRANSIENT (nothing written).
+/// flag and advance `door`. A latch that is UNKNOWN/unheld is TRANSIENT (nothing written).
 fn commit_prepared(global_dir: &Path, settings: &Settings, p: &Prepared) -> Door {
     let dir = super::session_dir(global_dir, &p.session);
     let _held = match super::locked(&dir) {
@@ -218,13 +219,11 @@ fn commit_prepared(global_dir: &Path, settings: &Settings, p: &Prepared) -> Door
     Door::Applied { word, detail: None }
 }
 
-/// `ownerposture._from_command(verb, message, session)`: None when the door prefix is disabled;
-/// else `/back` lifts, any other configured verb declares (owner name, prompt door) and, when a
-/// message was typed, writes the notice.
+/// `ownerposture._from_command(verb, message, session)`: None when the door prefix is disabled; else `/back` lifts, any other configured verb declares (owner name, prompt door).
 fn from_command(
     chat_dir: &Path,
     verb: &str,
-    message: &str,
+    _message: &str,
     seat: &str,
     settings: &Settings,
 ) -> posture::Outcome {
@@ -249,15 +248,6 @@ fn from_command(
     };
     if declared.0 == "refused" {
         return Some(declared);
-    }
-    if message.is_empty() {
-        return Some(declared);
-    }
-    let cap = posture::notice_max(settings).max(0) as usize;
-    let text: String = message.chars().take(cap).collect();
-    let (_written, why) = posture::write_notice(chat_dir, settings, &text, &door);
-    if let Some(why) = why {
-        return Some((declared.0, Some(format!("the notice was not written: {why}"))));
     }
     Some(declared)
 }
@@ -403,10 +393,6 @@ static PROMPT_MEMO: OnceLock<Mutex<PromptMemo>> = OnceLock::new();
 
 fn prompt_memo() -> &'static Mutex<PromptMemo> {
     PROMPT_MEMO.get_or_init(Default::default)
-}
-
-fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
 enum MemoProbe {
@@ -1189,7 +1175,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// danger: stuck: turn_door::probe_prompt_memo re-reads the prompt line from disk on every settled PreToolUse call
     #[test]
     fn settled_prompt_memo_hit_reads_zero_bytes_on_repeat_pretool() {
         let global = std::env::temp_dir().join(format!(

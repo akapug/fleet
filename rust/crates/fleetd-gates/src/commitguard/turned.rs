@@ -19,11 +19,16 @@ use super::git::Repo;
 /// any other exit, a program that did not run among them, leaves the refusal standing.
 pub const TURNED_DOWN: i32 = 9;
 
-/// `GLOBAL` of a program at `GLOBAL/artifacts/.../releases/NAME/bin/PROGRAM` (or `releases-staging`), else `given`.
-fn estate(program: &Path, given: &Path) -> PathBuf {
+/// `GLOBAL` of a program at `GLOBAL/artifacts/.../releases/NAME/bin/PROGRAM` (or `releases-staging`), else `given`. Shared
+/// with the attribution rung, which reads its marks and its mode from the same estate (trailer.rs).
+pub(super) fn estate(program: &Path, given: &Path) -> PathBuf {
     let releases = program.ancestors().nth(3).filter(|at| at.ends_with(RELEASES_DIR) || at.ends_with(STAGING_RELEASES_DIR));
     let artifacts = releases.and_then(|at| at.ancestors().find(|at| at.ends_with("artifacts")));
     artifacts.and_then(Path::parent).unwrap_or(given).to_path_buf()
+}
+
+pub(super) fn down(given: &Path, id: &str) -> bool {
+    guard_modes(&fleet_at(&estate(&std::env::current_exe().unwrap_or_default(), given))).stands(id, String::new(), &mut Vec::new()).is_none()
 }
 
 /// What is left of the refusals `(id, reason)` when the owner turned every one of them down: their notes, each counted.

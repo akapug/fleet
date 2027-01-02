@@ -72,6 +72,14 @@ pub(crate) struct Clocks {
 
 /// The tag the sweep's wake line and lead note carry; a row of [`SENDER`] tagged with it is the sweep's own and never chased.
 const REACH: &str = "[reach]";
+/// How the head of a line about a row its seat has not seen ends, before the row's words.
+const UNSEEN: &str = "not yet seen";
+
+/// The id of the row a line of the sweep, marked with its sender, says is [`UNSEEN`]; None for any other line.
+pub(crate) fn unseen_row_of(line: &str) -> Option<&str> {
+    let (id, said) = line.strip_prefix("[from ")?.split_once("] ")?.1.strip_prefix(REACH)?.strip_prefix(" row ")?.split_once(" in #")?;
+    said.split_once(": ")?.0.ends_with(UNSEEN).then_some(id)
+}
 const REACH_LINE_CAP: usize = 600;
 const REACH_HEAD_CHARS: usize = 250;
 /// A row of the owner stays whole up to 4,000 characters (the brief's keep); past that it is cut as any other row.
@@ -231,6 +239,9 @@ fn reach_eligible(settings: &Settings, row: &Map<String, Value>) -> bool {
         return false;
     }
     if closed_meld_outcome(text) {
+        return false;
+    }
+    if crate::pending::says_no_reply(row) {
         return false;
     }
     !(address::declared_fyi(text) && !crate::needs_act::owner_message(row, settings))
@@ -415,16 +426,17 @@ fn fold(name: &str) -> String {
 
 /// How a seat on its harness stays reachable (the owner's one rule, each harness's own mechanism), from its roster row: a
 /// hookless seat by the typed wake into its pane (it arms no wait), else its own beacon (`beaconcensus::own_arm`, its
-/// `beacons.arm_recipes` recipe): the Monitor call where that recipe follows, else the one-shot re-armed each wake. It
-/// keyed on harness words no roster row carries ("claude", "claudecode") and taught any seat it missed a Monitor.
+/// shipped arm recipe): the one-shot a background task re-arms on every wake; nothing where fleet's own hook waits for
+/// the seat, which then has nothing to start. It keyed on harness words no roster row carries ("claude", "claudecode")
+/// and taught any seat it missed a Monitor.
 fn mechanism_with(settings: &Settings, row: Option<&Map<String, Value>>, seat: &str) -> String {
     let record = row.cloned().unwrap_or_default();
     if hookless_row(Some(&record)) {
         return "the fleet-side typed wake into its pane (it arms no `fleet chat wait`)".to_owned();
     }
     let arm = crate::beaconcensus::own_arm(settings, &record, seat);
-    if arm.warm {
-        arm.call
+    if arm.by_hook {
+        String::new()
     } else {
         format!("a background wait re-armed on every wake: `{}`", arm.command)
     }
@@ -786,10 +798,11 @@ fn reach_limit(settings: &Settings, room: &str, row: &Map<String, Value>, seat: 
     let heard = fleetd_infra::chat_lead::heard(row);
     let Some(text) = heard else { return reach_s as f64 };
     let lead = crate::address::lead_tokens(&text);
-    if crate::address::has_tag(&lead, "ACT") || crate::address::has_tag(&lead, "ASK") || crate::look::never_bundled(settings, seat, room, row, names) {
+    if !crate::look::is_chore(row) && (crate::address::has_tag(&lead, "ACT") || crate::address::has_tag(&lead, "ASK") || crate::look::never_bundled(settings, seat, room, row, names)) {
         return reach_s as f64;
     }
-    (reach_s as f64 + BUNDLE_HOLD_S).max(reach_s as f64)
+    let hold = if crate::look::only_tells(settings, row, names) { crate::doorbell::TELLS_S } else { BUNDLE_HOLD_S };
+    (reach_s as f64 + hold).max(reach_s as f64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -907,6 +920,7 @@ fn compute_clocks_swept(
                 }
                 if reached_row(store, (&owe.room, owe.dev, owe.ino, owe.end), &row, &shown, &mut caches) {
                     if answer_s > 0 && age_s >= answer_s as f64 && !review
+                        && !crate::pending::says_no_reply(&row)
                         && crate::pending::is_named_ask(&row, &names)
                         && free_now(store, settings, &shown, &mut caches)
                     {
@@ -1190,7 +1204,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
                 let age = item["age_s"].as_f64().unwrap_or(0.0) as i64;
                 let how = item["mechanism"].as_str().unwrap_or("");
                 let at = seams.lead(seat).map(|l| format!("@{l} ")).unwrap_or_default();
-                let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s): {seat} is stopped on purpose and no wake is typed at it; {seat} stays reachable with {how}");
+                let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s): {seat} is stopped on purpose and no wake is typed at it{}", if how.is_empty() { String::new() } else { format!("; {seat} stays reachable with {how}") });
                 let told = seams.post(&note, &format!("reach:{id}:{}", fold(seat))).unwrap_or(false);
                 done.reached += usize::from(told);
             }
@@ -1212,7 +1226,8 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         }
         let age = item["age_s"].as_f64().unwrap_or(0.0) as i64;
         let how = item["mechanism"].as_str().unwrap_or("");
-        let line = format!("{REACH} row {id} in #{room} from {from}, {age}s past chat.reach_s and not yet seen: {} -- stay reachable with {how}", reach_body(text, id, from_is_owner(from, &owners)));
+        let line = format!("{REACH} row {id} in #{room} from {from}, {age}s past chat.reach_s and {UNSEEN}: {}{}", reach_body(text, id, from_is_owner(from, &owners)),
+            if how.is_empty() { String::new() } else { format!(" -- stay reachable with {how}") });
         let why = match crate::delivery::typing_row(store, seat, id, || seams.type_wake(seat, &line)) {
             TypeAs::Sent(_) => {
                 latch.remove(&format!("{REFUSED}{key}"));
@@ -1571,7 +1586,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "fleetd-chat-reach-scoped-{tag}-{}-{}",
                 std::process::id(),
-                crate::cursor::now_ns()
+                fleetd_infra::time::unix_now_ns().unwrap()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("chat/dm")).unwrap();
@@ -1808,10 +1823,10 @@ mod tests {
         let now = crate::readop::parse_ts_epoch("2026-12-10T00:30:00Z").unwrap() as f64;
         let rows = [
             json!({"id":"r-ask-close","from":"ask-close","dm":"bob","ts":"2026-12-10T00:01:00Z",
-                   "text":"fleet-demodc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demodc-devin chose this proof"}),
+                   "text":"fleet-demofc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demofc-devin chose this proof"}),
             // The same text from an agent is a review ask today: the DM leg counts for a non-service.
             json!({"id":"r-agent-dm","from":"dave","dm":"bob","ts":"2026-12-10T00:01:30Z",
-                   "text":"fleet-demodc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demodc-devin chose this proof"}),
+                   "text":"fleet-demofc-devin closed your ask e9faf03d3f61: task/23906 \"Gate 2, front read rate: short-lived request threads re-read whole files per com…\" (open); fleet-demofc-devin chose this proof"}),
             // The auto-land first-rank read ask (stand.rs:3178, next.rs:458), copied as it is posted: it opens "[ACT]".
             json!({"id":"r-auto-land","from":"auto-land","dm":"bob","ts":"2026-12-10T00:02:00Z",
                    "text":"[ACT] @bob first-rank read (pair), shop: lane/x (abc123def456) (lane tip abc123def456, landed abc123def456) by ann landed flagged unread (guard) — run: fleet land read abc123def456 WORDS — readers elsewhere: none found in 0 projects"}),
@@ -2054,7 +2069,7 @@ mod tests {
         );
     }
 
-    /// danger: stuck: query_reach_sweep reads row spans from disk for every unlatched FYI, closed-meld, and already-reached row in the 72h window on every fleetd-beacon-pass
+    /// danger: reached-people: query_reach_sweep reads row spans from disk for every unlatched FYI, closed-meld, and already-reached row in the 72h window on every fleetd-beacon-pass
     #[test]
     fn sweep_skips_already_reached_and_ineligible_row_span_reads_with_full_parity() {
         struct TurnSeam {

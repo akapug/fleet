@@ -165,6 +165,71 @@ fn pending_carry_folds_only_inbound_asks_without_acknowledging() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+// danger: lost-data: a question arriving while the summary is being made never reaches the waking seat.
+#[test]
+fn pending_carry_refreshes_at_the_boundary_without_promoting_a_stale_manifest() {
+    use std::io::Write as _;
+    for label in ["now", "late", "offline", "empty", "typed"] {
+        let aged = matches!(label, "late" | "typed");
+        let readable = label != "offline";
+        let dir = fresh_dir(label);
+        let chat = dir.join("chat");
+        let store = fleetd_chat::store::ChatStore::new(&chat, &dir);
+        store.ensure_dirs().unwrap();
+        let at = now();
+        let roster = chat.join(".roster.json");
+        fs::write(&roster, json!({"seat-a":{"last_seen":at},"peer-b":{"last_seen":at}}).to_string()).unwrap();
+        let post = |id: &str| {
+            let row = json!({"id":id, "from":"peer-b", "to":["seat-a"], "room":"gate",
+                "ts":fleetd_chat::store::format_unix_ts(at as u64 - 60), "text":"@seat-a [ACT] check the bridge"});
+            store.append_row("gate", &serde_json::from_value(row).unwrap()).unwrap();
+        };
+        post("aaaaaaaaaaaa");
+        let settings = BTreeMap::from([("powercompact.enabled".into(), json!(true))]);
+        let env = BTreeMap::from([("FLEET_POWER_COMPACT".into(), "1".into()), ("FLEET_CHAT_DIR".into(), chat.display().to_string())]);
+        let tx = dir.join("ask.jsonl");
+        let first = if label == "typed" {
+            json!({"type":"promise", "id":"typed-1", "revision":1, "state":"open", "text":"finish review"})
+        } else { json!({"type":"system"}) };
+        fs::write(&tx, format!("{first}\n")).unwrap();
+        let payload = serde_json::from_value(json!({"source":"compact", "session_id":label, "transcript_path":tx})).unwrap();
+        let (_, effect) = precompact(&dir, &settings, &env, &payload, Some("seat-a"), false);
+        let effect = effect.unwrap();
+        assert_eq!(effect.args["capture"]["obligations"].as_array().unwrap().last().unwrap()["id"], "aaaaaaaaaaaa");
+        assert!(settle_precompact(&dir, &settings, &effect));
+        if aged {
+            let path = manifest_path(&dir, label);
+            let mut m = read_doc(&path);
+            m.insert("captured_at".into(), json!(at - Knobs::new(&dir, &settings).stale_manifest_s() - 60.0));
+            fs::write(path, serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        let ack = json!({"row":"aaaaaaaaaaaa", "seat":"seat-a", "state":"done", "ts":fleetd_chat::store::format_unix_ts(at as u64)});
+        fs::create_dir_all(store.ack_path("gate").parent().unwrap()).unwrap();
+        fs::write(store.ack_path("gate"), format!("{ack}\n")).unwrap();
+        if !matches!(label, "empty" | "typed") { post("bbbbbbbbbbbb"); }
+        if !readable { fs::remove_file(&roster).unwrap(); }
+        writeln!(OpenOptions::new().append(true).open(&tx).unwrap(), "{}", json!({"type":"system","subtype":"compact_boundary"})).unwrap();
+        let caller = super::CallerSeat::Seat(Some("seat-a".into()));
+        let got = fold_carry(&dir, &settings, &env, &payload, &caller, "", Some(&chat), None, None, None, 0, Some(now()), &[], None).unwrap().unwrap();
+        let score = &got.score.as_ref().unwrap().args["row"];
+        assert_eq!(score["status"], if aged { "stale" } else { "ok" });
+        if !readable {
+            assert!(got.text.contains("could not be refreshed") && got.text.contains("aaaaaaaaaaaa rev=chat"));
+        } else if matches!(label, "empty" | "typed") {
+            assert!(!got.text.contains("rev=chat") && !got.text.contains("Pending chat:"));
+            assert_eq!(got.text.contains("typed-1"), label == "typed");
+            assert_eq!(score["fidelity"]["obligations_total"], usize::from(label == "typed"));
+        } else {
+            assert!(got.text.contains("bbbbbbbbbbbb rev=chat") && !got.text.contains("aaaaaaaaaaaa rev=chat"), "{label}: {}", got.text);
+            assert_eq!(score["alignment"]["pre_obligation_ids"], json!(["bbbbbbbbbbbb"]));
+            assert_eq!(score["fidelity"]["obligations_kept"], 1);
+        }
+        assert_eq!(got.text.contains("pending chat was refreshed"), aged);
+        assert_eq!(score["fidelity"]["obligations_known"], readable && label != "typed", "{label}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 // danger: lost-data: a full inbox is called unread or vanishes from the actual Devin delivery.
 #[test]
 fn pending_carry_counts_the_whole_inbox_and_reaches_devin() {
@@ -207,7 +272,22 @@ fn check_pending_carry(current: u64, claude: &str, devin: &str) {
     assert_eq!(manifest["open_obligations_known"], true);
     assert!(block.contains(&format!("Pending chat: {claude}2 older rows not judged")), "{block}");
     assert!(!block.contains("expired-body"));
-    assert_eq!(manifest["open_obligations"].as_array().unwrap().len(), (current as usize + 1).min(8));
+    let receipts = manifest["open_obligations"].as_array().unwrap();
+    assert_eq!(receipts.len(), (current as usize + 1).min(8));
+    if current > 0 {
+        let path = dir.join("full.txt");
+        let cap = block.len() - 1;
+        let (inline, _) = render_manifest(&manifest, &[], (65536, None, Some(cap)), Some(&path), None, None);
+        assert!(inline.len() <= cap && inline.contains("full.txt") && !inline.contains("verify bridge"), "{inline}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), block);
+        for row in receipts {
+            assert_eq!(inline.contains(row["id"].as_str().unwrap()), row["revision"] == "chat", "{inline}");
+        }
+        // When only the pointer fits, keep it rather than a partial list of IDs.
+        let tight = inline.lines().filter(|line| !line.starts_with("Chat IDs")).collect::<Vec<_>>().join("\n").len();
+        let (pointer, _) = render_manifest(&manifest, &[], (65536, None, Some(tight)), Some(&path), None, None);
+        assert!(pointer.len() <= tight && pointer.contains("full.txt") && !pointer.contains("Chat IDs"), "{pointer}");
+    }
 
     env.insert("FLEET_AGENT_HARNESS".into(), "devin".into());
     let (_, effect) = precompact_in(Some(&dir), &dir, &settings, &env, &payload, seat, false);
@@ -244,7 +324,7 @@ fn pending_carry_tool_result_keeps_message_uuid_separate() {
     let fold = json!({"type":"system","subtype":"compact_boundary","uuid":"ours","timestamp":"2026-12-31T00:00:00Z"});
     rec["uuid"] = json!("fresh");
     fs::write(&path, format!("{fold}\n{rec}\n")).unwrap();
-    let (held, replayed) = super::super::check::held_turns(&path, "ours");
+    let (held, replayed) = super::super::check::held_turns(&path, "ours", None);
     assert!(!held.contains("receipt"));
     assert!(replayed.contains(&super::super::check::replay_key(&tools[0]).unwrap()));
     tools[0]["text"] = json!("different output");
@@ -433,10 +513,10 @@ fn agy_checkpoint_carry_keeps_skills_pointer_when_owner_words_fill_inline_cap() 
     let cap = 2600_usize;
     let optin_dir = dir.join(".state/powercompact");
     fs::create_dir_all(&optin_dir).unwrap();
-    fs::write(optin_dir.join("optin-seats.json"), json!({"fleet-demonc": {"inline_max_bytes": cap}}).to_string()).unwrap();
+    fs::write(optin_dir.join("optin-seats.json"), json!({"fleet-demopc": {"inline_max_bytes": cap}}).to_string()).unwrap();
     let mut settings = BTreeMap::new();
     settings.insert("powercompact.enabled".into(), json!(true));
-    settings.insert("powercompact.seats".into(), json!(["fleet-demonc"]));
+    settings.insert("powercompact.seats".into(), json!(["fleet-demopc"]));
     settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
     let payload: Map<String, Value> = serde_json::from_value(json!({
@@ -452,7 +532,7 @@ fn agy_checkpoint_carry_keeps_skills_pointer_when_owner_words_fill_inline_cap() 
     });
     let mut environ = BTreeMap::new();
     environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-    let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demonc"), checkpoint, 0)
+    let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demopc"), checkpoint, 0)
         .expect("agy_checkpoint_carry must return a carry block");
     assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
     assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -469,7 +549,6 @@ fn agy_checkpoint_carry_keeps_skills_pointer_when_owner_words_fill_inline_cap() 
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// danger: stuck: fold_carry re-scans up to 16 MiB of transcript a second time in skills::carry_line
 /// whenever the manifest adds an owner-named skill beyond owners.json
 #[cfg(target_os = "linux")]
 #[test]
@@ -572,7 +651,6 @@ fn fold_carry_scans_transcript_once_when_manifest_adds_owner_named_skill() {
     assert!(delta < 5_800_000, "fold_carry scanned transcript twice in skills::carry_line: read {delta} B (expected < 5.8 MB)");
 }
 
-/// danger: stuck: rapid PreCompact bursts rewrite resumeturn.json within 2 s, poisoning cached_resumeturn,
 /// OwnerReader, and owner_provenance Ledgers into re-reading ~834 KiB per call and stalling hook settlement.
 #[test]
 fn note_precompact_reuses_self_written_resumeturn_without_reread() {

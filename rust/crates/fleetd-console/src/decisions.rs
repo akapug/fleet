@@ -4,6 +4,7 @@ use crate::backing::{whole_tail_lines, PageData, SourceReport};
 use crate::door::{BackendOutcome, OwnerDoorBackend};
 use crate::home_work::TaskRows;
 use crate::http::{DomainWrite, WriteError, WriteOutcome};
+use crate::pages_b2::sv as str_field;
 use crate::registry::{post, DECIDE_ROUTES};
 use crate::render::esc;
 use crate::settings::ConsoleSettings;
@@ -14,9 +15,10 @@ use fleetd_chat::settings::Settings as ChatSettings;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::intent;
-use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
+use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::ledger::Bounds;
 use fleetd_infra::ownerwords::SentFrom;
+use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::time::{days_from_civil, UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -30,11 +32,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod people;
 
 const ASKS_LEDGER: &str = "owner-asks.jsonl";
-const NOTICE_FILE: &str = "owner-notice";
-const DEFAULT_NOTICE_MAX: usize = 240;
 const OWNER: &str = "owner";
 const WEB: By<'static> = By::Owner("web");
 
+/// How much of the end of the record of his words a page reads.
+const OWNER_WORDS_TAIL_BYTES: usize = 4 << 20;
 const OWNER_WORDS_CACHE_MAX_FILES: usize = 8;
 const OWNER_WORDS_CACHE_MAX_BYTES: usize = 16 << 20;
 
@@ -48,7 +50,6 @@ type HisAsksStamps = (Option<FileStamp>, Option<FileStamp>);
 
 struct AsksCacheEntry {
     stamp: FileStamp,
-    max_bytes: usize,
     latest: Arc<BTreeMap<String, Value>>,
 }
 
@@ -81,8 +82,6 @@ pub struct DecisionStore {
     /// Stat-keyed cache of the ledgers read by their last row per id (`owner-asks.jsonl`, `his-asks.jsonl`), so Home and
     /// `/on-you` parse an unchanged file once.
     asks_cache: Arc<Mutex<AsksCache>>,
-    notice_max: usize,
-    max_bytes: usize,
     rest_door: Option<Door<fleetd_seats::atrest::Press>>,
     seat_verb: Option<Door<crate::live::OwnerVerb>>,
     /// Tells this page's keeper of a refusal it could not say whole ([`DecisionStore::with_keeper_tell`]).
@@ -99,6 +98,7 @@ pub struct DecisionStore {
     project_add: crate::live::Bound,
     /// `fleet projects account`'s own code, for the line under a first agent's offer (`with_project_account`).
     project_account: crate::live::Bound,
+    room_move: crate::live::Bound,
     /// Duty 8's open task rows, bound by the front (`with_tasks`): the records `/on-you`'s owner-asks section reads for
     /// state, owner, by-when and the link of each ask, never a list typed by hand. The closure is not `Debug`, so the
     /// store's `Debug` (below) names it as bound or unbound rather than printing it.
@@ -184,8 +184,6 @@ impl std::fmt::Debug for DecisionStore {
             .field("state_root", &self.state_root)
             .field("owner_name", &self.owner_name)
             .field("cards", &self.cards)
-            .field("notice_max", &self.notice_max)
-            .field("max_bytes", &self.max_bytes)
             .field("rest_door", &self.rest_door)
             .field("seat_verb", &self.seat_verb)
             .field("node_verb", &self.node_verb)
@@ -195,6 +193,7 @@ impl std::fmt::Debug for DecisionStore {
             .field("break_glass", &self.break_glass)
             .field("project_add", &self.project_add)
             .field("project_account", &self.project_account)
+            .field("room_move", &self.room_move)
             .field("panes", &self.panes)
             .field("tasks", &self.tasks.as_ref().map(|_| "bound"))
             .field("home_marks", &self.home_marks)
@@ -225,6 +224,7 @@ impl DecisionStore {
         let fold = || {
             let mut cards = Cards::new(global_dir.join(DECISIONS_LEDGER), Bounds::default());
             cards.set_owner_names(owner_names.clone());
+            cards.book.set_strict();
             Arc::new(Mutex::new(cards))
         };
         Self {
@@ -233,14 +233,10 @@ impl DecisionStore {
             open_cards: fold(),
             asks_cache: Arc::new(Mutex::new(AsksCache::new(usize::MAX, usize::MAX))),
             global_dir, chat_dir, state_root, owner_name,
-            notice_max: DEFAULT_NOTICE_MAX, max_bytes: ConsoleSettings::default().decisions_read_bytes,
             rest_door: None, seat_verb: None, keeper_tell: None, node_verb: None, land_verb: None, ops: crate::live::Bound::default(), owner_tasks: crate::live::Bound::default(),
-            break_glass: crate::live::Bound::default(), project_add: crate::live::Bound::default(), project_account: crate::live::Bound::default(), tasks: None, panes: None, choose: None, window: None, press: None, agent_pages: None, private_lists: None, own_home: Default::default(), started: Arc::default(), home_marks: Default::default(), home_asked: Default::default(), home_waiting: Default::default(),
+            break_glass: crate::live::Bound::default(), project_add: crate::live::Bound::default(), project_account: crate::live::Bound::default(), room_move: crate::live::Bound::default(), tasks: None, panes: None, choose: None, window: None, press: None, agent_pages: None, private_lists: None, own_home: Default::default(), started: Arc::default(), home_marks: Default::default(), home_asked: Default::default(), home_waiting: Default::default(),
         }
     }
-
-    /// The read bound of the decision and ask ledgers: `console.decisions_read_bytes` from the settings the front loaded.
-    pub fn with_max_bytes(self, max_bytes: usize) -> Self { Self { max_bytes, ..self } }
 
     pub(crate) fn bind_shared(&self, rooms: Arc<crate::chat::shared::Rooms>) { crate::bound_once(&self.shared, rooms, "the shared rooms"); }
 
@@ -248,8 +244,12 @@ impl DecisionStore {
     /// counts, a notification, or the facts used by a second reader.
     pub(crate) fn add_room_questions(&self, data: &mut PageData) {
         if let Some(rooms) = self.shared.get() {
-            let rows = rooms.unanswered();
+            let (rows, unread) = rooms.unanswered();
             if !rows.is_empty() { data.facts.insert("room_questions".into(), Value::Array(rows)); }
+            if unread > 0 {
+                data.facts.insert("room_questions_unread".into(), Value::Bool(true));
+                data.facts.insert("room_questions_unread_why".into(), Value::String("a shared room did not answer".into()));
+            }
         }
     }
 
@@ -315,6 +315,10 @@ impl DecisionStore {
     pub(crate) fn project_add(&self) -> Option<&crate::live::LocalOp> { self.project_add.0.as_ref() }
     pub fn with_project_account(mut self, op: crate::live::LocalOp) -> Self { self.project_account = crate::live::Bound(Some(op)); self }
     pub(crate) fn project_account(&self) -> Option<&crate::live::LocalOp> { self.project_account.0.as_ref() }
+
+    /// Bind only the keeper move, never a general command as the owner.
+    pub fn with_room_move(mut self, op: crate::live::LocalOp) -> Self { self.room_move = crate::live::Bound(Some(op)); self }
+    pub(crate) fn room_move(&self) -> Option<&crate::live::LocalOp> { self.room_move.0.as_ref() }
 
     pub(crate) fn break_glass(&self, op: &str, asked: Map<String, Value>) -> Result<Value, String> {
         self.break_glass.0.as_ref().map_or_else(|| Err("no release follower is bound here".to_owned()), |glass| glass(op, asked))
@@ -405,18 +409,19 @@ impl DecisionStore {
     pub(crate) fn global_dir(&self) -> &Path { &self.global_dir }
     pub(crate) fn chat_dir(&self) -> &Path { &self.chat_dir }
     pub(crate) fn state_root(&self) -> &Path { &self.state_root }
-    pub(crate) fn max_bytes(&self) -> usize { self.max_bytes }
+    /// The most one whole document (a settings file, a register) may weigh that a page or a press of this store reads.
+    pub(crate) fn max_bytes(&self) -> usize { 4 << 20 }
     pub fn owner_name(&self) -> &str { &self.owner_name }
     /// The owner's clock (`clock.zone`), loaded from zoneinfo. Every owner-facing time reads through this.
     pub fn owner_zone(&self) -> Zone { self.clock().1 }
     fn cards_path(&self) -> PathBuf { self.global_dir.join(DECISIONS_LEDGER) }
     fn asks_path(&self) -> PathBuf { self.global_dir.join(ASKS_LEDGER) }
 
-    /// The last row per id of the asks ledger, streamed line-by-line within `console.decisions_read_bytes`,
-    /// stat-keyed cached by `(dev, ino, len, mtime, ctime, max_bytes)` so unchanged draws read 0 bytes.
+    /// The last row per id of the asks ledger, streamed line by line whatever its size (nothing shortens it),
+    /// stat-keyed cached by `(dev, ino, len, mtime, ctime)` so unchanged draws read 0 bytes.
     fn read_jsonl_latest(&self, path: &Path) -> Result<Arc<BTreeMap<String, Value>>, String> {
         use std::io::BufRead;
-        let (p, ledger_max, line_max) = (path.display(), self.max_bytes, self.max_bytes.min(256 * 1024));
+        let (p, line_max) = (path.display(), 256 * 1024);
         let clear_cache = || {
             self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
         };
@@ -426,7 +431,7 @@ impl DecisionStore {
                 if stamp.settled() {
                     let guard = self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = guard.peek(path) {
-                        if entry.stamp == stamp && entry.max_bytes == ledger_max {
+                        if entry.stamp == stamp {
                             return Ok(Arc::clone(&entry.latest));
                         }
                     }
@@ -461,18 +466,12 @@ impl DecisionStore {
             clear_cache();
             return Err(format!("{p} is not a regular file"));
         }
-        let (mut rdr, mut latest, mut line, mut total, mut idx) =
-            (io::BufReader::new(file.take(ledger_max as u64 + 1)), BTreeMap::new(), Vec::new(), 0usize, 0usize);
+        let (mut rdr, mut latest, mut line, mut idx) = (io::BufReader::new(file), BTreeMap::new(), Vec::new(), 0usize);
         loop {
             line.clear();
             let n = (&mut rdr).take(line_max as u64 + 1).read_until(b'\n', &mut line)
                 .map_err(|e| { clear_cache(); format!("cannot read {p}: {e}") })?;
             if n == 0 { break; }
-            total = total.saturating_add(n);
-            if total > ledger_max {
-                clear_cache();
-                return Err(format!("{p} exceeds {ledger_max} byte limit"));
-            }
             idx += 1;
             if line.len() > line_max {
                 clear_cache();
@@ -488,14 +487,13 @@ impl DecisionStore {
                 latest.insert(id.to_owned(), row);
             }
         }
-        let post_stamp = rdr.into_inner().into_inner().metadata().ok().map(|m| meta_stamp_of(&m));
+        let post_stamp = rdr.into_inner().metadata().ok().map(|m| meta_stamp_of(&m));
         let latest = Arc::new(latest);
         if let (Some(pre), Some(post)) = (pre_stamp, post_stamp) {
             if pre == post && post.settled() {
                 let bytes = asks_held_bytes(&latest);
                 self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_path_buf(), AsksCacheEntry {
                     stamp: post,
-                    max_bytes: ledger_max,
                     latest: Arc::clone(&latest),
                 }, bytes);
             }
@@ -521,19 +519,13 @@ impl DecisionStore {
 
     /// The cards for one press or one read. A press that panicked mid-arm poisons the lock; the ledger, not this fold,
     /// is the record, and the fold catches up to it on its next read, so the door reads on.
-    fn cards(&self) -> std::sync::MutexGuard<'_, Cards> { self.folded(&self.cards) }
+    fn cards(&self) -> std::sync::MutexGuard<'_, Cards> { self.cards.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
     /// Every word his rulings on `key` named (`Cards::every_ruled_word`), the ledger read first.
     pub(crate) fn every_ruled_word(&self, key: &str) -> Result<std::collections::BTreeSet<String>, String> {
         let mut cards = self.cards();
         cards.book.read()?;
         Ok(cards.every_ruled_word(key))
-    }
-
-    fn folded<'a>(&self, cards: &'a Mutex<Cards>) -> std::sync::MutexGuard<'a, Cards> {
-        let mut cards = cards.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cards.book.set_web_read_bytes(self.max_bytes);
-        cards
     }
 
     pub fn web_queue(&self) -> Value {
@@ -544,7 +536,7 @@ impl DecisionStore {
     fn open_queue(&self) -> Value {
         match gone(&self.cards_path()) {
             Some(why) => json!({"unavailable": true, "why": why}),
-            None => self.with_shared(self.folded(&self.open_cards).open_queue()),
+            None => self.with_shared(self.open_cards.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_queue()),
         }
     }
 
@@ -565,8 +557,7 @@ impl DecisionStore {
             post::WITHDRAW => Some(self.withdraw_route(payload, from)),
             post::DISMISS => Some(self.dismiss_route(payload, from)),
             post::POSTURE => Some(self.post_posture(payload)),
-            _ => crate::owner_writes::handle_post(self, path, payload)
-                .or_else(|| crate::owner_writes_b2::handle_post(self, path, payload)),
+            _ => crate::owner_writes_dispatch::handle_post(self, path, payload),
         }
     }
 
@@ -669,7 +660,7 @@ impl DecisionStore {
         let ledger = OwnerLedger::of_kind(&kind);
         if ledger.is_none() && !kind.is_empty() { return err_json(400, "kind is decision or ask"); }
         let mut asks = Book::new(self.asks_path(), Bounds::default(), false);
-        asks.set_web_read_bytes(self.max_bytes);
+        asks.set_strict();
         let (words, (until, back)) = (sk(payload, "because"), self.not_now());
         let later = payload.get("later") == Some(&Value::Bool(true));
         // Send is the dismiss button with a value: his words are the answer, not a note on a Done.
@@ -685,11 +676,13 @@ impl DecisionStore {
     }
 
     pub fn read_posture(&self) -> Value {
-        json!({ "away": self.read_away(), "notice": self.read_notice(), "notice_max": self.notice_max })
+        json!({ "away": self.read_away() })
     }
 
     fn read_away(&self) -> Value {
-        match owneraway::read(&self.chat_dir) {
+        let store = fleetd_chat::store::resolve_chat_store(&self.global_dir, Some((&self.chat_dir, &self.state_root)));
+        let read = fleetd_chat::whereheis::read(&store, now_s() as i64);
+        let mut away = match owneraway::read(&self.chat_dir) {
             owneraway::Flag::Present => json!({"state": "present", "fp": fp_hash("present")}),
             owneraway::Flag::Unknown(why) => json!({"state": "unknown", "fp": fp_hash(&why), "why": why}),
             owneraway::Flag::Away { by, via, since } => {
@@ -699,7 +692,9 @@ impl DecisionStore {
                     "fp": fp_hash(&format!("away|{by}|{via}")), "t": since.map(|t| t as i64), "by": by, "via": via,
                 })
             }
-        }
+        };
+        away["where"] = json!({"place": read.place.word(), "why": read.why, "since": read.since});
+        away
     }
 
     /// The door a typed `/away` is recorded under.
@@ -707,35 +702,11 @@ impl DecisionStore {
         owneraway::PROMPT_DOOR_PREFIX.to_owned()
     }
 
-    fn read_notice(&self) -> Value {
-        let unknown = |why: String| json!({"state": "unknown", "why": why});
-        let path = self.chat_dir.join(NOTICE_FILE);
-        let bytes = match crate::owner_reads::read_regular(&path, 8192) {
-            Ok(Some(b)) => b,
-            Ok(None) => return json!({"state": "none"}),
-            Err(why) => return unknown(why),
-        };
-        let Ok(rec) = serde_json::from_slice::<Value>(&bytes) else {
-            return unknown(format!("the notice at {} is unreadable", path.display()));
-        };
-        let Some(text) = rec.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) else {
-            return unknown("the notice file does not hold a valid notice".into());
-        };
-        if text.chars().count() > self.notice_max { return unknown(format!("the notice exceeds the {} character limit", self.notice_max)); }
-        let (door, by, ts) = (str_field(&rec, "door"), str_field(&rec, "by"), str_field(&rec, "ts"));
-        if !owneraway::is_owner_rail(door, &self.prompt_door_prefix()) {
-            return json!({"state": "ignored", "why": format!("door {door:?} is not one of the owner's doors")});
-        }
-        json!({"state": "set", "text": text, "by": by, "door": door, "ts": ts, "id": fp_hash(&format!("{text}|{by}|{door}|{ts}"))})
-    }
-
     pub fn post_posture(&self, payload: &Map<String, Value>) -> (u16, Value) {
         let res: Result<&'static str, String> = match trim_str(payload.get("action")) {
             "away" => self.declare_away(),
             "back" => self.lift_away(),
-            "notice" => self.write_notice(trim_str(payload.get("text"))),
-            "clear" => self.clear_notice(),
-            _ => return self.posture_err("action must be \"away\", \"back\", \"notice\" or \"clear\""),
+            _ => return self.posture_err("action must be \"away\" or \"back\""),
         };
         match res {
             Ok(said) => (200, json!({"ok": true, "said": said, "posture": self.read_posture()})),
@@ -761,53 +732,6 @@ impl DecisionStore {
             "You were not marked away."
         })
     }
-
-    fn write_notice(&self, raw: &str) -> Result<&'static str, String> {
-        let text = collapse_ws(raw);
-        if text.is_empty() {
-            return Err("a notice needs some words".into());
-        }
-        Self::write_owner_notice(&self.chat_dir, &self.owner_name, self.notice_max, &text)?;
-        Ok("Notice saved. Agents see it at every turn until you clear it; nobody was woken.")
-    }
-
-    fn clear_notice(&self) -> Result<&'static str, String> {
-        let path = self.chat_dir.join(NOTICE_FILE);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok("Notice cleared."),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("There was no notice to clear."),
-            Err(e) => Err(format!("could not clear notice: {e}")),
-        }
-    }
-
-    /// `raw` is the notice's words as typed, not yet collapsed or counted; empty means no notice, and nothing is written.
-    /// `Err` is the refusal in the words the card says to him, and a notice over `notice_max` characters is NOT saved at
-    /// all (the page tells him so, in the same words); a notice at or under the bar is written whole, never cut.
-    pub(crate) fn write_owner_notice(chat_dir: &Path, owner: &str, notice_max: usize, raw: &str) -> Result<(), String> {
-        let text = collapse_ws(raw);
-        if text.is_empty() {
-            return Ok(());
-        }
-        let len = text.chars().count();
-        if len > notice_max {
-            return Err(format!("a notice is at most {notice_max} characters and this one is {len}"));
-        }
-        let path = owneraway::private_parent(chat_dir)?.join(NOTICE_FILE);
-        let rec = json!({"v": 1, "text": text, "by": owner, "door": "web", "ts": now_ts()});
-        let mut bytes = serde_json::to_vec(&rec).map_err(|e| format!("encode notice: {e}"))?;
-        bytes.push(b'\n');
-        replace_atomic(&path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| match e {
-            ReplaceError::NotPublished(io) | ReplaceError::PublishedButNotSynced(io) => {
-                format!("could not write notice: {io}")
-            }
-        })?;
-        Ok(())
-    }
-
-    /// The one notice bar this console reads: [`DEFAULT_NOTICE_MAX`], the setting `notice_max` is set from and the one
-    /// `read_notice` judges a saved notice by. Both writers of the notice pass it, so a notice written on one door reads
-    /// whole on the other.
-    pub(crate) fn notice_max() -> usize { DEFAULT_NOTICE_MAX }
 
     /// The task rows marked as his, read now, without scanning `owner-words.jsonl` (`waiting_cards` and `/home` tile
     /// never render proven owner words; only `/on-you` does).
@@ -1217,7 +1141,7 @@ impl DecisionStore {
         // or the `/home` tile). A record that does not read is UNKNOWN, never a guess.
         let words = if include_words {
             let record = self.owner_record_path();
-            match read_owner_words(&record, settings, &wanted) {
+            match read_owner_words(&record, &wanted) {
                 Ok(words) => words,
                 Err(why) => return (Value::Null, Some(why)),
             }
@@ -1418,18 +1342,16 @@ fn quoted_passage(row: &Value) -> Option<String> {
 /// never a task id), so a task's words are found by CONTENT, not by id: the passage the task row's own text quotes of
 /// the owner (`longest_quoted`), matched against the record's pre-folded rows by containment (`fold_text`).
 ///
-/// Bounded by the LIVE `console.decisions_read_bytes` (not a hardcoded default, so an operator's setting raises this
-/// reader too), and reads only the TAIL of the record: a draw needs the recent words, not the whole ~7 MiB file. A
-/// record that grows past the bound no longer blows the read — the tail within the bound is what a page can cite. Err
-/// is why the record did not read, so the section says UNKNOWN rather than guessing.
-fn read_owner_words(record: &Path, settings: &ConsoleSettings, wanted: &HashMap<String, Value>) -> Result<HashMap<String, OwnerWords>, String> {
+/// Reads only the TAIL of the record ([`OWNER_WORDS_TAIL_BYTES`]): a draw needs the recent words, not the whole ~7 MiB file,
+/// and the tail is what a page can cite. Err is why the record did not read, so the section says UNKNOWN rather than guessing.
+fn read_owner_words(record: &Path, wanted: &HashMap<String, Value>) -> Result<HashMap<String, OwnerWords>, String> {
     // No record at all is no words yet, as on a new fleet. It is missed only where a row quotes him: then it was lost.
     if matches!(record.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && !wanted.values().any(|row| quoted_passage(row).is_some())
     {
         return Ok(HashMap::new());
     }
-    let rows = read_owner_words_rows(record, settings.decisions_read_bytes)?;
+    let rows = read_owner_words_rows(record, OWNER_WORDS_TAIL_BYTES)?;
     // A row withdrawn as not his proves nothing. Asked beside the cached rows, whose stamp a withdrawal never moves.
     let gone = fleetd_chat::owner_words_withdrawn(record)?;
     // Each ask: the longest quoted passage of its own text, matched against the record's pre-folded rows.
@@ -1574,14 +1496,33 @@ pub(crate) const UNCLEAR: &str = "Agent's turn";
 pub fn linked_text(s: &str) -> String {
     let mut out = String::new();
     let mut at = 0usize; // the plain text not yet drawn starts here
-    for link in fleetd_infra::text::web_links(s) {
-        out.push_str(&free_text(&s[at..link.start]));
+    let links = fleetd_infra::text::web_links(s);
+    let mut drawn: Vec<_> = named(s).into_iter().filter(|(at, _)| !links.iter().any(|link| at.start < link.end && link.start < at.end)).collect();
+    drawn.extend(links.into_iter().map(|link| {
         let url = &s[link.clone()];
-        let _ = write!(out, "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a>", esc(url), free_text(url));
-        at = link.end;
+        let html = format!("<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a>", esc(url), free_text(url));
+        (link, html)
+    }));
+    drawn.sort_by_key(|(span, _)| span.start);
+    for (span, html) in drawn {
+        out.push_str(&free_text(&s[at..span.start]));
+        out.push_str(&html);
+        at = span.end;
     }
     out.push_str(&free_text(&s[at..]));
     out
+}
+
+fn named(s: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    static NAMED: OnceLock<Option<Regex>> = OnceLock::new();
+    let link = |to: &str, says: &str| format!("<a href=\"{}\">{}</a>", esc(to), free_text(says));
+    let of = |word: &str| match crate::guards_page::asked_at(word) {
+        _ if word.starts_with('/') => Some(link(word, "the question on Guards")),
+        Some((at, title)) => Some(link(&at, title)),
+        None => fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().entry(word).map(|_| link(&format!("/settings?q={word}"), word)),
+    };
+    let found = NAMED.get_or_init(|| python(r"/guards#g-[a-z0-9-]+|\b[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\b").ok());
+    found.iter().flat_map(|found| found.find_iter(s)).filter_map(|word| Some((word.range(), of(word.as_str())?))).collect()
 }
 
 /// Every tab one after another, for the tests whose subject is a row and not the tab it stands on.
@@ -1840,9 +1781,12 @@ impl View<'_> {
         }
         let (questions, things) = (self.facts.get("decisions").is_some_and(Value::is_object), self.facts.get("asks").is_some_and(Value::is_array) && self.facts.get("tasks_unread") != Some(&Value::Bool(true)));
         let panes = self.facts.get("panes").is_none_or(Value::is_array);
-        let complete = questions && things && panes;
+        let rooms = self.facts.get("room_questions_unread") != Some(&Value::Bool(true));
+        let complete = questions && things && panes && rooms;
         let unread = match (questions, things) {
-            (true, true) => "What agents ask in their own windows",
+            (true, true) if panes && !rooms => "Unanswered messages in rooms",
+            (true, true) if !panes && rooms => "What agents ask in their own windows",
+            (true, true) => "What agents ask in their own windows and unanswered messages in rooms",
             (false, true) => "Your questions",
             (true, false) => "The things only you can do",
             _ => "Your questions and the things only you can do",
@@ -1874,6 +1818,7 @@ impl View<'_> {
         if !complete {
             let mut parts = vec![("decisions", "your questions"), ("asks", "things only you can do")];
             if self.facts.get("tasks_unread") == Some(&Value::Bool(true)) { parts.push(("owner_asks", "tasks that wait for you")); }
+            if !rooms { parts.push(("room_questions_unread", "unanswered messages in rooms")); }
             push_unread(out, self.facts, &parts);
         }
         if !panes { push_unread(out, self.facts, &[("panes", "what agents ask in their own windows")]); }
@@ -2544,10 +2489,17 @@ fn draw_card(card: &Value, answers: &[&str], owner: &str, window: bool, zone: &Z
     if verdict || comment {
         let _ = write!(words, "<textarea data-draft aria-label=\"Your own words\" name=\"comment-{}\" rows=\"2\" autocomplete=\"off\"></textarea>", esc(id));
     }
-    if verdict {
+    let sets: Vec<&Value> = options.iter().filter(|o| verdict && comment && o.get("authorize").is_some_and(Value::is_object)).collect();
+    if !sets.is_empty() {
+        words.push_str("<button type=\"button\" data-decide=\"comment\">Send my words</button>");
+        if !said.is_empty() {
+            words.push_str("<p class=\"sub\">Your words are sent and kept. One press more sets it:</p>");
+            for o in sets { let _ = write!(words, "<button type=\"button\" data-decide=\"verdict\" data-choice=\"{}\">{}</button>", esc(str_field(o, "key")), free_text(str_field(o, "label"))); }
+        }
+    } else if verdict {
         let _ = write!(words, "<button type=\"button\" data-decide=\"verdict\" data-choice=\"{}\">Send as my answer</button>", fleetd_chat::owner_cards::OWN_WORDS);
     }
-    if comment { words.push_str("<button type=\"button\" class=\"soft\" data-decide=\"comment\">Comment, keep it open</button>"); }
+    if comment && !words.contains("data-decide=\"comment\"") { words.push_str("<button type=\"button\" class=\"soft\" data-decide=\"comment\">Comment, keep it open</button>"); }
     end_card(card, OwnerLedger::Decisions, answers, &words, &CardClock { zone, now }, out);
 }
 
@@ -2753,6 +2705,7 @@ impl crate::chat::ChatPage {
             // These three handlers have always been console-only, not door fallbacks.
             post::CHAT_FIND if from.is_some() => self.find_words(fields, from),
             post::CHAT_QUIET => self.quiet(fields, Some(from?)),
+            post::CHAT_TAKE_BACK => self.take_back(fields, from),
             post::CHAT_VOTE => self.vote(fields, Some(from?)),
             post::PROJECTS_RULE => self.set_rule(fields, Some(from?)),
             post::MELD_OPEN => self.open_meld(fields, from),
@@ -2805,7 +2758,6 @@ impl DomainWrite for ConsoleDoorBackend {
     }
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> &'a str { v.get(key).and_then(Value::as_str).unwrap_or("") }
 fn intent_prefix_dec(v: &Value, work_default: &str) -> String {
     fleetd_infra::intent::prefix(v, work_default)
 }
@@ -2821,7 +2773,6 @@ pub(crate) fn field_str(v: &Value, key: &str) -> String {
 }
 fn str_of<'a>(m: &'a Map<String, Value>, key: &str) -> &'a str { m.get(key).and_then(Value::as_str).unwrap_or("") }
 fn trim_str(v: Option<&Value>) -> &str { v.and_then(Value::as_str).map(str::trim).unwrap_or("") }
-fn collapse_ws(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
 fn ts_id_key(v: &Value) -> (String, String) { (str_field(v, "ts").to_owned(), str_field(v, "id").to_owned()) }
 
 /// Python's `str(payload.get(key) or "").strip()`: a press's field.
@@ -2862,15 +2813,91 @@ fn parse_rev(raw: Option<&Value>) -> Result<Option<i64>, String> {
         .ok_or_else(|| format!("rev must be the card's revision number, not {}", pyrepr(raw)))
 }
 
-fn now_ts() -> String {
-    UtcTimestamp::now()
-        .map(UtcTimestamp::format_utc_seconds)
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
-}
 
 fn fp_hash(input: &str) -> String {
     let digest = sha256(&[input.as_bytes()]);
     hex_encode(&digest[..8])
+}
+
+fn voice_card_text(row: &Row, grant: Option<&Row>) -> String {
+    let mut out = format!("Card {}: \"{}\"", sk(row, "id"), sk(row, "title"));
+    let context = sk(row, "context");
+    if !context.trim().is_empty() {
+        out.push_str(&format!("\n{context}"));
+    }
+    let choices = options(row).iter().map(|o| format!("\"{}\" — {}", sk(o, "label"), sk(o, "consequence"))).collect::<Vec<_>>().join("; ");
+    out.push_str(&format!("\nChoices: {choices}"));
+    if let Some(auth) = grant.and_then(|g| g.get("authorize")).and_then(Value::as_object) {
+        out.push_str(&format!("\nA plain yes sets: {}", fleetd_chat::owner_cards::grant_said(auth)));
+    }
+    out.push_str(&format!("\nIt is {}.", sk(row, "status")));
+    out
+}
+
+/// The exact words the program speaks for the read of a card a plain yes may rule: the title and the one change a yes sets, at the revision he heard.
+fn voice_card_prompt(row: &Row, grant: Option<&Row>, rev: i64) -> String {
+    let head = format!("Card {}, revision {}: \"{}\"", sk(row, "id"), rev, sk(row, "title"));
+    match grant.and_then(|g| g.get("authorize")).and_then(Value::as_object) {
+        Some(auth) => format!("{head}. A plain yes sets {}. Say yes to rule it, or anything else to leave it.", fleetd_chat::owner_cards::grant_said(auth)),
+        None => format!("{head}."),
+    }
+}
+
+fn voice_card_yes(store: &DecisionStore) -> bool {
+    ChatSettings::new(store.global_dir())
+        .foreign("console.voice_card_yes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// The stored card `id` and the option a plain yes on it picks ([`fleetd_chat::owner_cards::voice_grant`]), or why
+/// no plain yes may rule it.
+fn voice_card_grant(store: &DecisionStore, id: &str) -> Result<(Row, Row), String> {
+    if !voice_card_yes(store) {
+        return Err(fleetd_chat::owner_cards::VOICE_REFUSAL.to_owned());
+    }
+    let mut cards = store.cards();
+    cards.book.read().map_err(|why| format!("decision ledger unavailable: {why}"))?;
+    let Some(row) = cards.book.rows.get(id) else {
+        return Err(format!("no such decision card: {id} (fleet decide list)"));
+    };
+    let Some(grant) = fleetd_chat::owner_cards::voice_grant(&row) else {
+        return Err(fleetd_chat::owner_cards::VOICE_REFUSAL.to_owned());
+    };
+    Ok((row.clone(), grant))
+}
+
+impl crate::voice::front::VoiceCards for DecisionStore {
+    fn read(&self, id: &str) -> Result<crate::voice::front::VoiceCard, String> {
+        let mut cards = self.cards();
+        cards.book.read().map_err(|why| format!("decision ledger unavailable: {why}"))?;
+        let Some(row) = cards.book.rows.get(id) else {
+            return Err(format!("no such decision card: {id} (fleet decide list)"));
+        };
+        let grant = if voice_card_yes(self) { fleetd_chat::owner_cards::voice_grant(&row) } else { None };
+        let rev = fleetd_chat::owner_cards::card_rev(&row).unwrap_or(1);
+        Ok(crate::voice::front::VoiceCard {
+            rev,
+            text: voice_card_text(&row, grant.as_ref()),
+            prompt: voice_card_prompt(&row, grant.as_ref(), rev),
+            yes: grant.map(|g| sk(&g, "key")),
+        })
+    }
+
+    /// His plain yes on the card read at `rev`: the same ruling a press makes, through [`Self::verdict_route`] as
+    /// `by voice, call <call>` — the revision he heard and the card's own kinds are checked again inside the lock.
+    fn rule(&self, id: &str, rev: i64, call: &str) -> Result<String, String> {
+        let choice = sk(&voice_card_grant(self, id)?.1, "key");
+        let call = call.trim();
+        let door = if call.is_empty() { fleetd_chat::owner_cards::VOICE_DOOR.to_owned() } else { format!("{}, call {}", fleetd_chat::owner_cards::VOICE_DOOR, call) };
+        let payload = json!({"id": id, "choice": choice, "rev": rev}).as_object().cloned().unwrap_or_default();
+        let (status, answer) = self.verdict_route(&payload, By::Owner(&door), None);
+        if status == 200 {
+            Ok("Set. The card keeps it; Settings can take it back.".to_owned())
+        } else {
+            Err(answer.get("error").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| "I could not set that.".to_owned()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3032,7 +3059,7 @@ mod asks_due_tests {
         assert!(html.contains("2 things need you: 1 question to answer and 1 thing to do."), "{html}");
     }
 
-    // danger: stuck: an agent stands at a question in its window and he is never told, or he is told nothing waits.
+    // danger: reached-people: an agent stands at a question in its window and he is never told, or he is told nothing waits.
     #[test]
     fn a_question_in_an_agents_window_stands_on_the_page_until_it_is_answered() {
         use fleetd_seats::healthtick::{PaneQuestion, PaneQuestions};
@@ -3071,6 +3098,26 @@ mod asks_due_tests {
         assert!(!blind.contains("Nothing needs you") && blind.contains("What agents ask in their own windows could not be read."), "{blind}");
         assert_eq!(store.read_on_you_tile(&ConsoleSettings::default(), None)["panes_unread"], json!(true));
         assert!(store.waiting_cards(&ConsoleSettings::default()).is_err());
+    }
+
+    #[test]
+    fn an_unread_shared_room_sweep_is_not_an_empty_page() {
+        let facts_with = |unread: bool| {
+            let mut facts = json!({"decisions": {"entries": [], "requests": [], "closed": []}, "asks": []});
+            if unread {
+                facts["room_questions_unread"] = json!(true);
+                facts["room_questions_unread_why"] = json!("a shared room did not answer");
+            }
+            facts
+        };
+        let Value::Object(facts) = facts_with(true) else { unreachable!() };
+        let blind = draw_tab(&PageData::ready(Vec::new(), facts), "now");
+        assert!(blind.contains("Unanswered messages in rooms could not be read. Something may be waiting for you."), "{blind}");
+        assert!(!blind.contains("Nothing needs you right now"), "{blind}");
+        assert!(blind.contains("unanswered messages in rooms: a shared room did not answer"), "{blind}");
+        let Value::Object(facts) = facts_with(false) else { unreachable!() };
+        let clean = draw_tab(&PageData::ready(Vec::new(), facts), "now");
+        assert!(clean.contains("Nothing needs you right now."), "{clean}");
     }
 
     #[test]
@@ -3239,16 +3286,31 @@ mod owner_asks_tests {
         let (code, said) = st.handle_post("/api/decisions/comment", json!({"id": old, "text": "done since"}).as_object().unwrap()).unwrap();
         assert_eq!(code, 200, "{said}");
 
+        // The machine started again: the lane came back under the name the seat has now, and the note of its rename did not.
+        press("renamed-and-restarted");
+        fs::rename(chat.room_path(&room("renamed-and-restarted")), chat.room_path(&room("its-name-of-now"))).unwrap();
+
+        // The chat itself cut its row out of a lane that grew too long.
+        press("rolled-out");
+        let mut small = chat.clone();
+        small.room_size_cap_bytes = 20_000;
+        for n in 0..40 { fleetd_chat::post::post(&chat, &room("rolled-out"), "seat-b", &format!("{n} {}", "w".repeat(1000)), &Default::default()).unwrap(); }
+        fleetd_chat::rotate_flush::log_flush(&chat, None, None).unwrap();
+        assert!(fleetd_chat::rotate::after_post(&small, &room("rolled-out")));
+        let lane = fs::read_to_string(chat.room_path(&room("rolled-out"))).unwrap();
+        assert!(!lane.contains("the card of rolled-out?"), "the note is out of the lane");
+
         press("never-got-it");
         empty_lane("never-got-it");
 
         let data = st.read_on_you(&ConsoleSettings::default());
         let now = draw_tab(&data, "now");
         let section = now.split_once("Answered, but not delivered yet").and_then(|(_, rest)| rest.split_once("</details>")).map_or("", |(inside, _)| inside);
-        let stands: Vec<&str> = ["renamed-since", "noted-later", "never-got-it"].into_iter().filter(|a| section.contains(&format!("the card of {a}?"))).collect();
+        let stands: Vec<&str> = ["renamed-since", "noted-later", "renamed-and-restarted", "rolled-out", "never-got-it"].into_iter().filter(|a| section.contains(&format!("the card of {a}?"))).collect();
         assert_eq!(stands, ["never-got-it"], "only what did not arrive stands: {section}");
-        let sent: Vec<&str> = list(&data.facts["decisions"], "sent").iter().map(|c| str_field(c, "title")).collect();
-        assert_eq!(sent, ["the card of renamed-since?"], "a note does not make an old answer new");
+        let mut sent: Vec<&str> = list(&data.facts["decisions"], "sent").iter().map(|c| str_field(c, "title")).collect();
+        sent.sort_unstable();
+        assert_eq!(sent, ["the card of renamed-and-restarted?", "the card of renamed-since?", "the card of rolled-out?"], "a note does not make an old answer new");
     }
 
     // danger: secret: his asks and what is missing on them are read by whoever opens the page without signing in.
@@ -3329,7 +3391,6 @@ mod owner_asks_tests {
         assert_eq!(st.read_on_you(&settings).facts["his_asks"].as_array().unwrap().len(), 1);
     }
 
-    // danger: stuck: an ask written as done while its task is open again drops out of sight.
     #[test]
     fn an_open_task_says_where_an_ask_stands_whatever_the_file_wrote() {
         let st = store();
@@ -3391,7 +3452,6 @@ mod owner_asks_tests {
         assert_eq!(st.read_asked(&settings, None)["late"], json!(4));
         assert!(st.asks_cache.lock().unwrap().peek(&asks_path).is_some(), "asks_cache must be warm before withdraw");
         assert!(draw_tab(&d0, "asked").contains("scratch fake ask") && draw_tab(&d0, "asked").contains("data-asks-late=\"4\""));
-        assert_eq!(crate::voice_lookups::his_asked(st.global_dir()).len(), 4);
 
         // 2. Withdraw full_id + pfx_id without touching his-asks.jsonl: a1 & a2 vanish, a3 (partially backed) & a4 survive.
         let wd = format!("{}\n{}\n", json!({"act": "withdraw", "id": full_id}), json!({"act": "withdraw", "id": pfx_id}));
@@ -3402,8 +3462,6 @@ mod owner_asks_tests {
         assert!(!html1.contains("scratch fake ask") && !html1.contains("census prefix ask"), "{html1}");
         assert!(html1.contains("multi record real ask") && html1.contains("genuine owner ask") && html1.contains("data-asks-late=\"2\""), "{html1}");
         assert_eq!(st.read_asked(&settings, None)["late"], json!(2), "warm home_asked tile must refresh on withdraw");
-        let voice1 = crate::voice_lookups::his_asked(st.global_dir());
-        assert!(!voice1.contains_key("task/101") && !voice1.contains_key("task/102") && voice1.contains_key("task/104"), "{voice1:?}");
 
         // 3. Append restore for both: a1 & a2 reappear across warm asks_cache, warm home_asked, and incremental WITHDRAWN_CACHE.
         use std::io::Write as _;
@@ -3414,28 +3472,11 @@ mod owner_asks_tests {
         assert_eq!(ids_of(&d2), ["a1", "a2", "a3", "a4"]);
         assert!(draw_tab(&d2, "asked").contains("scratch fake ask") && draw_tab(&d2, "asked").contains("data-asks-late=\"4\""));
         assert_eq!(st.read_asked(&settings, None)["late"], json!(4), "warm home_asked tile must refresh on restore");
-        assert_eq!(crate::voice_lookups::his_asked(st.global_dir()).len(), 4);
 
         // 4. Corrupt sidecar fails closed (never serves withdrawn rows as his asks).
         fs::write(&sidecar, "{torn\n").unwrap();
         let d3 = st.read_on_you(&settings);
         assert!(d3.facts["his_asks"].is_null() && d3.facts["his_asks_why"].is_string(), "{:?}", d3.facts);
-        assert!(crate::voice_lookups::his_asked(st.global_dir()).is_empty());
-    }
-
-    // danger: reached-people: the voice lane spoke the id where an ask's words belong. `his_asked` maps task to gist
-    // over EVERY row of the file and takes the last of them, so a twin a reader filed beside the ask it repeats (its
-    // gist carrying the id it was shown) spoke over the ask that stands. A row that says `same` is not that ask.
-    #[test]
-    fn the_voice_lane_speaks_the_words_of_the_ask_that_stands_and_not_of_the_twin_beside_it() {
-        let st = store();
-        let ask = |id: &str, gist: &str, same: &str| json!({"id": id, "at": "2026-12-30T10:00:00Z", "records": [id], "gist": gist, "state": "works", "task": "task/1", "same": same});
-        write_asks(&st, &[
-            ask("aaaa1111aaaa", "the ledger stands clean", ""),
-            ask("bbbb2222bbbb", "aaaa1111aaaa: the ledger stands clean", "aaaa1111aaaa"),
-        ]);
-        let asked = crate::voice_lookups::his_asked(st.global_dir());
-        assert_eq!(asked.get("task/1").map(String::as_str), Some("the ledger stands clean"), "the voice spoke the twin's gist: {asked:?}");
     }
 
     // danger: reached-people: an answered card asks the owner again
@@ -3474,7 +3515,7 @@ mod owner_asks_tests {
             };
             let read = both(&fresh, None);
             assert_eq!((&read[0]["decisions"], &read[1]["open"]), (&json!(0), &json!(0)), "{read:?}");
-            let held = fresh.folded(&fresh.open_cards);
+            let held = fresh.open_cards.lock().unwrap();
             let (reader, (tx, rx)) = (fresh.clone(), std::sync::mpsc::channel());
             let began = std::time::Instant::now();
             std::thread::spawn(move || tx.send(both(&reader, Some(120))));
@@ -3501,7 +3542,7 @@ mod owner_asks_tests {
             row.insert("verdict".into(), json!({"choice": "1", "label": "Red", "consequence": "it is painted red", "comment": "", "by": "acct-7", "door": null, "press": "e2", "ts": crate::owner_writes::now_iso(), "rev": 1,
                 "person": {"id": "acct-7", "name": name, "role": "member", "by": "linked"}, "project": "lantern", "home": "rooms.example"}));
             row.insert("status".into(), json!("decided"));
-            assert!(cards.book.append(&row));
+            cards.book.append(&row).unwrap();
             id
         };
         let (mia, twin) = (by_person("Which colour has the lamp?", "Mia Berg"), by_person("Which colour has the door?", OWNER));
@@ -3601,7 +3642,7 @@ mod owner_asks_tests {
         let mut row = cards.book.rows[id].clone();
         for key in ["delivered_ts", "last_updated"] { row.insert(key.into(), json!(at)); }
         row.get_mut("verdict").unwrap()["ts"] = json!(at);
-        assert!(cards.book.append(&row));
+        cards.book.append(&row).unwrap();
         at
     }
 
@@ -3634,13 +3675,12 @@ mod owner_asks_tests {
     fn a_record_never_written_is_empty_and_one_missed_or_unreadable_alarms() {
         let tmp = std::env::temp_dir().join(format!("fleet-words-never-{}", std::process::id()));
         let record = tmp.join(".state").join("owner-words.jsonl");
-        let settings = ConsoleSettings::default();
         fs::create_dir_all(tmp.join("fleetd-front/seats/anna")).unwrap();
         let asks = |next: &str| HashMap::from([("task/1".to_owned(), owner_task_with_next("task/1", "", "", next))]);
-        assert!(read_owner_words(&record, &settings, &asks("press the button")).is_ok(), "nothing was ever written");
-        assert!(read_owner_words(&record, &settings, &asks(r#"he said "close the old branches tonight""#)).is_err(), "a row quotes him: the record is lost");
+        assert!(read_owner_words(&record, &asks("press the button")).is_ok(), "nothing was ever written");
+        assert!(read_owner_words(&record, &asks(r#"he said "close the old branches tonight""#)).is_err(), "a row quotes him: the record is lost");
         fs::create_dir_all(&record).unwrap();
-        assert!(read_owner_words(&record, &settings, &asks("press the button")).is_err(), "there and not readable");
+        assert!(read_owner_words(&record, &asks("press the button")).is_err(), "there and not readable");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -3935,25 +3975,20 @@ mod owner_asks_tests {
 
     /// A record larger than the read bound still draws the ask. The owner's record grows daily (the live one is past
     /// the 4 MiB bound), so a whole-record read blows the bound and the section shows UNKNOWN — the fault the owner hit.
-    /// The cure reads the TAIL bounded by the LIVE `console.decisions_read_bytes`, so a record past the bound still
-    /// draws the ask the page needs. This writes a record LARGER than the DEFAULT bound (4 MiB) with a SMALL live bound
-    /// (64 KiB) and the wanted record row at the END (within the tail): it must draw, not error. The wanted row's text
-    /// CONTAINS the passage the task's own `next` quotes, so it is his proven words. RED before the cure (the
-    /// whole-record read uses the default bound and errors past 4 MiB); GREEN after (the tail read bounded by the live
-    /// setting draws it, and the live setting — not the default — is what bounds it).
+    /// The cure reads the TAIL, so a record past the bound still draws the ask the page needs. This writes a record LARGER
+    /// than the tail (4 MiB) with the wanted record row at the END: it must draw, not error. The wanted row's text
+    /// CONTAINS the passage the task's own `next` quotes, so it is his proven words.
     #[test]
     fn a_record_larger_than_the_bound_still_draws_the_ask() {
         let st = store();
         let global = st.global_dir().to_path_buf();
-        // A live bound far below the default, so a reader that uses the default (or the whole record) shows red.
         let settings = ConsoleSettings {
             owner_ask_label: TEST_LABEL.into(),
-            decisions_read_bytes: 64 * 1024,
             ..Default::default()
         };
         // The wanted record row at the END — the tail the cure reads. Its text contains the passage the task quotes.
         let wanted = record_row("msg-7", "ship it, quinn", "2026-12-16T00:00:00Z");
-        // Fill past the DEFAULT bound (4 MiB) so a whole-record read errors, then the wanted row last.
+        // Fill past the tail (4 MiB), then the wanted row last.
         let path = global.join(".state").join("owner-words.jsonl");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut f = fs::File::create(&path).unwrap();
@@ -3969,7 +4004,7 @@ mod owner_asks_tests {
         let rows = vec![owner_task_with_next("task/7", "2026-12-20T00:00:00Z", TEST_LABEL, r#"he said "ship it, quinn""#)];
         let st = st.with_tasks(Arc::new(move || Ok(rows.clone())) as TaskRows);
         let (asks, why) = st.read_owner_asks(&settings);
-        assert!(why.is_none(), "a record past the bound still draws the ask (tail read bounded by the live setting), it does not error: {why:?}");
+        assert!(why.is_none(), "a record past the bound still draws the ask, it does not error: {why:?}");
         let asks = asks.as_array().unwrap();
         assert_eq!(asks.len(), 1, "the wanted ask is drawn, the filler is not: {asks:?}");
         assert_eq!(str_field(&asks[0], "id"), "task/7");
@@ -4017,7 +4052,7 @@ mod owner_asks_tests {
         assert!(asked_html.contains("task/21850") && asked_html.contains("waiting on you since"), "waits:owner row also stands on You asked for: {asked_html}");
     }
 
-    // danger: stuck: seat-wake calls waiting_cards every 30 s; scanning owner-words.jsonl there burns ~400 ms/call on the bones-clock thread.
+    // danger: reached-people: seat-wake calls waiting_cards every 30 s; scanning owner-words.jsonl there burns ~400 ms/call on the bones-clock thread.
     #[cfg(target_os = "linux")]
     #[test]
     fn waiting_cards_skips_owner_words_scan_and_reads_zero_warm_bytes() {
@@ -4104,5 +4139,53 @@ mod owner_asks_tests {
         fs::write(&rec_path, json!({"session_pid": 4242, "started_at": now - 200.0}).to_string()).unwrap();
         assert_eq!(store.pressed("seat-a"), Some(Pressed::Done { said: "seat-a restarted, 400 s.".into(), fresh: false }));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod voice_card_tests {
+    use super::*;
+    use crate::voice::front::VoiceCards;
+
+    fn estate() -> (DecisionStore, String) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-voice-card-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(root.join("_global")).unwrap();
+        fs::create_dir_all(root.join("chat")).unwrap();
+        let store = DecisionStore::new(root.join("_global"), root.join("chat"), root);
+        let options = vec![
+            json!({"key": "1", "label": "Yes, do it", "consequence": "it is done", "authorize": {"kind": "settings", "action": "revert", "key": "chat.room_move"}}),
+            json!({"key": "2", "label": "Leave it", "consequence": "nothing happens"}),
+        ];
+        let card = store.cards().file_decision("Move the shed route?", "The shed floods when it rains.", options, "demo-lead", Vec::new(), None, &Map::new()).unwrap();
+        (store, sk(&card, "id"))
+    }
+
+    /// `console.voice_card_yes` as the owner's own page writes it.
+    fn switch(store: &DecisionStore, on: bool) {
+        fs::write(store.global_dir().join("settings.json"), json!({"console.voice_card_yes": on}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_switch_decides_whether_a_read_says_or_arms_a_yes() {
+        let (store, id) = estate();
+        // Off — the shipped state: no settings file names the switch.
+        let read = VoiceCards::read(&store, &id).unwrap();
+        assert!(!read.text.contains("A plain yes sets"), "off, the read says nothing of a yes: {}", read.text);
+        assert!(read.yes.is_none(), "off, the yes picks nothing: {:?}", read.yes);
+        assert!(!read.prompt.contains("Say yes"), "off, no prompt asks for one: {}", read.prompt);
+        assert_eq!(VoiceCards::rule(&store, &id, read.rev, "call-1").unwrap_err(), fleetd_chat::owner_cards::VOICE_REFUSAL, "off, a yes is refused");
+        {
+            let mut cards = store.cards();
+            cards.book.read().unwrap();
+            assert!(cards.book.rows[&id].get("verdict").is_none_or(Value::is_null), "off, the refused yes wrote no verdict");
+        }
+
+        // On — the owner's own page sets it, and the read is the card whole with the one change a yes sets.
+        switch(&store, true);
+        let read = VoiceCards::read(&store, &id).unwrap();
+        assert!(read.text.contains("A plain yes sets") && read.text.contains("chat.room_move"), "on, the read names the one change: {}", read.text);
+        assert_eq!(read.yes.as_deref(), Some("1"), "on, the yes picks the granting option");
+        assert!(read.prompt.contains("Say yes to rule it"), "on, the prompt arms his yes: {}", read.prompt);
     }
 }

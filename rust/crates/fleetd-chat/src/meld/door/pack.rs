@@ -282,7 +282,7 @@ impl Door<'_> {
                 out.push(make(seat, r));
                 continue;
             }
-            let got = read_checked(self.store, &converge::blind_room(room, epoch as i128, seat));
+            let got = read_checked_render(self.store, &converge::blind_room(room, epoch as i128, seat));
             if got.fault.is_some() { continue; }
             if let Some(r) = got.rows.iter().rev().find(|r| cf(&rows_text(r, "from")) == cf(seat) && diag_epoch(&rows_text(r, "text")) == Some(epoch)) {
                 out.push(make(seat, r));

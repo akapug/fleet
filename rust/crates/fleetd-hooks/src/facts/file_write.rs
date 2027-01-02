@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use fleetd_infra::fs::read_regular;
+use fleetd_infra::fs::plain_file_name as safe_sys_name;
 use serde_json::Value;
 
 use super::{realpath, LiveReader};
@@ -56,10 +57,6 @@ fn basename(p: &str) -> &str { &p[p.rfind('/').map_or(0, |i| i + 1)..] }
 fn gone(e: &io::Error) -> bool { e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH) }
 fn denied(e: &io::Error) -> bool { e.kind() == ErrorKind::PermissionDenied }
 fn text(path: &Path) -> io::Result<String> { read_regular(path).map(|b| String::from_utf8_lossy(&b).into_owned()) }
-fn safe_sys_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-}
-
 /// `_mounted_devices`: the resolved /dev path of every block device a mounted filesystem or swap stands on, and of each
 /// disk or device under it; None when the mount table is unreadable or a mounted /dev source has no `/sys/class/block`
 /// entry to follow (`/dev/root`), so its disk is unknown.

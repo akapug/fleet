@@ -204,7 +204,7 @@ mod tests {
         assert!(!said.contains(['@', '[', '<', '`']), "{said}");
     }
 
-    // danger: false-green: a heading published before its entries reads as "nothing touches us" and the release goes in.
+    // danger: release: a heading published before its entries reads as "nothing touches us" and the release goes in.
     #[test]
     fn a_heading_with_no_entry_is_not_read() {
         assert!(!read("## 2.1.358\n\n## 2.1.352\n- x\n", &["hook".to_owned()], "2.1.352", "2.1.358").stands());

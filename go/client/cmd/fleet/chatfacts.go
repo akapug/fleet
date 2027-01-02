@@ -186,6 +186,13 @@ func chatWaiterField(waiter string) (map[string]any, bool) {
 
 // chatWaitRefusal is why these wait flags can't go together, or "": the old door's sentences.
 func chatWaitRefusal(seen map[string]bool, seat, waiter string) string {
+	if seen["idle"] {
+		for _, clash := range []string{"follow", "once", "ambient", "replace", "down", "waiter", "caught-up", "bundle", "room"} {
+			if seen[clash] {
+				return "fleet chat wait: --idle watches a seat's turn end — it cannot take --" + clash
+			}
+		}
+	}
 	if seen["waiter"] && !seen["down"] {
 		return "fleet chat wait: --waiter requires --down — it names the one waiter that stop is keyed to"
 	}
@@ -210,22 +217,12 @@ func chatWaitRefusal(seen map[string]bool, seat, waiter string) string {
 	return ""
 }
 
-// chatBeaconLeaseMS is the WARM beacon's Monitor timeout: setting beacons.lease_s's shipped 1800 s, Claude Code's Monitor cap.
-const chatBeaconLeaseMS = 1_800_000
-
-// chatWarmArm is the WARM beacon's arm, in the words fleetd's own texts use (fleetd-seats wake::waiters::beacon_arm): a
-// follower held by a Monitor, whose rows arrive as its events, re-armed at its timeout or when a hook line asks.
-func chatWarmArm(seat string) string {
-	return "Monitor(command: \"fleet chat wait --seat " + seat + " --replace --follow\", description: \"inbox beacon\", timeout_ms: " +
-		strconv.Itoa(chatBeaconLeaseMS) + ")"
-}
-
 // chatNoReaderRequest is the one call a wait that sees no reader of its own fd 1 makes: it reports why as the
 // client fact no_reader, and fleetd answers its no_reader refusal naming the seat's own beacon arm (fleetd-chat
-// duty_ops: the seat's beacons.arm_recipes recipe, a Monitor only where that recipe follows), arming nothing. The
-// client cannot read the recipe; naming a Claude Code Monitor for every --follow told an agy or pi seat to arm a
-// follower that never wakes it. hold_ms 1 bounds a fleetd that predates the fact: it holds a millisecond, and a
-// ring it offers is never recorded, since no chat.rung follows, so no row moves.
+// duty_ops: the seat's beacons.arm_recipes recipe, the one-shot every program arms). The client cannot read the
+// recipe; naming a Claude Code Monitor for every --follow told an agy or pi seat to arm a follower that never
+// wakes it. hold_ms 1 bounds a fleetd that predates the fact: it holds a millisecond, and a ring it offers is
+// never recorded, since no chat.rung follows, so no row moves.
 func chatNoReaderRequest(why string, follow bool, session string) proto.Request {
 	client := chatClientFacts()
 	client["no_reader"] = why
@@ -248,5 +245,5 @@ func chatNoReaderText(seat, why string, resp proto.Response, err error) string {
 	}
 	return "fleet chat wait for " + seat + ": nothing reads this wait's output (" + why + "), so a row it rang would reach no one. " +
 		"It took no row and every row stays unread. Arm your seat's own beacon as a tool call's own task, never a shell `&`, " +
-		"`nohup` or a redirect: the arm `fleet seat boot-brief` names (a Monitor only where your seat's recipe follows, else the one-shot)"
+		"`nohup` or a redirect: the arm `fleet seat boot-brief` names"
 }

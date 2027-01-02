@@ -7,7 +7,7 @@ use fleetd_chat::meld::block::shlex_quote;
 use fleetd_seats::team::Team;
 use serde_json::{json, Map, Value};
 
-pub(super) struct Decision<'a> {
+pub(crate) struct Decision<'a> {
     pub row: &'a Row,
     pub proposal: Option<Value>,
     /// Who can confirm `proposal` and the command that does it ([`way_out`]); empty when there is none.
@@ -313,7 +313,7 @@ pub(super) fn citation_way_on(root: &std::path::Path, st: &Settings, row: &Row, 
         return Some(format!("Land it first (fleet land enter) and run the same close, or cite the commit that is on the trunk. {}", ready_for_note(row, note, None, tail)));
     }
     let changed = why.split_once("; it changed ")?.1;
-    let first = &changed[..changed.find(", ").into_iter().chain(changed.find(". ")).min().unwrap_or(changed.len())];
+    let first = &changed[..changed.find(", ").into_iter().chain(changed.find(". ")).chain(changed.find("; ")).min().unwrap_or(changed.len())];
     let other = "If the commit is the wrong one, cite the right one.";
     if first == "no file" {
         return Some(format!("{other} {}", ready_for_note(row, note, None, tail)));
@@ -396,6 +396,123 @@ pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
     matches!(super::selfclose::judge(&call), Some(Ok(_)))
 }
 
+const FALSE_ALARM_REFUSAL_HEAD: &str =
+    "a wrong alarm is a probe defect — never explain it away with a zero-commit close";
+
+const FALSE_ALARM_PHRASES: &[&str] = &[
+    "false alarm",
+    "false positive",
+    "false red",
+    "no action owed",
+    "nothing to act on",
+    "explained away",
+    "spurious alarm",
+    "spurious alert",
+    "benign alarm",
+    "benign alert",
+    "wrong alarm",
+    "alarm is wrong",
+    "alarm was wrong",
+    "alert is wrong",
+    "alert was wrong",
+    "no action needed",
+    "no action required",
+];
+
+/// Whether `row` is an incident/alarm row (matches `fleetd-housekeeping::incidents` `[incident <id>] RED:` /
+/// `incident: <id>` title shapes, `incident` / `alarm` / `alert` labels or `incident:` / `alarm:` / `alert:`
+/// prefixes, or word-bounded `incident` / `alarm` / `alert` in the title).
+fn is_incident_row(row: &Row) -> bool {
+    let has_tag = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "incident" | "alarm" | "alert")
+            || low.starts_with("incident:")
+            || low.starts_with("alarm:")
+            || low.starts_with("alert:")
+    };
+    if row.get("labels").and_then(Value::as_array).is_some_and(|ls| ls.iter().filter_map(Value::as_str).any(has_tag)) {
+        return true;
+    }
+    if row.get("cause").and_then(Value::as_str).is_some_and(has_tag) {
+        return true;
+    }
+    row.get("title").and_then(Value::as_str).is_some_and(|title| {
+        let low = title.to_ascii_lowercase();
+        has_word_bounded(&low, "incident") || has_word_bounded(&low, "alarm") || has_word_bounded(&low, "alert")
+    })
+}
+
+fn explains_alarm_away(words: &str) -> bool {
+    let mut norm = String::with_capacity(words.len());
+    let mut prev_space = false;
+    for ch in words.chars() {
+        if ch.is_ascii_whitespace() || ch == '-' {
+            if !prev_space {
+                norm.push(' ');
+                prev_space = true;
+            }
+        } else {
+            norm.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    FALSE_ALARM_PHRASES.iter().any(|phrase| has_word_bounded(&norm, phrase))
+}
+
+fn cites_other_task(words: &str, self_id: &str) -> bool {
+    let low = words.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let self_low = self_id.trim().to_ascii_lowercase();
+    let self_num = self_low.strip_prefix("task/").and_then(|d| d.parse::<u64>().ok());
+    let mut from = 0usize;
+    while let Some(rel) = low[from..].find("task/") {
+        let at = from + rel;
+        let start = at + "task/".len();
+        from = start;
+        let left_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        if !left_ok {
+            continue;
+        }
+        let digits_len = bytes[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let end = start + digits_len;
+        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if !right_ok {
+            continue;
+        }
+        let digits = &low[start..end];
+        if let Ok(num) = digits.parse::<u64>() {
+            if num > 0 && Some(num) != self_num && format!("task/{digits}") != self_low {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn false_alarm_refusal(row: &Row, note: &str, zero: bool) -> Option<String> {
+    if !zero || !is_incident_row(row) {
+        return None;
+    }
+    let reason = normalized(note);
+    let id = s(row, "id");
+    let valid_dup = reason
+        .strip_prefix("duplicate-of ")
+        .is_some_and(|target| full_task_id(target) && target != id && !target.starts_with("goal/"));
+    if valid_dup || is_owner_withdrawn(&reason) {
+        return None;
+    }
+    let own = own_words(row, note);
+    if !explains_alarm_away(&own) || cites_other_task(&own, id) {
+        return None;
+    }
+    Some(format!(
+        "{FALSE_ALARM_REFUSAL_HEAD} on {id}. Fix the probe and cite its commit SHA, or file a probe-defect task and cite task/<N> (not {id}) in the close note."
+    ))
+}
+
 fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), String> {
     if let Some(target) = reason.strip_prefix("duplicate-of ") {
         if full_task_id(target) && target != s(row, "id") && !target.starts_with("goal/") {
@@ -404,6 +521,9 @@ fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), 
     }
     if let Some(parsed) = parse_owner_withdrawn(reason) {
         return parsed.map(|_| ()).map_err(|(why, _)| why);
+    }
+    if let Some(why) = false_alarm_refusal(row, reason, true) {
+        return Err(why);
     }
     if reason == "measured" || reason.starts_with("measured ") {
         return measured(t, &own_words(row, &reason["measured".len()..]));
@@ -414,9 +534,7 @@ fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), 
     Err(format!("a close needs a scoped trunk commit, duplicate-of <other task id>, owner-withdrawn \"<quote>\", or measured <chat row id> <job id or file>. For a criterion met by a chat row, use met-by chat:ROW. {}", abandon_hint(s(row, "id"))))
 }
 
-fn normalized(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use fleetd_seats::pytext::one_line as normalized;
 
 fn cites(note: &str, criterion: &str) -> bool {
     note.match_indices(criterion).any(|(at, _)| {
@@ -514,8 +632,11 @@ pub(crate) fn way_out(root: &std::path::Path, row: &Row, project: Option<&str>, 
     match team.and_then(Team::lead) {
         Some(lead) => {
             let flags: Vec<&str> = proposal["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let reason = proposal["reason"].as_str().unwrap_or("");
             let repo = flags.iter().position(|f| *f == "--repo").and_then(|at| flags.get(at + 1)).copied();
-            let cited = first_close_sha(&fleetd_chat::store::resolve_chat_store(root, None).chat_dir, &own_words(row, proposal["reason"].as_str().unwrap_or("")));
+            let cited = (!zero_reason(reason))
+                .then(|| first_close_sha(&fleetd_chat::store::resolve_chat_store(root, None).chat_dir, &own_words(row, reason)))
+                .flatten();
             if let Some(why) = cited.and_then(|sha| super::selfclose::unfit(root, row, repo, &[&sha])) {
                 return format!("{} in it: {why}. Its proposer replaces it with another commit, or {lead} ends the row", super::selfclose::NO_COMMIT);
             }
@@ -716,6 +837,7 @@ pub(super) fn faults_the_note(why: &str) -> bool {
     why.ends_with(super::selfclose::BEFORE_SEEN)
         || why.starts_with("a measured close ")
         || (why.starts_with("chat row ") && why.contains(" does not name "))
+        || why.starts_with(FALSE_ALARM_REFUSAL_HEAD)
 }
 
 pub(super) fn is_who_refusal(why: &str) -> bool {
@@ -1742,7 +1864,13 @@ pub(super) fn decide<'a>(
     let chat_met = zero && reason.starts_with("met-by ");
     let dup_target = zero.then(|| reason.strip_prefix("duplicate-of ").map(str::trim)).flatten();
     if zero {
-        if !runs { zero_commit(t, st, row, &reason)?; }
+        if runs {
+            if let Some(why) = false_alarm_refusal(row, &reason, true) {
+                return Err(why);
+            }
+        } else {
+            zero_commit(t, st, row, &reason)?;
+        }
         if chat_met && own_seat && !owner_ask && restricted_reason.is_none() && !other_proposal && complete {
             let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
             if let Some((seen_by, seen_at)) = crate::resident::liveseen::owner_seen_since(row, by, closed_at, &seat_aliases) {
@@ -2020,5 +2148,82 @@ mod restricted_merge_tests {
         let (own, merge) = landed_repo("own", "src/wipe.rs", None);
         let why = wait_reason(&own, &merge);
         assert_eq!(why.as_deref(), Some("touches `deletes` path `src/wipe.rs`"), "the author's own deletes path must hold the close: {why:?}");
+    }
+}
+
+#[cfg(test)]
+mod false_alarm_close_tests {
+    use super::*;
+    use crate::git::{Git, How};
+    use crate::record::{Expect, Record};
+    use fleetd_infra::duty::{Call, Duty, Refusal, Roster};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    struct AnySeat;
+    impl Roster for AnySeat {
+        fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        fn with_authorized(&self, _: &Value, _: &str, f: &mut dyn FnMut()) -> Result<(), Refusal> { f(); Ok(()) }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let how = How { env: &[("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")], ..Default::default() };
+        let r = Git { timeout: Duration::from_secs(20) }.call(dir, args, how);
+        assert!(r.ok(), "git {args:?}: {}", r.err);
+        r.out
+    }
+
+    #[test]
+    fn incident_false_alarm_zero_commit_refused_unless_defect_or_commit() {
+        let root = std::env::temp_dir().join(format!("c18755-false-alarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _guard = Tmp(root.clone());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab"), "tasks.strict_close": true}).to_string()).unwrap();
+        std::fs::write(root.join("registry.json"), json!({"projects": {"fleet": {"name": "fleet", "path": repo}}}).to_string()).unwrap();
+        std::fs::write(root.join("registry-authored.json"), json!({"version": 1, "projects": {"fleet": {"path": repo, "team": {"v": 1, "members": [{"seat": "lead-seat", "family": "claude", "role": "lead"}]}}}}).to_string()).unwrap();
+        let chat = fleetd_chat::store::resolve_chat_store(&root, None);
+        chat.ensure_dirs().unwrap();
+        std::fs::write(chat.chat_dir.join("ops.jsonl"), format!("{}\n", json!({"id": "aa11bb22cc33", "ts": "2027-01-01T00:00:00Z", "from": "lead-seat", "text": "checked alarm"}))).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("src/probe.rs"), "fn ok() {}\n").unwrap();
+        git(&repo, &["add", "--", "src/probe.rs"]);
+        git(&repo, &["commit", "-q", "-m", "fix probe"]);
+        let sha = git(&repo, &["rev-parse", "HEAD"]);
+        let tasks = Tasks::open(&root);
+        let seed = |id: &str, title: &str, labels: &[&str]| {
+            let row = json!({"id": id, "kind": "task", "title": title, "owner": "lead-seat", "state": "open", "rev": 1,
+                "created": 1_700_000_000.0, "priority": "P2", "about": "fleet", "project": "fleet",
+                "refs": ["src/probe.rs"], "labels": labels, "criteria": ["probe verified"]});
+            Record::open(&root, Settings::load(&root).unwrap()).unwrap().locked(|r| r.publish(row.as_object().unwrap().clone(), Expect::Absent)).unwrap();
+        };
+        let close = |id: &str, note: &str| -> (i64, String) {
+            let req = json!({"args": [id, note]});
+            let caller = json!({"name": "lead-seat", "seat_id": "lead-seat", "principal_id": "lead-seat"});
+            let r = tasks.call(&Call { op: "task.close", request: req.as_object().unwrap(), caller: Some(&caller), roster: &AnySeat, deadline: Instant::now() + Duration::from_secs(30) }).unwrap();
+            (r["exit"].as_i64().unwrap_or(-1), r["stderr"].as_str().unwrap_or("").to_owned())
+        };
+        seed("task/101", "[incident dead-lead] RED: seat-alpha silent", &["incident"]);
+        seed("task/102", "incident: quota-underburn", &[]);
+        seed("task/103", "Dead-lead alert fired", &["alarm"]);
+        seed("task/104", "Update release docs", &["fleet"]);
+        let (rc1, err1) = close("task/101", "met-by chat:aa11bb22cc33 false alarm, no action owed");
+        assert!(rc1 == 2 && err1.contains("probe defect") && err1.contains("commit SHA") && err1.contains("task/<N>"), "must refuse zero-commit false alarm: rc={rc1} err={err1}");
+        assert!(!err1.contains("Ready: fab task close task/101 'met-by"), "must not echo refused met-by as Ready: {err1}");
+        let (rc2, err2) = close("task/101", "met-by chat:aa11bb22cc33 false alarm on task/101");
+        assert_eq!(rc2, 2, "citing own task id must not bypass refusal: {err2}");
+        let (rc3, err3) = close("task/102", "false positive, benign alarm");
+        assert!(rc3 == 2 && err3.contains("probe defect"), "title-only incident false alarm must refuse: rc={rc3} err={err3}");
+        let (rc4, err4) = close("task/101", "met-by chat:aa11bb22cc33 false alarm; probe defect filed in task/28800");
+        assert_eq!(rc4, 0, "citing separate defect task must pass: {err4}");
+        let (rc5, err5) = close("task/102", &format!("{sha} false alarm — fixed probe"));
+        assert_eq!(rc5, 0, "commit-bearing close on incident must pass: {err5}");
+        let (rc6, err6) = close("task/103", "owner-withdrawn \"false alarm, drop it\"");
+        assert_eq!(rc6, 0, "confirmed owner-withdrawn on incident must pass: {err6}");
+        let (rc7, err7) = close("task/104", "met-by chat:aa11bb22cc33 false alarm, no action owed");
+        assert_eq!(rc7, 0, "non-incident row with false alarm must pass: {err7}");
     }
 }

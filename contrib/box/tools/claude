@@ -1,0 +1,7 @@
+#!/bin/bash
+# the agent program Claude Code. It needs a sign-in, a key, or a model server that speaks its language
+set -euo pipefail
+check() { claude --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${BOX_TOOL_VERSION:-latest}"
+check

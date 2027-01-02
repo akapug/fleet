@@ -132,7 +132,7 @@ fn the_dots_watcher_matches_the_agents_page_key_by_key_for_a_dead_inbox_watch() 
     let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
     eprintln!("[METRIC task_15187_seat_dots] first_ms={first_ms:.1} warm_ms={warm_ms:.1}");
 
-    front.stop();
+    assert!(front.stop_within(std::time::Duration::from_secs(60)), "the stop finishes inside its budget");
     drop(_reap);
     let _ = std::fs::remove_dir_all(&root);
 

@@ -537,7 +537,8 @@ pub(super) type JobLog = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub(super) fn job_log(from: &Path) -> JobLog {
     let from = from.to_path_buf();
-    Arc::new(move |job| super::fab_cli(&from, &["job", "log", job]))
+    let name = super::fab_cli_name(&from.join("_global"));
+    Arc::new(move |job| super::fab_cli(&name, &from, &["job", "log", job]))
 }
 
 pub(super) type BlamedLines = Vec<(String, String)>;

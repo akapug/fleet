@@ -74,9 +74,14 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         .count();
     let owed = items("open_obligations");
     let obligations = field(&owed, "id");
+    // prepare_attach overwrites the capture's bit with the live inbox result.
+    // That proves chat (including an empty inbox), not old typed receipts,
+    // another generation, or the rest of a stale carry.
+    let fresh_chat_only = status == "stale" && reason == "stale-manifest"
+        && owed.iter().all(|r| r.get("revision").and_then(Value::as_str) == Some("chat"));
     let obligations_known = m.get("open_obligations_known").and_then(Value::as_bool) == Some(true)
         && m.get("open_obligations").is_some_and(Value::is_array) && obligations.len() == owed.len()
-        && status == "ok";
+        && (status == "ok" || fresh_chat_only);
     let relayed = field(&items("relayed_directives"), "reminder_id");
     let tail = items("recent_tail");
     let tail_texts = field(&tail, "text");
@@ -108,6 +113,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
     let row = json!({
         "v": 1,
         "findings": findings,
+        "pending_receipt": if pending.is_empty() { None } else { fleetd_seats::carry::fold_receipt(delivered) },
         "pending_tail": pending,
         "seat": text("seat", fold.seat),
         "family": text("family", fold.family),
@@ -141,20 +147,11 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
 pub const FOLD_WAIT: Duration = Duration::from_secs(3);
 const FOLD_POLL: Duration = Duration::from_millis(50);
 
-/// The fold's marks once its own boundary is written, or as they stand at `fold_wait` (production: [`FOLD_WAIT`]).
-/// A row staged with no `asked_at` (journaled by an earlier build) names the boundary it follows only.
-fn settled_marks(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, bound: u64) -> fleetd_seats::carry::FoldMarks {
-    settled_marks_bounded(transcript, asked_at, fold_wait, bound, std::thread::sleep)
-}
-
-#[cfg(test)]
-fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, wait: impl FnMut(Duration)) -> fleetd_seats::carry::FoldMarks {
-    settled_marks_bounded(transcript, asked_at, fold_wait, fleetd_seats::carry::FOLD_SCAN_BYTES, wait)
-}
-
-fn settled_marks_bounded(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, bound: u64, mut wait: impl FnMut(Duration)) -> fleetd_seats::carry::FoldMarks {
+/// The boundary precedes replay. When work still needs counting, wait for the delivered SessionStart
+/// witness behind those records, within the same deadline. An old row with no ask names only the prior boundary.
+fn settled_marks_with(transcript: &str, asked_at: Option<f64>, receipt: Option<&str>, fold_wait: Duration, mut wait: impl FnMut(Duration)) -> (fleetd_seats::carry::FoldMarks, bool, Option<u64>) {
     if transcript.is_empty() {
-        return fleetd_seats::carry::FoldMarks::default();
+        return (fleetd_seats::carry::FoldMarks::default(), false, None);
     }
     let asked_at = asked_at.unwrap_or(f64::INFINITY);
     let deadline = Instant::now() + fold_wait;
@@ -163,38 +160,48 @@ fn settled_marks_bounded(transcript: &str, asked_at: Option<f64>, fold_wait: Dur
     // so SessionStart(compact) never re-reads 16 MiB per fold when only newly appended bytes changed.
     let mut scan = fleetd_seats::carry::cached_fold_scan(path);
     let marks = loop {
-        if bound >= fleetd_seats::carry::FOLD_SCAN_BYTES {
-            scan.read_for(path, asked_at);
-        } else {
-            scan.read_for_bounded(path, asked_at, bound);
-        }
+        scan.read_for(path, asked_at);
         let marks = scan.marks(asked_at);
-        if marks.fold.is_some() || !asked_at.is_finite() || Instant::now() >= deadline {
-            break marks;
+        let ready = marks.fold.as_deref().is_some_and(|id| receipt.is_none_or(|wanted| scan.replay_arrived(id, wanted)));
+        if ready || !asked_at.is_finite() || Instant::now() >= deadline {
+            break (marks, ready);
         }
         wait(FOLD_POLL.min(deadline.saturating_duration_since(Instant::now())));
     };
+    let at = marks.0.fold.as_deref().and_then(|id| scan.boundary_offset(id));
     fleetd_seats::carry::save_fold_scan(path, scan);
-    marks
+    (marks.0, marks.1, at)
 }
 
 /// Once the fold's answer has reached the seat: its row, named by the fold it scores and stamped when scored, is the
 /// fold's one terminal row under the front's state root, unless the kept client (or an earlier answer) scored it first.
-pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Duration, _settings: &BTreeMap<String, Value>) {
+pub fn settle_score(env: &crate::settle::record::Env<'_>, chat: Option<&Path>, effect: &ValidatedEffect, fold_wait: Duration) {
+    settle_score_with(env, chat, effect, fold_wait, std::thread::sleep);
+}
+
+fn settle_score_with(env: &crate::settle::record::Env<'_>, chat: Option<&Path>, effect: &ValidatedEffect, fold_wait: Duration, wait: impl FnMut(Duration)) {
     let Some(Value::Object(row)) = effect.args.get("row") else { return };
     let mut row = row.clone();
     let transcript = effect.args.get("transcript").and_then(Value::as_str).unwrap_or("");
-    let bound = fleetd_seats::carry::FOLD_SCAN_BYTES;
     // A caller's zero stays zero (it does not wait); else at least the shipped 10s fold wait.
     const FOLD_WAIT_S: u64 = 10;
     let fold_wait = if fold_wait.is_zero() { fold_wait } else { fold_wait.max(Duration::from_secs(FOLD_WAIT_S)) };
-    let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait, bound);
+    let receipt = row.remove("pending_receipt");
+    let wanted = receipt.as_ref().and_then(Value::as_str);
+    let asked_at = row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0);
+    let (marks, ready, fold_at) = settled_marks_with(transcript, asked_at, wanted.or_else(|| row.get("alignment")?.get("receipt")?.as_str()), fold_wait, wait);
+    // A timeout gives a lower bound, not evidence that the rest was lost.
+    if wanted.is_some() {
+        if let Some(Value::Object(fid)) = row.get_mut("fidelity") {
+            fid.insert("recent_tail_replay_seen".into(), Value::Bool(ready));
+        }
+    }
     // Union with carry and named overflow: only absent items and absent, distinct number indexes
     // were staged. Older effects and folds without a witnessed boundary get no extra credit.
     let pending = row.remove("pending_tail");
     if let (Some(Value::Array(pending)), Some(id)) = (pending, marks.fold.as_deref()) {
         if !pending.is_empty() && !id.is_empty() {
-            let (held, replayed) = super::check::held_turns(Path::new(transcript), id);
+            let (held, replayed) = super::check::held_turns(Path::new(transcript), id, fold_at);
             let mut numbers = std::collections::BTreeSet::new();
             let mut added = 0;
             for item in pending {
@@ -218,7 +225,9 @@ pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Dura
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));
     row.insert("after_fold".into(), Value::String(marks.after.unwrap_or_default()));
     row.insert("scored_at".into(), json!(fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)));
-    let _ = fleetd_seats::carry::record_fold_score(&store_dir(state_root), &Value::Object(row));
+    let mut row = Value::Object(row);
+    row["check"] = super::check::on_delivery(env, &row, transcript, chat);
+    let _ = fleetd_seats::carry::record_fold_score(&store_dir(env.state_root), &row);
 }
 
 fn measured_numbers(texts: &[String]) -> Vec<String> {
@@ -310,7 +319,11 @@ mod tests {
             json!({"type":"assistant","timestamp":"2026-12-30T23:59:00Z","uuid":"side","isSidechain":true}),
             json!({"type":"assistant","timestamp":"2026-12-31T00:00:02Z","uuid":"later"}),
         ];
-        std::fs::write(&path, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let receipt = json!({"type":"attachment","sessionId":"s","attachment":{"type":"hook_additional_context","hookEvent":"SessionStart",
+            "content":["WITNESS: session=s epoch=e attempt=a sha=123456789abc"]}});
+        let mut side = receipt.clone();
+        side["isSidechain"] = json!(true);
+        std::fs::write(&path, format!("{}\n{receipt}\n{}\n{side}\n", records[0], records[1])).unwrap();
         let settings = Default::default();
         let fold = super::Fold { session: "s", seat: "synthetic", family: "claude", epoch: "e", witness: "w", transcript: path.to_str().unwrap(),
             asked_at: 1798675200.0, global_dir: &dir, settings: &settings };
@@ -321,11 +334,26 @@ mod tests {
             {"kind":"assistant","id":"lost","ts":"2026-12-30T23:59:00Z","text":"missing 12MB"},
             {"kind":"assistant","id":"later","text":"not yet"}, {"kind":"assistant","id":"side","text":"not ours"}
         ]});
-        let effect = super::effect(&fold, manifest.as_object(), "in carry", None, "ok", "").unwrap();
+        let effect = super::effect(&fold, manifest.as_object(), "in carry\nWITNESS: session=s epoch=e attempt=a sha=123456789abc", None, "ok", "").unwrap();
         let stale = super::effect(&fold, manifest.as_object(), "in carry", None, "stale", "wrong-generation").unwrap();
         assert_eq!(stale.args["row"]["fidelity"]["obligations_known"], false);
         assert_eq!(stale.args["row"]["pending_tail"], json!([]));
-        super::settle_score(&dir, &effect, Duration::ZERO, &settings);
+        // Claude Code can flush the boundary before replay and the SessionStart attachment.
+        let mut step = 0;
+        let env = crate::settle::record::Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        super::settle_score_with(&env, None, &effect, FOLD_WAIT, |_| {
+            step += 1;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            match step {
+                1 => write!(f, "{}", records[2]).unwrap(), // an incomplete line is not a replay
+                2 => {
+                    writeln!(f).unwrap();
+                    for r in &records[3..] { writeln!(f, "{r}").unwrap(); }
+                    writeln!(f, "{receipt}").unwrap();
+                }
+                _ => panic!("waited beyond the replay receipt"),
+            }
+        });
         let bytes = std::fs::read(super::store_dir(&dir).join("scores.jsonl")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -333,6 +361,8 @@ mod tests {
         let fid = &row["fidelity"];
         assert_eq!(fid["recent_tail_total"], 7);
         assert_eq!(fid["recent_tail_kept"], 4);
+        assert_eq!(fid["recent_tail_replay_seen"], true);
+        assert!(row.get("pending_receipt").is_none());
         assert_eq!(fid["recent_tail_numbers_kept"], 2);
         assert_eq!(fid["obligations_known"], true);
         assert!(!row.to_string().contains("replayed"));
@@ -357,14 +387,15 @@ mod tests {
 
         // Zero wait performs the initial scan and returns immediately with FIRST_FOLD and zero wait calls.
         let mut zero_waits = 0usize;
-        let fast = settled_marks_with(&transcript.to_string_lossy(), Some(asked_at), Duration::ZERO, |_| zero_waits += 1);
+        let (fast, ready, _) = settled_marks_with(&transcript.to_string_lossy(), Some(asked_at), Some("missing"), Duration::ZERO, |_| zero_waits += 1);
+        assert!(!ready);
         assert_eq!(zero_waits, 0, "zero fold_wait must not wait");
         assert_eq!(fast.fold, None);
         assert_eq!(fast.after.as_deref(), Some(fleetd_seats::carry::FIRST_FOLD));
 
         // Non-zero wait polls and picks up a compact_boundary appended after the initial scan.
         let mut late_waits = 0usize;
-        let waited = settled_marks_with(&transcript.to_string_lossy(), Some(asked_at), Duration::from_secs(30), |step| {
+        let (waited, _, _) = settled_marks_with(&transcript.to_string_lossy(), Some(asked_at), None, Duration::from_secs(30), |step| {
             late_waits += 1;
             assert!(step <= FOLD_POLL, "poll step {step:?} exceeded FOLD_POLL");
             if late_waits == 1 {

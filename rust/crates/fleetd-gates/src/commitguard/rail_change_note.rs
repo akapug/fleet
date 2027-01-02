@@ -1,4 +1,5 @@
 
+use super::git::staged::Index;
 use super::git::{batch_step, show, BatchStep, Repo};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{self, HeldDirectory, ReplaceError, ReplaceOptions};
@@ -53,13 +54,9 @@ struct Review {
 }
 
 pub(super) fn run_staged(repo: &Repo, err: &mut dyn Write) -> i32 {
-    let mut repo = repo.original_objects();
-    repo.env.extend([
-        ("GIT_NO_LAZY_FETCH".into(), "1".into()),
-        ("GIT_ALLOW_PROTOCOL".into(), String::new()),
-    ]);
-    match scan(&repo) {
-        Ok(plan) if !plan.edits.is_empty() => match rewrite(&repo, &plan, err) {
+    let index = Index::open(repo);
+    match scan(&index) {
+        Ok(plan) if !plan.edits.is_empty() => match rewrite(&index, &plan, err) {
             Ok(checked) => report(Ok(checked), err),
             Err(reason) => {
                 let _ = writeln!(err, "{RUNG} REFUSED: {reason}. The worktree was left untouched. Inspect the staged notes and retry.");
@@ -70,29 +67,8 @@ pub(super) fn run_staged(repo: &Repo, err: &mut dyn Write) -> i32 {
     }
 }
 
-fn git(
-    repo: &Repo,
-    args: &[&str],
-    input: Option<&[u8]>,
-    drop: &[&str],
-    cap: usize,
-) -> Option<Vec<u8>> {
-    let mut cmd = vec![
-        "--no-optional-locks",
-        "--literal-pathspecs",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ];
-    cmd.extend_from_slice(args);
-    let out = repo.git_read(&cmd, input, drop, cap);
-    // Even a successful capped child can have returned only a prefix.
-    (out.ok() && out.out.len() < cap && out.err.len() < cap).then_some(out.out)
-}
-
-fn scan(repo: &Repo) -> Result<Review, Fault> {
-    inspect(&mut |args, input, drop, cap| git(repo, args, input, drop, cap))
+fn scan(index: &Index) -> Result<Review, Fault> {
+    inspect(&mut |args, input, drop, cap| index.read(args, input, drop, cap))
 }
 
 const FULL_INDEX_CAP: usize = 64 * 1024 * 1024;
@@ -100,11 +76,10 @@ const STALE: &str = "the staged notes changed since inspection";
 const UNVERIFIED: &str =
     "the selected index was replaced but the staged notes could not be verified";
 
-fn selected_index(repo: &Repo) -> Option<PathBuf> {
+fn selected_index(index: &Index) -> Option<PathBuf> {
     // Ask Git, including a relative GIT_INDEX_FILE or commit's temporary index.
     // Do not canonicalize a final symlink into a different write destination.
-    let raw = git(
-        repo,
+    let raw = index.read(
         &["rev-parse", "--git-path", "index"],
         None,
         &[],
@@ -114,7 +89,7 @@ fn selected_index(repo: &Repo) -> Option<PathBuf> {
     if path.is_empty() || path.contains(['\n', '\r']) {
         return None;
     }
-    Some(std::env::current_dir().ok()?.join(&repo.root).join(path))
+    Some(std::env::current_dir().ok()?.join(&index.repo().root).join(path))
 }
 
 // A random sibling is Git's disposable index. The real <index>.lock is a
@@ -144,31 +119,24 @@ impl Drop for Temporary<'_> {
     }
 }
 
-fn index_rows(repo: &Repo) -> Option<Vec<u8>> {
-    git(
-        repo,
-        &["ls-files", "--full-name", "--stage", "-z"],
-        None,
-        &[],
-        FULL_INDEX_CAP,
-    )
+fn index_rows(index: &Index) -> Option<Vec<u8>> {
+    index.entries(&[], &[], FULL_INDEX_CAP)
 }
 
 // Only the private copy receives update-index. Verify the entire ordered
 // index listing: even an accidental removal or mode change elsewhere vetoes
 // publication. Verify each output blob too, including notes now equal to HEAD
 // that a second --cached diff would not see.
-fn prepare(repo: &Repo, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>> {
-    if selected_index(repo)?.as_path() != path || &scan(repo).ok()? != plan {
+fn prepare(index: &Index, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>> {
+    if selected_index(index)?.as_path() != path || &scan(index).ok()? != plan {
         return None;
     }
-    let before = index_rows(repo)?;
+    let before = index_rows(index)?;
     let mut expected = BTreeMap::new();
     let mut updates = Vec::new();
     let mut oids = Vec::new();
     for (path, edit) in &plan.edits {
-        let hash = git(
-            repo,
+        let hash = index.read(
             &["hash-object", "-w", "--stdin"],
             Some(edit.after.as_bytes()),
             &[],
@@ -187,8 +155,7 @@ fn prepare(repo: &Repo, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>
         oids.extend_from_slice(&hash);
         expected.insert(path.as_str(), (row, oid.to_owned()));
     }
-    git(
-        repo,
+    index.read(
         &[
             "-c",
             "core.splitIndex=false",
@@ -203,7 +170,7 @@ fn prepare(repo: &Repo, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>
     // Publish these exact bytes, not a later read of a candidate that may
     // have changed while the checks below were running.
     let (updated, _) = fs::read_no_follow(path, FULL_INDEX_CAP as u64, false).ok()?;
-    let after = index_rows(repo)?;
+    let after = index_rows(index)?;
     let mut rows = records(&after).ok()?;
     let mut changed = 0;
     for old in records(&before).ok()? {
@@ -220,7 +187,7 @@ fn prepare(repo: &Repo, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>
     if rows.next().is_some() || changed != plan.edits.len() {
         return None;
     }
-    let batch = git(repo, &["cat-file", "--batch"], Some(&oids), &[], BATCH_CAP)?;
+    let batch = index.read(&["cat-file", "--batch"], Some(&oids), &[], BATCH_CAP)?;
     let mut rest = batch.as_slice();
     for (path, edit) in &plan.edits {
         let (bytes, tail) = next_blob(rest, &expected.get(path.as_str())?.1)?;
@@ -229,23 +196,23 @@ fn prepare(repo: &Repo, path: &std::path::Path, plan: &Review) -> Option<Vec<u8>
         }
         rest = tail;
     }
-    if !rest.is_empty() || !scan(repo).ok()?.edits.is_empty() {
+    if !rest.is_empty() || !scan(index).ok()?.edits.is_empty() {
         return None;
     }
     let (current, _) = fs::read_no_follow(path, FULL_INDEX_CAP as u64, false).ok()?;
     (current == updated).then_some(updated)
 }
 
-fn rewrite(repo: &Repo, plan: &Review, err: &mut dyn Write) -> Result<Review, &'static str> {
+fn rewrite(index: &Index, plan: &Review, err: &mut dyn Write) -> Result<Review, &'static str> {
     // Bound both the index snapshot and the number of hash-object calls.
     if plan.edits.is_empty() || plan.edits.len() > 64 {
         return Err("rewrite outside the 1–64 note bound");
     }
-    let index = selected_index(repo).ok_or("cannot locate the selected index")?;
+    let selected = selected_index(index).ok_or("cannot locate the selected index")?;
     let (dir, mut lock_name, parent) =
-        HeldDirectory::open_parent_of(&index).map_err(|_| "cannot hold the index directory")?;
+        HeldDirectory::open_parent_of(&selected).map_err(|_| "cannot hold the index directory")?;
     lock_name.push(".lock");
-    let (original, _, meta) = fs::read_no_follow_meta(&index, FULL_INDEX_CAP as u64, false)
+    let (original, _, meta) = fs::read_no_follow_meta(&selected, FULL_INDEX_CAP as u64, false)
         .map_err(|_| "cannot snapshot the selected index")?;
     dir.verify_write_custody(meta.uid())
         .map_err(|_| "cannot verify index directory ownership")?;
@@ -267,12 +234,15 @@ fn rewrite(repo: &Repo, plan: &Review, err: &mut dyn Write) -> Result<Review, &'
         .map_err(|_| "cannot copy the selected index")?;
     drop(file);
     let path = parent.join(&temp.name);
-    let mut shadow = repo.clone();
+    // The staged view's environment rides each read, so a cloned repo with the
+    // temporary index overlaid cannot lose it.
+    let mut shadow = index.repo().clone();
     shadow.env.push((
         "GIT_INDEX_FILE".into(),
         path.to_str().ok_or("unrepresentable index path")?.into(),
     ));
-    let updated = prepare(&shadow, &path, plan)
+    let shadow_index = Index::open(&shadow);
+    let updated = prepare(&shadow_index, &path, plan)
         .ok_or("stale proposal or failed verification of the temporary index")?;
     let reservation = dir
         .create_new_file_child(&lock_name)
@@ -282,16 +252,16 @@ fn rewrite(repo: &Repo, plan: &Review, err: &mut dyn Write) -> Result<Review, &'
         name: lock_name,
         reservation: Some(reservation),
     };
-    if selected_index(repo).as_deref() != Some(index.as_path())
-        || scan(repo).as_ref().ok() != Some(plan)
+    if selected_index(index).as_deref() != Some(selected.as_path())
+        || scan(index).as_ref().ok() != Some(plan)
     {
         return Err(STALE);
     }
     let options = ReplaceOptions {
         mode: meta.mode() & 0o777,
     };
-    let published = fs::replace_atomic_checked(&index, &updated, options, || {
-        let (current, _, now) = fs::read_no_follow_meta(&index, FULL_INDEX_CAP as u64, false)?;
+    let published = fs::replace_atomic_checked(&selected, &updated, options, || {
+        let (current, _, now) = fs::read_no_follow_meta(&selected, FULL_INDEX_CAP as u64, false)?;
         if !lock.still_ours()?
             || (meta.dev(), meta.ino(), meta.mode()) != (now.dev(), now.ino(), now.mode())
             || now.nlink() != 1
@@ -304,9 +274,9 @@ fn rewrite(repo: &Repo, plan: &Review, err: &mut dyn Write) -> Result<Review, &'
     if matches!(published, Err(ReplaceError::NotPublished(_))) {
         return Err("the selected index changed or could not be replaced");
     }
-    let checked = scan(repo).map_err(|_| UNVERIFIED)?;
+    let checked = scan(index).map_err(|_| UNVERIFIED)?;
     if !checked.edits.is_empty()
-        || fs::read_no_follow(&index, FULL_INDEX_CAP as u64, false)
+        || fs::read_no_follow(&selected, FULL_INDEX_CAP as u64, false)
             .map_err(|_| UNVERIFIED)?
             .0
             != updated
@@ -1020,8 +990,7 @@ mod tests {
             .to_vec();
             let mut selectors = RESOURCE_DROP.to_vec();
             selectors.push("GIT_INDEX_FILE");
-            git(
-                &repo,
+            Index::open(&repo).read(
                 &[
                     "init",
                     "--quiet",
@@ -1051,8 +1020,7 @@ mod tests {
         }
 
         fn stage(&self, path: &str, mode: &str, bytes: &[u8]) -> String {
-            let hash = git(
-                &self.0,
+            let hash = Index::open(&self.0).read(
                 &["hash-object", "-w", "--stdin"],
                 Some(bytes),
                 &[],
@@ -1066,8 +1034,7 @@ mod tests {
 
         fn stage_oid(&self, path: &str, mode: &str, oid: &str) {
             let row = format!("{mode} {oid} 0\t{path}\0");
-            git(
-                &self.0,
+            Index::open(&self.0).read(
                 &["update-index", "-z", "--index-info"],
                 Some(row.as_bytes()),
                 &[],
@@ -1077,8 +1044,7 @@ mod tests {
         }
 
         fn staged(&self, path: &str) -> Vec<u8> {
-            git(
-                &self.0,
+            Index::open(&self.0).read(
                 &["cat-file", "blob", &format!(":{path}")],
                 None,
                 &[],
@@ -1135,7 +1101,7 @@ mod tests {
             assert!(message.contains("worktree left untouched"));
             assert_eq!(f.staged(NOTE), b"- Title\n\n  Body.\n");
             assert_eq!(f.staged(second), b"- Summary\n  Design\n");
-            let rows = String::from_utf8(index_rows(&f.0).unwrap()).unwrap();
+            let rows = String::from_utf8(index_rows(&Index::open(&f.0)).unwrap()).unwrap();
             assert!(rows.contains(&format!("100644 {other} 0\tother.txt\0")));
             assert!(rows
                 .split_terminator('\0')
@@ -1179,7 +1145,7 @@ mod tests {
         let f = Sandbox::new("sha1");
         f.stage(README, "100644", b"instructions");
         f.stage(NOTE, "100644", b"Original\n");
-        let plan = scan(&f.0).unwrap();
+        let plan = scan(&Index::open(&f.0)).unwrap();
         assert!(plan.edits.contains_key(NOTE));
         let index = f.0.root.join(".git/fixture.index");
         let lock = f.0.root.join(".git/fixture.index.lock");
@@ -1194,7 +1160,7 @@ mod tests {
         let refuses = || {
             let before = std::fs::read(&index).unwrap();
             let mut err = Vec::new();
-            assert!(rewrite(&f.0, &plan, &mut err).is_err());
+            assert!(rewrite(&Index::open(&f.0), &plan, &mut err).is_err());
             assert!(err.is_empty());
             assert_eq!(std::fs::read(&index).unwrap(), before);
             assert!(!lock.exists());

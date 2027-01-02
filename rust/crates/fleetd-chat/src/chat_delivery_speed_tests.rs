@@ -114,10 +114,10 @@ fn append_rows(path: &Path, count: usize, ts: &str, body_bytes: usize) {
 }
 
 /// Consolidated live-shape tooth so the 2.1s `statkey::settled` wait runs only once:
-/// 1) `boundary::pass` over 24 carried-quiet rooms does not re-read the settled 160 KB `.roster.json`.
+/// 1) `boundary::pass_on` over 24 carried-quiet rooms does not re-read the settled 160 KB `.roster.json`.
 /// 2) `readop::room_of` does not re-read a settled 85 KB symlinked `registry.json` across repeat calls.
 /// 3) `wake::born_after_join` reads only the first line of a 600 KB room log (not 512 KB).
-/// 4) `boundary::pass` (`held_back` -> `pending_rows`) starts from `carried_position` near EOF, not byte 0.
+/// 4) `boundary::pass_on` (`held_back` -> `pending_rows`) starts from `carried_position` near EOF, not byte 0.
 /// 5) Mutating `.roster.json` or `registry.json` invalidates caches immediately.
 #[test]
 fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
@@ -164,21 +164,21 @@ fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
     // Shift thread-local clock past statkey's 2s racy window without sleeping.
     let clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
-    // --- Check 1: boundary::pass over 24 carried-quiet rooms must not re-read the 160 KB roster per room ---
+    // --- Check 1: boundary::pass_on over 24 carried-quiet rooms must not re-read the 160 KB roster per room ---
     let ask_quiet = Ask {
         seat: "alice",
         session: Some("harness-sess-quiet"),
         primary: "room-00",
-        sidechain: false, helper_to: None };
-    let warm = boundary::pass(&store, &ask_quiet, false); // warm caches
+        sidechain: false, helper_to: None , owner_opened: false};
+    let warm = boundary::pass_on(&store, None, None, &ask_quiet, false, None); // warm caches
     assert!(warm.moves.is_empty(), "all 24 rooms are carried-quiet, so no move hold is armed");
     let b0 = rchar();
-    let pass = boundary::pass(&store, &ask_quiet, false);
+    let pass = boundary::pass_on(&store, None, None, &ask_quiet, false, None);
     let delta_pass = rchar() - b0;
     assert!(pass.moves.is_empty());
     assert!(
         delta_pass < 64_000,
-        "boundary::pass over settled carried-quiet rooms read {delta_pass} bytes (expected < 64 KB; uncached roster re-reads > 2.5 MB)"
+        "boundary::pass_on over settled carried-quiet rooms read {delta_pass} bytes (expected < 64 KB; uncached roster re-reads > 2.5 MB)"
     );
 
     // 4. One 600 KB room ("big") whose first row predates alice's join, with alice's seat cursor near EOF
@@ -253,7 +253,7 @@ fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
 
 /// Round 5 tooth (chat-delivery #1 rung by wall time):
 /// Under default `chat.wake_coalesce_s = 300`, a dirty room with non-reaching chatter must be read ONCE
-/// by `boundary::pass` (never twice via `held_back -> pending_rows` + `room_event -> delivery::window`),
+/// by `boundary::pass_on` (never twice via `held_back -> pending_rows` + `room_event -> delivery::window`),
 /// while preserving exact coalesce behavior for young FYI rows, urgent `[ACT]` rows, and cursorless rooms.
 #[test]
 fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
@@ -294,9 +294,9 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
     let _ = crate::delivery::seat_scope(&store, "alice");
     let _ = store.settings().int("chat.wake_coalesce_s");
 
-    let ask = Ask { seat: "alice", session: Some("sess-r5"), primary: room, sidechain: false, helper_to: None };
+    let ask = Ask { seat: "alice", session: Some("sess-r5"), primary: room, sidechain: false, helper_to: None , owner_opened: false};
     let b0 = rchar();
-    let pass = boundary::pass(&store, &ask, false);
+    let pass = boundary::pass_on(&store, None, None, &ask, false, None);
     let delta = rchar() - b0;
     assert_eq!(pass.outcome, boundary::Outcome::Quiet, "chatter addressed to charlie says nothing to alice");
     assert!(!pass.moves.is_empty(), "pass must stage cursor advance past non-reaching chatter");
@@ -305,7 +305,7 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
     let limit = appended_bytes + 128_000;
     assert!(
         delta < limit,
-        "boundary::pass on {appended_bytes} B dirty room read {delta} bytes (expected < {limit}, single window read)"
+        "boundary::pass_on on {appended_bytes} B dirty room read {delta} bytes (expected < {limit}, single window read)"
     );
     boundary::spend(&store, &pass.moves).expect("spend advance");
 
@@ -325,7 +325,7 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
         });
         writeln!(fh, "{row}").unwrap();
     }
-    let held = boundary::pass(&store, &ask, false);
+    let held = boundary::pass_on(&store, None, None, &ask, false, None);
     assert_eq!(held.outcome, boundary::Outcome::Quiet, "young FYI row must be held back by wake_coalesce_s");
     assert!(held.moves.is_empty(), "held-back FYI row must not advance cursor");
 
@@ -340,7 +340,7 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
         });
         writeln!(fh, "{row}").unwrap();
     }
-    let said = boundary::pass(&store, &ask, false);
+    let said = boundary::pass_on(&store, None, None, &ask, false, None);
     assert!(
         matches!(said.outcome, boundary::Outcome::Said(ref s) if s.contains("please review now") || s.contains("quick status update")),
         "ACT row must break coalesce immediately: got {:?}",

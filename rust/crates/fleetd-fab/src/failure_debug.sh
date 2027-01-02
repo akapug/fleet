@@ -409,7 +409,7 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         # --include-ignored: `cargo test -- --ignored` ran what the alone run would leave out and call green.
         # The program's own verdict is read, not its exit: a program that holds no such test ran none, and says nothing.
         code=0
-        block=$( cd -- "${pkg:-.}" && timeout -s KILL "$secs" "$prog" --exact "$id" --include-ignored </dev/null 2>&1 | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
+        block=$( cd -- "${pkg:-.}" && timeout -s KILL "$secs" "$prog" --exact "$id" --include-ignored </dev/null 2>&1 | tail -c 8192; exit "${PIPESTATUS[0]}") || code=$?
         case $code in
             # 126 and 127 are timeout's own: the program could not be run, so nothing is known and nothing is said.
             126|127) ;;
@@ -521,5 +521,18 @@ elif [[ ( $rc != 0 || -z $green ) && -n $refused ]]; then
 elif [[ ( $rc != 0 || -z $green ) && -n $rev ]]; then
     printf '\n[fab.test.command] git ends: that revision is not in this checkout. A job holds the one commit it was given%s; the history beside it stays on the hub, where a job runs by hand\n' "${FAB_SHA:+ ($FAB_SHA)}"
 fi
-[[ -z $say || ( -z $again && $rc == 0 && -z $red ) ]] || printf '\n%s\n' "$say"
+if [[ -n $again && $ran == 0 && $say == \[fab.test.again\]* ]]; then
+    who=${say#*\[fab.test.again\] }
+    who=${who#*part of what was asked: }
+    who=${who#*NO TEST RAN: }
+    who=${who%%. This ran nothing*}
+    who=${who%%. This ran*}
+    if [[ $rc == 0 ]]; then
+        printf '\n[fab.test.again] NO TEST RAN: %s. This ran no test, so its exit is no verdict on any of them. All of it: FAB_WHOLE=1 before cargo\n' "$who"
+    else
+        printf '\n[fab.test.again] NO TEST RAN: %s. This ran no test, so its exit is its own red, not a verdict on any test. All of it: FAB_WHOLE=1 before cargo\n' "$who"
+    fi
+else
+    [[ -z $say || ( -z $again && $rc == 0 && -z $red ) ]] || printf '\n%s\n' "$say"
+fi
 exit "$rc"

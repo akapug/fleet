@@ -499,15 +499,14 @@ const AUTHOR_RUNG: &str = "[fab authorship]";
 /// GitHub's two answers about a fork's parent, together; asked only before a refusal.
 const PARENT_WAIT: Duration = Duration::from_secs(20);
 
-/// The owner's attribution words and walk cap (`judge.attribution_marks`, `judge.attribution_models`, casefolded, and
-/// `judge.attribution_max_commits`), read the same way for the push rung and the land rung.
+/// The owner's attribution words and walk cap (`judge.attribution_marks`, `judge.attribution_models`, casefolded), read the same way for the push rung and the land rung.
 fn attribution_words(s: &Settings) -> (Vec<String>, Vec<String>, i64) {
     let words = |key: &str| -> Vec<String> {
         s.fleet(key).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
             .filter_map(|w| w.as_str().map(fleetd_infra::attribution::py_casefold)).collect()
     };
-    let cap = s.fleet("judge.attribution_max_commits").and_then(|v| v.as_i64()).filter(|n| *n >= 0).unwrap_or(200);
-    (words("judge.attribution_marks"), words("judge.attribution_models"), cap)
+    const MAX_COMMITS: i64 = 200;
+    (words("judge.attribution_marks"), words("judge.attribution_models"), MAX_COMMITS)
 }
 
 fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, cap: i64, marks: &[String], models: &[String])
@@ -822,11 +821,15 @@ mod tests {
         let lent = made("the project's own");
         git(&holed, &["checkout", "-q", "--orphan", "ours"]);
         let hole = made("root");
-        made("one");
-        made("two");
+        // As many commits as the first read takes, so the hole lies behind them.
+        let many: String = (0..200).map(|n| {
+            let from = if n == 0 { "from refs/heads/ours^0\n" } else { "" };
+            format!("commit refs/heads/ours\ncommitter Owner <owner@example.com> now\ndata 4\nwork\n{from}\n")
+        }).collect();
+        let fed = Repo::at(&holed).git_in(&["fast-import", "--quiet", "--date-format=now"], Some(many.as_bytes()));
+        assert!(fed.ok(), "{}", fed.err_text());
         let ours = made(&format!("ours\n\n{CREDIT}"));
         std::fs::remove_file(holed.join(format!(".git/objects/{}/{}", &hole[..2], &hole[2..]))).unwrap();
-        root.settings(r#"{"judge.attribution_max_commits":2}"#);
         let (clone, few) = (Repo::at(&holed), Settings::at(&root.0, &holed));
         let (marks, models, cap) = attribution_words(&few);
         assert!(first_credit(&clone, &ours, &[], None, cap, &marks, &models).unwrap().is_some(), "the first read does not reach the hole");

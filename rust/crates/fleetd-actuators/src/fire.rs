@@ -294,10 +294,6 @@ impl SealedLedger {
         Self { path: path.into() }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn err(&self, line: usize, reason: impl Into<String>) -> TamperError {
         TamperError {
             path: self.path.clone(),
@@ -789,7 +785,7 @@ mod tests {
         let home = FireHome::open(&root).unwrap();
         let target = root.join("nowhere.jsonl");
         let ledger = ledger_in(&home, "kept");
-        symlink(&target, ledger.path()).unwrap();
+        symlink(&target, &ledger.path).unwrap();
         let read = ledger.verify_and_read();
         let appended = ledger.append(1, "stop", json!({"why": "x"}));
         assert!(read.is_err(), "a dangling link is a tamper error, never an empty chain: {read:?}");
@@ -819,7 +815,7 @@ mod tests {
                 .append(1_700_000_000 + i, "stop", json!({"id": i, "pad": "x".repeat(512)}))
                 .unwrap();
         }
-        let stat = ledger_stat_key(&fs::symlink_metadata(stops.path()).unwrap());
+        let stat = ledger_stat_key(&fs::symlink_metadata(&stops.path).unwrap());
         let future_ns = stat.mtime_ns.max(stat.ctime_ns) + SEALED_LEDGER_RACY_CLEAN_NS + 3_000_000_000;
         let (_, entries1) = stops.verify_stream_at(true, future_ns).unwrap();
         assert_eq!(entries1.len(), 30);
@@ -843,8 +839,8 @@ mod tests {
         while buf.len() < 1_048_576 {
             buf.push_str(legacy_line);
         }
-        fs::write(adm.path(), &buf).unwrap();
-        let adm_stat = ledger_stat_key(&fs::symlink_metadata(adm.path()).unwrap());
+        fs::write(&adm.path, &buf).unwrap();
+        let adm_stat = ledger_stat_key(&fs::symlink_metadata(&adm.path).unwrap());
         let adm_future = adm_stat.mtime_ns.max(adm_stat.ctime_ns) + SEALED_LEDGER_RACY_CLEAN_NS + 3_000_000_000;
 
         let err1 = adm.verify_stream_at(false, adm_future).unwrap_err();
@@ -856,7 +852,7 @@ mod tests {
         }
 
         // Removing the tampered file immediately clears the cached verdict.
-        fs::remove_file(adm.path()).unwrap();
+        fs::remove_file(&adm.path).unwrap();
         assert!(adm.verify_and_read().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);

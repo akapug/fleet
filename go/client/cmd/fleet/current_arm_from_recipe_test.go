@@ -8,14 +8,11 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-// The no_reader text the client says for its own fd 1 named a Claude Code Monitor for every --follow. It now
-// reports why to fleetd as the client fact no_reader and says fleetd's refusal, which names the seat's own
-// beacons.arm_recipes recipe; a fleetd that cannot answer leaves a sentence naming no harness's arm.
 func TestChatNoReaderNamesTheSeatsOwnRecipe(t *testing.T) {
 	const why = "its stdout is a pipe whose reader has gone"
 	for _, tc := range []struct{ seat, arm string }{
 		{"agy-ex", "Bash(command: \"fleet chat wait --seat agy-ex\", run_in_background: true)"},
-		{"claude-ex", "Monitor(command: \"fleet chat wait --seat claude-ex --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"},
+		{"follow-ex", "Monitor(command: \"fleet chat wait --seat follow-ex --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"},
 	} {
 		key, sock, seen := chatFakeFleetd(t, func(op string, fields map[string]any) proto.Response {
 			client, _ := fields["client"].(map[string]any)

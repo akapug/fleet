@@ -518,7 +518,6 @@ mod tests {
         assert!(note.contains("src/a.rs:3 -> :5 (fuzzy"), "{note}");
     }
 
-    // danger: false-green: without the recovery guards a rewritten cite could print `-> :N`
     // for content that is gone — the read would claim a proven move that never happened.
     #[test]
     fn a_rewritten_citation_stays_dead() {

@@ -94,11 +94,109 @@ impl ReadHome for Joined {
     }
     fn away(&self, project: &str, room: &str) -> Option<Away> { Some(self.far(project)?.away(room)) }
     fn memory(&self, project: &str, until: Instant) -> Option<Memory> { Some(self.far(project)?.memory(until)) }
+    fn successor(&self, store: &fleetd_chat::store::ChatStore, seat: &str, room: &str) -> Option<(String, String)> {
+        let (join, project, id) = crate::say::successor(&self.global, store, seat, room)?;
+        let key = format!("{}{MARK}", join.name);
+        let far = self.far(&key)?;
+        let held = lock(&far.held);
+        if far.join != join || held.ended { return None; }
+        let view = held.view.as_ref()?;
+        let mut named = view.rooms.iter().filter(|r| fleetd_chat::store::slug(&r.name) == room);
+        (view.id == project && named.next()?.id == id && named.next().is_none()).then_some((key, id))
+    }
     fn lent(&self, project: &str, seat: Option<&str>, room: Option<&str>, asked_by: Option<&LetInBy>, until: Instant) -> Result<Option<Lent>, String> {
         let Some(far) = self.far(project) else { return Ok(None) };
         // Where two lines lead to the own home, no mark tells which of its projects he is of.
         if asked_by == Some(&LetInBy::OwnHome) && lock(&self.homes).values().filter(|far| far.own).count() != 1 { return Ok(None); }
         far.lent(seat, room, asked_by, until)
+    }
+
+    fn search_room(&self, q: fleetd_chat::fleets::RoomSearch<'_>) -> Result<Option<Lent>, String> {
+        let Some(far) = self.far(q.project) else { return Ok(None) };
+        let problem = |why: &str| format!("{}: {why}", far.host());
+        // Reuse the ordinary fresh room list, including the single-own-home rule. Recheck after
+        // every POST, even an empty or final page, before releasing any accumulated matches.
+        let allowed = || -> Result<Option<(String, String)>, String> {
+            if !(q.current)() { return Ok(None); }
+            let Some(lent) = self.lent(q.project, q.seat, None, q.asked_by, q.until)? else { return Ok(None) };
+            if !self.far(q.project).is_some_and(|now| Arc::ptr_eq(&now, &far)) || !(q.current)() { return Ok(None); }
+            let marked = format!("{}{}", q.project, q.room);
+            if let Some(exact) = lent.rooms.iter().find(|(id, _)| *id == marked) { return Ok(Some(exact.clone())); }
+            let mut named = lent.rooms.into_iter().filter(|(_, name)| name == q.room);
+            Ok(named.next().filter(|_| named.next().is_none()))
+        };
+        let Some(place) = allowed()? else { return Ok(None) };
+        let Some(id) = place.0.strip_prefix(q.project) else { return Ok(None) };
+        let snapshot = || {
+            let held = lock(&far.held);
+            let view = held.view.as_ref()?;
+            if held.ended || held.dumb.is_some() { return None; }
+            let open = match q.seat {
+                Some(seat) => far.open_to(&held, seat, q.asked_by).iter().any(|r| r.id == id),
+                None => view.rooms.iter().any(|r| r.id == id),
+            };
+            if !open { return None; }
+            let after = view.rooms.iter().find(|r| r.id == id)?.after.clone();
+            Some((held.curl.clone()?, view.id.clone(), held.person.clone(), after))
+        };
+        let Some((curl, project, person, _)) = snapshot() else { return Ok(None) };
+        let same_reader = || {
+            let (c, p, who, after) = snapshot()?;
+            (c.key == curl.key && c.url == curl.url && p == project && who == person).then_some(after)
+        };
+        let mut left = WORDS;
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut before = None;
+        let mut rows = Vec::new();
+        let mut last = u64::MAX;
+        let words = fleetd_room::SearchWords::parse(q.words);
+        let mut retried = false;
+        loop {
+            if same_reader().is_none() || !(q.current)() { return Ok(None); }
+            let page = curl.search_room(id, q.words, q.meaning, before.as_deref(), q.until, &mut left).map_err(problem)?;
+            if allowed()?.as_ref() != Some(&place) || same_reader().is_none() { return Ok(None); }
+            if page.events.len() > PAGE_MAX || page.root.is_some() { return Err(problem("invalid search page")); }
+            let mut events = page.events;
+            if q.meaning {
+                if events.len() > 20 || page.after.is_empty() || page.older.is_some() {
+                    return Err(problem("invalid meaning search page"));
+                }
+            } else {
+                events.reverse();
+            }
+            for event in events {
+                if event.project_id != project || event.room_id.as_deref() != Some(id) || (!q.meaning && event.n >= last) {
+                    return Err(problem("inconsistent search page"));
+                }
+                last = event.n;
+                let (e, look) = far.row(&person, event);
+                let body = look.as_ref().and_then(|l| l.body.as_deref()).or(e.said.body.as_deref());
+                if e.said.kind != Kind::Message || look.as_ref().is_some_and(|l| l.deleted_by.is_some()) || body.is_none() {
+                    if q.meaning { return Err(problem("invalid meaning search event")); }
+                    continue;
+                }
+                if body.is_some_and(|body| q.meaning || words.matches(body)) { rows.push((e, look)); }
+            }
+            if Instant::now() >= q.until { return Err(problem("search incomplete: time limit reached")); }
+            if q.meaning {
+                // The opaque room cursor includes the whole project's head. A concurrent write
+                // can age a valid ranking. Only after checking every row and the original reader
+                // may we replace it once, spending the same deadline and remaining bytes.
+                if !(q.current)() { return Ok(None); }
+                let Some(after) = same_reader() else { return Ok(None) };
+                if after.is_empty() { return Err(problem("invalid meaning search cursor")); }
+                if after == page.after { break; }
+                if retried { return Err(problem("Something was written there meanwhile. Ask again.")); }
+                retried = true;
+                rows.clear();
+                continue;
+            }
+            let Some(next) = page.older else { break };
+            if next.is_empty() || !cursors.insert(next.clone()) { return Err(problem("search incomplete: cursor did not progress")); }
+            before = Some(next);
+        }
+        if !q.meaning && (!(q.current)() || same_reader().is_none()) { return Ok(None); }
+        Ok(Some(Lent { host: far.host().to_owned(), rooms: vec![place], rows }))
     }
 }
 
@@ -356,13 +454,18 @@ impl Far {
         let mut held = lock(&self.held);
         let mut stale: Vec<Want> = held.pages.iter().filter(|(_, kept)| kept.old).map(|(place, _)| Want::Newest(place.clone())).collect();
         if held.old || held.view.is_none() { stale.push(Want::Home); }
-        stale.iter().for_each(|want| held.want(want.clone()));
+        for want in stale { held.want(want); }
         held.waits += 1;
         self.work(&mut held);
-        let going = |held: &mut Held| stale.iter().any(|want| held.pending(want).is_some()) && held.dumb.is_none() && held.curl.is_some();
+        // keep(Home) queues the first pages of newly visible rooms after the search has started.
+        // Follow those reads through the same deadline, not a snapshot of the original requests.
+        let pending = |h: &Held| h.asking.iter().chain(&h.wants).any(|(w, _)| matches!(w, Want::Home | Want::Newest(_)));
+        let going = |h: &mut Held| h.works && h.dumb.is_none() && h.curl.is_some() && pending(h);
         held = self.told.wait_timeout_while(held, until.saturating_duration_since(Instant::now()), going).unwrap_or_else(PoisonError::into_inner).0;
         held.waits = held.waits.saturating_sub(1);
-        let behind = held.cut.is_some() || held.dumb.is_some() || stale.iter().any(|want| held.pending(want).is_some());
+        // The worker can also give up and clear the queue. A thread is not its room's first page.
+        let missing = held.view.iter().flat_map(|v| &v.rooms).any(|r| !held.pages.contains_key(&(r.id.clone(), None)));
+        let behind = held.cut.is_some() || held.dumb.is_some() || pending(&held) || missing;
         let rows = held.pages.values().flat_map(|kept| kept.top.iter().chain(&kept.rows).cloned()).collect();
         // The page's own note of a far home already says only its newest messages are searched; `truncated` stands for
         // what the held rows left out beside it.

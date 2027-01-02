@@ -764,7 +764,6 @@
 {"id":"invocation:argv:fleet notify --kind","current_duty":"14-fire-tools-actuators","class":"invocation","source":"usage grammar of fleet notify: --kind","status":"pending"}
 {"id":"invocation:argv:fleet notify --priority","current_duty":"14-fire-tools-actuators","class":"invocation","source":"usage grammar of fleet notify: --priority","status":"pending"}
 {"id":"invocation:argv:fleet notify --title","current_duty":"14-fire-tools-actuators","class":"invocation","source":"usage grammar of fleet notify: --title","status":"pending"}
-{"id":"invocation:argv:fleet now capture --session","current_duty":"01-front-router","class":"invocation","source":"usage grammar of fleet now capture: --session","status":"pending"}
 {"id":"invocation:argv:fleet now carry --seat","current_duty":"01-front-router","class":"invocation","source":"usage grammar of fleet now carry: --seat","status":"pending"}
 {"id":"invocation:argv:fleet now carry --session","current_duty":"01-front-router","class":"invocation","source":"usage grammar of fleet now carry: --session","status":"pending"}
 {"id":"invocation:argv:fleet now carry --transcript","current_duty":"01-front-router","class":"invocation","source":"usage grammar of fleet now carry: --transcript","status":"pending"}
@@ -1361,9 +1360,7 @@
 {"id":"invocation:routes:fleet note","current_duty":"11-store-settings","class":"invocation","source":"routes.json#routes.fleet note","status":"pending"}
 {"id":"invocation:routes:fleet notify","current_duty":"14-fire-tools-actuators","class":"invocation","source":"routes.json#routes.fleet notify","status":"pending"}
 {"id":"invocation:routes:fleet now","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet now","status":"pending"}
-{"id":"invocation:routes:fleet now capture","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet now capture","status":"pending"}
 {"id":"invocation:routes:fleet now carry","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet now carry","status":"pending"}
-{"id":"invocation:routes:fleet now show","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet now show","status":"pending"}
 {"id":"invocation:routes:fleet offpeak","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet offpeak","status":"pending"}
 {"id":"invocation:routes:fleet pause","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet pause","status":"pending"}
 {"id":"invocation:routes:fleet pieces","current_duty":"01-front-router","class":"invocation","source":"routes.json#routes.fleet pieces","status":"pending"}

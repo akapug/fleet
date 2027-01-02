@@ -167,9 +167,23 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     let no = |why: String| no(&whose, why);
 
     let settings = Product::fleet(facts.global, Some(facts.fab_home), Catalog::shipped_fleet_arc());
-    let unread = |e: String| no(format!("{e}, so no project is known. Next: fleet projects"));
-    let registry = Registry::new(&facts.global.join("registry.json"), &facts.fab_home.join("_global/registry-authored.json")).map_err(unread)?;
-    let claims = claims(&registry, &common).map_err(unread)?;
+    let checkout = common.parent().unwrap_or(common.as_path());
+    let add = format!("fleet projects add {} --name NAME", fleetd_infra::shell::quote(&checkout.display().to_string()));
+    let unread = |e: String| no(format!("{e}, so no project is known. Next: {add}"));
+    let (reg_path, auth_path) = (facts.global.join("registry.json"), facts.fab_home.join("_global/registry-authored.json"));
+    let registry = Registry::new(&reg_path, &auth_path).map_err(unread)?;
+    let claims = claims(&registry, &common).map_err(|why| {
+        // Neither layer was ever written: an empty home has no project yet, which is not UNKNOWN. Only a
+        // layer that is not there at all is empty; one that does not read stays UNKNOWN.
+        if [reg_path.as_path(), auth_path.as_path()]
+            .iter()
+            .all(|p| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        {
+            no(format!("no project is registered here. Next: {add}"))
+        } else {
+            unread(why)
+        }
+    })?;
     // fail-open-allow: rows that do not read name nobody, and then two folders stay two claims
     let rows = settings.lookup("land.next.projects", None).and_then(|(v, _)| val::as_list(&v).map(|l| l.iter().filter_map(|w| Some(w.as_str()?.split_once('=')?.0.trim().to_owned())).collect()));
     let claim = one_claim(claims, &rows.unwrap_or_default()).map_err(|names| no(format!("{} projects claim it ({}). Next: fleet projects forget the wrong ones", names.len(), names.join(", "))))?;
@@ -184,7 +198,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     let own_one = is_own.is_some();
     let (project, root, handed_row) = match (is_own, claim) {
         (Some(root), claim) => (claim.and_then(|(keys, _)| keys.into_iter().next()), root, None),
-        (None, None) => return Err(no("no registered project has it. Next: fleet projects add CHECKOUT --apply".into())),
+        (None, None) => return Err(no(format!("no registered project has it. Next: {add}"))),
         (None, Some((keys, root))) => {
             // A list or a team that does not read names nobody.
             let reads = to == To::Read(Readers::Fleet) || owner_undo;
@@ -633,7 +647,6 @@ fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     if named("judge.outward_allowed", &slug) {
         return Reach::Inside;
     }
-    let ttl = set("judge.visibility_private_ttl_s").as_ref().and_then(val::as_i64).and_then(|n| u64::try_from(n).ok());
     let file = settings.lookup_host_authority("judge.visibility_cache").ok().and_then(|v| v.as_str().map(str::to_owned));
     let file = file.map(|name| facts.fab_home.join("_global/.state").join(name));
     let doc = file.and_then(|f| visibility::read(&f).ok().flatten()).map(|(_, doc)| doc).filter(|doc| doc["version"] == 1);
@@ -649,7 +662,7 @@ fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     }
     if public(&slug) || others.iter().any(|o| public(o)) {
         Reach::Public
-    } else if !rows.is_empty() && rows.iter().all(|r| visibility::fresh_private(r, facts.now, ttl)) {
+    } else if !rows.is_empty() && rows.iter().all(|r| visibility::fresh_private(r, facts.now)) {
         Reach::Inside
     } else {
         Reach::Unread
@@ -694,7 +707,6 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 mod linked_nospawn_tests {
     use super::*;
 
-    /// danger: stuck: live fleetd-front spawns 8-12 git rev-parse/min in fleetd-land/src/right.rs:438;
     /// proving main checkout and valid linked worktree must spawn 0 git processes while still rejecting forged .git.
     #[test]
     fn linked_proves_main_and_worktree_without_spawning_git_and_rejects_forged() {

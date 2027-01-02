@@ -181,9 +181,7 @@ static UNITS_MEMO: LazyLock<Memo<Units>> = LazyLock::new(|| Mutex::new(None));
 static FILES_MEMO: LazyLock<Memo<Result<String, String>>> = LazyLock::new(|| Mutex::new(None));
 static SHOW_MEMO: LazyLock<ShowMemo> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::heap::locked as lock;
 
 pub fn user_units() -> Units {
     memo(&mut lock(&UNITS_MEMO), read_user_units)
@@ -435,7 +433,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// danger: stuck: repeat unit_census::blobs calls during work-gc per-room rechecks re-read every systemd unit file off disk
+    /// danger: revert: repeat unit_census::blobs calls during work-gc per-room rechecks re-read every systemd unit file off disk
     #[test]
     fn unit_census_blobs_reuses_stat_cache_on_repeat_calls() {
         let dir = std::env::temp_dir().join(format!("unit-census-cache-{}-{}", std::process::id(), crate::time::unix_now_ns().unwrap_or(0)));

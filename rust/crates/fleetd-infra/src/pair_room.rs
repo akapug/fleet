@@ -33,6 +33,18 @@ pub fn room_for(a: &str, b: &str) -> String {
     format!("{PREFIX}{}-{}-{}", cut(&parts[0]), cut(&parts[1]), crate::crypto::blake2b_hex(pair.join("\n").as_bytes(), 4))
 }
 
+pub fn may_hold(room: &str, name: &str) -> bool {
+    let Some(rest) = room.strip_prefix(PREFIX) else { return false };
+    let edge = |rest: &str, n: &str| rest.strip_prefix(n).is_some_and(|r| r.starts_with('-')) || rest.strip_suffix(n).is_some_and(|r| r.ends_with('-'));
+    let whole = part(&name.to_lowercase());
+    let cut = whole.chars().take(PART).collect::<String>();
+    edge(rest, &whole)
+        || rest
+            .rsplit_once('-')
+            .filter(|(_, digest)| digest.len() == 8 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .is_some_and(|(names, _)| edge(names, cut.trim_matches('-')))
+}
+
 /// The room of the pair whose two names `room` holds the other way round, typed by hand; None when it is any other room,
 /// or a pair's own.
 pub fn turned<'a>(room: &str, seats: impl Iterator<Item = &'a String> + Clone) -> Option<String> {
@@ -59,6 +71,11 @@ mod tests {
         assert_eq!(room_for("seat-b", "Seat-A"), "meld-0-standing-seat-a-seat-b");
         assert_eq!(room_for("Another-Operator-Seat", "a-sibling-project-claude"), "meld-0-standing-a-sibling-proj-another-operat-e6329ef9");
         assert_ne!(room_for("seat_a", "seat-b"), room_for("seat-a", "seat-b"));
+        for (a, b) in [("seat-b", "Seat-A"), ("Another-Operator-Seat", "a-sibling-project-claude"), ("seat_a", "seat-b")] {
+            let room = room_for(a, b);
+            assert!(may_hold(&room, a) && may_hold(&room, b), "{room} is the room of {a} and {b}");
+            assert!(!may_hold(&room, "third") && !may_hold(&room, "sibling"), "{room}");
+        }
         let seats = ["seat-b".to_owned(), "seat-a".to_owned(), "b".to_owned()];
         let turn = |room: &str| turned(room, seats.iter());
         assert_eq!(turn("meld-0-standing-seat-b-seat-a").as_deref(), Some("meld-0-standing-seat-a-seat-b"));

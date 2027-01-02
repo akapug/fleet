@@ -1505,7 +1505,6 @@ mod tests {
         assert_eq!(todo, ["task/2"], "only the row with no landing opens a rung; the landed one owes the look");
     }
 
-    /// danger: stuck: `Look::run` previously ran unfiltered `git log --branches --remotes` over the bound repo
     /// (~2.1 MiB/pass every 5 min) instead of filtering to still-unstarted row ids after `bound_rows`.
     #[test]
     fn row_first_commit_look_filters_bound_repo_git_log_to_unstarted_rows() {
@@ -1684,12 +1683,11 @@ mod tests {
             assert!(mounts.is_ok(), "mount failed: {mounts:?}");
             bones
         };
-        // The event that ends the wait is task/9603's own page, woken by the tell itself (the channel, never a sleep):
-        // its project reads a repository and names no commit, so its owner must be paged. The UNKNOWN rows never page,
-        // so nothing else may arrive for them.
+        // The events that end the wait are the two pages due, woken by the tell itself (the channel, never a sleep). The
+        // look runs beside the clock and opens its rungs one by one, so one page may come well before the other.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let paged_9603 = loop {
-            if said.lock().unwrap().iter().any(|(_, _, k)| k.contains("/task/9603@")) {
+        let both = loop {
+            if ["/task/9603@", "/task/9605@"].iter().all(|id| said.lock().unwrap().iter().any(|(_, _, k)| k.contains(id))) {
                 break true;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1698,9 +1696,7 @@ mod tests {
             }
             let _ = rx.recv_timeout(left);
         };
-        assert!(paged_9603, "task/9603's project reads a repository and names no commit, so its owner is paged: {:?}", said.lock().unwrap());
-        let looks = bones.job(TICK).map_or(0, |j| j.runs);
-        assert!(looks >= 1, "{TICK} never ran a look");
+        assert!(both, "task/9603 (a repository that names no commit) and task/9605 (no known project) page their owners: {:?}", said.lock().unwrap());
         bones.stop();
         let s = said.lock().unwrap().clone();
         let paged = |id: &str| s.iter().filter(|(_, _, k)| k.contains(&format!("/{id}@"))).count();

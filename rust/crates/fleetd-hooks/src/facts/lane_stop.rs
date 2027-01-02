@@ -170,7 +170,7 @@ fn typed_midturn(d: Map<String, Value>, session: Option<&str>, ctx: &LiveFactCon
 fn is_stop_turn_opener(d: &Map<String, Value>, session: Option<&str>) -> bool {
     if d.get("type").and_then(Value::as_str) != Some("user")
         || d.get("isSidechain").is_some_and(super::truthy)
-        || d.get("isMeta").is_some_and(super::truthy)
+        || (d.get("isMeta").is_some_and(super::truthy) && !crate::settle::owner_provenance::by_inbox(d))
         || d.contains_key("toolUseResult")
     {
         return false;
@@ -318,35 +318,10 @@ fn names_task(agent: &str, task: &str) -> bool {
     agent == task || agent.rsplit('/').next() == Some(task)
 }
 
-/// The ledger's rows (`.state/lanes/ledger.json`, else the session's subagent transcripts), only those naming `task`
-/// when one is given, each `last_say` bounded ([`said_head`]). A ledger row whose agent is not text is kept: the rule
-/// reads it as the shape it is.
+/// The session's helpers, read off their transcripts, only those naming `task` when one is given, each `last_say` bounded
+/// ([`said_head`]); null when the session has none.
 fn lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Value {
-    let scoped = |rows: Vec<Value>| {
-        Value::Array(
-            rows.into_iter()
-                .filter(|r| task.is_none_or(|task| r.get("agent").and_then(Value::as_str).is_none_or(|a| names_task(a, task))))
-                .map(|mut row| {
-                    if let Some(Value::String(said)) = row.get_mut("last_say") {
-                        *said = said_head(std::mem::take(said));
-                    }
-                    row
-                })
-                .collect(),
-        )
-    };
-    match read_json_opt(&ctx.global_dir.join(".state/lanes/ledger.json")) {
-        Ok(Some(Value::Array(rows))) => return scoped(rows),
-        Ok(Some(Value::Object(mut m))) => {
-            return match m.remove("rows") {
-                Some(Value::Array(rows)) => scoped(rows),
-                Some(other) => other,
-                None => json!([]),
-            };
-        }
-        _ => {}
-    }
-    scan_session_lane_rows(ctx, task).map(Value::Array).unwrap_or(Value::Null)
+    scan_session_lane_rows(ctx, task).map_or(Value::Null, Value::Array)
 }
 
 fn scan_session_lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Option<Vec<Value>> {
@@ -586,8 +561,10 @@ fn read_lane_dirty_with_git(ctx: &LiveFactContext, args: &Value, git_bin: &Path)
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
     match fleetd_infra::child::capped(&mut cmd, None, LANE_DIRTY_TIMEOUT, LANE_DIRTY_MAX_BYTES) {
         Ok(o) if o.ok() => {
-            let lines: Vec<String> = o.out_text().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
-            let value = json!({ "dirty": lines.len(), "dirty_files": lines });
+            let text = o.out_text();
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            // The count is whole; its readers print five names, so the answer carries the first eight and stays in its cap.
+            let value = json!({ "dirty": lines.len(), "dirty_files": &lines[..lines.len().min(8)] });
             let mut held = dirty_snapshots().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if held.len() >= DIRTY_SNAPSHOTS_MAX && !held.contains_key(&dir) {
                 if let Some(oldest) = held.iter().min_by_key(|(_, s)| s.at).map(|(d, _)| d.clone()) {

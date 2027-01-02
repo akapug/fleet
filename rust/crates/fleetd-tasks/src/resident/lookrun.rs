@@ -4,7 +4,7 @@
 //! at filing time (`fab task add --look ... --look-must ...`), and this runner runs it — not the builder — so the
 //! builder never chooses what proves him right.
 //!
-//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-demobc-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
+//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-democc-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
 //! OF NAMED READINGS, run by the program itself with checked arguments, never by `sh -c` and never from a string the
 //! row carries. A row names a reading with `--look 'KIND ARG'` (the KIND's own checked arguments after it) and the words
 //! its answer must hold with `--look-must WORDS`. The reading is parsed and checked WHEN THE ROW IS WRITTEN; a
@@ -215,38 +215,72 @@ pub fn readings_list() -> String {
 /// kind's own checked value); `count` and `event` take the ledger's checked words (see [`checked_reading`]).
 /// `--look-must` is required everywhere — an empty must passes every answer, so a row written without one is refused.
 pub fn check_at_write(look: &str, must: &str) -> Result<(), String> {
+    check_at_write_in(look, must, &culture_names())
+}
+
+fn check_at_write_in(look: &str, must: &str, names: &[String]) -> Result<(), String> {
+    over_max(look, must)?;
+    let kind = check_reading_at_write(look)?;
+    if must.trim().is_empty() {
+        return Err("--look needs --look-must WORDS: an empty must passes every answer, so a row written without one is refused".to_owned());
+    }
+    check_must_at_write(&kind, look, must, names)
+}
+
+/// The bound on the words of a look and of its must, ONE check for both doors that write or show a reading.
+fn over_max(look: &str, must: &str) -> Result<(), String> {
     if look.trim().chars().count() > crate::text::TEXT_MAX || must.trim().chars().count() > crate::text::TEXT_MAX {
         return Err(format!("--look and --look-must each take at most {} characters", crate::text::TEXT_MAX));
     }
+    Ok(())
+}
+
+/// The reading's own arguments, checked when the row is WRITTEN, and the reading's kind back. Its own step, so a call
+/// that validates a row's reading to SHOW it can judge the reading alone, without the row's must ([`check_at_write_row`]).
+fn check_reading_at_write(look: &str) -> Result<String, String> {
     let mut words = look.split_whitespace();
-    let kind = words.next().unwrap_or("");
-    if !is_reading(kind) {
+    let kind = words.next().unwrap_or("").to_owned();
+    if !is_reading(&kind) {
         return Err(format!(
             "--look must name one of the named readings ({}), with its checked arguments; a shell line is never a look",
             readings_list()
         ));
     }
-    if checked_reading(kind, words).is_none() {
-        return Err(match kind {
+    if checked_reading(&kind, words).is_none() {
+        return Err(match kind.as_str() {
             "count" => "--look 'count LEDGER FIELD=VALUE since live SPAN [at most N]' needs one of the named ledgers, a FIELD=VALUE, a span and a bound".to_owned(),
             "event" => "--look 'event LEDGER FIELD=VALUE since live' needs one of the named ledgers, a FIELD=VALUE and `since live`".to_owned(),
             _ => format!("--look '{kind} ARG' needs exactly one valid argument: a setting key or a served question name"),
         });
     }
-    if must.trim().is_empty() {
-        return Err("--look needs --look-must WORDS: an empty must passes every answer, so a row written without one is refused".to_owned());
-    }
+    Ok(kind)
+}
+
+/// The must, judged against the reading it is written for. ONE function, asked by the door that writes a row
+/// ([`check_at_write`]) and by the door that shows one ([`check_at_write_row`]), so the same must is judged the same
+/// way at both doors.
+fn check_must_at_write(kind: &str, look: &str, must: &str, names: &[String]) -> Result<(), String> {
     if let Some(why) = moment_look_right_form(kind, look.split_whitespace().nth(1).unwrap_or(""), must.trim()) {
+        return Err(why);
+    }
+    if let Some(why) = unholdable_setting_right_form(kind, look.split_whitespace().nth(1).unwrap_or(""), must.trim(), names) {
         return Err(why);
     }
     Ok(())
 }
 
-/// Whether a must is ONE word of the shape a seat name has (`fleet-demovc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
-/// A phrase is a phrase of the answer and passes; a single such word is a name, and a name of a moment reading is a
-/// state that passes.
+/// A call that validates a row's reading to SHOW it, not to run it (planlead's page), judges the READING's own arguments and the row's OWN must when it has one — never a must of its own.
 pub fn check_at_write_row(look: &str, must: &str) -> Result<(), String> {
-    check_at_write(look, if must.trim().is_empty() { "row" } else { must.trim() })
+    check_at_write_row_in(look, must, &culture_names())
+}
+
+fn check_at_write_row_in(look: &str, must: &str, names: &[String]) -> Result<(), String> {
+    over_max(look, must)?;
+    let kind = check_reading_at_write(look)?;
+    if must.trim().is_empty() {
+        return Ok(());
+    }
+    check_must_at_write(&kind, look, must, names)
 }
 
 fn is_seat_word(must: &str) -> bool {
@@ -274,6 +308,286 @@ pub fn moment_look_not_run_text(look: &Look) -> Option<String> {
     let name = look.args.first().map(String::as_str).unwrap_or("");
     let must = look.must.trim();
     let right_form = moment_look_right_form(&look.kind, name, must)?;
+    Some(format!(
+        "NOT SEEN: the look was not run: {right_form} (the look as written: {})",
+        describe(look)
+    ))
+}
+
+fn setting_look_is_unanswerable(kind: &str, key: &str, must: &str, names: &[String]) -> bool {
+    kind == "setting" && setting_must_unholdable(key.trim(), must.trim(), names)
+}
+
+/// A piece of the one line `fleet settings get KEY` answers — `{key} = {value} ({where it came
+/// from}{, read at start})` (`fleetd-store/src/settings/cli.rs:367`): fixed text, or a run the
+/// type or the moment shapes but does not fix.
+#[derive(Clone, Debug)]
+enum Seg {
+    /// Fixed text, already lowercase: the must is matched lowercase, as `answer_holds` does.
+    Lit(String),
+    /// A run the answer fills one way or another.
+    Hole(Hole),
+}
+
+fn culture_names() -> Vec<String> {
+    let global = fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|home| home.join("_global"));
+    fleetd_store::settings::products::culture_names(global.as_deref(), None)
+}
+
+/// The runs of an answer that are shaped but not one fixed word.
+#[derive(Clone, Copy, Debug)]
+enum Hole {
+    /// An `int` value: the stored integer's own digits, a sign allowed (`val::repr_py` gives it whole).
+    Int,
+    /// A `number` value: a Python float repr — digits, `.`, `e`, a sign.
+    Num,
+    /// A timed write's end, ISO 8601 (`override until <when>`, `; its timed words ended <when>`):
+    /// digits, the `t`/`z` marks, and `:.,-+` — never a word, so a must of letters cannot hide in it.
+    Ts,
+}
+
+impl Hole {
+    /// Whether `c` (already lowercase, as the must is matched) can stand inside this run. NO run
+    /// holds a space: a must is one phrase, and a hole that took one would let two answerable
+    /// words pass for a phrase no answer ever says — the very failure this check exists to refuse.
+    fn holds(&self, c: char) -> bool {
+        match self {
+            Hole::Int => c.is_ascii_digit() || c == '-' || c == '+',
+            Hole::Num => c.is_ascii_digit() || matches!(c, 'e' | '+' | '-' | '.'),
+            Hole::Ts => c.is_ascii_digit() || matches!(c, 't' | 'z' | ':' | '.' | '-' | '+'),
+        }
+    }
+}
+
+/// Whether the key is one the shipped catalogs know, and the answers its own type can give cannot hold `must`.
+///
+/// A key the catalogs do not know is never judged: a project's or a host's own key may answer any
+/// words. A key only fab's catalog knows IS judged — `fleet settings get` resolves the fleet
+/// catalog alone, so it answers "not a settings key" (rc 1, nothing on stdout) and no must can
+/// ever hold. A `was` alias reads as its canon's line, which never carries the alias's own name.
+/// A type that answers open words (`text`, `words`, `ranks`, `object`), a key with shipped rows,
+/// and a keyed merge are never judged either. Only a type whose answer is a CLOSED set is: `bool`
+/// answers `True` or `False`, `int` and `number` answer digits, `choice` answers one of the reprs
+/// its own entry names.
+///
+/// THE WHOLE MUST IS JUDGED AS ONE PHRASE, the same `contains` [`answer_holds`] runs on the live
+/// answer (`lookrun.rs`): the must holds only where it sits CONTIGUOUS in some answer the key can
+/// give, so a must of answerable words no answer ever says adjacently — `30 default`,
+/// `enabled liveseen`, `True default`, `True (override by delta)` — is refused here, with the
+/// right form in the answer, and never written: the look would miss at every live version and the
+/// row would reopen on it, which is the very failure this check exists to prevent.
+fn setting_must_unholdable(key: &str, must: &str, names: &[String]) -> bool {
+    if key.is_empty() || must.is_empty() {
+        return false;
+    }
+    let (fleet, fab) = fleetd_store::settings::catalog::Catalog::shipped_merged_arcs();
+    let Some(canon) = fleet.resolve_key(key) else {
+        return fab.resolve_key(key).is_some();
+    };
+    let Some(entry) = fleet.entry(canon) else {
+        return false;
+    };
+    // A key with no default of its own, a table of shipped rows, or a keyed merge answers words
+    // this file cannot enumerate, so it is never judged.
+    if entry.get("default").is_none()
+        || entry.get("shipped_rows").is_some()
+        || matches!(entry.get("keyed"), Some(fleetd_store::settings::val::Value::Bool(true)))
+    {
+        return false;
+    }
+    let values: Vec<Vec<Seg>> = match entry.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        // A bool answers True or False, whole.
+        "bool" => vec![vec![Seg::Lit("true".to_owned())], vec![Seg::Lit("false".to_owned())]],
+        // A number answers digits.
+        "int" => vec![vec![Seg::Hole(Hole::Int)]],
+        "number" => vec![vec![Seg::Hole(Hole::Num)]],
+        // A choice answers one of the reprs its own entry names (`'browser'`, quotes and all);
+        // an entry with no choices answers nothing checkable.
+        "choice" => {
+            let said = entry.get("choices").and_then(|c| fleetd_store::settings::val::as_list(c)).unwrap_or(&[]);
+            if said.is_empty() {
+                return false;
+            }
+            said.iter().map(|w| vec![Seg::Lit(fleetd_store::settings::val::repr_py(w).to_lowercase())]).collect()
+        }
+        _ => return false,
+    };
+    !answer_can_hold(
+        canon,
+        must,
+        &values,
+        // A culture's layer never replaces an authority key's value, and never `fleet.culture` itself.
+        fleet.authority_of(canon).is_none() && canon != "fleet.culture",
+        fleet.is_cross_read(canon),
+        fleet.other.as_deref().unwrap_or("fab"),
+        fleet.read_at_start(canon),
+        names,
+    )
+}
+
+/// Whether some answer `fleet settings get KEY` can give holds `must` as ONE phrase — the same
+/// `contains` [`answer_holds`] runs on the live answer, run here against every shape the answer
+/// can take. Each shape is a template of fixed text and typed holes; the must holds when it
+/// embeds in one contiguously, anywhere in the line — exactly what `answer_holds` asks of the
+/// real answer.
+fn answer_can_hold(key: &str, must: &str, values: &[Vec<Seg>], takes_culture: bool, cross_read: bool, other: &str, at_start: bool, names: &[String]) -> bool {
+    let must = must.to_lowercase();
+    let key = key.to_lowercase();
+    for value in values {
+        for src in source_variants(takes_culture, cross_read, other, values, names) {
+            let mut template = vec![Seg::Lit(key.clone()), Seg::Lit(" = ".to_owned())];
+            template.extend(value.iter().cloned());
+            template.push(Seg::Lit(" (".to_owned()));
+            template.extend(src.iter().cloned());
+            if at_start {
+                template.push(Seg::Lit(", read at start".to_owned()));
+            }
+            template.push(Seg::Lit(")".to_owned()));
+            if holds(&template, &must) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Every `({source})` the answer can carry, as segments: the layer's own words (`default`,
+/// `override`, `culture <name>` — the last only for a key no authority steers — and, for a key
+/// the fleet catalog cross-reads, `<other> override`), the end a live timed write names
+/// (` until <when>`), what stands after it (`, then ...`, `products.rs:685` — the same closed
+/// set of values reprs it), and the note an ended timed write leaves on the layer beneath
+/// (`; its timed words ended <when>, these stand`, `timed.rs:172`). `project <name> override`
+/// is never one: the look's argv names no project.
+fn source_variants(takes_culture: bool, cross_read: bool, other: &str, values: &[Vec<Seg>], names: &[String]) -> Vec<Vec<Seg>> {
+    let mut out: Vec<Vec<Seg>> = Vec::new();
+    // The note an expired timed write leaves on the layer beneath (`timed::ENDED`): it can stand
+    // on `default`, `culture <name>` and `override` alike, never beside a live `until` (one
+    // record is either live or ended, never both — `timed::view`).
+    let with_ended = |base: Vec<Seg>| -> Vec<Seg> {
+        let mut v = base;
+        v.extend([
+            Seg::Lit("; its timed words ended ".to_owned()),
+            Seg::Hole(Hole::Ts),
+            Seg::Lit(", these stand".to_owned()),
+        ]);
+        v
+    };
+    let timed = |base: &str| -> Vec<Vec<Seg>> {
+        // `override` and `<other> override`: plain, with the ended note, a live `until`, and the
+        // `until` that also says what stands after it (`, then the default <v>` or `, then <v>`).
+        let mut v = vec![vec![Seg::Lit(base.to_owned())], with_ended(vec![Seg::Lit(base.to_owned())])];
+        for then in [", then the default ", ", then "] {
+            for value in values {
+                let mut u = vec![Seg::Lit(format!("{base} until ")), Seg::Hole(Hole::Ts), Seg::Lit(then.to_owned())];
+                u.extend(value.iter().cloned());
+                v.push(u);
+            }
+        }
+        v.push(vec![Seg::Lit(format!("{base} until ")), Seg::Hole(Hole::Ts)]);
+        v
+    };
+    out.extend([vec![Seg::Lit("default".to_owned())], with_ended(vec![Seg::Lit("default".to_owned())])]);
+    out.extend(timed("override"));
+    if takes_culture {
+        for name in names {
+            out.push(vec![Seg::Lit("culture ".to_owned()), Seg::Lit(name.clone())]);
+            out.push(with_ended(vec![Seg::Lit("culture ".to_owned()), Seg::Lit(name.clone())]));
+        }
+    }
+    if cross_read {
+        // The source names the sibling product the key is read from (`{other} override`).
+        out.extend(timed(&format!("{other} override")));
+    }
+    out
+}
+
+/// Whether `must` embeds in one template: fixed text atom by atom, a hole taking one or more
+/// characters of its own shape. The must may begin and end anywhere — `answer_holds` is a
+/// substring test — so every position of the template is a place the must may start, a hole's
+/// rest included (a must may begin inside the run a hole emits).
+fn holds(template: &[Seg], must: &str) -> bool {
+    // A literal is one atom per character; a hole is a first character it must take and a rest
+    // it may keep taking or leave.
+    enum Atom {
+        Ch(char),
+        HoleFirst(Hole),
+        HoleRest(Hole),
+    }
+    let mut atoms = Vec::new();
+    for seg in template {
+        match seg {
+            Seg::Lit(s) => atoms.extend(s.chars().map(Atom::Ch)),
+            Seg::Hole(h) => {
+                atoms.push(Atom::HoleFirst(*h));
+                atoms.push(Atom::HoleRest(*h));
+            }
+        }
+    }
+    // states[p]: the must's next character may be emitted by atom p. A hole's rest may also be
+    // left without emitting, so every position just past a HoleRest is live as well — the
+    // ε-close is folded into each step by marking all positions a run of rests leads to.
+    let n = atoms.len() + 1;
+    let mut states = vec![true; n];
+    for c in must.chars() {
+        let mut next = vec![false; n];
+        for (p, atom) in atoms.iter().enumerate() {
+            if !states[p] {
+                continue;
+            }
+            let takes = match atom {
+                Atom::Ch(ch) => *ch == c,
+                Atom::HoleFirst(h) | Atom::HoleRest(h) => h.holds(c),
+            };
+            if !takes {
+                continue;
+            }
+            // A hole's rest that takes a character may keep the run or leave it: landing back on
+            // the rest itself covers both (its ε-close marks the exit too). Anything else lands
+            // just past its atom.
+            let mut q = match atom {
+                Atom::HoleRest(_) => p,
+                _ => p + 1,
+            };
+            loop {
+                next[q] = true;
+                if q < atoms.len() && matches!(atoms[q], Atom::HoleRest(_)) {
+                    q += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        states = next;
+        if !states.iter().any(|s| *s) {
+            return false;
+        }
+    }
+    states.iter().any(|s| *s)
+}
+
+/// The right form a `setting` look whose must its own setting can never answer is told, or None for any look whose
+/// setting CAN answer it. ONE wording, asked by the writer ([`check_at_write`]) and by the runner
+/// ([`unholdable_look_not_run_text`]), so a stored look is told the same right form at run as at write.
+fn unholdable_setting_right_form(kind: &str, key: &str, must: &str, names: &[String]) -> Option<String> {
+    if !setting_look_is_unanswerable(kind, key, must, names) {
+        return None;
+    }
+    Some(format!(
+        "--look 'setting {key}' answers one line, `{key} = ` and then the value its own type allows, so --look-must \
+         '{must}' can never be held: the look misses at every live version and the row reopens on it. Must a phrase \
+         the answer CAN hold, or prove the row with a reading that answers what happened — --look 'count LEDGER \
+         FIELD=VALUE since live SPAN' or --look 'event LEDGER FIELD=VALUE since live'."
+    ))
+}
+
+pub fn unholdable_look_not_run_text(look: &Look) -> Option<String> {
+    unholdable_look_not_run_text_in(look, &culture_names())
+}
+
+fn unholdable_look_not_run_text_in(look: &Look, names: &[String]) -> Option<String> {
+    let key = look.args.first().map(String::as_str).unwrap_or("");
+    let must = look.must.trim();
+    let right_form = unholdable_setting_right_form(&look.kind, key, must, names)?;
     Some(format!(
         "NOT SEEN: the look was not run: {right_form} (the look as written: {})",
         describe(look)
@@ -362,11 +676,18 @@ fn field_token(word: &str) -> Option<&str> {
 }
 
 pub(super) fn reading_of(look: &Look) -> Option<Reading> {
+    reading_of_in(look, &culture_names())
+}
+
+fn reading_of_in(look: &Look, names: &[String]) -> Option<Reading> {
     if look.must.trim().is_empty() {
         return None;
     }
     let name = look.args.first().map(String::as_str).unwrap_or("");
     if moment_look_is_a_state(&look.kind, name, &look.must) {
+        return None;
+    }
+    if setting_look_is_unanswerable(&look.kind, name, &look.must, names) {
         return None;
     }
     checked_reading(&look.kind, look.args.iter().map(String::as_str))
@@ -398,7 +719,7 @@ fn checked_reading<'a>(kind: &str, mut args: impl Iterator<Item = &'a str>) -> O
                 return None;
             }
             // Only questions fleet q already serves (fault 4): the list below is what fleet q answers today.
-            const SERVED: &[&str] = &["asks", "bnw", "code-mode", "dissent", "feedback", "idle-seat", "lands", "lane-end", "lane-fill", "latch", "main", "mood", "orca-roll", "outbound", "pieces", "pulse", "pushes", "rapid-melds", "relaunch-watch", "reserve-park", "retro-complete", "rollout", "seat-affects", "seat-harness", "seat-health", "seat-memory", "seat-wake", "sensors", "sessions", "stack", "stepins", "tagged", "threads", "trace", "waits", "width"];
+            const SERVED: &[&str] = &["asks", "bnw", "code-mode", "dissent", "feedback", "idle-seat", "lands", "lane-end", "lane-fill", "latch", "main", "mood", "orca-roll", "outbound", "pieces", "pulse", "pushes", "rapid-melds", "relaunch-watch", "reserve-park", "retro-complete", "seat-affects", "seat-harness", "seat-health", "seat-memory", "seat-wake", "sensors", "sessions", "stack", "stepins", "tagged", "threads", "trace", "waits", "width"];
             if !SERVED.contains(&name) {
                 return None;
             }
@@ -468,7 +789,7 @@ pub const NO_READER: &str = "no reader of this question is bound in this process
 /// The reader of one `fleet q` question, IN THE PROCESS: the very reader `fleet q` is served by (`fleetd_bones::Bones::cli`),
 /// handed in at the mount beside the other seams. It reads only and needs no seat key, because it never leaves the
 /// process. An `Err` is a look that COULD NOT RUN; an `Ok(Ran)` whose `rc` is not 0 is a run that RAN AND FAILED, and
-/// never a miss of the row's words (fleet-demobc-codex: native rc 4 carries no error text, so the code alone is not the verdict).
+/// never a miss of the row's words (fleet-democc-codex: native rc 4 carries no error text, so the code alone is not the verdict).
 pub type QuestionReader = std::sync::Arc<dyn Fn(&str) -> Result<Ran, String> + Send + Sync>;
 
 /// Ask the reader under `timeout`, the same bound a spawned child runs under: the read runs on ONE bounded worker the
@@ -748,26 +1069,26 @@ mod tests {
             let look = look_of(&row("task/5", raw, must));
             assert!(look.as_ref().and_then(reading_of).is_none(), "ran: {raw:?} {must:?}");
         }
-        assert!(check_at_write("question idle-seat", "fleet-demovc-qwen-2").is_err(), "a seat name on a moment reading is a state");
-        assert!(check_at_write("question lane-fill", "fleet-demovc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demoxc-qwen-2").is_err(), "a seat name on a moment reading is a state");
+        assert!(check_at_write("question lane-fill", "fleet-demoxc-qwen-2").is_err());
         assert!(check_at_write("question idle-seat", "seat idle now").is_ok());
-        assert!(check_at_write("question main", "fleet-demovc-qwen-2").is_ok(), "all other looks are unchanged");
+        assert!(check_at_write("question main", "fleet-demoxc-qwen-2").is_ok(), "all other looks are unchanged");
     }
 
     #[test]
     fn a_stored_moment_look_with_a_seat_name_is_not_run() {
         // The writer refuses it (the check the row's own must gets at write).
-        assert!(check_at_write("question idle-seat", "fleet-demovc-qwen-2").is_err());
-        assert!(check_at_write("question lane-fill", "fleet-demovc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demoxc-qwen-2").is_err());
+        assert!(check_at_write("question lane-fill", "fleet-demoxc-qwen-2").is_err());
         // The runner does NOT run it: reading_of reads as no reading, so the look is never asked of the reader.
-        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demovc-qwen-2")).expect("a look");
+        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demoxc-qwen-2")).expect("a look");
         assert!(reading_of(&moment).is_none(), "a stored moment look with a seat name must not run");
-        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demovc-qwen-2")).expect("a look");
+        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demoxc-qwen-2")).expect("a look");
         assert!(reading_of(&moment2).is_none(), "a stored moment look with a seat name must not run");
         // must not change: rows written rightly still run.
         let phrase = look_of(&row("task/3", "question idle-seat", "seat idle now")).expect("a look");
         assert_eq!(reading_of(&phrase), Some(Reading::Question("idle-seat".to_owned())), "a phrase must still run");
-        let other = look_of(&row("task/4", "question main", "fleet-demovc-qwen-2")).expect("a look");
+        let other = look_of(&row("task/4", "question main", "fleet-demoxc-qwen-2")).expect("a look");
         assert_eq!(reading_of(&other), Some(Reading::Question("main".to_owned())), "an all-other look is unchanged");
         let setting = look_of(&row("task/5", "setting tasks.work_default", "probe")).expect("a look");
         assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.work_default".into()])));
@@ -811,6 +1132,184 @@ mod tests {
         let reason = reason_text(&mood, &Some(ran), "the answer did not hold the words its row names");
         assert!(reason.starts_with("NOT SEEN: the look did not answer: ran question mood"), "{reason}");
         assert!(!reason.contains("another project"), "{reason}");
+    }
+
+    #[test]
+    fn a_setting_looks_must_is_judged_by_the_answer_the_setting_really_gives() {
+        let names: Vec<String> = ["arc", "newsroom", "plain"].iter().map(|s| s.to_string()).collect();
+        // (look, must, should the door that writes the row take it?)
+        let rows: &[(&str, &str, bool)] = &[
+            // The plant the cure is for: a bool answers True or False, and never these words.
+            ("setting tasks.liveseen.enabled", "planted-miss-15221", false),
+            // What the answer really says, and what the old door took and the look really held: `tasks.liveseen.enabled
+            // = True (default)` measured on live, `stack.look_s = 30 (default)` from the product's own answer shape.
+            ("setting tasks.liveseen.enabled", "True", true),
+            ("setting tasks.liveseen.enabled", "true", true),
+            ("setting tasks.liveseen.enabled", "tasks.liveseen.enabled = True", true),
+            ("setting tasks.liveseen.enabled", "True (default)", true),
+            ("setting tasks.liveseen.enabled", "(default)", true),
+            ("setting tasks.liveseen.enabled", "False", true),
+            ("setting tasks.liveseen.enabled", "False (default)", true),
+            // A word of the key itself: the answer line always carries the key, so `enabled` is held by it
+            // (`answer_holds` holds a must as a phrase anywhere in the answer).
+            ("setting tasks.liveseen.enabled", "enabled", true),
+            ("setting tasks.liveseen.enabled", "liveseen.enabled", true),
+            ("setting tasks.liveseen.enabled", "tasks.liveseen", true),
+            ("setting stack.look_s", "look_s", true),
+            // A multi-word must with one answerable word beside a word the answer cannot carry: `answer_holds` holds
+            // the WHOLE phrase, so this never holds and the row would reopen forever — refused at write.
+            ("setting tasks.liveseen.enabled", "True planted-miss", false),
+            ("setting stack.look_s", "30 planted-miss", false),
+            ("setting stack.look_s", "30", true),
+            ("setting stack.look_s", "30 (default)", true),
+            // The must is ONE PHRASE the whole answer holds, never a bag of words it carries
+            // somewhere: `30 default` needs the two words ADJACENT, and no answer of this key ever
+            // says them so — `30 (default)` yes, `30 default` never (the look missed at every live
+            // version and the row reopened on it: the failure this check exists to prevent).
+            ("setting stack.look_s", "30 default", false),
+            // What DOES hold beside it: the key's own line, the `=` and the value, a lone tag, and
+            // the `, then the default 30` a live end's answer says after its `until`.
+            ("setting stack.look_s", "= 30", true),
+            ("setting stack.look_s", "(default)", true),
+            ("setting stack.look_s", "default", true),
+            ("setting stack.look_s", "default 30", true),
+            ("setting stack.look_s", "then the default 30", true),
+            ("setting stack.look_s", "stack.look_s = 30 (default)", true),
+            ("setting stack.look_s", "stack.look_s", true),
+            // An `int` answers integer digits, but a timed end's own ISO text can carry a `.`
+            // (a fractional second), so `30.5` is a phrase SOME answer can hold — the safe side
+            // is to stand it, never to refuse what a hole could carry.
+            ("setting stack.look_s", "30.5", true),
+            ("setting stack.look_s", "-30", true),
+            // A bool's value is ONE word: `True default` and `true false` need two value words
+            // adjacent, which no answer of this key ever says.
+            ("setting tasks.liveseen.enabled", "True default", false),
+            ("setting tasks.liveseen.enabled", "true false", false),
+            ("setting tasks.liveseen.enabled", "enabled liveseen", false),
+            ("setting tasks.liveseen.enabled", "= True", true),
+            ("setting tasks.liveseen.enabled", "then true", true),
+            // A key only fab's catalog knows: `fleet settings get` answers "not a settings key"
+            // (rc 1, nothing on stdout), so no must can ever hold it.
+            ("setting disk.work_refuse_pct", "97", false),
+            // A `was` alias resolves to its canon's line, which never carries the alias's own name:
+            // `carry.hook_chars_max` reads as `compaction.block_chars = 14000 (default)`.
+            ("setting carry.hook_chars_max", "compaction.block_chars = 14000", true),
+            ("setting carry.hook_chars_max", "14000", true),
+            ("setting carry.hook_chars_max", "carry.hook_chars_max", false),
+            // A non-authority key can answer `culture <name>` — `inject.enabled` answers
+            // `inject.enabled = True (culture arc)` live — so a must of the culture's name stands.
+            ("setting inject.enabled", "culture arc", true),
+            ("setting inject.enabled", "inject.enabled = True (culture arc)", true),
+            // An authority key takes no culture layer, so the same words are unholdable there.
+            ("setting tasks.work_default", "culture arc", false),
+            // A `choice` key quotes its value (`console.voice_tts = 'auto'` measured live): the
+            // quotes are marks the answer puts around a word, not part of the word, so a must of the
+            // quoted value — or of any choice it names — is held. A word no choice names is not.
+            ("setting console.voice_tts", "'auto'", true),
+            ("setting console.voice_tts", "voice_tts = 'auto'", true),
+            ("setting console.voice_tts", "'auto' (default)", true),
+            ("setting console.voice_tts", "kokoro", true),
+            ("setting console.voice_tts", "'browser'", false),
+            // `override by delta` needs a keyed or words merge no judged type has, so the whole
+            // phrase can never hold even though every word of it is a word an answer carries.
+            ("setting tasks.liveseen.enabled", "True (override by delta)", false),
+            // `, read at start` is said only of a key read once at start; this one is not.
+            ("setting stack.look_s", "read at start", false),
+            // A key the catalogs do not know, and a type that answers open words: never judged.
+            ("setting some.project.key", "planted-miss-15221", true),
+            ("setting land.next.projects", "fleet", true),
+            // The other readings are untouched by this check.
+            ("question main", "GREEN", true),
+            ("count friction reason=x since live 24h", "1 cases", true),
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for (look, must, want) in rows {
+            let got = check_at_write_in(look, must, &names).is_ok();
+            if got != *want {
+                wrong.push(format!("check_at_write({look:?}, {must:?}) took it: {got}, the answer wants: {want}"));
+            }
+            // A look the door takes must still RUN: reading_of answers it, so it is never read as no reading.
+            if *want {
+                let l = look_of(&row("task/1", look, must)).expect("a look");
+                if reading_of_in(&l, &names).is_none() {
+                    wrong.push(format!("reading_of({look:?} holding {must:?}) reads as no reading, so it is never run"));
+                }
+            }
+        }
+        // A refused look reads as no reading at run too, so the runner never runs it and never writes a plain NOT SEEN.
+        let plant = look_of(&row("task/2", "setting tasks.liveseen.enabled", "planted-miss-15221")).expect("a look");
+        assert!(reading_of(&plant).is_none(), "a look its setting can never answer must not run");
+        // What stands right beside it, right before and after: every other reading is untouched.
+        assert!(check_at_write("question idle-seat", "seat idle now").is_ok(), "a moment look with a phrase still stands");
+        assert!(check_at_write("question idle-seat", "fleet-demoxc-qwen-2").is_err(), "a moment look with a seat name is still refused");
+        assert!(check_at_write("setting tasks.work_default", "probe").is_ok(), "all other looks are unchanged");
+        assert!(check_at_write_row("setting tasks.liveseen.enabled", "").is_ok(), "a row with no must keeps its look");
+        assert!(check_at_write_row("question idle-seat", "").is_ok(), "a moment look with no must keeps its look");
+        assert!(check_at_write_row("setting tasks.liveseen.enabled", "True (default)").is_ok());
+        assert!(check_at_write_row("setting tasks.liveseen.enabled", "planted-miss-15221").is_err(), "a row's own must is still judged");
+        assert!(check_at_write_row("sh -c rm -rf /", "").is_err(), "the reading itself is always judged");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_must_of_a_culture_the_release_lists_holds_and_an_unlisted_one_still_widens_nothing() {
+        let d = std::env::temp_dir().join(format!("lookrun-culture-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let release = d.join("release");
+        let global = d.join("_global");
+        for dir in [
+            release.join("culture").join("plain"),
+            release.join("contrib").join("cultures").join("arc"),
+            release.join("contrib").join("cultures").join("night-shift"),
+            // Installed on this host under the fleet home's `cultures/`, likewise in no hand list.
+            global.join("cultures").join("installed-culture"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let names = fleetd_store::settings::products::culture_names(Some(&global), Some(&release));
+        assert!(names.iter().any(|n| n == "night-shift"), "the release's own list names it: {names:?}");
+        assert!(names.iter().any(|n| n == "installed-culture"), "the home's installed layer names it: {names:?}");
+        // The write door takes a must of either, at both doors, and the runner still runs the look it wrote.
+        for must in ["culture night-shift", "culture installed-culture", "inject.enabled = True (culture night-shift)"] {
+            assert!(check_at_write_in("setting inject.enabled", must, &names).is_ok(), "held: {must}");
+            assert!(check_at_write_row_in("setting inject.enabled", must, &names).is_ok(), "held at the row door: {must}");
+            let l = look_of(&row("task/9", "setting inject.enabled", must)).expect("a look");
+            assert!(reading_of_in(&l, &names).is_some(), "still runs: {must}");
+        }
+        // A culture NO dir answers is still refused: the hole did not widen to any word. (`culture night` would
+        // hold — it is a phrase of `culture night-shift`'s own answer — so the refused ones name nothing real.)
+        for must in ["culture not-a-culture", "culture midnight", "night-shift (culture)"] {
+            assert!(check_at_write_in("setting inject.enabled", must, &names).is_err(), "widened: {must}");
+            let l = look_of(&row("task/9", "setting inject.enabled", must)).expect("a look");
+            assert!(reading_of_in(&l, &names).is_none(), "ran an unholdable must: {must}");
+        }
+        let refused = look_of(&row("task/9", "setting inject.enabled", "culture not-a-culture")).expect("a look");
+        assert!(unholdable_look_not_run_text_in(&refused, &names).is_some(), "the row is told the right form");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stored_setting_look_its_own_setting_can_never_answer_is_not_run_and_is_told_the_right_form() {
+        let plant = look_of(&row("task/2", "setting tasks.liveseen.enabled", "planted-miss-15221")).expect("a look");
+        let told = unholdable_look_not_run_text(&plant).expect("the row is told the right form");
+        assert!(told.starts_with("NOT SEEN: the look was not run:"), "{told}");
+        assert!(told.contains("--look-must 'planted-miss-15221' can never be held"), "{told}");
+        assert!(told.contains("the look as written: setting tasks.liveseen.enabled"), "{told}");
+        // What stands right beside it: a look whose setting CAN answer is never told it can never be held.
+        for must in ["True", "True (default)", "(default)", "False"] {
+            let l = look_of(&row("task/3", "setting tasks.liveseen.enabled", must)).expect("a look");
+            assert!(unholdable_look_not_run_text(&l).is_none(), "told it can never be held: {must}");
+        }
+        let num = look_of(&row("task/4", "setting stack.look_s", "30 (default)")).expect("a look");
+        assert!(unholdable_look_not_run_text(&num).is_none(), "a number setting's own answer is told it can never be held");
+        // The same judgment at run as at write: `30 default` is a bag of two answerable words that no ONE
+        // answer ever holds as a phrase, so a stored look carrying it is told the right form, not run.
+        let phrase = look_of(&row("task/6", "setting stack.look_s", "30 default")).expect("a look");
+        let told = unholdable_look_not_run_text(&phrase).expect("told the right form");
+        assert!(told.contains("--look-must '30 default' can never be held"), "{told}");
+        // Every other reading is untouched: the runner keeps its generic reason for them.
+        let other = look_of(&row("task/5", "question main", "GREEN")).expect("a look");
+        assert!(unholdable_look_not_run_text(&other).is_none());
     }
 
     #[test]

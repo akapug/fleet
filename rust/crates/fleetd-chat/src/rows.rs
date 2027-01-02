@@ -207,8 +207,8 @@ fn stream_onto(file: &std::fs::File, at: u64, size: u64, out: &mut impl Onto, se
 }
 
 /// read.py read_checked over one room name, as the room's file holds it.
-pub fn read_checked(store: &ChatStore, room: &str) -> Arc<Checked> {
-    read_checked_path(store, &store.room_path(room))
+pub fn read_checked_render(store: &ChatStore, room: &str) -> Arc<Checked> {
+    read_checked_path_render(store, &store.room_path(room))
 }
 
 /// Strictly read a room without inserting into or evicting `chat.rows.hold`: reuses an already-held exact snapshot if present (0 reads), else streams line-at-a-time unheld.
@@ -278,7 +278,8 @@ fn open_room_read(path: &std::path::Path) -> std::io::Result<Option<(std::fs::Fi
 
 /// Strictly read one pinned room file without following symlinks or re-resolving `.dm-redirect`,
 /// keeping the O(what was appended) held parse cache and streaming line-at-a-time memory bound.
-pub(crate) fn read_checked_path(store: &ChatStore, path: &std::path::Path) -> Arc<Checked> {
+/// The typed path read is [`crate::read::read_checked_path_typed`].
+pub(crate) fn read_checked_path_render(store: &ChatStore, path: &std::path::Path) -> Arc<Checked> {
     read_checked_in(hold(), store, path)
 }
 
@@ -377,7 +378,7 @@ fn read_checked_in(cache: &Mutex<Hold>, store: &ChatStore, path: &std::path::Pat
 }
 
 /// A room's row count, fault and newest row, without its rows: what a room list draws (the console's Chat list and
-/// Home tile, `fleet chat rooms`). The same parse as [read_checked], so the count and the fault are its own.
+/// Home tile, `fleet chat rooms`). The same parse as [`read_checked_render`], so the count and the fault are its own.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Summary {
     pub total: usize,
@@ -673,9 +674,9 @@ mod ledger_stream_tooth {
         let d = dir();
         let store = ChatStore::new(d.join("chat"), d.join("global"));
         tooth_ledger(&store.room_path("tooth"), &line()).unwrap();
-        let (got, held) = peak(|| read_checked(&store, "tooth"));
+        let (got, held) = peak(|| read_checked_render(&store, "tooth"));
         assert_eq!((got.rows.len(), got.fault.as_deref()), (0, Some("torn-rows")));
-        assert!(held < TOOTH_PEAK_MAX, "rows::read_checked held {held} bytes over a 64 MiB room");
+        assert!(held < TOOTH_PEAK_MAX, "rows::read_checked_render held {held} bytes over a 64 MiB room");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
@@ -735,18 +736,17 @@ mod failopen_hardening_tests {
     }
 
     #[test]
-    fn read_checked_path_fails_closed_on_non_regular_device() {
+    fn read_checked_path_render_fails_closed_on_non_regular_device() {
         let scratch = Scratch::new("nonreg");
         let store = scratch.store();
-        let got = read_checked_path(&store, Path::new("/dev/null"));
+        let got = read_checked_path_render(&store, Path::new("/dev/null"));
         assert_eq!(
             got.fault.as_deref(),
             Some("unreadable"),
-            "read_checked_path must refuse non-regular /dev/null, got {got:?}"
+            "read_checked_path_render must refuse non-regular /dev/null, got {got:?}"
         );
     }
 
-    /// danger: stuck: rows::summary opens every settled room file and runs a 128 B probe on every chat.rooms sweep
     #[cfg(target_os = "linux")]
     #[test]
     fn summary_settled_fast_path_skips_probe_reads_and_invalidates_on_append() {

@@ -204,11 +204,9 @@ impl Ledger {
         self.doc(seat).get("ran")?.get(row).cloned()
     }
 
-    /// Whether `row` rests at this revision. 0 in `lanefill.rest_after_empty` turns resting off for resting rows too.
+    /// Whether `row` rests at this revision: [`super::REST_AFTER_EMPTY`] starts in a row that brought nothing to main,
+    /// until its revision is one somebody other than the seat made.
     pub(crate) fn rests(&self, seat: &str, row: &str, rev: Option<&String>) -> bool {
-        if super::values_arc(&self.global).get(REST_KEY).and_then(Value::as_u64) == Some(0) {
-            return false;
-        }
         let rest = self.ran(seat, row).and_then(|r| r.get("rest")?.as_str().map(str::to_owned));
         rest.zip(rev).is_some_and(|(was, rev)| unmoved(&was, rev))
     }

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use fleetd_infra::regex::Regex;
+use fleetd_release::export::private_lists::{lower_bytes, parse_needle_forms, NeedleForm, NEEDLES_FILE};
+pub use fleetd_release::export::private_lists::needle_shape;
 
 use super::git::{self, Repo, GIT_TIMEOUT};
 
@@ -30,7 +32,6 @@ const DUMP_ROW_SHARE: f64 = 0.5;
 const SNIFF: usize = 1 << 16;
 const TEMPLATE_DEPTH: usize = 8;
 const NEVER_TRACK_FILE: &str = "never-track.txt";
-const NEEDLES_FILE: &str = "private-needles.txt";
 const SOURCE_SUFFIXES: [&str; 24] = [".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".h",
     ".cc", ".cpp", ".hpp", ".cs", ".swift", ".sh", ".html", ".css", ".vue", ".svelte"];
 const REGEX_SUFFIXES: [&str; 6] = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"];
@@ -184,16 +185,6 @@ fn loose_note(path: &Path) -> Option<String> {
     (mode & 0o077 != 0).then(|| format!("note: {} carries group or other permissions (mode {:o}) and it lists what this guard keeps private; chmod 600 it", path.display(), mode & 0o777))
 }
 
-pub fn needle_shape(needle: &str) -> &'static str {
-    if needle.contains('@') {
-        "address"
-    } else if needle.contains('/') || needle.starts_with('~') {
-        "path"
-    } else {
-        "word"
-    }
-}
-
 fn rewrite(shape: &str) -> &'static str {
     match shape {
         "path" => "write ~ or $HOME instead of the absolute path (a service unit reads it from an EnvironmentFile kept outside the tree)",
@@ -210,9 +201,13 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
 
+fn form_hit(forms: &[NeedleForm], number: usize, folded: &[u8]) -> bool {
+    forms.iter().any(|(n, bytes, _)| *n == number && contains(folded, bytes))
+}
+
 fn offsets(text: &str, needle: &str) -> Vec<usize> {
-    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let n: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let n: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
     if n.is_empty() || n.len() > t.len() {
         return Vec::new();
     }
@@ -220,11 +215,11 @@ fn offsets(text: &str, needle: &str) -> Vec<usize> {
 }
 
 fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, usize, usize)> {
-    let nb = lower(needle.as_bytes());
+    let nb = lower_bytes(needle.as_bytes());
     let lines: Option<BTreeSet<&[u8]>> = added.map(|a| a.split(|b| *b == b'\n').collect());
     let mut spans = Vec::new();
     for (n, line) in full.split(|b| *b == b'\n').enumerate() {
-        if !contains(&lower(line), &nb) || lines.as_ref().is_some_and(|l| !l.contains(line)) {
+        if !contains(&lower_bytes(line), &nb) || lines.as_ref().is_some_and(|l| !l.contains(line)) {
             continue;
         }
         let text = String::from_utf8_lossy(line);
@@ -235,8 +230,9 @@ fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, 
     spans
 }
 
-fn private_needle_count(blob: &[u8], needle: &str) -> usize {
-    offsets(&String::from_utf8_lossy(blob), needle).len()
+fn private_needle_count(blob: &[u8], form: &NeedleForm) -> usize {
+    let needle = String::from_utf8_lossy(&form.1);
+    offsets(&String::from_utf8_lossy(blob), &needle).len()
 }
 
 fn identity_emails(repo: &Repo) -> BTreeSet<String> {
@@ -839,6 +835,7 @@ pub struct Scan {
 
 pub fn scan(repo: &Repo) -> Result<Scan, String> {
     let (needles, needles_path) = private_needles(repo)?;
+    let needle_forms = parse_needle_forms(&needles.join("\n"), "");
     let (never_track, local_path) = never_track_set(repo);
     let shown = needles_path.display().to_string();
     let (mut violations, mut notes, mut paths, mut rewrites) = (Vec::new(), Vec::new(), Vec::<String>::new(), Vec::new());
@@ -918,7 +915,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
         }
         for (i, needle) in needles.iter().enumerate() {
             let i = i + 1;
-            if !contains(&lower(rel.as_bytes()), &lower(needle.as_bytes())) {
+            if !form_hit(&needle_forms, i, &lower_bytes(rel.as_bytes())) {
                 continue;
             }
             let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, parents.first().map(String::as_str)));
@@ -926,7 +923,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                 Ok(why) => {
                     notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} — own name ({why}), allowed in this private repository"));
                 }
-                Err(_) if !contains(&lower(&own.hide(rel.as_bytes(), needle)), &lower(needle.as_bytes())) => {
+                Err(_) if !form_hit(&needle_forms, i, &lower_bytes(&own.hide(rel.as_bytes(), needle))) => {
                     notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} — own name (inside the repository's own name), allowed in this private repository"));
                 }
                 Err(why) => {
@@ -957,13 +954,12 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
         if needles.is_empty() {
             continue;
         }
-        let folded = lower(added_bytes);
-        let full_low = lower(&full);
+        let folded = lower_bytes(added_bytes);
+        let full_low = lower_bytes(&full);
         let mut prior: Option<Vec<Vec<u8>>> = None;
         for (i, needle) in needles.iter().enumerate() {
             let i = i + 1;
-            let nb = lower(needle.as_bytes());
-            if contains(&folded, &nb) {
+            if form_hit(&needle_forms, i, &folded) {
                 let kind = needle_shape(needle);
                 let spans = needle_spans(&full, added.as_deref(), needle);
                 let place = |spans: &[(usize, usize, usize)]| -> Vec<String> {
@@ -985,16 +981,21 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                 };
                 // The places inside the repository's own name, written whole, are that name: they are neither named nor counted.
                 let hidden_added = added.as_deref().map(|a| own.hide(a, needle));
-                let spans = needle_spans(&own.hide(&full, needle), hidden_added.as_deref(), needle);
-                if spans.is_empty() && !contains(&lower(&own.hide(added_bytes, needle)), &nb) {
+                let hidden_full = own.hide(&full, needle);
+                let spans = needle_spans(&hidden_full, hidden_added.as_deref(), needle);
+                if spans.is_empty() && !form_hit(&needle_forms, i, &lower_bytes(&own.hide(added_bytes, needle))) {
                     notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) — own name (inside the repository's own name), allowed in this private repository"));
                     continue;
                 }
                 let wh = place(&spans);
                 if !new_path {
                     let prior = prior.get_or_insert_with(|| parents.iter().filter_map(|p| parent_blob(repo, p, rel)).collect());
-                    let mine = private_needle_count(&own.hide(&full, needle), needle);
-                    if mine <= prior.iter().map(|b| private_needle_count(&own.hide(b, needle), needle)).max().unwrap_or(0) {
+                    let hidden_prior: Vec<Vec<u8>> = prior.iter().map(|b| own.hide(b, needle)).collect();
+                    let quiet = needle_forms.iter().filter(|(n, _, _)| *n == i).all(|form| {
+                        private_needle_count(&hidden_full, form)
+                            <= hidden_prior.iter().map(|b| private_needle_count(b, form)).max().unwrap_or(0)
+                    });
+                    if quiet {
                         if let Some(row) = quiet_note(i, needle, format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) on a line this commit edits, no more often than a parent's copy already does{pre}")) {
                             notes.push(row);
                         }
@@ -1006,7 +1007,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                     rewrites.push(format!("{CORRECTED}{at} (needle #{i}, {kind}-shaped): {}", rewrite(kind)));
                 }
                 notes.push(format!("{rel} — needle #{i}: not own name ({not_own_why})"));
-            } else if contains(&full_low, &nb) {
+            } else if form_hit(&needle_forms, i, &full_low) {
                 if let Some(row) = quiet_note(i, needle, format!("{rel} — its staged CONTENT carries private needle #{i} of {shown}{pre}")) {
                     notes.push(row);
                 }
@@ -1477,6 +1478,58 @@ mod tests {
         let (rc, said) = run_nt(&repo);
         assert_eq!(rc, 1, "a needle NEW in a file must still refuse: {said}");
         assert!(said.contains("ADDED BY THIS COMMIT") && !said.contains("zorbl"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dashed_path_form_of_a_non_own_needle_is_refused() {
+        let (root, mut repo) = nt_scratch("dashpath");
+        nt_env(&mut repo, &root);
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\nhome/\n").unwrap();
+        std::fs::write(root.join("README.md"), "seed\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        // A private repository (no audience, no remote) whose own names do not include the needle.
+        std::fs::write(root.join("needles.txt"), "/srv/zorbl/data\n").unwrap();
+        std::fs::write(root.join("never-track.txt"), "").unwrap();
+        std::fs::create_dir_all(root.join("home/_global")).unwrap();
+
+        // `notes/-srv-zorbl-data.md` carries only the dash-encoded form of the path needle: the
+        // plain `/srv/zorbl/data` never appears in the path. Before the cure the own-name guard
+        // asked only for the plain form, found none after `hide`, and allowed the file as
+        // "own name (inside the repository's own name)".
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/-srv-zorbl-data.md"), "dash form only\n").unwrap();
+        git(&["add", "notes/-srv-zorbl-data.md"]);
+        let (rc, said) = run_nt(&repo);
+        assert_eq!(rc, 1, "a non-own needle's dash form in a staged path must refuse: {said}");
+        assert!(said.contains("not own name ("), "{said}");
+        assert!(!said.contains("inside the repository's own name"), "{said}");
+    {
+            let (root, mut repo) = nt_scratch("formswap");
+            nt_env(&mut repo, &root);
+            let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+            std::fs::write(root.join(".git/info/exclude"), "/needles.txt\n/never-track.txt\n/home/\n").unwrap();
+            // A file already on main holding the dash-encoded form of the path needle exactly once.
+            std::fs::write(root.join("notes.md"), "the old spelling -srv-zorbl-data lives here\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "base"]);
+            // A private repository (no audience, no remote) whose own names do not include the needle.
+            std::fs::write(root.join("needles.txt"), "/srv/zorbl/data\n").unwrap();
+            std::fs::write(root.join("never-track.txt"), "").unwrap();
+            std::fs::create_dir_all(root.join("home/_global")).unwrap();
+
+            // The commit rewrites that place to the plain path. The summed count is level (1 against
+            // the parent's 1) but the plain form goes 0 -> 1 against the parent's 0: main refuses it.
+            std::fs::write(root.join("notes.md"), "the old spelling /srv/zorbl/data lives here\n").unwrap();
+            git(&["add", "notes.md"]);
+            let (rc, said) = run_nt(&repo);
+            assert_eq!(rc, 1, "a dash form rewritten to the plain path must refuse: {said}");
+            assert!(said.contains("ADDED BY THIS COMMIT") && !said.contains("zorbl"), "{said}");
+            let _ = std::fs::remove_dir_all(&root);
+    }
 
         let _ = std::fs::remove_dir_all(&root);
     }

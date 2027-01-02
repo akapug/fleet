@@ -80,18 +80,6 @@ pub enum FreshStartDrain {
     },
 }
 
-impl FreshStartDrain {
-    pub fn is_draining(&self) -> bool {
-        matches!(self, Self::Draining { .. })
-    }
-
-    pub fn why(&self) -> &str {
-        match self {
-            Self::Draining { why, .. } | Self::Expired { why, .. } => why,
-        }
-    }
-}
-
 fn format_hours(h: f64) -> String {
     if (h - h.round()).abs() < 1e-9 {
         format!("{}h", h.round() as i64)
@@ -496,7 +484,6 @@ mod missing_field_tests {
 mod fresh_start_drain_tests {
     use super::*;
 
-    // danger: stuck: a seat whose fresh start is queued never goes idle if its drain pause is missing or never expires
     #[test]
     fn fresh_start_drain_covers_memory_and_node_bounds_ends_on_removal_and_expires_after_hours() {
         let dir = std::env::temp_dir().join(format!("g5-fresh-drain-{}", std::process::id()));
@@ -521,11 +508,17 @@ mod fresh_start_drain_tests {
         node_doc.insert(QUEUED_AT.into(), json!(t0));
         write(&dir, "seat-a", &node_doc).unwrap();
         let got = fresh_start_drain(&dir, "seat-a", t0 + 1800.0, 4.0).expect("draining");
-        assert!(got.is_draining() && got.why().contains("drains for its fresh start") && got.why().contains("25798"), "{got:?}");
+        assert!(
+            matches!(&got, FreshStartDrain::Draining { why, .. } if why.contains("drains for its fresh start") && why.contains("25798")),
+            "{got:?}"
+        );
 
         // Past the hours bound if the start never came: pause ends and says so.
         let expired = fresh_start_drain(&dir, "seat-a", t0 + 4.0 * 3600.0 + 1.0, 4.0).expect("expired");
-        assert!(matches!(expired, FreshStartDrain::Expired { .. }) && expired.why().contains("4h"), "{expired:?}");
+        assert!(
+            matches!(&expired, FreshStartDrain::Expired { why, .. } if why.contains("4h")),
+            "{expired:?}"
+        );
 
         // Bound 0 turns pause off.
         assert_eq!(fresh_start_drain(&dir, "seat-a", t0 + 60.0, 0.0), None);
@@ -538,7 +531,7 @@ mod fresh_start_drain_tests {
         );
         mem_doc.insert(QUEUED_AT.into(), json!(t0));
         write(&dir, "seat-a", &mem_doc).unwrap();
-        assert!(fresh_start_drain(&dir, "seat-a", t0 + 600.0, 4.0).is_some_and(|d| d.is_draining()));
+        assert!(matches!(fresh_start_drain(&dir, "seat-a", t0 + 600.0, 4.0), Some(FreshStartDrain::Draining { .. })));
         remove(&dir, "seat-a");
         assert_eq!(fresh_start_drain(&dir, "seat-a", t0 + 600.0, 4.0), None);
 

@@ -4,6 +4,7 @@ use crate::chat::ChatPage;
 use crate::decisions::DecisionStore;
 use crate::live::LiveSources;
 use crate::look_home::Going;
+use crate::pages_b2::sv as str_of;
 use crate::render::{ago_words, esc};
 use crate::roster::epoch_secs;
 use crate::settings::ConsoleSettings;
@@ -14,9 +15,6 @@ use std::sync::Arc;
 
 pub type TaskRows = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 
-/// The rows of that record with these ids, open or ended: what landed is named by tasks that have mostly ended.
-pub type TasksById = Arc<dyn Fn(&[String]) -> Result<Vec<Value>, String> + Send + Sync>;
-
 pub type TaskHealth = Arc<dyn Fn() -> Result<fleetd_tasks::health::Snapshot, String> + Send + Sync>;
 
 pub const TASKS_NOT_BOUND: &str = "no task ledger is bound to this console";
@@ -25,10 +23,6 @@ const SEATS_RESTING: &[&str] = &["Paused"];
 const SEATS_NOT_READ: &[&str] = &["Unknown"];
 
 pub(crate) use fleetd_infra::time::now_epoch as now_s;
-
-fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
-    row.get(key).and_then(Value::as_str).unwrap_or("")
-}
 
 /// Where a task can stand and the words for it, the order a page lists them in.
 pub(crate) const STAGES: &[(&str, &str)] = &[
@@ -698,8 +692,7 @@ pub(crate) fn shows_now(query: &Map<String, Value>) -> bool {
 }
 
 /// Home: what waits for him, how it is going, what is left and what is wrong, on one screen; every tile behind its own tab.
-/// `going` is Some only for a reader who is signed in; without it the screen names no agent's word and no task.
-pub(crate) fn draw_home(data: &PageData, door: Option<&str>, query: &Map<String, Value>, settings: &ConsoleSettings, going: Option<&Vec<Going>>) -> String {
+pub(crate) fn draw_home(data: &PageData, door: Option<&str>, query: &Map<String, Value>, settings: &ConsoleSettings, going: Option<&Vec<Going>>, set_up: &str) -> String {
     let on = crate::look::tab_on(&TABS, query);
     // The words have an address and no tab of their own: a link at the foot of Home leads there.
     if query.get("tab").and_then(Value::as_str) == Some("words") {
@@ -707,7 +700,7 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>, query: &Map<String,
     }
     let body = match going {
         _ if on == "all" => draw_all_tiles(data, door, going.is_some()),
-        Some(going) => draw_going(&data.facts, settings, going, now_s()),
+        Some(going) => draw_going(&data.facts, settings, going, now_s(), set_up),
         None => draw_now(&data.facts, settings, now_s()),
     };
     let body = body + r#"<p class="sub"><a class="lone" href="/?tab=words">What fleet's words mean</a></p>"#;
@@ -774,10 +767,11 @@ fn look_owed_note(w: &Value) -> String {
 }
 
 /// Home for him: what waits, how it is going with the agents he talks to, what is left, what landed and what is wrong.
-fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going], now: f64) -> String {
+fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going], now: f64, set_up: &str) -> String {
     let fact = |key: &str| f.get(key).unwrap_or(&Value::Null);
     let troubles = troubles(f);
     let mut out = on_you_line(fact("on_you"), settings, now, fact("asks_late"), !troubles.is_empty());
+    out.push_str(set_up);
     out.push_str(&crate::look_home::going(going, fact("seats")));
     let mut facts_row: Vec<(&str, Vec<String>)> = if fact("supply")["own_servers"] == true { Vec::new() } else { vec![("AI left", ai_left(fact("supply"), settings, now))] };
     facts_row.extend([
@@ -1176,15 +1170,15 @@ mod ledger_tests {
         assert!(html.contains("1 being worked on; read 15m ago"), "{html}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 4, "ends_look_owed_oldest_age_s": 7200, "ends_waiting_for_event": 9});
         assert!(draw_now(&f, &ConsoleSettings::default(), now).contains("4 done, not yet checked by a second agent (oldest 2h); 9 wait for an event"));
-        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("4 done, not yet checked by a second agent (oldest 2h); 9 wait for an event"));
+        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now, "").contains("4 done, not yet checked by a second agent (oldest 2h); 9 wait for an event"));
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 0, "ends_waiting_for_event": 9});
-        let ev_only = draw_going(&f, &ConsoleSettings::default(), &[], now);
+        let ev_only = draw_going(&f, &ConsoleSettings::default(), &[], now, "");
         assert!(ev_only.contains("9 wait for an event") && !ev_only.contains("second agent"), "{ev_only}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1});
         assert!(html.contains("12 cores free to hand out; read 32m ago"), "the snapshot's own age: {html}");
         // Home counts landings from the held reading of the log, so an old one says its age.
         f.insert("lands".into(), json!({"state": "ok", "hour": 2, "day": 9, "at": now - 7.0 * 60.0}));
-        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("2 in the last hour; read 7m ago"));
+        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now, "").contains("2 in the last hour; read 7m ago"));
         // All tiles' Lane speed tile must age newest_age_s from l["at"] too, not print a land newer than its own read.
         let live_now = now_s();
         let Value::Object(all_f) = json!({
@@ -1197,7 +1191,7 @@ mod ledger_tests {
         f.remove("lands");
         f.insert("read_at".into(), json!(now - 5.0));
         f["nodes"]["at"] = json!(now - 5.0);
-        let said = |f: &Map<String, Value>| [draw_now(f, &ConsoleSettings::default(), now), draw_going(f, &ConsoleSettings::default(), &[], now)];
+        let said = |f: &Map<String, Value>| [draw_now(f, &ConsoleSettings::default(), now), draw_going(f, &ConsoleSettings::default(), &[], now, "")];
         assert!(said(&f).iter().all(|h| !h.contains("Main is red") && !h.contains("main is red is not known")));
         assert!(!draw_now(&f, &ConsoleSettings::default(), now).contains("; read "), "a fresh number says nothing");
         f.insert("main".into(), json!({"state": "red", "since": now - 600.0, "tests": 3, "check": false}));

@@ -3,11 +3,11 @@ use crate::events::receipts;
 use crate::store_cmd_argv::{header_end, project_flag, split_pipe, ParsedArgs};
 use fleetd_infra::guardmodes::{self, TurnedDown};
 use fleetd_infra::shell::quote;
-use crate::store_cmd_read::{find_typed, merge_csv};
+use crate::store_cmd_read::{decorated, find_typed, merge_csv, writable};
 use crate::store_retag::kw_list;
 use crate::store_model::{
     cells, load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words,
-    scoped_roots, slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry,
+    slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry,
     STATUS_CANDIDATE, STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED,
     STATUS_RETRACTED,
 };
@@ -27,7 +27,7 @@ const NOTHING_WRITTEN: &str = "fleet store add: REFUSED, nothing was written (no
 
 const NOTHING_ADDED: &str = "fleet store add: nothing was written: it takes a type, then an id | a statement\n";
 const ADD_USAGE: &str = "\
-usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--seen-on <prog>@<ver>] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
+usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--seen-on <prog>@<ver>] [--about S] [--proof CMD] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
   prior: <id> | <statement> [| conf [| keywords [| domain]]]
   premise: <id> | <statement> [| keywords [| domain]]
   lexicon: <term> | <definition> [| kind [| keywords [| domain]]]
@@ -35,6 +35,8 @@ usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--seen-on
   reference: <id> | <summary> [| url [| keywords [| domain]]]
   --pin: mint it already in the pinned lane (load_class=always, pin:true) so every seat sees it at start — the one-step form the memory guard names for filing a base rule
   --seen-on: foreign program version(s) this rule was seen on (`claude-code@2.1.358`, comma-separated); surfaces when `upgrades.dependencies` observes a newer version
+  --about: short subject or scope label this entry is about (single line)
+  --proof: command that verifies this entry (single line). When a landed commit changes an --about path: file, the land meter runs it only if it is cargo test, go test, or fab test -- one of those; a rule not the owner's whose test runs and fails is retired
   --supersedes: atomically supersede an existing entry at write time (marks old delete_eligible with replaced_by and links supersedes on the new entry; deferred until confirm for --candidate)
   --until: the entry stops resolving at that time by itself (2026-12-31T08:00:00Z, or NNs/NNm/NNh/NNd from now)
   --project: a registered project only; omit it to write to the fleet-global root every seat reads (`root=fleet-global` is that root's label, not a project)
@@ -62,6 +64,8 @@ struct AddOpts {
     kept: Vec<String>,
     source: Option<String>,
     seen_on: Option<String>,
+    about: Option<String>,
+    proof: Option<String>,
     rationale: String,
     candidate: bool,
     force_new: bool,
@@ -127,7 +131,7 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                 }
                 i += 1;
             }
-            "--source" | "--until" | "--seen-on" => {
+            "--source" | "--until" | "--seen-on" | "--about" | "--proof" => {
                 if !seen.insert(tok) {
                     return Err(format!("{tok} may appear only once"));
                 }
@@ -136,6 +140,19 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                 };
                 if val.starts_with("--") {
                     return Err(format!("{tok} needs a value before {val}"));
+                }
+                if matches!(tok, "--about" | "--proof") {
+                    let norm = crate::store_model::normalize_single_line(tok, val)?;
+                    if norm.is_empty() {
+                        return Err(format!("{tok} needs a value"));
+                    }
+                    if tok == "--about" {
+                        out.about = Some(norm);
+                    } else {
+                        out.proof = Some(norm);
+                    }
+                    i += 2;
+                    continue;
                 }
                 if val.trim().is_empty() {
                     return Err(format!("{tok} needs a value"));
@@ -160,6 +177,8 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                         tail[i],
                         "--source"
                             | "--seen-on"
+                            | "--about"
+                            | "--proof"
                             | "--rationale"
                             | "--candidate"
                             | "--force-new"
@@ -252,24 +271,6 @@ fn target_dir(state_root: &Path, project: Option<&str>) -> Result<PathBuf, Strin
 
 fn record_event(state_root: &Path, actor: &str, kind: &str, target: &str, summary: &str, now: f64) {
     receipts::record(state_root, actor, kind, target, summary, now);
-}
-
-/// The entry a write verb would change and the root it lives in, or the verb's own refusal (`mutate_found`'s and
-/// `dry_check`'s one resolve).
-fn writable(
-    state_root: &Path,
-    eid: &str,
-    project: Option<&str>,
-    types_filter: Option<&[&str]>,
-    now: f64,
-) -> Result<(PathBuf, crate::store_model::StoreRoot), String> {
-    let found = find_typed(state_root, eid, project, types_filter, now)
-        .ok_or_else(|| format!("'{eid}' not found"))?;
-    let root = scoped_roots(state_root, &BTreeMap::new(), project)
-        .into_iter()
-        .find(|r| r.name == found.source_root)
-        .ok_or_else(|| format!("'{eid}': root {} not in this lens", found.source_root))?;
-    Ok((found.path, root))
 }
 
 pub fn dry_check(state_root: &Path, argv: &[String], now: f64) -> Result<(), String> {
@@ -764,6 +765,25 @@ pub(crate) fn cmd_add(
         body: String::new(),
         display: Default::default(),
     };
+    // The same words under the same id are that entry coming back: a retired rule names this very command as its way back. The
+    // file is written over, so what `add` has no field for is taken along, the body above all.
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let back = find_typed(state_root, eid, project, Some(&[canonical_type]), now)
+        .filter(|cur| cur.status != STATUS_LIVE && [&cur.statement, &cur.moves].iter().any(|s| flat(s) == flat(statement)));
+    if let Some(cur) = back {
+        if entry.valid_until.is_empty() && time::iso_epoch(&cur.valid_until).is_some_and(|end| end > now) {
+            entry.valid_until = cur.valid_until;
+        }
+        entry.evidence = cur.evidence.into_iter().chain(entry.evidence).collect();
+        entry.gloss = cur.gloss;
+        entry.alias_triggers = cur.alias_triggers;
+        entry.canonical = cur.canonical;
+        entry.gates = cur.gates;
+        entry.gate_probes = cur.gate_probes;
+        entry.owner_said = cur.owner_said;
+        entry.body = cur.body;
+        entry.display.supersedes = cur.display.supersedes;
+    }
     let seen_on = match opts.seen_on.as_deref() {
         Some(raw) => match crate::store_model::normalize_seen_on(raw) {
             Ok(norm) => norm,
@@ -777,6 +797,8 @@ pub(crate) fn cmd_add(
     entry.display.reference_url = url;
     entry.display.lexicon_kind = lex_kind;
     entry.display.seen_on = seen_on;
+    entry.display.about = opts.about.unwrap_or_default();
+    entry.display.proof = opts.proof.unwrap_or_default();
     if !sup_targets.is_empty() {
         entry.display.supersedes = sup_targets
             .iter()
@@ -1665,8 +1687,15 @@ fn apply_statement_live(e: &mut StoreEntry, next_stmt: String, ts: &str, actor: 
     if e.entry_type == "heuristic" {
         e.moves = next_stmt.clone();
     }
-    if e.body.trim() == old_stmt.trim() {
-        e.body = next_stmt;
+    // A body the store wrote says the statement again, in a lexicon entry also as "ID (kind): statement": it follows.
+    // One somebody wrote by hand stays. `"` reads as `'`, which is how the frontmatter keeps it.
+    let said = |text: &str| text.trim().replace('"', "'");
+    let mut heads = vec![String::new()];
+    if e.entry_type == "lexicon" {
+        heads.push(format!("{}{}: ", e.id, decorated(&e.display.lexicon_kind, " (", ")")));
+    }
+    if let Some(head) = heads.iter().find(|head| said(&e.body) == said(&format!("{head}{old_stmt}"))) {
+        e.body = format!("{head}{next_stmt}");
     }
     if old_stmt != e.statement {
         e.display.previous_statement = old_stmt;
@@ -1864,13 +1893,28 @@ fn cmd_lifecycle_inner(
                 },
                 None => None,
             };
+            let about_val = match ns.get("--about") {
+                Some(raw) => match crate::store_model::normalize_single_line("--about", raw) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => return Err(err_out(2, format!("fleet store revise: {e}\n"))),
+                },
+                None => None,
+            };
+            let proof_val = match ns.get("--proof") {
+                Some(raw) => match crate::store_model::normalize_single_line("--proof", raw) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => return Err(err_out(2, format!("fleet store revise: {e}\n"))),
+                },
+                None => None,
+            };
+            let has_meta = seen_on_val.is_some() || about_val.is_some() || proof_val.is_some();
             let mode_count = usize::from(record_existing) + usize::from(undo) + usize::from(drop_staged);
-            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--by-word RECORD_ID] [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). --seen-on changes the programs it names and keeps the others; '-' clears them all. Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval unless --by-word RECORD_ID cites a standing record of the owner's own typed words carrying at least a 5-word run in the new statement (--drop clears a pending revision). The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
+            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--by-word RECORD_ID] [--seen-on <prog>@<ver>] [--about S] [--proof CMD] [--type T] [--project P]\n       fleet store revise <id> [--seen-on <prog>@<ver>|'-'] [--about S|''] [--proof CMD|''] [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). --seen-on changes the programs it names and keeps the others; '-' clears them all. --about and --proof store single-line subject and runnable check metadata (empty string '' clears). Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval unless --by-word RECORD_ID cites a standing record of the owner's own typed words carrying at least a 5-word run in the new statement (--drop clears a pending revision). The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
             if eid.is_empty()
                 || mode_count > 1
                 || by_word_raw == Some("")
-                || (mode_count == 0 && stmt.is_empty() && (seen_on_val.is_none() || by_word_raw.is_some()))
-                || (mode_count > 0 && (!stmt.is_empty() || seen_on_val.is_some() || by_word_raw.is_some()))
+                || (mode_count == 0 && stmt.is_empty() && (!has_meta || by_word_raw.is_some()))
+                || (mode_count > 0 && (!stmt.is_empty() || has_meta || by_word_raw.is_some()))
             {
                 return Err(err_out(2, usage_msg));
             }
@@ -1880,19 +1924,47 @@ fn cmd_lifecycle_inner(
                 .map(|t| format!(" --type {}", quote(t)))
                 .unwrap_or_default();
             if mode_count == 0 && stmt.is_empty() {
-                let mut norm = seen_on_val.unwrap_or_default();
+                let mut labels: Vec<String> = Vec::new();
                 ctx.mutate("revise", eid, ns.get("--type"), |e| {
                     if e.status != STATUS_LIVE {
                         return Err(format!(
-                            "'{eid}' is not live (status={}); only live entries accept seen_on updates",
+                            "'{eid}' is not live (status={}); only live entries accept metadata updates",
                             e.status
                         ));
                     }
-                    if !norm.is_empty() { norm = crate::store_model::merge_seen_on(&e.display.seen_on, &norm)?; }
-                    e.display.seen_on = norm.clone();
+                    labels.clear();
+                    if let Some(raw_norm) = &seen_on_val {
+                        let norm = if raw_norm.is_empty() {
+                            String::new()
+                        } else {
+                            crate::store_model::merge_seen_on(&e.display.seen_on, raw_norm)?
+                        };
+                        e.display.seen_on = norm.clone();
+                        labels.push(if norm.is_empty() {
+                            "cleared seen_on".to_string()
+                        } else {
+                            format!("seen_on={norm}")
+                        });
+                    }
+                    if let Some(about) = &about_val {
+                        e.display.about = about.clone();
+                        labels.push(if about.is_empty() {
+                            "cleared about".to_string()
+                        } else {
+                            format!("about={about}")
+                        });
+                    }
+                    if let Some(proof) = &proof_val {
+                        e.display.proof = proof.clone();
+                        labels.push(if proof.is_empty() {
+                            "cleared proof".to_string()
+                        } else {
+                            format!("proof={proof}")
+                        });
+                    }
                     Ok(())
                 })?;
-                let label = if norm.is_empty() { "cleared seen_on".to_string() } else { format!("seen_on={norm}") };
+                let label = labels.join(", ");
                 record_event(ctx.state_root, actor, "store.revise", eid, &label, ctx.now);
                 return Ok(format!("fleet store: UPDATED '{eid}' ({label})\n"));
             }
@@ -2008,6 +2080,12 @@ fn cmd_lifecycle_inner(
                 apply_statement_live(e, next_stmt, &ts, actor);
                 if let Some(norm) = &seen_on_val {
                     e.display.seen_on = if norm.is_empty() { String::new() } else { crate::store_model::merge_seen_on(&e.display.seen_on, norm)? };
+                }
+                if let Some(about) = &about_val {
+                    e.display.about = about.clone();
+                }
+                if let Some(proof) = &proof_val {
+                    e.display.proof = proof.clone();
                 }
                 Ok(())
             })?;
@@ -3041,5 +3119,107 @@ mod unquoted_segments_tests {
             unquoted_segments("\"Skip this asked sentence? Keep these five owner words"),
             vec![" Keep these five owner words"]
         );
+    }
+}
+
+#[cfg(test)]
+mod about_proof_tests {
+    use super::{cmd_add, cmd_lifecycle};
+    use crate::store_cmd_argv::parse_argv;
+    use crate::store_cmd_read::cmd_get;
+    use crate::store_model::{parse_entry, render_entry, StoreRoot};
+    use crate::store_retag;
+    use std::fs;
+
+    #[test]
+    fn about_and_proof_round_trip_and_omit_when_empty() {
+        let root = StoreRoot { name: "fleet-global", scope: "global".to_string(), dir: std::path::PathBuf::from("/tmp/store") };
+        let path = std::path::Path::new("/tmp/store/premises/prior-ap-rt.md");
+        let raw = "---\nname: prior-ap-rt\nmetadata:\n  type: prior\n  id: ap-rt\n  statement: keep proof\n  confidence: 0.90\n  load_class: jit\n  status: live\n  about: \"fleetd-store: frontmatter\"\n  proof: \"cargo test -p fleetd-store --lib\"\n---\n\nkeep proof\n";
+        let entry = parse_entry(path, raw, &root).expect("parse with about/proof");
+        assert_eq!(entry.about(), "fleetd-store: frontmatter");
+        assert_eq!(entry.proof(), "cargo test -p fleetd-store --lib");
+        let rendered = render_entry(&entry);
+        assert!(rendered.contains("  about: \"fleetd-store: frontmatter\"\n"), "{rendered}");
+        assert!(rendered.contains("  proof: cargo test -p fleetd-store --lib\n"), "{rendered}");
+        let reparsed = parse_entry(path, &rendered, &root).expect("reparse");
+        assert_eq!(render_entry(&reparsed), rendered);
+
+        // A proof is a command: every quote in it comes back as written.
+        for cmd in [r#"grep -q "a: b" src"#, r#"grep -q "it's: x" src # why"#, r#""run" this "now""#] {
+            let mut held = entry.clone();
+            held.display.proof = cmd.to_string();
+            let back = parse_entry(path, &render_entry(&held), &root).expect("reparse a quoted proof");
+            assert_eq!(back.proof(), cmd);
+        }
+
+        let bare = "---\nname: prior-ap-bare\nmetadata:\n  type: prior\n  id: ap-bare\n  statement: plain\n  confidence: 0.90\n  load_class: jit\n  status: live\n---\n\nplain\n";
+        let bare_rendered = render_entry(&parse_entry(path, bare, &root).expect("parse bare"));
+        assert!(!bare_rendered.contains("\n  about:") && !bare_rendered.contains("\n  proof:"), "{bare_rendered}");
+    }
+
+    #[test]
+    fn add_revise_keywords_get_clear_and_reject_controls_for_about_and_proof() {
+        let now = 1_800_000_000.0;
+        let dir = std::env::temp_dir().join(format!("fleetd-store-about-proof-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_revise = |args: &[&str]| {
+            let ns = parse_argv("revise", args).map_err(|e| (String::new(), e, 2u8));
+            match ns {
+                Ok(ns) => cmd_lifecycle(&dir, "revise", &ns, None, "tester", false, now),
+                Err(e) => e,
+            }
+        };
+
+        // 1. add with --about and --proof stores both on creation and shows in get.
+        let (out, err, rc) = cmd_add(&dir, &[
+            "prior", "ap-add", "|", "check about and proof on add", "|", "0.9", "|", "apaddkw",
+            "--about", "  store add  ", "--proof", "  cargo test -p fleetd-store  ",
+        ], None, "tester", now);
+        assert_eq!(rc, 0, "add failed: {out}{err}");
+        let (gout, gerr, grc) = cmd_get(&dir, &parse_argv("get", &["ap-add"]).unwrap(), None, now);
+        assert_eq!(grc, 0, "{gerr}");
+        assert!(gout.contains("  about: store add\n") && gout.contains("  proof: cargo test -p fleetd-store\n"), "{gout}");
+
+        // 2. revise updates --about and --proof without statement, preserves seen_on, survives keywords mutation, clears with "".
+        let (out, err, rc) = cmd_add(&dir, &[
+            "prior", "ap-rev", "|", "check about and proof on revise", "|", "0.9", "|", "aprevkw",
+            "--seen-on", "tool@1.0",
+        ], None, "tester", now);
+        assert_eq!(rc, 0, "{out}{err}");
+        let (out, err, rc) = run_revise(&["ap-rev", "--about", "fleetd-store", "--proof", "git status --short"]);
+        assert_eq!(rc, 0, "revise metadata failed: {out}{err}");
+        let (kout, kerr, krc) = store_retag::keywords(&dir, &["ap-rev", "--add", "aprevextra"], None, "tester", now).unwrap();
+        assert_eq!(krc, 0, "keywords failed: {kout}{kerr}");
+        let (gout, _, grc) = cmd_get(&dir, &parse_argv("get", &["ap-rev"]).unwrap(), None, now);
+        assert_eq!(grc, 0);
+        assert!(gout.contains("  seen_on: tool@1.0\n"), "{gout}");
+        assert!(gout.contains("  about: fleetd-store\n"), "{gout}");
+        assert!(gout.contains("  proof: git status --short\n"), "{gout}");
+
+        // 3. Clearing with "" removes both fields from get and frontmatter while keeping seen_on.
+        let (out, err, rc) = run_revise(&["ap-rev", "--about", "", "--proof", ""]);
+        assert_eq!(rc, 0, "clear failed: {out}{err}");
+        let (gout, _, grc) = cmd_get(&dir, &parse_argv("get", &["ap-rev"]).unwrap(), None, now);
+        assert_eq!(grc, 0);
+        assert!(gout.contains("  seen_on: tool@1.0\n"), "{gout}");
+        assert!(!gout.contains("  about:") && !gout.contains("  proof:"), "{gout}");
+
+        // 3b. Updating statement alongside --about and --proof persists all three.
+        let (out, err, rc) = run_revise(&["ap-rev", "revised statement", "--about", "both-updated", "--proof", "true"]);
+        assert_eq!(rc, 0, "revise stmt+meta failed: {out}{err}");
+        let (gout, _, grc) = cmd_get(&dir, &parse_argv("get", &["ap-rev"]).unwrap(), None, now);
+        assert_eq!(grc, 0);
+        assert!(gout.contains("revised statement") && gout.contains("  about: both-updated\n") && gout.contains("  proof: true\n"), "{gout}");
+
+        // 4. Control chars / newlines are rejected cleanly in both add and revise.
+        for bad in ["line1\nline2", "car\rret", "nul\x00byte"] {
+            assert_eq!(cmd_add(&dir, &["prior", "ap-bad", "|", "bad", "|", "0.9", "|", "apbadkw", "--about", bad], None, "tester", now).2, 2, "add --about {bad:?}");
+            assert_eq!(cmd_add(&dir, &["prior", "ap-bad", "|", "bad", "|", "0.9", "|", "apbadkw", "--proof", bad], None, "tester", now).2, 2, "add --proof {bad:?}");
+            assert_eq!(run_revise(&["ap-rev", "--about", bad]).2, 2, "revise --about {bad:?}");
+            assert_eq!(run_revise(&["ap-rev", "--proof", bad]).2, 2, "revise --proof {bad:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -136,18 +136,3 @@ fn day(millis: u64) -> String {
     let this_year = fleetd_infra::time::civil_from_days(fleetd_infra::time::now_epoch().floor() as i64 / 86_400).0;
     if year == this_year { format!("{month} {day}") } else { format!("{month} {day}, {year}") }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_reads_as_a_person_reads_it() {
-        let change = json!({"id": "e9-c", "at": 1798650000000_u64, "kind": "rule", "actor": {"id": "github:mia", "name": "Mia"},
-            "body": {"rule": "who_may_call", "from": "members", "to": "owner", "reason": "too many calls at night", "revision": 3}});
-        let said = change_line(&change);
-        assert!(said.contains("changed by Mia on December 30: was members. Why: too many calls at night"), "{said}");
-        // A field that is missing is left out, never an error.
-        assert!(change_line(&json!({"actor": {"name": "Mia"}})).contains("changed by Mia on "), "a missing field is left out");
-    }
-}

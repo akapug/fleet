@@ -124,6 +124,8 @@ export interface ShellRead {
   readonly unread: string | null;
   /** 1-based line number in the command text where `unread` was first recorded, when known. */
   readonly unread_line?: number;
+  /** 1-based column of the open sign on that line, when the parser knows it. */
+  readonly unread_col?: number;
   /** The names the text bound to a literal, as the reader settled them. */
   readonly bound: { readonly [name: string]: string };
   /** Each word a variable was given (`x=...`, `export x=...`, a `for x in` list), literal or not. */
@@ -252,7 +254,7 @@ export interface FactTable {
   "env": { args: [name: string]; answer: string | null };
   "env.grep": {
     args: [{ readonly words: readonly { readonly text: string; readonly anchored: boolean }[]; readonly ignore_case: boolean }];
-    answer: { readonly names: readonly string[]; readonly opaque: boolean } | null;
+    answer: { readonly names: readonly string[]; readonly opaque: boolean; readonly multiline: boolean } | null;
   };
   /** One git command of the call, as `git.calls` answers it (`_git.git_call`, `wants_help`, `push_words`): its physical
    * `-C` directory, its verb, the words after it, whether `-h`/`--help` is among them, its `git push` words (those of

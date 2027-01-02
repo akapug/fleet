@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use fleetd_infra::crypto::blake2b_hex;
 use fleetd_infra::fs::{replace_atomic, replace_unsynced, ReplaceOptions};
+use fleetd_infra::fs::plain_file_name as safe_bundle_name;
 use fleetd_store::store_model::{self, ScopedFile, StoreEntry, StoreRoot};
 use crate::prompt_lanes::ActReflex;
 use fleetd_bones::stack_pass::hub::DoorNotes;
@@ -1075,11 +1076,6 @@ fn entry_line_full(e: &StoreEntry) -> String {
     let tag = crate::pinned::line_tag(&e.entry_type, e.confidence);
     let sep = if tag.is_empty() { "" } else { " " };
     format!("{prov}{tag}{sep}{}: {body}", e.id)
-}
-
-/// A manifest's bundle name is one plain file name: never a path out of the scope dir.
-fn safe_bundle_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 fn read_json(path: &Path) -> Option<Value> {    match fleetd_infra::fs::read_regular(path) {

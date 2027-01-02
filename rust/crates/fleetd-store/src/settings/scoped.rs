@@ -370,13 +370,6 @@ pub fn scoped_capabilities(capabilities: &HashSet<String>) -> bool {
     has(SCOPED_CAP) && !has("settings.set")
 }
 
-pub fn refusal(key: &str, value: &Value, seat: &str, roster_seats: &BTreeSet<String>, shared: Option<&BTreeSet<String>>) -> Option<String> {
-    if !SCOPED_KEYS.contains(&key) { return Some(fleet_wide_err(key)); }
-    let Some(words) = val::as_list(value) else { return Some(format!("{BY_FAMILY} must be a list of words")) };
-    let refused = out_of_scope(words, &allowed_names(seat, roster_seats, shared));
-    (!refused.is_empty()).then(|| words_refused_err(key, seat, &refused))
-}
-
 fn outside_scope_err(key: &str) -> String {
     format!("{key} is outside this enrolled seat's authored project scope or {MEMBER_POLICY} is off; fleet-wide keys and foreign projects require their administrator")
 }

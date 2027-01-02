@@ -1,0 +1,31 @@
+#!/bin/bash
+# The box with another program for its windows, in place of tmux: up, one answer, a kill, one more answer, memory, a person's look.
+# Run as `walk` is run (see its head) with --memory-gb 14; WINDOWS=orca (the default) names the program, BEFORE=tmux the one its
+# first start has: the agent made there comes back in the other after the kill.
+set -u
+cd "$(dirname "$0")" || exit 1
+: "${BOX_MODEL_URL:?}"
+w=${WINDOWS:-orca}; before=${BEFORE:-$w}; tool=$w; [ "$w" != tmux ] || tool=$before; [ "$tool" != tmux ] || tool=
+[ -z "${AT_START:-}" ] || tool= # the image has none, so the first start fetches it
+docker build --network none --progress=plain --build-arg TOOLS="$tool" -t box-w . >/tmp/w.log 2>&1 || { tail -40 /tmp/w.log; exit 1; }
+./with-input box-w || exit 1
+echo "SIZE with $w $(($(docker image inspect -f '{{.Size}}' box-w) / 1048576)) MiB"; grep -hoE 'box-tool: .* is in.*' /tmp/w.log
+n=win; export BOX_WINDOWS=$before BOX_CONSOLE_PORT=0 BOX_LOOK_PORT=$((20000 + RANDOM))
+start() { docker run -d --name $n --network none --memory 3g -v win:/state -e BOX_MODEL_URL -e BOX_WINDOWS -e BOX_CONSOLE_PORT -e BOX_LOOK_PORT box-w 2>&1 | grep -v swap | cut -c1-200; T=$SECONDS; }
+x() { timeout 90 docker exec $n "$@"; }
+ready() { for _ in $(seq 200); do docker logs $n 2>&1 | grep -q '^Ready' && { echo "OK $1 after $((SECONDS - T)) s"; return; }; [ -n "$(docker ps -q -f name=$n)" ] || break; sleep 1; done; echo "RED $1"; tail_all; return 1; }
+tail_all() { docker logs $n 2>&1 | tail -12; x ps -eo etime,stat,args | grep -v node_executor | cut -c1-170 | tail -15; x tail -n 25 /state/.fleet/_global/box.log; x tail -n 6 /state/.fleet/_global/fleetd-front/box-server.log; x tail -n 15 /state/.fleet/_global/box-orca.log; x orca-ide terminal list --json | head -c 1500; x sh -c 'tail -n 6 /state/.fleet/_global/fleetd-front/seats/*.log'; x fleet seat list; }
+ask() { x fleet chat post --room box "@box-qwen What is $1 times 3?" >/dev/null; for _ in $(seq "${ASK:-150}"); do x fleet chat read --room box --last 20 | grep -E "ago box-qwen( ↳.*)?: .*$(($1 * 3))" && { echo "OK answered $1 times 3"; return; }; sleep 2; done; echo "RED no answer to $1 times 3"; x box-look --text box-qwen | tail -15; x sh -c 'tail -n 8 /state/.fleet/_global/fleetd-front/seats/*.relaunch.log'; x fleet seat list
+  [ "$w" != herdr ] || for from in recent visible; do echo "--- herdr's $from"; x herdr pane read w1:p1 --source $from --lines 1200 | cat -A | cut -c1-150 | tail -45; done; }
+mem() { local id; id=$(docker inspect -f '{{.Id}}' $n); awk -v w="$1" '$1=="anon"{printf "MEM %s: %d MiB\n",w,$2/1048576}' "/sys/fs/cgroup/docker/$id/memory.stat"; x ps -eo rss,args --sort=-rss | head -8 | cut -c1-120; }
+start; if ready 'first start'; then
+  docker logs $n 2>&1 | tail -12; ask 17; mem 'two agents, nobody looks'
+  echo "tmux processes: $(x pgrep -c tmux || true)"
+  out=$(x box-look); link=$(grep -o 'http[^ ]*' <<<"$out"); echo "${out//"$link"/LINK}"
+  [ "$before" != orca ] || { x curl -s -o /dev/null -w 'the page answers %{http_code}, %{size_download} bytes\n' "${link%%[?#]*}"; }
+  for k in $(seq "${KILLS:-1}"); do
+    docker kill $n >/dev/null; docker rm $n >/dev/null; echo "#### killed, $k; a new container on the same folder, windows $w"
+    BOX_WINDOWS=$w; start; ready "after kill $k"; ask $((20 + k * 3))
+  done; mem 'after the last kill'
+fi
+docker rm -f $n >/dev/null

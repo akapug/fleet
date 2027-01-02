@@ -460,7 +460,7 @@ fn guard_facts_over(r: &HubReading) -> Option<StackItem> {
         return Some(StackItem::new(name, LayerState::Ok, "none since the hook host started", bar));
     }
     let said: Vec<String> = over.iter().map(over_said).collect();
-    Some(StackItem::new(name, LayerState::Amber, join_few(&said), bar))
+    Some(StackItem::new(name, LayerState::Amber, super::few(&said), bar))
 }
 
 /// The item's words for one fact, which its keeper's page says too.
@@ -769,15 +769,6 @@ pub struct TimedPass {
 /// Reader for mounted periodic passes off the bones clock book.
 pub type TimedPassesRead = Arc<dyn Fn() -> Vec<TimedPass> + Send + Sync>;
 
-fn join_few(rows: &[String]) -> String {
-    let head = rows.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
-    if rows.len() > 5 {
-        format!("{head} and {} more", rows.len() - 5)
-    } else {
-        head
-    }
-}
-
 pub(crate) fn fmt_read_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
@@ -813,7 +804,9 @@ pub fn timed_passes_item(bars: &Bars, passes: Option<&[TimedPass]>, at: f64) -> 
             bad.push(format!("{name} failed: {why}"));
             continue;
         }
-        let max_age = mult * p.period_s;
+        // A pass that gathers its wakes sets itself a pause under a second: that is no interval, and two seconds later it is
+        // not late. Nothing is judged closer than half a minute.
+        let max_age = mult * p.period_s.max(30.0);
         if let Some(last) = p.last_at {
             let age = at - last;
             if age > max_age {
@@ -835,7 +828,7 @@ pub fn timed_passes_item(bars: &Bars, passes: Option<&[TimedPass]>, at: f64) -> 
         }
     }
     if !bad.is_empty() {
-        return StackItem::new("timed passes", LayerState::Broken, join_few(&bad), bar);
+        return StackItem::new("timed passes", LayerState::Broken, super::few(&bad), bar);
     }
     let completed = list.iter().filter(|p| p.last_at.is_some()).count();
     if completed == 0 {
@@ -966,7 +959,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         String::new()
     } else {
         let said: Vec<String> = thread_rows.iter().map(|(bytes, actor)| format!("{actor} {}", fmt_read_bytes(*bytes))).collect();
-        format!("; reader threads: {}", join_few(&said))
+        format!("; reader threads: {}", super::few(&said))
     };
     let reads_clause = if read_rows.is_empty() {
         if unmeasured > 0 {
@@ -975,7 +968,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             String::new()
         }
     } else {
-        let mut clause = format!("; reads since start: {}", join_few(&read_rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>()));
+        let mut clause = format!("; reads since start: {}", super::few(&read_rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>()));
         if unmeasured > 0 {
             clause.push_str(&format!(" ({unmeasured} unmeasured"));
             clause.push(')');
@@ -993,7 +986,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
     let cold_clause = if cold_rows.is_empty() {
         String::new()
     } else {
-        format!("; cold-fill draws: {}", join_few(&cold_rows))
+        format!("; cold-fill draws: {}", super::few(&cold_rows))
     };
     let mut bad = Vec::new();
     let mut judged: Vec<&ConsolePageSample> = Vec::new();
@@ -1018,7 +1011,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
     }
     if !bad.is_empty() {
-        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}{threads_clause}{cold_clause}", join_few(&bad)), bar);
+        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}{threads_clause}{cold_clause}", super::few(&bad)), bar);
     }
     if let Some(worst) = judged.iter().copied().max_by(|a, b| {
         a.p95_ms

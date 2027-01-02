@@ -1,12 +1,6 @@
 //! What each test suite costs a run, in CPU seconds with its compiling in it, held at the lowest it has been. This is the
 //! one guard against tests growing fat: lines and test counts see only half of it, and wall time sees the node's day.
 //!
-//! A suite is a named part of the land gates (gate-costs.jsonl), or for another project the green jobs whose
-//! command holds the words `scoreboard.cost.suites` gives for it. The same work takes 1 CPU second on the fastest
-//! node and up to 4 on the slowest, so every number here, and the land door's (work_cost.rs), is counted at one
-//! node's speed: [`Speeds`] reads from the last week's gates how many times its CPU each other node takes for each
-//! suite.
-//!
 //! The lower number holds by itself. A suite past the room for noise ([`ROOM`]) is said once, and
 //! nothing is stopped. A commit that raises a suite on purpose carries one line,
 //! `Test-Cost: SUITE: WORD: what is lost without it`, WORD one of [`DANGERS`], and the raised number is the one that holds.
@@ -18,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const DAY: f64 = 86400.0;
 /// A run that used less is no run of the suite: the gate found nothing of it to do.
 const RUN_MIN_S: f64 = 20.0;
-/// A suite that uses less than this at one speed is not judged: its noise is most of it.
+/// A suite that uses less than this is not judged: its noise is most of it.
 const SUITE_MIN_S: f64 = 60.0;
 /// The dangers a dearer suite may name, the words of a test's own `// danger: WORD: WHAT` line.
 const DANGERS: [&str; 10] = ["money", "login", "secret", "lost-data", "refusal", "revert", "release", "reached-people", "false-green", "stuck"];
@@ -27,8 +21,8 @@ const WHAT_MIN_WORDS: usize = 3;
 /// The last runs a suite's number is the median of, and the fewest it is said for.
 const LAST_RUNS: usize = 20;
 const RUNS_MIN: usize = 10;
-/// The fewest runs of a suite on a node that its speed is read from.
-const NODE_RUNS_MIN: usize = 3;
+/// The unit a held number is in: the CPU seconds the boxes used. A row of no such unit is kept for display, read for nothing.
+pub const UNIT: &str = "cpu-s";
 /// How many times its least CPU a suite may use before it counts as dearer: two runs of the same work differ by a tenth.
 const ROOM: f64 = 1.15;
 /// The readings in a row over the room before it is said.
@@ -40,7 +34,7 @@ pub struct Run {
     pub suite: String,
     pub node: String,
     pub at: f64,
-    /// As the node used it; [`Speeds::even`] counts it at one speed.
+    /// As the node that ran it used it, in CPU seconds.
     pub cpu_s: f64,
 }
 
@@ -67,59 +61,6 @@ pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
     (n > 0).then(|| (v[(n - 1) / 2] + v[n / 2]) / 2.0)
 }
 
-/// How many times the CPU of one node, the unit, each other takes for the same work.
-#[derive(Clone, Debug, Default)]
-pub struct Speeds {
-    unit: String,
-    nodes: BTreeMap<String, f64>,
-    suites: BTreeMap<(String, String), f64>,
-}
-
-impl Speeds {
-    /// Read from green runs of the same suites on every node: the median of each suite on each, against the unit's. The unit
-    /// stays the one `old` had while the runs still hold it; it is the fastest at first. When it must change, the new speeds
-    /// are scaled to the old ones, so a limit made with those still means the same.
-    pub fn read(runs: &[Run], old: &Value) -> Speeds {
-        let mut used: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
-        for r in runs.iter().filter(|r| r.cpu_s >= RUN_MIN_S) {
-            used.entry((&r.suite, &r.node)).or_default().push(r.cpu_s);
-        }
-        let mid: BTreeMap<(&str, &str), f64> = used.into_iter().filter(|(_, v)| v.len() >= NODE_RUNS_MIN).filter_map(|(k, v)| Some((k, median(v)?))).collect();
-        let against = |unit: &str| -> Speeds {
-            let suites: BTreeMap<(String, String), f64> = mid.iter().filter_map(|((s, n), v)| Some((((*s).to_owned(), (*n).to_owned()), v / mid.get(&(*s, unit))?))).collect();
-            let mut by: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-            for ((_, n), v) in &suites {
-                by.entry(n.clone()).or_default().push(*v);
-            }
-            Speeds { unit: unit.to_owned(), nodes: by.into_iter().filter_map(|(n, v)| Some((n, median(v)?))).collect(), suites }
-        };
-        let was: BTreeMap<String, f64> = old["nodes"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect();
-        let names: BTreeSet<&str> = mid.keys().map(|(_, n)| *n).collect();
-        if let Some(unit) = old["unit"].as_str().filter(|u| names.contains(u)) {
-            return against(unit);
-        }
-        // Against any one node the fastest is the one that takes the least; the most compared node is that one.
-        let Some(any) = names.iter().max_by_key(|n| mid.keys().filter(|(_, m)| m == *n).count()) else {
-            return Speeds { unit: old["unit"].as_str().unwrap_or_default().to_owned(), nodes: was, suites: BTreeMap::new() };
-        };
-        let fastest = against(any).nodes.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or_else(|| (*any).to_owned(), |(n, _)| n);
-        let mut now = against(&fastest);
-        if let Some(scale) = median(now.nodes.iter().filter_map(|(n, v)| Some(was.get(n)? / v)).collect()) {
-            now.nodes.values_mut().chain(now.suites.values_mut()).for_each(|v| *v *= scale);
-        }
-        now
-    }
-
-    /// The CPU the unit would have taken for what `node` took `cpu` for. None: no gate has yet shown this node's speed.
-    pub fn even(&self, suite: &str, node: &str, cpu: f64) -> Option<f64> {
-        self.suites.get(&(suite.to_owned(), node.to_owned())).or_else(|| self.nodes.get(node)).map(|times| cpu / times)
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({"unit": self.unit, "nodes": self.nodes})
-    }
-}
-
 /// The pass stamps every observed row with its own time. Older rows are history,
 /// not another observation, even when an old snapshot still says `dearer`.
 fn observed(row: &Value, at: Option<f64>) -> bool {
@@ -140,12 +81,10 @@ pub(crate) fn retire_missing(suites: &mut Value, at: Option<f64>) {
 }
 
 /// Every suite after this reading, and the warnings owed. `old` is what this returned last; `runs` are the last day's.
-pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
+pub fn pass(old: &Value, runs: &[Run], reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
     let mut by: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
     for r in runs.iter().filter(|r| r.cpu_s >= RUN_MIN_S) {
-        if let Some(even) = speeds.even(&r.suite, &r.node, r.cpu_s) {
-            by.entry(&r.suite).or_default().push((r.at, even));
-        }
+        by.entry(&r.suite).or_default().push((r.at, r.cpu_s));
     }
     let mut out = old.as_object().cloned().unwrap_or_default();
     let mut warnings = Vec::new();
@@ -154,7 +93,8 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now:
         let was = out.get(suite).cloned().unwrap_or(Value::Null);
         let of = |runs: &[(f64, f64)]| if runs.len() < RUNS_MIN { None } else { median(runs.iter().map(|r| r.1).collect()) };
         let is = of(&runs[runs.len().saturating_sub(LAST_RUNS)..]);
-        let (mut lowest, mut set_at, mut raised) = (was["lowest_s"].as_f64(), was["set_at"].as_f64().unwrap_or(now), was["raised"].clone());
+        // A row of the old unit (no unit at all) is display only: its lowest is made anew from these runs, as at first.
+        let (mut lowest, mut set_at, mut raised) = (was["unit"].as_str().is_some_and(|u| u == UNIT).then(|| was["lowest_s"].as_f64()).flatten(), was["set_at"].as_f64().unwrap_or(now), was["raised"].clone());
         // Once a day and over all its runs, so that no lucky hour becomes the number.
         if lowest.is_none() || now - set_at >= DAY {
             if let Some(day) = of(&runs).filter(|day| lowest.is_none_or(|low| *day < low)) {
@@ -184,11 +124,11 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now:
         let evidenced = over.as_ref().map(|_| newest);
         if let Some(times) = over.filter(|_| readings >= HOLD_READINGS) {
             warnings.push(json!({"key": format!("suite:{suite}"), "seat": Value::Null, "text": format!(
-                "the suite {suite} now uses {times:.2} times the least CPU it has used (compiling included, every node at one speed; {ROOM} is the room for noise). \
+                "the suite {suite} now uses {times:.2} times the least CPU it has used (compiling included, as each box used it; {ROOM} is the room for noise). \
                  A change that landed since made it dearer. If a danger needs it, its commit says so in one line, Test-Cost: {suite}: WORD: WHAT IS LOST WITHOUT IT, and the new number holds; else make its dearest tests cheap again (many small ones cost next to nothing). WORD is one of {}. \
                  Nothing is stopped by this. See it: fab score", DANGERS.join(", "))}));
         }
-        out.insert(suite.to_owned(), json!({"last_s": is.map(f64::round), "lowest_s": lowest.map(f64::round), "times": is.zip(lowest).map(|(is, low)| is / low), "runs": runs.len(), "set_at": set_at,
+        out.insert(suite.to_owned(), json!({"unit": UNIT, "last_s": is.map(f64::round), "lowest_s": lowest.map(f64::round), "times": is.zip(lowest).map(|(is, low)| is / low), "runs": runs.len(), "set_at": set_at,
             "raised": raised, "spent": spent, "readings": readings, "evidenced": evidenced, "at": now, "status": if over.is_some() { "dearer" } else if is.is_none() { "too few runs" } else if small { "too small to judge" } else { "within" }}));
     }
     let mut suites = Value::Object(out);
@@ -306,7 +246,7 @@ pub fn lines(doc: &Value, at: f64) -> Vec<String> {
     if suites.is_empty() {
         return Vec::new();
     }
-    let mut out = vec!["  test suites, CPU seconds a run with compiling, every node at one speed (warns only):".to_owned()];
+    let mut out = vec!["  test suites, CPU seconds a run with compiling, as each box used them (warns only):".to_owned()];
     for (name, s) in suites {
         let times = s["times"].as_f64().map_or_else(|| "UNKNOWN".to_owned(), |t| format!("x{t:.2} its lowest"));
         // A suite with no median of its own (under RUNS_MIN runs, or one retired) says UNKNOWN, never 0 s: a zero here
@@ -326,7 +266,7 @@ fn brief17137_a_missing_median_is_not_zero_cpu() {
     for (name, n) in [("toy/few", 9), ("toy/enough", 10)] {
         rs.extend((0..n).map(|i| Run { suite:name.into(), node:"unit".into(), at:f64::from(i), cpu_s:120.0 }));
     }
-    let (doc, pages) = pass(&Value::Null, &rs, &Speeds::read(&rs, &Value::Null), &[], 20.0);
+    let (doc, pages) = pass(&Value::Null, &rs, &[], 20.0);
     assert!(pages.is_empty() && doc["toy/few"]["last_s"].is_null());
     let text = lines(&doc, 20.0).join("\n");
     assert!(text.contains("toy/enough: 120 s"), "{text}");

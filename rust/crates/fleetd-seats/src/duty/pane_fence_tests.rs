@@ -494,7 +494,6 @@ fn an_answers_key_keeps_every_gate_of_the_fence() {
     assert_eq!(world.writes().len(), 1);
 }
 
-/// danger: stuck: a read-only pane screen peek must never trigger a /proc census walk, while pane_sight keeps its two-read owner fence.
 #[test]
 fn pane_screen_reads_tail_with_zero_census_walks() {
     let world = World::new();

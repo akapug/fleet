@@ -172,10 +172,10 @@ mod tests {
 
     #[test]
     fn suggest_is_difflibs_nearest() {
-        let names = vec!["fleet-demowb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
+        let names = vec!["fleet-demoxb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
         assert_eq!(fleetd_infra::argv::suggest("seat-c", &names), " — did you mean 'seat-b'?");
         assert_eq!(fleetd_infra::argv::suggest("zzzz", &names), "");
-        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demowb-claude'?");
+        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demoxb-claude'?");
     }
 
     #[test]

@@ -22,26 +22,7 @@ use std::time::{Duration, Instant};
 // Shared time, formatting, and atomic state helpers
 // ============================================================================
 
-pub fn clock_hm(at: f64) -> String {
-    if !at.is_finite() || at < 0.0 {
-        return "?".to_string();
-    }
-    UtcTimestamp::from_unix_parts(at.floor() as i64, 0)
-        .map_or_else(|| "?".to_string(), |ts| format!("{}Z", &ts.format_utc_seconds()[11..16]))
-}
-
-pub fn clock_day_hm(at: f64) -> String {
-    if !at.is_finite() || at < 0.0 {
-        return "?".to_string();
-    }
-    UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map_or_else(
-        || "?".to_string(),
-        |ts| {
-            let s = ts.format_utc_seconds();
-            format!("{} {}Z", &s[5..10], &s[11..16])
-        },
-    )
-}
+pub use fleetd_infra::time::{clock_day_hm, clock_hm};
 
 pub fn format_span(secs: f64) -> String {
     if !secs.is_finite() {

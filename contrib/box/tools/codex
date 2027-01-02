@@ -1,0 +1,7 @@
+#!/bin/bash
+# the agent program Codex. It needs a sign-in, a key, or a model server that speaks its language
+set -euo pipefail
+check() { codex --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+npm install -g --no-fund --no-audit "@openai/codex@${BOX_TOOL_VERSION:-latest}"
+check

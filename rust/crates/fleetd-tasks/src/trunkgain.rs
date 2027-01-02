@@ -105,9 +105,6 @@ pub struct Standing {
     missing: BTreeSet<String>,
     /// The tip's own commits that are no merges.
     commits: Vec<(String, BTreeSet<String>)>,
-    /// The trunk holds the tip's work: `missing` is then every path of it, and a touch of one may have taken it back.
-    #[serde(default)]
-    landed: bool,
 }
 
 
@@ -128,20 +125,12 @@ impl Standing {
     pub fn new(at: &str, verdict: &str, own: Vec<(String, bool, BTreeSet<String>)>, mine: &BTreeSet<String>, differs: &BTreeSet<String>) -> Option<Standing> {
         let missing: BTreeSet<String> = mine.intersection(differs).cloned().collect();
         let commits = own.into_iter().filter(|(_, merge, paths)| !merge && !paths.is_empty()).map(|(sha, _, paths)| (sha, paths)).collect();
-        (!missing.is_empty()).then(|| Standing { at: at.to_owned(), verdict: verdict.to_owned(), missing, commits, landed: false })
-    }
-
-    /// A tip whose work the trunk holds; `mine`: the paths it changed. None when it changed none.
-    pub fn landed(at: &str, verdict: &str, mine: BTreeSet<String>) -> Option<Standing> {
-        (!mine.is_empty()).then(|| Standing { at: at.to_owned(), verdict: verdict.to_owned(), missing: mine, commits: Vec::new(), landed: true })
+        (!missing.is_empty()).then(|| Standing { at: at.to_owned(), verdict: verdict.to_owned(), missing, commits })
     }
 
     /// Take the trunk's move to `to`.
     pub fn after(&mut self, to: &str, gained: &Gained) -> Turn {
         self.at = to.to_owned();
-        if self.landed {
-            return if self.missing.iter().any(|p| gained.paths.contains(p)) { Turn::Judge } else { Turn::Stands };
-        }
         self.missing.retain(|p| !gained.paths.contains(p));
         if self.missing.is_empty() { return Turn::Judge; }
         let twins: Vec<(String, String)> = self.commits.iter()
@@ -171,8 +160,6 @@ mod tests {
         assert_eq!(s.after("t4", &gain(&[("g", &["b", "x"])])), Turn::Judge, "the last of the missing paths, over three landings");
         assert_eq!(judged().after("t1", &gain(&[("c1", &["a", "b"])])), Turn::Twins(vec![("c1".into(), "c1".into())]), "the commit itself");
         assert!(Standing::new("t0", "no", own(), &set(&["a"]), &set(&["b"])).is_none());
-        let mut held = Standing::landed("t0", "yes", set(&["a", "b"])).unwrap();
-        assert_eq!((held.after("t1", &gain(&[("g", &["x"])])), held.after("t2", &gain(&[("g", &["b"])]))), (Turn::Stands, Turn::Judge), "a touch may take it back");
     }
 
     #[test]

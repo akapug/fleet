@@ -63,6 +63,7 @@ pub(super) fn hub_post(path: &str) -> bool {
                 | "/api/owner/piece"
                 | "/api/owner/projects/state"
                 | "/api/owner/reboot-plan"
+                | "/api/owner/room/move"
                 | "/api/owner/ship/mode"
                 | "/api/owner/skill"
                 | "/api/owner/store/confirm"

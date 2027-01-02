@@ -7,6 +7,7 @@
 use super::git;
 use fleetd_infra::child::bounded;
 use fleetd_infra::guardmodes;
+use fleetd_infra::shell;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_land::kinds::{Fault, Place, TestId};
 use fleetd_land::{desk, heads, project};
@@ -14,6 +15,7 @@ use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::{guard_modes, Product};
 use fleetd_store::settings::val;
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -89,8 +91,14 @@ fn check_within(
         return Ok(Vec::new());
     };
     let tree = place.tree.as_str();
-    let Some((job, test)) = unanswered(&jobs, tree, &main_reds(fleet_home, project)) else {
+    let all = open_reds(&jobs, tree);
+    if all.is_empty() {
         return Ok(Vec::new());
+    }
+    let main = main_reds(fleet_home, project);
+    let details: Vec<String> = all.iter().map(|(job, test)| red_detail_line(job, test, main.as_ref())).collect();
+    let Some((job, test)) = all.iter().find(|(_, test)| main.as_ref().is_none_or(|m| !red_on_main(test, m))) else {
+        return Ok(details);
     };
     let test = test.join(" ");
     let record_path = fleet_home.join(RECORD_REL);
@@ -99,7 +107,14 @@ fn check_within(
     let because = because.map(str::to_owned).or_else(|| held_reason(&record_path, lane, tree, &test));
     let mut turned = Vec::new();
     let refusal = (because.is_none() && refuses(fleet))
-        .then(|| format!("your job {job} shows {test} red on this tree: cured since, or not yours? Answer with --because WHY"))
+        .then(|| {
+            let mut msg = format!("your job {job} shows {test} red on this tree: cured since, or not yours? Answer with --because WHY");
+            for line in &details {
+                msg.push('\n');
+                msg.push_str(line);
+            }
+            msg
+        })
         .and_then(|refusal| {
             guard_modes(fleet).stands(GUARD, refusal, &mut turned)
         });
@@ -144,11 +159,38 @@ fn lane_jobs(fab: &Path, lane_dir: &Path, lane: &str, timeout: Duration) -> Opti
 }
 
 /// What `fleet q main` shows red on `project`: part, program folder, test name.
-fn main_reds(fleet_home: &Path, project: &str) -> BTreeSet<Test> {
-    let Ok(open) = heads::open_reds_of(&desk::log_of(fleet_home, project)) else {
-        return BTreeSet::new(); // fail-open-allow: unreadable log treats no test as red on main
+/// `None` when the landing log cannot be read (gating fails open to refusing own reds, while output names it honestly).
+fn main_reds(fleet_home: &Path, project: &str) -> Option<BTreeSet<Test>> {
+    let open = heads::open_reds_of(&desk::log_of(fleet_home, project)).ok()?; // fail-open-allow: unreadable log reports unreadable and treats no test as red on main
+    Some(open.iter().map(|r| of_main(&r.test)).collect())
+}
+
+/// Exact `fleet q main` and `fab test --ref origin/main` commands to compare base vs tip for one red test.
+fn compare_command([krate, _, name]: &Test) -> String {
+    let q_main = format!("fleet q main {}", shell::quote(name));
+    let base_run = if krate == "go" {
+        let top = name.split('/').next().unwrap_or(name);
+        if !top.is_empty() && !top.contains(' ') {
+            format!("fab test --ref origin/main {}", shell::quote(top))
+        } else {
+            format!("fab test --ref origin/main -- go test -run {}", shell::quote(&format!("^{name}$")))
+        }
+    } else if !name.contains(' ') {
+        format!("fab test --ref origin/main {}", shell::quote(name))
+    } else {
+        format!("fab test --ref origin/main -- cargo test -p {} -- {}", shell::quote(krate), shell::quote(name))
     };
-    open.iter().map(|r| of_main(&r.test)).collect()
+    format!("{q_main}; {base_run}")
+}
+
+/// One summary line per unanswered red test: whether it is already in `main_reds` plus exact base-vs-tip commands.
+fn red_detail_line(job: &str, test: &Test, main: Option<&BTreeSet<Test>>) -> String {
+    let status = match main {
+        Some(m) if red_on_main(test, m) => "already in main_reds",
+        Some(_) => "not in main_reds",
+        None => "main_reds unreadable",
+    };
+    format!("own_red: {} (job {job}): {status}; compare base vs tip: {}", test.join(" "), compare_command(test))
 }
 
 /// A red test of main in the words a job's row is compared with.
@@ -178,8 +220,8 @@ pub(crate) fn red_on_main([krate, suite, test]: &Test, main: &BTreeSet<Test>) ->
     })
 }
 
-/// The newest red test of a job on `tree` that no later green job there answered and main does not have.
-fn unanswered(jobs: &[Value], tree: &str, main: &BTreeSet<Test>) -> Option<(String, Test)> {
+/// Every unanswered red test of a job on `tree`, newest failing job first.
+fn open_reds(jobs: &[Value], tree: &str) -> Vec<(String, Test)> {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
     let finished = |job: &Value| job["finished_ms"].as_u64().unwrap_or(0);
     let whole = |job: &Value| job["command_truncated"].as_bool() != Some(true);
@@ -209,10 +251,15 @@ fn unanswered(jobs: &[Value], tree: &str, main: &BTreeSet<Test>) -> Option<(Stri
             });
         }
     }
-    open.into_iter()
-        .filter(|(test, _)| !red_on_main(test, main))
-        .max_by_key(|(_, job)| (finished(job), text(job, "id")))
-        .map(|(test, job)| (text(job, "id"), test))
+    let mut ranked: Vec<(u64, String, Test)> = open.into_iter().map(|(test, job)| (finished(job), text(job, "id"), test)).collect();
+    ranked.sort_by_key(|(ms, id, test)| Reverse((*ms, id.clone(), test.clone())));
+    ranked.into_iter().map(|(_, id, test)| (id, test)).collect()
+}
+
+/// The newest red test of a job on `tree` that no later green job there answered and main does not have.
+#[cfg(test)]
+fn unanswered(jobs: &[Value], tree: &str, main: &BTreeSet<Test>) -> Option<(String, Test)> {
+    open_reds(jobs, tree).into_iter().find(|(_, test)| !red_on_main(test, main))
 }
 
 /// The reason this lane and tree already recorded for this red, if any; an unreadable file holds none.
@@ -294,7 +341,7 @@ mod tests {
         let fab = fake_fab(home, &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"));
         let fleet = Product::fleet(&home.join("_global"), None, Catalog::shipped_fleet_arc());
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
-        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demonc", &place, because).map(drop)
+        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demopc", &place, because).map(drop)
     }
 
     // danger: refusal: a lane's own red on the tree handed in refuses without --because; a green job there, main's own red, another tree, a planted red, another project and a silent or slow fab do not.
@@ -303,7 +350,10 @@ mod tests {
         let url = format!("{}.git", own_remote().expect("shipped fleet repository"));
         let ours = ("renamed", url.as_str());
         let home = home("all", "tree");
-        let refusal = format!("your job job_red shows fleetd-fab suite {TEST} red on this tree: cured since, or not yours? Answer with --because WHY");
+        let refusal = format!(
+            "your job job_red shows fleetd-fab suite {TEST} red on this tree: cured since, or not yours? Answer with --because WHY\n\
+             own_red: fleetd-fab suite {TEST} (job job_red): not in main_reds; compare base vs tip: fleet q main {TEST}; fab test --ref origin/main {TEST}"
+        );
         for _ in 0..2 {
             assert_eq!(enter(&home, &[red_job()], ours, None).unwrap_err().0, refusal);
         }
@@ -314,7 +364,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "asked once per lane and tree, then the reason: {rows:?}");
         assert_eq!(
             ["event", "lane", "seat", "tree", "job", "job_tree", "test"].map(|k| rows[0][k].as_str().unwrap().to_owned()),
-            ["asked", LANE, "fleet-demonc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
+            ["asked", LANE, "fleet-demopc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
         );
         assert_eq!((&rows[1]["event"], &rows[1]["because"]), (&json!("checked"), &json!("flaky on node-a")));
         // Another red of the same lane and tree has no reason yet, and its own rows.
@@ -366,7 +416,7 @@ mod tests {
         }
         let rows: Vec<Value> = std::fs::read_to_string(home.join("_global/.state/friction.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let counted: Vec<_> = rows.iter().map(|r| ["guard", "seat", "reason"].map(|k| r[k].as_str().unwrap_or_default().to_owned())).collect();
-        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demonc".into(), format!("bypass:{mode}.{GUARD}")]));
+        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demopc".into(), format!("bypass:{mode}.{GUARD}")]));
         let _ = std::fs::remove_dir_all(&home);
 
         // A mode that was still refuses; a fab that is slow or not there lets the change in.
@@ -380,9 +430,71 @@ mod tests {
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
         let after = home.join("after-sleep");
         let slow = fake_fab(&home, &format!("#!/bin/sh\nsleep 5\ntouch '{}'\n", after.display()));
-        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demonc", &place, None).unwrap();
+        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demopc", &place, None).unwrap();
         assert!(!after.exists(), "timeout must terminate slow fab before completion");
-        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demonc", &place, None).unwrap();
+        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demopc", &place, None).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // danger: refusal: without main_reds status and exact base-vs-tip compare commands on each red test, an author cannot tell whether a red is already on main or verify base vs tip before overriding with --because.
+    #[test]
+    fn own_red_names_main_reds_status_and_base_vs_tip_compare_command_for_each_red() {
+        let url = format!("{}.git", own_remote().expect("shipped fleet repository"));
+        let ours = ("renamed", url.as_str());
+        let check_lines = |home: &Path, jobs: &[Value]| -> Result<Vec<String>, Fault> {
+            let reply = json!({ "jobs": jobs }).to_string().replace('\'', "'\\''");
+            let fab = fake_fab(home, &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"));
+            let fleet = Product::fleet(&home.join("_global"), None, Catalog::shipped_fleet_arc());
+            let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
+            check(&fab, home, &fleet, home, ours, "lane/demo~2", "fleet-demopc", &place, None)
+        };
+
+        // 1. Single own red (not in main_reds): refusal names status + exact fleet q main and fab test --ref origin/main.
+        let home = self::home("compare-own", "tree");
+        let err = check_lines(&home, &[red_job()]).unwrap_err().0;
+        assert!(err.contains("not in main_reds"), "must name not in main_reds: {err}");
+        assert!(err.contains(&format!("fleet q main {TEST}")), "must print fleet q main command: {err}");
+        assert!(err.contains(&format!("fab test --ref origin/main {TEST}")), "must print fab test --ref origin/main command: {err}");
+
+        // 2. Red already in main_reds: landing is allowed and lines still report already in main_reds + compare command.
+        let log = Rows::open(&desk::log_of(&home, ours.0)).unwrap();
+        let at = Place { commit: oid("1"), tree: oid("2"), parent: oid("3") };
+        log.append(1000, Event::Landed(Landed::plain(ChangeId("lane/seed".into()), "ann".into(), at.clone(), 900))).unwrap();
+        let test = TestId::try_from(["fleetd-fab".into(), "suite".into(), TEST.into()]).unwrap();
+        log.append(1010, Event::Answered(Proof { check: Check::Test(test), place: at, answer: Answer::Failed, inputs: None, runner: "node-a".into(), job: "job_main_red".into(), started_ms: 1005, ended_ms: 1010, core_ms: 5, tests_ms: 0 })).unwrap();
+        let lines = check_lines(&home, &[red_job()]).unwrap().join("\n");
+        assert!(lines.contains("already in main_reds"), "must name already in main_reds: {lines}");
+        assert!(lines.contains(&format!("fleet q main {TEST}")), "must print fleet q main command: {lines}");
+        assert!(lines.contains(&format!("fab test --ref origin/main {TEST}")), "must print fab test --ref origin/main command: {lines}");
+
+        // 3. Mixed tree: one red in main_reds and one own Go subtest red -> refusal names both with their status and commands.
+        let mut go_red = red_job();
+        go_red["id"] = json!("job_go");
+        go_red["finished_ms"] = json!(200);
+        go_red["red_tests"] = json!([{"runner": "go", "package": "fleet/go/suites", "test": "TestSuites/foo"}]);
+        let mixed_err = check_lines(&home, &[red_job(), go_red]).unwrap_err().0;
+        assert!(mixed_err.contains(&format!("fleetd-fab suite {TEST} (job job_red): already in main_reds")), "must include main red status: {mixed_err}");
+        assert!(mixed_err.contains("go fleet/go/suites TestSuites/foo (job job_go): not in main_reds"), "must include own Go red status: {mixed_err}");
+        assert!(mixed_err.contains("fleet q main TestSuites/foo"), "must include Go fleet q main command: {mixed_err}");
+        assert!(mixed_err.contains("fab test --ref origin/main TestSuites"), "must include Go fab test --ref origin/main command: {mixed_err}");
+        let _ = std::fs::remove_dir_all(&home);
+
+        // 4. Unreadable landing log: fails open for gating and reports main_reds unreadable rather than falsely saying not in main_reds.
+        let home = self::home("compare-unreadable", "tree");
+        std::fs::write(desk::log_of(&home, ours.0), "not valid json\n").unwrap();
+        let unreadable_err = check_lines(&home, &[red_job()]).unwrap_err().0;
+        assert!(unreadable_err.contains("main_reds unreadable"), "must report unreadable main_reds: {unreadable_err}");
+        assert!(!unreadable_err.contains("not in main_reds"), "must not claim not in main_reds when log unreadable: {unreadable_err}");
+        assert!(unreadable_err.contains(&format!("fab test --ref origin/main {TEST}")), "must still print compare command: {unreadable_err}");
+        let _ = std::fs::remove_dir_all(&home);
+
+        // 5. Cargo test name with spaces (doc test) is shell-quoted and uses explicit cargo test -p fallback.
+        let home = self::home("compare-space", "tree");
+        let mut doc_red = red_job();
+        doc_red["red_tests"] = json!([{"runner": "cargo", "crate": "fleetd-fab", "suite": "fleetd_fab", "test": "src/lib.rs - foo (line 1)"}]);
+        let doc_err = check_lines(&home, &[doc_red]).unwrap_err().0;
+        assert!(doc_err.contains("fleet q main 'src/lib.rs - foo (line 1)'"), "must shell-quote fleet q main: {doc_err}");
+        assert!(doc_err.contains("fab test --ref origin/main -- cargo test -p fleetd-fab -- 'src/lib.rs - foo (line 1)'"), "must shell-quote cargo fallback: {doc_err}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

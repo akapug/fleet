@@ -53,8 +53,9 @@ impl Reader {
     fn wrote(&self, e: &Entry) -> bool { e.actor.sort == ActorSort::Person && e.actor.id == self.me.id }
 }
 
-/// `news` by the room's id, with the project and the names of his they were read for.
-pub(crate) struct Rooms { shared: Arc<Shared>, homes: Vec<(Arc<dyn ReadHome>, Mutex<Held>)>, news: Mutex<BTreeMap<String, (Project, Vec<String>, News)>> }
+/// `news` by the room's id, with the project and the names of his they were read for; `reading` is held by the one who asks the
+/// homes for them, so that no older answer is kept over a newer one and no draw waits at `news` for a home far away.
+pub(crate) struct Rooms { shared: Arc<Shared>, homes: Vec<(Arc<dyn ReadHome>, Mutex<Held>)>, news: Mutex<BTreeMap<String, (Project, Vec<String>, News)>>, reading: Mutex<()> }
 
 /// Him, as far as it is known: his own device types, the hub's own address may be any program there.
 fn caller(name: String, from: &Sender) -> Caller { if from.from == SentFrom::Hub { owner_unproven(name) } else { owner(name) } }
@@ -64,7 +65,7 @@ fn fresh() -> Result<String, Refused> { Shared::fresh().map_err(|why| err_json(5
 impl Rooms {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         let homes = [Some(Arc::clone(&shared) as Arc<dyn ReadHome>), shared.joined.clone()];
-        Self { homes: homes.into_iter().flatten().map(|home| (home, Mutex::default())).collect(), shared, news: Mutex::default() }
+        Self { homes: homes.into_iter().flatten().map(|home| (home, Mutex::default())).collect(), shared, news: Mutex::default(), reading: Mutex::default() }
     }
 
     /// The home that has this project: here is the one place where the two kinds part.
@@ -175,12 +176,16 @@ impl Rooms {
     /// Every room with its news, asked for again after its project moved or he read it, and how many projects did not answer.
     fn news(&self, names: &[String]) -> (Vec<(Project, Room, News)>, usize) {
         let (projects, _, unread) = self.projects();
-        let mut held = lock_unpoison(&self.news);
-        held.retain(|id, _| projects.iter().any(|p| p.1.rooms.iter().any(|room| room.id == *id)));
+        let _one = lock_unpoison(&self.reading);
+        let held = {
+            let mut held = lock_unpoison(&self.news);
+            held.retain(|id, _| projects.iter().any(|p| p.1.rooms.iter().any(|room| room.id == *id)));
+            held.clone()
+        };
         let rooms = projects.iter().flat_map(|p| p.1.rooms.iter().map(move |room| (p, room))).map(|(p, room)| {
             let news = held.get(&room.id).filter(|h| Arc::ptr_eq(&h.0, p) && h.1 == names).map(|h| h.2.clone()).or_else(|| {
                 let news = self.read_news(p, room, &owner(OWNER.into()), names)?;
-                held.insert(room.id.clone(), (Arc::clone(p), names.to_vec(), news.clone()));
+                lock_unpoison(&self.news).insert(room.id.clone(), (Arc::clone(p), names.to_vec(), news.clone()));
                 Some(news)
             });
             (Arc::clone(p), room.clone(), news.unwrap_or_default())
@@ -210,7 +215,7 @@ impl Rooms {
     /// He has read the room up to that row, on a device of his own.
     fn seen(&self, (p, room): &(Project, Room), me: &Caller, up_to: u64, names: &[String]) -> bool {
         let done = self.read(p, room, me, up_to).is_some();
-        self.news(names);
+        if me.id == OWNER { self.news(names); }
         done
     }
 
@@ -268,7 +273,7 @@ impl Rooms {
         let title = away.as_ref().map_or_else(|| if room == project { room.to_owned() } else { format!("{project} \u{b7} {room}") }, |away| format!("A room on {}", away.host));
         with_away(away, json!({"name": room, "title": title, "shared": true, "total": 0, "last": count, "for_you": News::default().for_you(), "up_to": Value::Null, "not_read": true, "not_read_why": self.shut(project), "calls": [],
             "votes": [], "vote_write": false,
-            "lines": [], "kinds": [], "who": [], "ts": [], "ids": [], "reply_to": [], "quotes": [], "about": [], "reacts": [], "reactors": [], "under": [],
+            "lines": [], "kinds": [], "who": [], "ts": [], "ids": [], "reply_to": [], "quotes": [], "about": [], "reacts": [], "reactors": [], "under": [], "take_back": [],
             "owner_names": names, "full": full, "tome": tome, "thread": thread, "dm": false, "marked": true, "seat": null}))
     }
 
@@ -312,6 +317,13 @@ impl Rooms {
         let anyone = |id: &str| rows.iter().map(|r| &r.actor).find(|a| a.id == id).map(|a| shown(p, names, a)).or_else(|| name_of(id).map(str::to_owned)).unwrap_or_else(|| id.to_owned());
         let person = |id: &str| reader.people.get(id).cloned().unwrap_or_else(|| Some(anyone(id)).filter(|name| name != id || !fleetd_infra::people_list::is_id(id)).unwrap_or_else(|| "somebody who left".to_owned()));
         let signs = |e: &Entry| marks::signs(looks.get(&e.n), &|id| person(id));
+        // A message he may take back: one he wrote, or any that stands in a room that is not a private talk when he is the
+        // owner — the room's rules judge the press again, as they do his words.
+        let take_back = |e: &Entry| {
+            e.said.kind == Kind::Message
+                && looks.get(&e.n).is_none_or(|look| look.deleted_by.is_none())
+                && (reader.wrote(e) || (reader.is_owner() && room.only.is_none()))
+        };
         // What to write to call each of them.
         let mut calls: Vec<String> = p.1.agents.iter().filter_map(|a| call_word(&p.1.calls, &a.id, &a.name)).map(|word| word.replace(' ', "\u{a0}")).collect();
         calls.sort();
@@ -358,25 +370,39 @@ impl Rooms {
             // Under its own message an answer need not repeat it.
             "quotes": each(&|e| parent(e).filter(|r| thread.is_none_or(|root| r.id != root)).map_or(Value::Null, |r| json!([who(r), clip(&words(r, &looks).unwrap_or_default())]))),
             "about": each(&|e| json!(about(e, looks.get(&e.n), parent(e).and_then(|r| looks.get(&r.n))))), "reacts": each(&|e| signs(e).0), "reactors": each(&|e| signs(e).1), "under": each(&|e| json!(under.get(&e.n))),
+            "take_back": each(&|e| json!(take_back(e))),
             "owner_names": names, "full": full, "tome": tome, "thread": thread, "dm": false, "marked": true, "seat": null}))
     }
 
-    /// Only the local home knows this console's owner. A joined Fleet's key
-    /// is not a person there. Ask for the owner's rooms before any words, then
-    /// one newest page per room, never a pull over the project's other lanes.
-    pub(crate) fn unanswered(&self) -> Vec<Value> {
+    /// Only the local home knows this console's owner.
+    pub(crate) fn unanswered(&self) -> (Vec<Value>, usize) {
         let me = owner(OWNER.into());
-        let mut found = Vec::new();
+        let (mut found, mut unread) = (Vec::new(), 0);
         let mut left = PAGES;
         for project in self.shared.home.projects().into_iter().take(PAGES) {
-            let Ok(Reply::Said(Answer::Home(home))) = self.shared.ask(&project, &me, Op::Home) else { continue };
+            let home = match self.shared.ask(&project, &me, Op::Home) {
+                Ok(Reply::Said(Answer::Home(home))) => home,
+                // Not there, or not for him: nothing waits there this sweep could see.
+                Ok(Reply::Said(Answer::No(Refusal::NotFound | Refusal::SignIn))) => continue,
+                _ => {
+                    unread += 1;
+                    continue;
+                }
+            };
             let p = Arc::new((project, *home));
             for room in &p.1.rooms {
                 if room.only.as_ref().is_some_and(|ids| !ids.contains(&me.id)) { continue; }
                 if left == 0 { break; }
                 left -= 1;
                 let op = Op::Page { room: Some(room.id.clone()), feed: false, page: Page { limit: Some(200), from: None } };
-                let Ok(Reply::Said(Answer::Page(page))) = self.shared.ask(&p.0, &me, op) else { continue };
+                let page = match self.shared.ask(&p.0, &me, op) {
+                    Ok(Reply::Said(Answer::Page(page))) => page,
+                    Ok(Reply::Said(Answer::No(Refusal::NotFound | Refusal::SignIn))) => continue,
+                    _ => {
+                        unread += 1;
+                        continue;
+                    }
+                };
                 for row in fleetd_room::owed(room, &me.id, &page).into_iter().rev().take(NEW) {
                     let Some(text) = words(row, &page.looks) else { continue };
                     found.push((row.at, row.n, json!({
@@ -388,28 +414,24 @@ impl Rooms {
             if left == 0 { break; }
         }
         found.sort_by_key(|(at, n, _)| std::cmp::Reverse((*at, *n)));
-        found.into_iter().take(NEW).map(|(_, _, item)| item).collect()
+        (found.into_iter().take(NEW).map(|(_, _, item)| item).collect(), unread)
     }
 
     /// The open cards of agents in these rooms, as the cards of his own agents are read; those of a home far away are answered there.
     pub(crate) fn cards(&self) -> Vec<Value> {
-        self.projects().0.iter().filter(|p| self.away(&p.0, "").is_none()).flat_map(|p| p.1.cards.iter().filter(|e| e.actor.sort == ActorSort::Agent).filter_map(|e| {
-            let (at, room) = (card_at(e)?, p.1.rooms.iter().find(|r| Some(&r.id) == e.room_id.as_ref())?);
-            let options: Vec<Value> = e.said.choices.iter().flatten().map(|c| json!({"key": c, "label": c})).collect();
-            let asker = shown(p, &[], &e.actor);
-            // The title is read by whoever opens the page: names, and none of the words.
-            Some(json!({"id": card_id(p, e, &at), "rev": at.revision, "ts": stamp(e), "status": "open", "asker": asker,
-                "title": format!("{asker} asks in the room {}", room.name), "context": e.said.body, "options": options,
-                "project": p.1.name, "shared": true, "device_required": true}))
-        }).collect::<Vec<_>>()).collect()
+        self.projects().0.iter().filter(|p| self.away(&p.0, "").is_none()).flat_map(|p| p.1.cards.iter().filter_map(|e| agent_card(p, e))).collect()
     }
 
     /// His answer to one of [`Self::cards`]; none for any other card. The same answer pressed again is the same answer.
     pub(crate) fn answer(&self, id: &str, choice: &str, comment: &str, rev: Option<u64>, me: &str, from: Option<&Sender>) -> Option<(u16, Value)> {
+        self.answer_as(id, choice, comment, rev, |_, _| Ok(caller(me.to_owned(), from.ok_or_else(|| err_json(403, HIS_PAGE))?)))
+    }
+
+    fn answer_as(&self, id: &str, choice: &str, comment: &str, rev: Option<u64>, who: impl FnOnce(&str, &str) -> Result<Caller, Refused>) -> Option<(u16, Value)> {
         let (at, card) = id.strip_prefix(CARD)?.rsplit_once(':')?;
         let (project, room) = at.split_once(':')?;
         let done = || {
-            let me = caller(me.to_owned(), from.ok_or_else(|| err_json(403, HIS_PAGE))?);
+            let me = who(project, room)?;
             let card = CardAt { card_id: card.to_owned(), revision: rev.ok_or_else(|| err_json(400, "Reload the page, then answer."))? };
             let body = Some(comment.trim().to_owned()).filter(|c| !c.is_empty());
             let request_id = format!("answer-{}", fleetd_infra::crypto::sha256_hex(json!([card, choice, body]).to_string().as_bytes()));
@@ -551,15 +573,40 @@ impl ChatPage {
         })
     }
 
+    /// A person's choice on a current question, read from the home under his own name. Ordinary cards stay with DecisionStore.
+    pub(super) fn answer_shared(&self, payload: &Row, from: &Sender) -> Option<(u16, Value)> {
+        let id = trimmed_field(payload, "id");
+        if !id.starts_with(CARD) { return None; }
+        let refused = || err_json(403, "This does not wait for an answer of yours. Nothing was answered.");
+        let Some(rooms) = self.shared.get() else { return Some(refused()) };
+        let rev = payload.get("rev").and_then(Value::as_u64);
+        let who = |project: &str, room: &str| {
+            let (_, (p, r), by, me) = self.person_at(room, from)?;
+            if p.0 != project || !self.may_answer_here(&by, room) { return Err(refused()); }
+            let open = p.1.cards.iter().find(|e| e.room_id.as_ref() == Some(&r.id) && card_at(e).is_some_and(|at| card_id(&p, e, &at) == id));
+            let Some(e) = open.filter(|e| everyday(&p, e)) else { return Err(refused()) };
+            if rev != e.adds.revision { return Err(err_json(409, "Read the current question, then answer.")); }
+            Ok(me)
+        };
+        Some(rooms.answer_as(&id, &trimmed_field(payload, "choice"), &trimmed_field(payload, "comment"), rev, who).unwrap_or_else(refused))
+    }
+
     /// His press on a sign in a shared room; none when the room is not shared.
     pub(super) fn react_shared(&self, payload: &Map<String, Value>, from: Option<&Sender>) -> Option<(u16, Value)> {
         let room = roomname::key(&self.settings, &trimmed_field(payload, "room"));
-        let (rooms, at) = match self.shared_write(&room, from, err_json(503, "The room did not answer."))? {
-            Ok(open) => open,
-            Err(refused) => return Some(refused),
+        let (rooms, at, me) = if let Some(from) = from.filter(|from| !from.is_his()) {
+            let (rooms, at, by, me) = match self.person_at(&room, from) { Ok(at) => at, Err(refused) => return Some(refused) };
+            if !by.writes(&room) { return Some(err_json(403, NOT_YOURS)); }
+            (rooms, at, me)
+        } else {
+            let (rooms, at) = match self.shared_write(&room, from, err_json(503, "The room did not answer."))? {
+                Ok(open) => open,
+                Err(refused) => return Some(refused),
+            };
+            let Some(from) = from else { return Some(err_json(403, HIS_PAGE)) };
+            let me = match self.caller(from) { Ok(me) => me, Err(refused) => return Some(refused) };
+            (rooms, at, me)
         };
-        let Some(from) = from else { return Some(err_json(403, HIS_PAGE)) };
-        let me = match self.caller(from) { Ok(me) => me, Err(refused) => return Some(refused) };
         if let Some(there) = rooms.there(&at) { return Some(there); }
         Some(rooms.press(&at, &me, &trimmed_field(payload, "id"), &trimmed_field(payload, "emoji")))
     }
@@ -587,6 +634,36 @@ impl ChatPage {
         let name = at.0.1.agents.iter().find(|a| a.id == agent).map_or_else(|| agent.to_owned(), |a| fleetd_room::shown(&at.0.1.calls, &self.owner_names(), &ActorSort::Agent, &a.id, &a.name));
         let said = if until == 0 { format!("{name} may speak again.") } else { format!("{name} is quiet here until {}.", crate::outward::pacific(until as f64 / 1000.0)) };
         (200, json!({"ok": true, "said": said}))
+    }
+
+    /// His press that takes back one message of a shared room: its author, or the owner where the room's rules let him keep
+    /// order — the same judgment its words are posted under. Like a mute, his own device is asked for: at the hub's own
+    /// address any program may press, and a person of the list takes back only in a room that is open to him to write.
+    pub(crate) fn take_back(&self, payload: &Map<String, Value>, from: Option<&Sender>) -> (u16, Value) {
+        let room = roomname::key(&self.settings, &trimmed_field(payload, "room"));
+        let (rooms, at, me) = if let Some(from) = from.filter(|from| !from.is_his()) {
+            let (rooms, at, by, me) = match self.person_at(&room, from) { Ok(at) => at, Err(refused) => return refused };
+            if !by.writes(&room) { return err_json(403, NOT_YOURS); }
+            (rooms, at, me)
+        } else {
+            let (rooms, at) = match self.shared_write(&room, from, err_json(503, "The room did not answer. Nothing was taken back.")) {
+                Some(Ok(open)) => open,
+                Some(Err(refused)) => return refused,
+                None => return err_json(404, "Only a shared room has this. Nothing was taken back."),
+            };
+            let Some(from) = from else { return err_json(403, HIS_PAGE) };
+            let me = match self.caller(from) { Ok(me) => me, Err(refused) => return refused };
+            if from.from == SentFrom::Hub { return err_json(403, HIS_DEVICE); }
+            (rooms, at, me)
+        };
+        if let Some(there) = rooms.there(&at) { return there; }
+        let Some(id) = trimmed_str(payload, "id") else { return err_json(400, "id is required") };
+        let request_id = match fresh() { Ok(id) => id, Err(refused) => return refused };
+        let post = Post::Delete { target: id.to_owned(), from: Speaker::default() };
+        match rooms.post(&at.0.0, &me, Op::Post { room: at.1.id.clone(), request_id, post, mark: None }) {
+            Ok(_) => (200, json!({"ok": true, "said": "Taken back.", "room": at.1.id})),
+            Err(refused) => refused,
+        }
     }
 
     /// His press to ask a vote or cast/change a ballot in a shared room. Strictly his own signed-in device (`by_hand`). Somebody
@@ -635,15 +712,15 @@ impl ChatPage {
     }
 
     /// Every shared room `which` names, read up to its last row at `drawn` (ms), on a device of his own. -> their titles.
-    pub(super) fn read_shared_tab(&self, drawn: f64, from: Option<&Sender>, which: impl Fn(&str, &Map<String, Value>) -> bool) -> Vec<String> {
-        let (Some(rooms), Some(from)) = (self.shared.get(), from.filter(|f| f.from != SentFrom::Hub)) else { return vec![] };
-        let (names, Ok(me)) = (self.owner_names(), self.caller(from)) else { return vec![] };
-        rooms.listed(&names).0.iter().filter_map(|row| {
+    pub(super) fn read_shared_tab(&self, by: &Eyes, drawn: f64, from: Option<&Sender>, which: impl Fn(&str, &Map<String, Value>) -> bool) -> Vec<String> {
+        if self.shared.get().is_none() || from.is_none_or(|f| f.from == SentFrom::Hub) { return vec![]; }
+        let Some(reader) = self.reader(by) else { return vec![] };
+        self.shared_listed(by).0.iter().filter_map(|row| {
             let id = row["room"].as_str().filter(|id| which(id, row))?;
-            let SharedRoom::Open(p, r) = rooms.lookup(id) else { return None };
+            let (rooms, SharedRoom::Open(p, r)) = self.shared_at(by, id)? else { return None };
             let at = (p, r);
-            let last = rooms.rows(&at.0, &at.1, &me, NEW, None).ok()?.0.iter().rev().find(|e| e.at as f64 <= drawn)?.n;
-            rooms.seen(&at, &me, last, &names).then(|| title(&at.0, &at.1))
+            let last = rooms.rows(&at.0, &at.1, &reader.me, NEW, None).ok()?.0.iter().rev().find(|e| e.at as f64 <= drawn)?.n;
+            rooms.seen(&at, &reader.me, last, &reader.names).then(|| title(&at.0, &at.1))
         }).collect()
     }
 
@@ -652,7 +729,7 @@ impl ChatPage {
     pub(super) fn person_writes(&self, room: &str, agents: &[String], payload: &Map<String, Value>, from: &Sender) -> (u16, Value) {
         let (rooms, (p, at), _, me) = match self.person_at(room, from) { Ok(open) => open, Err(refused) => return refused };
         let text = match visitor::his_text(payload) { Ok(text) => text.replace('\u{a0}', " "), Err(refused) => return refused };
-        let post = message(&p, &text, payload);
+        let post = message(&self.store, &p, &text, payload);
         let Post::Message { mentions, .. } = &post else { return err_json(400, "text is required") };
         if agents.is_empty() && !mentions.is_empty() { return visitor::not_his_to_call(&mentions[0], agents); }
         if let Some(refused) = self.on_his_own_plan(&from.who, agents, &agents.iter().filter(|seat| mentions.contains(seat)).collect::<Vec<_>>()) { return refused; }
@@ -680,7 +757,7 @@ impl ChatPage {
             Some(once) => once.to_owned(),
             None => match fleetd_infra::crypto::random_bytes::<16>() { Ok(b) => fleetd_infra::crypto::hex_encode(&b), Err(e) => return Some(err_json(503, e.to_string())) },
         };
-        let post = message(&p, &text, payload);
+        let post = message(&self.store, &p, &text, payload);
         let (me, fresh) = match self.signs(Some(from)).and_then(|me| Ok((me, fresh()?))) { Ok(both) => both, Err(refused) => return Some(refused) };
         let typed = Typed { to: None, from: from.clone() };
         let said = fleetd_chat::post::typed_at_home(&self.store, &me, &at.id, &text, &typed, &fresh, || {
@@ -693,7 +770,7 @@ impl ChatPage {
             Err(refused) => refused,
             Ok(entry) => {
                 let row = ChatRow { id: fleetd_chat::post::home_row_id(&me, &entry.id), ..ChatRow::new(stamp(&entry), me, text.clone()) };
-                let note = self.keep_typed(&row, &at.id, &text, Some(&typed)) + &self.posture_of(&text, Some(&typed));
+                let note = self.keep_typed(&row, &at.id, &text, Some(&typed));
                 (200, noted(json!({"ok": true, "said": format!("Posted in {}.", title(&p, &at)), "room": at.id, "id": entry.id}), note))
             }
         })
@@ -701,9 +778,23 @@ impl ChatPage {
 }
 
 /// `text` as a message of this room, an answer to the row `to` if one is given, with the agents it calls.
-fn message(p: &Project, text: &str, payload: &Map<String, Value>) -> Post {
-    let mentions = called(&p.1.calls, &fleetd_chat::address::strip_code_spans(text));
+fn message(store: &ChatStore, p: &Project, text: &str, payload: &Map<String, Value>) -> Post {
+    let mentions = called(&calls_now(store, p), &fleetd_chat::address::strip_code_spans(text));
     Post::Message { body: text.to_owned(), mentions, reply_to: trimmed_str(payload, "to").map(str::to_owned), thread: false, attachments: vec![], meld: None, from: Speaker::default() }
+}
+
+/// The words this home's agents answer to.
+fn calls_now(store: &ChatStore, p: &Project) -> fleetd_room::Calls {
+    let mut calls = p.1.calls.clone();
+    for agent in p.1.agents.iter().filter(|a| a.fleet_id == fleetd_room::LOCAL_FLEET_ID) {
+        for word in [&agent.id, &agent.name] {
+            let now = fleetd_seats::record::current_name(store.fleet_global(), &store.global_dir, (*word).to_owned());
+            if now != *word {
+                calls.entry(fleetd_room::word_key(&now)).or_insert(Some(agent.id.clone()));
+            }
+        }
+    }
+    calls
 }
 
 /// The room, and where it is when its home is far away; one beside us says nothing of that.
@@ -821,6 +912,22 @@ pub(super) fn ask_vote_html(room: &Value, may_write: bool) -> String {
     )
 }
 
+/// The same open agent card for the owner's list and for the check of its words before another person answers.
+fn agent_card(p: &Project, e: &Entry) -> Option<Value> {
+    if e.actor.sort != ActorSort::Agent { return None; }
+    let (at, room) = (card_at(e)?, p.1.rooms.iter().find(|r| Some(&r.id) == e.room_id.as_ref())?);
+    let options: Vec<Value> = e.said.choices.iter().flatten().map(|c| json!({"key": c, "label": c})).collect();
+    let asker = shown(p, &[], &e.actor);
+    // The title is read by whoever opens the page: names, and none of the words.
+    Some(json!({"id": card_id(p, e, &at), "rev": at.revision, "ts": stamp(e), "status": "open", "asker": asker,
+        "title": format!("{asker} asks in the room {}", room.name), "context": e.said.body, "options": options,
+        "project": p.1.name, "shared": true, "device_required": true}))
+}
+
+fn everyday(p: &Project, e: &Entry) -> bool {
+    agent_card(p, e).is_some_and(|card| card.as_object().is_some_and(fleetd_chat::owner_cards::answered_from_afar))
+}
+
 fn card_at(e: &Entry) -> Option<CardAt> { Some(CardAt { card_id: e.adds.card_id.clone().filter(|_| e.said.kind == Kind::Card)?, revision: e.adds.revision? }) }
 
 fn card_id(p: &Project, e: &Entry, at: &CardAt) -> String { format!("{CARD}{}:{}:{}", p.0, e.room_id.as_deref().unwrap_or(""), at.card_id) }
@@ -865,8 +972,9 @@ fn calls<'a>(rows: &'a [Entry], name_of: &impl Fn(&str) -> Option<&'a str>) -> B
                 WorkItem::Closed { id, .. } => {
                     // The kind of the row that closes tells the two cases apart, never its words: an agent that answered
                     // leaves the call as it is; one that closed it without an answer is said to have not answered here.
+                    // New words for the question, or none, end the call too: that is the asker's doing.
                     if let Some((n, _, name, _)) = open.remove(id) {
-                        if !matches!(e.said.kind, Kind::Message | Kind::Answer) {
+                        if !matches!(e.said.kind, Kind::Message | Kind::Answer | Kind::Edit | Kind::Delete) {
                             under.entry(n).or_default().push(json!({"note": format!("{name} did not answer")}));
                         }
                     }
@@ -895,7 +1003,7 @@ fn card_under(e: &Entry, rows: &[Entry], p: &Project, reader: &Reader) -> Option
     let answer = rows.iter().find(|r| r.said.kind == Kind::Answer && r.said.card_id.as_ref() == Some(&at.card_id));
     Some(match (now, answer) {
         (_, Some(r)) => json!({"note": format!("{} answered: {}", if reader.wrote(r) { "You" } else { &r.actor.name }, r.said.choice.as_deref().unwrap_or("?"))}),
-        (Some(now), None) if now == at => json!({"id": card_id(p, e, &at), "rev": at.revision, "who": shown(p, &[], &e.actor), "options": e.said.choices}),
+        (Some(now), None) if now == at => json!({"id": card_id(p, e, &at), "rev": at.revision, "who": shown(p, &[], &e.actor), "options": e.said.choices, "read_only": !reader.is_owner() && !everyday(p, e)}),
         (Some(_), None) => json!({"note": "The question was changed since."}),
         (None, None) => json!({"note": "Closed."}),
     })
@@ -915,6 +1023,7 @@ pub(super) fn under_html(under: &Value, may: bool) -> String {
                 None => format!("<small>{}</small>", esc(note)),
             };
         };
+        let may = may && !truthy(part.get("read_only"));
         let options: String = options.iter().filter_map(Value::as_str).map(|c| {
             let c = esc(c);
             if may { format!(r#"<li><button type="button" data-decide="verdict" data-choice="{c}">{c}</button></li>"#) } else { format!("<li>{c}</li>") }
@@ -932,6 +1041,33 @@ fn span(minutes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ask_by_the_new_name_calls_the_agent_the_home_still_lists_under_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("shared-calls-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (global, front) = (dir.join("global"), dir.join("front"));
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        std::fs::write(
+            global.join(".state/actors.json"),
+            r#"{"by_name":{"old-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}"#,
+        )
+        .unwrap();
+        let store = ChatStore::new(dir.join("chat"), &front).with_settings_root(&global);
+        let home: Home = serde_json::from_value(json!({
+            "id": "home", "team_id": "t", "name": "home", "rooms": [],
+            "agents": [{"id": "old-seat", "name": "old-seat", "fleet_id": "local"}],
+            "calls": {"old-seat": "old-seat"}, "cards": [], "head": 0, "start": 0,
+        }))
+        .unwrap();
+        let p: Project = Arc::new(("home".to_owned(), home));
+        let Post::Message { mentions, .. } = message(&store, &p, "@new-seat how goes it?", &Map::new()) else { panic!("a message") };
+        assert_eq!(mentions, vec!["old-seat".to_owned()], "the ask by the new name calls the agent the project lists");
+        let Post::Message { mentions, .. } = message(&store, &p, "@ghost-seat how goes it?", &Map::new()) else { panic!("a message") };
+        assert!(mentions.is_empty(), "a name nobody holds calls nobody");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn vote_there_link_only_accepts_http_or_https_urls() {

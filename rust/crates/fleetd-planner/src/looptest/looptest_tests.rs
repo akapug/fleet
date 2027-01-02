@@ -168,7 +168,6 @@ fn a_meter_wrong_for_days_does_not_become_its_own_usual() {
     assert!(blamed.is_none(), "a usual cost within the factor is not the reason: {}", blamed.unwrap().1.said());
 }
 
-/// danger: false-green: a restart in a long open stretch finds the row of its first hour; one closed reading then would note
 /// the wrong meter's cost as the yardstick.
 #[test]
 fn a_restart_while_open_notes_nothing_at_the_first_closed_reading() {
@@ -212,7 +211,7 @@ fn a_projects_name_inside_another_path_is_not_the_project() {
     let scope = |homed: bool| Scope { projects: vec!["acme".into()], seats: vec!["acme-claude".into()], paths: Arc::new(paths.clone()), homed };
     let theirs = ["-srv-dev-acme-community", "-srv-dev-acme-community-app", "-srv-dev-acme-community-wt-lane-1", "-srv-dev-other-wt-seats-acme-claude",
                   "acme-claude", "-tmp-claude-1000--srv-dev-acme-community-0a1b"];
-    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demowb-claude", "acme-claude-2", ""];
+    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demoxb-claude", "acme-claude-2", ""];
     for (places, own) in [(&theirs[..], true), (&not[..], false)] {
         for place in places {
             assert!(scope(true).holds(place) == own && scope(false).holds(place) != own, "{place}");

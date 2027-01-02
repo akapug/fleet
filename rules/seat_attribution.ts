@@ -9,8 +9,8 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "costly",
   facts: [
-    "setting:judge.attribution_mode", "seat.chat_name", "git.push_words", "setting:judge.attribution_git_seconds",
-    "git.published_tips", "git.rev_parse", "setting:judge.attribution_max_commits", "setting:judge.attribution_marks",
+    "setting:judge.attribution_mode", "seat.chat_name", "git.push_words",
+    "git.published_tips", "git.rev_parse", "setting:judge.attribution_marks",
     "setting:judge.attribution_models", "git.scan_commits", "git.other_remote_tips", "git.fork_parent",
   ],
 };
@@ -18,8 +18,8 @@ export const descriptor: RungDescriptor = {
 const MODE_KEY = "judge.attribution_mode";
 const MARKS_KEY = "judge.attribution_marks";
 const MODELS_KEY = "judge.attribution_models";
-const MAX_KEY = "judge.attribution_max_commits";
-const SECONDS_KEY = "judge.attribution_git_seconds";
+const SECONDS = 3.0;
+const MAX_COMMITS = 200;
 const DESTINATION_OPTIONS: readonly string[] = ["--repo", "--receive-pack", "--exec", "--upload-pack"];
 /* * GIT_ assignments that pick only which config FILES git reads. The fleet contract runs git with GIT_CONFIG_GLOBAL=/dev/null,
  * and every git fact here already reads with it (facts/git.rs), so the destination's live refs still prove what it holds
@@ -35,26 +35,6 @@ const PY_LINES = /\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]/;
 const ABSTAIN: Verdict = { kind: "abstain" };
 /** `_published_tips`' answer when the destination cannot be read: no commit is taken as published. */
 const UNREAD: PublishedTips = { ok: false, commits: [], target: null, destination: null };
-
-/** Python's int() of a setting value: a number truncates toward zero, a string of digits parses, anything else throws. */
-function pyInt(value: Json, key: string): number {
-  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "string" && /^[\t-\r\x1c-\x20\x85\xa0]*[+-]?[0-9]+(?:_[0-9]+)*[\t-\r\x1c-\x20\x85\xa0]*$/.test(value)) {
-    return Number(value.replace(/[^0-9+-]/g, ""));
-  }
-  throw new TypeError(key + " is not an integer: " + JSON.stringify(value));
-}
-
-/** Python's float() of a setting value: a number, a bool, or a decimal string; anything else throws. */
-function pyFloat(value: Json, key: string): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "string" && /^[\t-\r\x1c-\x20\x85\xa0]*[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[\t-\r\x1c-\x20\x85\xa0]*$/.test(value)) {
-    return Number(value.replace(PY_STRIP, ""));
-  }
-  throw new TypeError(key + " is not a number: " + JSON.stringify(value));
-}
 
 /** Python's str.splitlines(): no trailing empty line, and "" has none. */
 function splitlines(text: string): string[] {
@@ -125,7 +105,7 @@ function publishedTips(host: Host, push: GitPush, at: string): PublishedTips {
   if (push.assigns.some((name) => name.startsWith("GIT_") && !CONFIG_FILE_ASSIGNS.includes(name))) return UNREAD;
   const target = push.positional.length > 0 ? push.positional[0].text : null;
   if (target !== null && target.startsWith("-")) return UNREAD;
-  const seconds = pyFloat(host.fact("setting", SECONDS_KEY), SECONDS_KEY);
+  const seconds = SECONDS;
   const said = object(host.fact("git.published_tips", { at, target, seconds }) as unknown as Json, "git.published_tips is not an answer");
   if (typeof said.ok !== "boolean" || (said.target !== null && typeof said.target !== "string") ||
       (said.destination !== null && typeof said.destination !== "string")) {
@@ -172,7 +152,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
     const { ok, commits: published, target, destination } = publishedTips(host, c, at);
     const revs: string[] = [];
     let unnamed = false;
-    const seconds = pyFloat(host.fact("setting", SECONDS_KEY), SECONDS_KEY);
+    const seconds = SECONDS;
     for (const w of c.positional.slice(1)) {
       if (w.dynamic || w.glob) {
         unsure = true;
@@ -206,7 +186,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
       continue;
     }
     if (revs.length === 0) revs.push("HEAD");
-    const cap = pyInt(host.fact("setting", MAX_KEY), MAX_KEY);
+    const cap = MAX_COMMITS;
     const marks = host.fact("setting", MARKS_KEY);
     const models = host.fact("setting", MODELS_KEY);
     let scan = scanned(host.fact("git.scan_commits", { at, revs, excluded: published, cap, seconds, marks, models }));

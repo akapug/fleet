@@ -1,11 +1,10 @@
 
-use crate::rows::{read_checked, Checked};
+use crate::rows::{read_checked_render, Checked};
 use crate::store::{slug, ChatStore};
 use crate::viewer::{Eyes, Viewer};
 use fleetd_infra::time::parse_ts_epoch;
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::PathBuf;
@@ -55,15 +54,6 @@ pub fn mark_path(store: &ChatStore, room: &str, whose: &Viewer) -> PathBuf { sto
 /// What ends the name of his mark's file.
 pub fn suffix(whose: &Viewer) -> String { whose.key().map_or_else(|| SUFFIX.to_owned(), |key| format!(".read.{key}")) }
 
-/// The rooms of `rooms` that `whose` has a mark in: one listing of the chat folder, matched on the mark's file name.
-pub fn marked(store: &ChatStore, rooms: &[String], whose: &Viewer) -> BTreeSet<String> {
-    let suffix = suffix(whose);
-    let Ok(entries) = std::fs::read_dir(&store.chat_dir) else { return BTreeSet::new() };
-    let names: BTreeSet<String> = entries
-        .filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(suffix.as_str()).map(str::to_owned))
-        .collect();
-    rooms.iter().filter(|r| names.contains(&slug(r))).cloned().collect()
-}
 
 pub fn cursor(store: &ChatStore, room: &str, src: &Checked, whose: &Viewer) -> usize {
     let Some(st) = read_mark(store, room, whose) else { return 0 };
@@ -76,7 +66,7 @@ pub fn cursor(store: &ChatStore, room: &str, src: &Checked, whose: &Viewer) -> u
 /// What landed past the mark of `whose` in `room` (read from `src`, or the room's file), or None when it cannot be read.
 pub fn unread(store: &ChatStore, room: &str, cap: usize, by: &Eyes, src: Option<&Checked>) -> Option<Unread> {
     let owned;
-    let src = match src { Some(s) => s, None => { owned = read_checked(store, room); &owned } };
+    let src = match src { Some(s) => s, None => { owned = read_checked_render(store, room); &owned } };
     if src.fault.as_deref() == Some("unreadable") { return None; }
     let heard = by.since(room).map_or(0, |_| src.rows.partition_point(|row| !by.hears(room, row.get("ts").and_then(Value::as_str).unwrap_or(""))));
     let (start, total) = (cursor(store, room, src, &by.whose).max(heard), src.total());
@@ -167,7 +157,7 @@ pub fn heard_marks(global_dir: &std::path::Path) -> (Vec<(String, i64, bool)>, O
 /// Move the mark of `whose` on to the first `drawn` rows of the room, the ones his page had, or to its end without one; never
 /// back. -> (room, rows now read), or None when the room cannot be read.
 pub fn mark_read(store: &ChatStore, room: &str, drawn: Option<usize>, whose: &Viewer) -> std::io::Result<Option<(String, usize)>> {
-    let src = read_checked(store, room);
+    let src = read_checked_render(store, room);
     if src.fault.as_deref() == Some("unreadable") { return Ok(None); }
     let read = drawn.map_or(src.total(), |n| n.max(cursor(store, room, &src, whose)).min(src.total()));
     let rid = src.rows[..read].last().and_then(|r| r.get("id")).and_then(Value::as_str);

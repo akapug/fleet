@@ -352,16 +352,12 @@ impl HooksDuty {
                 render_cfg.json_deny_pretool = true;
             }
         }
-        if canonical_event == Event::PreToolUse && hook_call.helper().is_none() {
-            if let Some(session) = norm_payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                let config = self.host.config();
-                let settings = self.host.live_settings();
-                let seat = || self.resolve_seat(call, &norm_payload, proved);
-                let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-                if let Some(line) = crate::watchrenew::note(&config.global_dir, config.front_state_root(), session, &settings, now, &seat) {
-                    evaluated.judgment.notes.push(line);
-                }
-            }
+        // The turn's last command: its Stop is asked now, because Claude Code asks none on a turn ended here (crate::turnend).
+        let ended = (canonical_event == Event::PostToolUse && adapter.or(imported).is_none() && evaluated.stop_halt.is_none() && hook_call.helper().is_none())
+            .then(|| self.turn_ends(call, &norm_payload, &evaluated.judgment.notes, &chat_dir))
+            .flatten();
+        if ended.as_ref().is_some_and(|e| e.goes_on.is_none()) {
+            evaluated.stop_halt = Some(".".to_owned());
         }
         // Every lane has spoken: the answer is held to what its harness hands the model (crate::answer_limit).
         let harness = adapter.map_or(crate::answer_limit::CLAUDE, |kind| kind.name());
@@ -388,6 +384,9 @@ impl HooksDuty {
             }
         } else {
             evaluated.judgment.notes.extend(staged);
+        }
+        if let Some(why) = ended.as_ref().and_then(|e| e.goes_on.clone()) {
+            evaluated.judgment.notes.push(why);
         }
         let mut rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
         if canonical_event == Event::Stop && !rendered.denied {
@@ -541,7 +540,7 @@ impl HooksDuty {
         } else {
             Vec::new()
         };
-        let token = self.commit_policy(
+        let token = match self.commit_policy(
             call,
             canonical_event,
             norm_payload,
@@ -554,7 +553,36 @@ impl HooksDuty {
             after,
             evaluated.friction,
             Carried { chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint, held_notes },
-        );
+        ) {
+            Ok(token) => token,
+            Err(why) => {
+                eprintln!("owner words: {why}");
+                return Ok(json!({"action":"", "exit":2, "call_id":evaluated.call_id,
+                    "stderr":"Fleet could not save your message to disk. Check the owner record and retry."}));
+            }
+        };
+
+        if let Some(ended) = ended {
+            // The turn's end is the last thing its observers hear of it, after the command that ended it.
+            if ended.goes_on.is_none() {
+                let stop = crate::payload::Payload::from(ended.stop);
+                if let Some(observer) = &self.observer {
+                    let seat = self.resolve_seat(call, &stop, proved);
+                    self.observe(observer, call, Event::Stop, &stop, seat.as_deref(), None);
+                }
+                if let Some(on_event) = &self.event_observer {
+                    on_event(Event::Stop.as_str(), &stop);
+                }
+            }
+            // Its Stop is settled with this answer, and dropped with it.
+            if let (Some(outer), Some(stop)) = (&token, ended.settle) {
+                let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+                if ends.len() >= self.config.settle_held_cap.max(1) {
+                    ends.pop_first();
+                }
+                ends.insert(outer.clone(), stop);
+            }
+        }
 
         let mut out = Map::new();
         out.insert("action".to_string(), Value::String(action));
@@ -569,6 +597,73 @@ impl HooksDuty {
             out.insert(SETTLE.to_string(), Value::String(token));
         }
         Ok(Value::Object(out))
+    }
+
+    /// The Stop of a turn whose last command asks for its end (crate::turnend); None where nothing asks, where words that
+    /// may be the owner's stand without an answer, and where this answer hands the agent something it has to read.
+    fn turn_ends(&self, call: &DutyCall<'_>, payload: &Object, notes: &[String], chat_dir: &std::path::Path) -> Option<Ended> {
+        use crate::turnend::{self, Asked};
+        if payload.get("agent_id").is_some_and(json::truthy) {
+            return None;
+        }
+        let session = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let settings = self.host.live_settings();
+        if !turnend::on(&settings) {
+            return None;
+        }
+        let waiting = || self.turn_end_waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let config = self.host.config();
+        let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+        let refused_before = match tool {
+            "Bash" => match turnend::asked(&turnend::written(&config.state_root, payload)?) {
+                Asked::No => return None,
+                Asked::Hidden(why) => return Some(Ended::going_on(format!("[fleet] This turn goes on: {why}."))),
+                Asked::End if turnend::inside_script(payload) => {
+                    waiting().mark_script(session, payload);
+                    return None;
+                }
+                Asked::End => waiting().refused(session, payload),
+            },
+            "Poll" | "REPL" => waiting().take_script(session, payload)?,
+            _ => return None,
+        };
+        if turnend::hands_rows(notes) || turnend::brings_more(payload) {
+            return None;
+        }
+        let seat = self.resolve_seat(call, payload, call.seat());
+        // Check before asking Stop: its second refusal is deliberately waived, even when no reply has gone out.
+        let Some(turn) = crate::settle::owner_provenance::StopTurn::read(payload, &settings)
+            .filter(|t| t.answered() || t.restartable(&config.global_dir, &settings)) else {
+            return Some(Ended::going_on("[fleet] This turn goes on: its words may be the owner's, and no answer stands in it yet. Answer them in full, then end it the same way.".to_owned()));
+        };
+        let store = || fleetd_chat::store::resolve_chat_store(&config.global_dir, Some((chat_dir, config.front_state_root())));
+        if let Some(id) = seat.as_deref().and_then(|name| turn.unanswered_chat(name, store)) {
+            return Some(Ended::going_on(format!("[fleet] This turn goes on: the owner's chat row {id} has no answer. Reply to that row or answer in full here, then end the turn.")));
+        }
+        if turnend::has_goal(&config.global_dir, &settings, payload, session)
+            && !seat.is_some_and(|seat| turnend::watched(&config.global_dir, &seat, &self.proc_root))
+        {
+            return Some(Ended::going_on(turnend::GOAL_LIES_STILL.to_owned()));
+        }
+        let stop = turnend::stop_payload(payload, refused_before);
+        let mut request = call.request.clone();
+        request.remove("attempt");
+        request.insert("event".into(), json!(Event::Stop.as_str()));
+        request.insert("payload".into(), Value::Object(stop.clone()));
+        // A Stop nobody could answer ends nothing: the agent ends the turn itself, as before.
+        let answer = self.handle_policy(&DutyCall { request: &request, op: call.op, caller: call.caller, roster: call.roster, deadline: call.deadline }).ok()?;
+        let text = |key: &str| answer.get(key).and_then(Value::as_str).unwrap_or("");
+        let held = turnend::held(text("action"), text("stderr"), answer.get("exit").and_then(Value::as_i64).unwrap_or(0));
+        if held.is_some() {
+            waiting().mark_refused(session, payload);
+        } else {
+            waiting().clear(session);
+        }
+        Some(Ended {
+            goes_on: held.map(|why| format!("[fleet] This turn goes on: {why}")),
+            settle: answer.get(SETTLE).and_then(Value::as_str).map(str::to_owned),
+            stop,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -586,28 +681,24 @@ impl HooksDuty {
         after: Vec<crate::effects::ValidatedEffect>,
         friction: crate::settle::friction::Tally,
         carried: Carried,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, String> {
         // The answer-commit records are written now; the after-work is staged, never run here: the front settles it once
         // it has written this answer, and drops it when the write fails (Duty::settled). A body that ends past its
         // deadline was already answered hook_deadline, so it commits, observes, and stages nothing — except rolling back
         // any `answer_held` notes that `answer_limit::fit` already took or prepared for delivery on this call.
-        if call.left().is_zero() {
+        let rollback = |after: &[crate::effects::ValidatedEffect]| {
             let env = self.record_env();
             for effect in after.iter().filter(|e| e.op == crate::answer_limit::HELD) {
                 crate::answer_limit::settle(env.state_root, effect);
             }
-            return None;
+        };
+        if call.left().is_zero() {
+            rollback(&after);
+            return Ok(None);
         }
-        Some({
+        Ok(Some({
             let refused = if exit == 2 { Some(stderr.to_string()) } else { denied(action) };
             let seat = self.resolve_seat(call, &norm_payload, proved);
-            // The seat's event goes to its observer (a hand-over: the memo writer runs on its own thread, after this answer).
-            if let Some(observer) = &self.observer {
-                self.observe(observer, call, canonical_event, &norm_payload, seat.as_deref(), refused.clone());
-            }
-            if let Some(on_event) = &self.event_observer {
-                on_event(canonical_event.as_str(), &norm_payload);
-            }
             let at = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
             let settlement = Settlement {
                 call_id,
@@ -625,9 +716,26 @@ impl HooksDuty {
                 canonical: crate::settle::runtime_session::canonical_of(call.caller),
                 held_notes: carried.held_notes,
             };
+            // Settlement runs after the answer is written. A verified owner message must
+            // already be on disk at that point, not just queued for after-work.
+            if canonical_event == Event::UserPromptSubmit && !denied_flag && !crate::settle::blocks(action, exit) {
+                let live_settings = self.host.live_settings();
+                let env = crate::settle::record::Env { settings: &live_settings, ..self.record_env() };
+                if let Err(why) = crate::settle::ownerwords::record(&env, &settlement, false) {
+                    rollback(&settlement.after);
+                    return Err(why);
+                }
+            }
+            // The seat's event goes to its observer (a hand-over: the memo writer runs on its own thread, after this answer).
+            if let Some(observer) = &self.observer {
+                self.observe(observer, call, canonical_event, &settlement.payload, seat.as_deref(), refused.clone());
+            }
+            if let Some(on_event) = &self.event_observer {
+                on_event(canonical_event.as_str(), &settlement.payload);
+            }
             crate::settle::committed(&self.record_env(), &settlement);
             self.stage(settlement, seat, refused, carried.hint)
-        })
+        }))
     }
 
     /// Hold one answer's settlement until the front has tried to write it; the token goes in the answer.
@@ -833,8 +941,19 @@ impl HooksDuty {
         let live_settings = self.host.live_settings();
         let env = crate::settle::record::Env { settings: &live_settings, ..self.record_env() };
         let part = fleetd_infra::dutyio::Part::new("settle:after");
-        crate::settle::after(&env, settlement);
+        let turn_closed = crate::settle::after(&env, settlement);
         drop(part);
+        if turn_closed || (settlement.event == Event::StopFailure && !settlement.payload.get("agent_id").is_some_and(crate::facts::truthy)) {
+            if let Some(chat) = self.host.config().chat.as_ref() {
+                if let Some(who) = seat.or(settlement.canonical.as_deref()).or(settlement.chat_name.as_deref()) {
+                    let current = fleetd_seats::record::current_name(env.global_dir, env.state_root, who.to_owned());
+                    chat.0.notify_idle(&current);
+                    if current != who {
+                        chat.0.notify_idle(who);
+                    }
+                }
+            }
+        }
         crate::settle::notary::record(env.global_dir, &live_settings, settlement, seat);
         let part = fleetd_infra::dutyio::Part::new("settle:record");
         let record = crate::settle::record::with_git_bin(
@@ -963,4 +1082,18 @@ impl HooksDuty {
         Ok(json!({}))
     }
 
+}
+
+/// A turn's Stop, asked with the command that ends it.
+struct Ended {
+    /// What keeps the turn open, told beside the command; None: it ends.
+    goes_on: Option<String>,
+    settle: Option<String>,
+    stop: Object,
+}
+
+impl Ended {
+    fn going_on(why: String) -> Self {
+        Self { goes_on: Some(why), settle: None, stop: Object::new() }
+    }
 }

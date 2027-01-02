@@ -158,6 +158,8 @@ pub struct HooksDutyConfig {
     pub default_deadline_s: f64,
     /// Each event's body budget in seconds (`fleetd.hook_policy_seconds`).
     pub event_deadlines_s: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub client_patience_ms: BTreeMap<String, u64>,
     /// `fleetd.hook_answer_margin_ms`: how far under the caller's patience ([`PATIENCE_ENV`]) the body is held.
     #[serde(default = "default_answer_margin_ms")]
     pub answer_margin_ms: u64,
@@ -192,6 +194,7 @@ impl Default for HooksDutyConfig {
         Self {
             default_deadline_s: DEFAULT_EVENT_DEADLINE_SECS,
             event_deadlines_s: BTreeMap::new(),
+            client_patience_ms: BTreeMap::new(),
             answer_margin_ms: DEFAULT_ANSWER_MARGIN_MS,
             served_events,
             max_inflight: DEFAULT_MAX_INFLIGHT,
@@ -212,6 +215,9 @@ impl HooksDutyConfig {
     pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
         Self {
             event_deadlines_s: policy_seconds(settings),
+            client_patience_ms: fleetd_seats::seathooks::client_patience_ms(
+                &settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
             ..Self::default()
         }
     }
@@ -222,7 +228,8 @@ impl HooksDutyConfig {
             .and_then(|env| env.get(PATIENCE_ENV))
             .and_then(Value::as_str)
             .and_then(|ms| ms.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0);
+            .filter(|ms| *ms > 0)
+            .or_else(|| self.client_patience_ms.get(event.as_str()).copied());
         match patience {
             Some(ms) => policy.min(Duration::from_millis(ms.saturating_sub(self.answer_margin_ms))),
             None => policy,
@@ -260,6 +267,9 @@ pub struct HooksDuty {
     after_seen: Mutex<RingSet>,
     /// Answers staged until the front has tried to write them (`Duty::settled`), oldest first, under their tokens.
     staged: Mutex<VecDeque<StagedEntry>>,
+    /// The Stop asked with a turn's last command, under that answer's token: settled with it (crate::turnend).
+    ends: Mutex<BTreeMap<String, String>>,
+    turn_end_waiting: Mutex<crate::turnend::Waiting>,
     inflight: AtomicUsize,
     /// The front's state root, where the client keeps its NO ANSWER rows (`fleet hooks unanswered`); the global dir
     /// until the composition names it.
@@ -981,7 +991,7 @@ impl HooksDuty {
 
     /// Open against the running fleetd release, not the mutable current-release pointer.
     pub fn open_in_release(global_dir: &Path, release_root: Option<&Path>) -> Result<Self, String> {
-        Self::open_composed(global_dir, release_root, None, None, Vec::new())
+        Self::open_composed(global_dir, release_root, None, None, Vec::new(), None)
     }
 
     /// [`Self::open_in_release`] as the front composes it: the chat duty's tool-boundary delivery
@@ -993,6 +1003,7 @@ impl HooksDuty {
         chat: Option<crate::chatdelivery::ChatSeam>,
         session_start: Option<crate::sessionstart::SessionStartSeams>,
         facts: Vec<(String, crate::facts::ExternalFact)>,
+        limits: Option<crate::quickjs::QuickJsLimits>,
     ) -> Result<Self, String> {
         let mut chain_cfg = ChainConfig::for_global(global_dir).with_release_root(release_root);
         chain_cfg.rules_dir = resolve_rules_dir(global_dir, &chain_cfg.settings, release_root);
@@ -1000,6 +1011,9 @@ impl HooksDuty {
         chain_cfg.session_start = session_start;
         chain_cfg.external_facts = facts;
         chain_cfg.environ = own_environ(&fleetd_infra::fabhome::process_env);
+        if let Some(limits) = limits {
+            chain_cfg.quickjs_config.limits = limits;
+        }
         let duty_cfg = HooksDutyConfig::from_settings(&chain_cfg.settings);
         Self::with_config(chain_cfg, duty_cfg)
     }
@@ -1047,6 +1061,8 @@ impl HooksDuty {
             stats: Mutex::new(StatsInner::default()),
             after_seen: Mutex::new(RingSet::default()),
             staged: Mutex::new(VecDeque::new()),
+            ends: Mutex::new(BTreeMap::new()),
+            turn_end_waiting: Mutex::default(),
             inflight: AtomicUsize::new(0),
             state_root: None,
             holds: None,
@@ -1117,7 +1133,7 @@ use harness::*;
 use stats::*;
 
 pub(crate) use harness::process_age_s;
-pub use stats::{CLIENT_MAX_BIRTHS_KEY, DEFAULT_CLIENT_MAX_BIRTHS, RECENT_WALLS};
+pub use stats::{DEFAULT_CLIENT_MAX_BIRTHS, RECENT_WALLS};
 pub(crate) use stats::token_budget;
 pub(crate) use harness::Carried;
 

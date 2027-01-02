@@ -344,10 +344,6 @@ fn power_change(reason: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn held_power(row: &Value) -> Option<&'static str> {
-    Node::new(row).holds().iter().find_map(|h| power_change(sv(h, "reason")))
-}
-
 fn node_press(n: &Node) -> String {
     let freeable = n.holds().iter().any(|h| matches!(sv(h, "source"), "maint" | "red"));
     let down = n.up() && n.row["power_bound"].as_bool() != Some(false);

@@ -265,7 +265,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: version_waits spawns uncached `git rev-list` on every prompt/board/width call across 9 callers (width-note 66.5 MiB)
+    // danger: revert: version_waits spawns uncached `git rev-list` on every prompt/board/width call across 9 callers (width-note 66.5 MiB)
     #[test]
     fn version_waits_reuses_revlist_cache_across_warm_calls_and_invalidates_on_live_advance() {
         use std::os::unix::fs::symlink;

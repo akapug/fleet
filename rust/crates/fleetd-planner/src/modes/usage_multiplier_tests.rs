@@ -389,7 +389,6 @@ fn a_reading_landing_right_on_the_multiplier_end_skips_the_jump_on_either_side_a
     assert!(got_unk["why"].as_str().unwrap_or_default().contains("usage multiplier end"), "{got_unk}");
 }
 
-// danger: stuck: masked Claude pools carry measured_key(email) with no member_logins, so missing that drop runs a member into the post-promo wall.
 #[test]
 fn a_masked_claude_pool_matches_member_email_word_in_multiplier_drop() {
     let key = crate::publisher::measured_key("a@example.com");
@@ -406,7 +405,6 @@ fn a_masked_claude_pool_matches_member_email_word_in_multiplier_drop() {
     assert!((other - boosted).abs() < 1e-9, "other email must not debit masked Claude pool: {other} vs {boosted}");
 }
 
-// danger: stuck: email-scoped antigravity multiplier ends must skip the xN drop in joint_pace or autoswitch reads a false 24h burn spike.
 #[test]
 fn agy_joint_pace_skips_the_jump_for_an_email_scoped_multiplier_word() {
     let t_end = NOW - 12.0 * HOUR;
@@ -437,7 +435,6 @@ fn agy_joint_pace_skips_the_jump_for_an_email_scoped_multiplier_word() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// danger: stuck: email-scoped antigravity multiplier ends must skip the xN drop in weekly_marginal_burn or lane-width fits corrupt.
 #[test]
 fn weekly_marginal_burn_skips_the_jump_for_an_email_scoped_multiplier_word() {
     let (t_end, start, step_h) = (NOW - 5.0 * HOUR, NOW - 14.0 * HOUR, 0.25_f64);

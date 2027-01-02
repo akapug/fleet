@@ -9,7 +9,7 @@ rquickjs-sys = { path = "patched/rquickjs-sys" }
 serde_json = { path = "patched/serde_json" }
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -21,14 +21,14 @@ once_cell = { version = "=1.21.4", default-features = false, features = ["std"] 
 regex-lite = "=0.1.9"
 # Unified rusqlite feature set across the workspace (backup + limits + hooks) so `-p` builds reuse the `--workspace` warm slot.
 rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
-rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }
-ruzstd = { version = "=0.8.3", default-features = false, features = ["std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # rc: unified here once for every crate (fleetd-tasks serializes Arc/Rc); prevents serde hash splits on `-p` builds.
 serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: an exact float parse, so a record read and rewritten keeps every float it does not own to the bit
 # (measured on duty 8's custody book: 2,543 of 20,000 wall-clock ends drifted one read and write without it; tooth
 # fleetd-tasks tests/custody.rs a_wall_clock_end_reads_back_to_the_bit). Unified here once across every crate.
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 toml = "=0.8.23"
 
 # Test and dev builds carry no debug info and no symbol names ([profile.dev] below). A panic still prints its

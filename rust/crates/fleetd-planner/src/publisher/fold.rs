@@ -655,7 +655,6 @@ mod recent_pace_tests {
         if h >= 3.5 { 0.0 } else if h >= 0.6 { 20.0 * (3.5 - h) / 2.9 } else { 20.0 + 4.0 * (0.6 - h) / 0.6 }
     }
 
-    // danger: stuck: seats stop at a wall the board called three days away.
     #[test]
     fn a_burst_after_a_slow_day_lasts_at_its_recent_pace_and_says_both() {
         // The tooth: the 24h pace alone (the board before this) read the same member as lasting days.

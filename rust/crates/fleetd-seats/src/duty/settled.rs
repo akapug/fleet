@@ -13,9 +13,7 @@ const USAGE: &str = "usage: fleet seat settled [<seat>] [--json]
 What you settled with the owner (one line each with the day), carried word for word through every compaction and fold.
 --date defaults to today's UTC date (YYYY-MM-DD). Change a line in place with `set N` when he corrects it.";
 
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use crate::pytext::one_line;
 
 fn today_utc() -> String {
     UtcTimestamp::now().map(UtcTimestamp::format_utc_date).unwrap_or_default()

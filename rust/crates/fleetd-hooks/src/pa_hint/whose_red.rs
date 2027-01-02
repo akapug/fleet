@@ -133,6 +133,13 @@ pub(super) fn owner(config: &crate::chains::ChainConfig, caller: &BTreeMap<Strin
     (seat || here()).then_some(Own { seat, tip })
 }
 
+/// Starts the whole read of the landing engine's logs, each on its own thread, so that the first red after a start of the front finds them held.
+pub(crate) fn warm(config: &crate::chains::ChainConfig) {
+    for log in Records::place(config).into_iter().flat_map(|records| records.engine) {
+        heard::start_read(&log);
+    }
+}
+
 /// The line for `tests`, or None when no record speaks of any of them. `told` is the test whose failure the note shows. `job` is the fab job that failed them; None with
 /// `no_job` unset when the call names several and none is known to be the one.
 #[allow(clippy::too_many_arguments)]
@@ -180,6 +187,11 @@ fn go_package(test: &str) -> Option<&str> {
 fn part_matches_file(part: &str, file: &str, is_go: bool) -> bool {
     let has = |p: &str| file.starts_with(&format!("{p}/")) || file.contains(&format!("/{p}/"));
     has(part) || (is_go && part == "kept-client" && (has("go/client") || has("go/kept-client")))
+}
+
+/// Whether two parts of the project overlap: one is the other, or one is a folder of the other.
+fn overlaps(part: &str, other: &str) -> bool {
+    part == other || part.starts_with(&format!("{other}/")) || other.starts_with(&format!("{part}/"))
 }
 
 /// The function: a Rust test's last segment, a Go test's name without its subtest.
@@ -371,11 +383,11 @@ impl Records {
         named
     }
 
-    /// What landed: the commit, the author, the task.
-    fn lands(&self) -> Vec<(String, String, u32)> {
+    /// What landed: the commit, the author, the task, and the parts of the project its own files stand in.
+    fn lands(&self) -> Vec<(String, String, u32, Vec<String>)> {
         let mut lands = Vec::new();
         for log in &self.engine {
-            heard::with(log, |index| lands.extend(index.lands().map(|(sha, who, task)| (sha.to_owned(), who.to_owned(), task))));
+            heard::with(log, |index| lands.extend(index.lands().map(|(sha, who, task, parts)| (sha.to_owned(), who.to_owned(), task, parts.iter().map(|p| p.to_string()).collect()))));
         }
         lands
     }
@@ -522,6 +534,26 @@ fn environ(config: &crate::chains::ChainConfig, key: &str) -> Option<String> {
     config.environ.get(key).cloned().or_else(|| fleetd_infra::fabhome::process_env(key))
 }
 
+/// The part of the project a file stands in, as `Touched::parts` names it: for a Rust source, the folder of its crate
+/// (`rust/crates/tasks` for a file under `rust/crates/tasks/`), else the file's own folder. None: no parent, and the
+/// reader keeps its present words.
+fn part_of(file: &str) -> Option<String> {
+    let parent = Path::new(file).parent()?;
+    if file.ends_with(".rs") {
+        let comps: Vec<_> = parent.components().collect();
+        if let Some(at) = comps.iter().position(|c| c.as_os_str() == "crates") {
+            if comps.get(at + 1).is_some() {
+                let mut crate_path = PathBuf::new();
+                for c in &comps[..at + 2] {
+                    crate_path.push(c.as_os_str());
+                }
+                return Some(crate_path.display().to_string());
+            }
+        }
+    }
+    Some(parent.display().to_string())
+}
+
 /// fab's record of `job`, asked from `dir`. A fab that is slow, away or refuses is no answer. It answers for a job of any
 /// project.
 fn job_record(config: &crate::chains::ChainConfig, dir: &Path, job: &str, until: Instant) -> Option<Value> {
@@ -607,7 +639,7 @@ fn read(config: &crate::chains::ChainConfig, records: &Records, tree: &Tree, tes
         let said = |green: bool| heard.iter().filter(move |h| h.green == Some(green)).map(|h| (h.sha.clone(), h.at));
         let red_on_main = || {
             // Only a red the tree holds, and only while no later run of main was green.
-            let (at, sha, when, main_job) = heard
+            let (red_at, sha, when, main_job) = heard
                 .iter()
                 .filter(|h| h.green == Some(false) && held.contains_key(&h.sha))
                 .filter_map(|h| Some((*mainline.get(&h.sha)?, h.sha.clone(), h.at, h.job.clone())))
@@ -621,14 +653,14 @@ fn read(config: &crate::chains::ChainConfig, records: &Records, tree: &Tree, tes
                 .and_then(|j| records.main_failure_line(j, test, git.until))
                 .map(|l| fleetd_land::blank_failure_line(&l))
                 .filter(|l| !l.is_empty());
-            let Some((green, _)) = said(true).find(|(sha, _)| mainline.get(sha).is_some_and(|p| *p <= at)) else {
+            let Some((green, _)) = said(true).find(|(sha, _)| mainline.get(sha).is_some_and(|p| *p <= red_at)) else {
                 // Who landed since its last green: heads.rs Reds::open's suspects, from the last green up to the first red.
-                let green = said(true).filter_map(|(s, _)| mainline.get(&s).copied()).filter(|p| *p > at).min();
+                let green = said(true).filter_map(|(s, _)| mainline.get(&s).copied()).filter(|p| *p > red_at).min();
                 let since: Vec<(usize, String, String, u32)> = green.map_or_else(Vec::new, |green| {
                     let reds = heard.iter().filter(|h| h.green == Some(false)).filter_map(|h| mainline.get(&h.sha).copied());
-                    let first_red = reds.filter(|p| *p < green).max().unwrap_or(at);
+                    let first_red = reds.filter(|p| *p < green).max().unwrap_or(red_at);
                     let lands = records.lands().into_iter();
-                    lands.filter_map(|(s, who, task)| Some((*mainline.get(&s)?, s, who, task))).filter(|l| l.0 >= first_red && l.0 < green).collect()
+                    lands.filter_map(|(s, who, task, _)| Some((*mainline.get(&s)?, s, who, task))).filter(|l| l.0 >= first_red && l.0 < green).collect()
                 });
                 let mine = since.iter().filter(|(_, _, who, _)| {
                     me.is_some_and(|me| {
@@ -666,6 +698,33 @@ fn read(config: &crate::chains::ChainConfig, records: &Records, tree: &Tree, tes
             };
             (!held.contains_key(&green)).then(|| {
                 let cured = |words: &str| format!("red on main too where you left it{words}: at {} ({}), and green since at {}, which you lack", short(&sha), ago(when), short(&green));
+                // A later green is told as cured only where what landed between red and green touches the test's own part.
+                // One of them does not: its red was chance (a load, a timing), and a merge will not help. git cannot answer
+                // (no part named, or no landing of the range): the present words stay.
+                let chance = match file.map(String::as_str).and_then(part_of) {
+                    Some(part) => {
+                        let green_at = mainline.get(&green).copied().unwrap_or(usize::MAX);
+                        // The green commit is counted too: it is usually the landing that cured, so leaving it out reads a
+                        // real cure as chance.
+                        let between: Vec<Vec<String>> = records
+                            .lands()
+                            .into_iter()
+                            .filter_map(|(s, _, _, parts)| Some((*mainline.get(&s)?, parts)))
+                            .filter(|(p, _)| *p >= green_at && *p < red_at)
+                            .map(|(_, parts)| parts)
+                            .collect();
+                        // Only where something landed between, every landing named its parts, and none of them touched the
+                        // test's own part is the red chance. A landing that touches it is a real cure, so the present words
+                        // stay; a landing whose parts git could not name (empty `touched.parts`, which behind.rs reads as
+                        // "belongs to everything") may have touched it, so the present words stay too; nothing landed, git
+                        // cannot say, and the present words stay.
+                        !between.is_empty() && !between.iter().any(|parts| parts.is_empty() || parts.iter().any(|landed_part| overlaps(landed_part, &part)))
+                    }
+                    None => false,
+                };
+                if chance {
+                    return Fact::Flaky(format!("comes and goes on main: red at {} ({}), green at {}, and nothing of it changed between: look at chance or load, a merge will not help", short(&sha), ago(when), short(&green)));
+                }
                 // Main's cured red with other words is another fault: the lane's own print stays beside it.
                 match (&local, &main) {
                     (Some(local), Some(main)) if local != main => Fact::RedOnMain(cured(", but it said something else there: look")),

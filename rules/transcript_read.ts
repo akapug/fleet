@@ -13,7 +13,7 @@ export const descriptor: RungDescriptor = {
   events: ["PreToolUse:Bash", "PreToolUse:Monitor"],
   phase: "judge",
   cost: "cheap",
-  facts: ["setting:door.line_bytes", "shell.parse", "transcript.inside", "door.said", "payload:session_id", "payload:agent_id"],
+  facts: ["shell.parse", "transcript.inside", "door.said", "payload:session_id", "payload:agent_id"],
   effects: ["mark_scope_note"],
 };
 
@@ -29,6 +29,7 @@ const READ: readonly string[] = ["cat", "head", "tail", "less", "more", "bat", "
 const MARKERS: readonly string[] = ["/.claude", "/.codex", "/.claude-homes/", "/.codex-homes/"];
 /** The door latch this line spends, once per context. */
 const LATCH = "door.cv.transcript-read";
+const LINE_BYTES = 250;
 const SEARCH_LINE =
   "[fleet cv] that greps a transcript by hand. `cv search QUERY` finds it across every session; " +
   "`cv show <id> --kind prompt,answer` reads one. `cv --help` lists the rest.";
@@ -132,7 +133,7 @@ function decide(facts: Facts, host: Host): Verdict {
     }
   }
   if (!line) return { kind: "abstain" };
-  const fitted = fit(line, pyInt(host.fact("setting", "door.line_bytes"), "door.line_bytes"));
+  const fitted = fit(line, LINE_BYTES);
   if (host.fact("door.said", { steer: LATCH })) return { kind: "abstain" };
   const rawSid = host.fact("payload", "session_id");
   const sid = typeof rawSid === "string" ? rawSid.trim() : "";

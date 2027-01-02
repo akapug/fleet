@@ -73,7 +73,7 @@ pub fn home_repo(release_root: Option<&Path>) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// danger: stuck: shared-checkout re-reads artifact-manifest.json uncached via home_repo on every hook call
+    /// danger: revert: shared-checkout re-reads artifact-manifest.json uncached via home_repo on every hook call
     #[cfg(target_os = "linux")]
     #[test]
     fn home_repo_caches_settled_manifest_with_zero_rchar() {

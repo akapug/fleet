@@ -15,10 +15,8 @@ use serde_json::{json, Value};
 
 use crate::effects::ValidatedEffect;
 
-/// Label used in over-budget receipts when the passive-ending posture line exceeds its 200-char budget.
+/// Label used in over-budget receipts when the line on how turns end exceeds its 200-char budget.
 pub const POSTURE_LINE_LABEL: &str = "posture line budget";
-/// Prefix stripped from a Stop hold line before measuring against the 300-char Stop line budget.
-pub const TAG: &str = "[fleet stop-guard] ";
 /// Receipt event name written to `.state/hook-events.jsonl` when a line exceeds its char budget.
 pub const OVER_BUDGET_EVENT: &str = "hooktext.over-budget";
 
@@ -97,7 +95,7 @@ pub fn stop_line_chars(_settings: &BTreeMap<String, Value>) -> usize {
     DEFAULT_STOP_LINE_CHARS
 }
 
-/// Characters the passive-ending posture line may take before emitting an over-budget receipt (200).
+/// Characters the line on how turns end may take before emitting an over-budget receipt (200).
 pub fn posture_line_chars(_settings: &BTreeMap<String, Value>) -> usize {
     DEFAULT_POSTURE_LINE_CHARS
 }

@@ -5,6 +5,7 @@
 //! the first and often only lookup, and the refusal names it.
 
 use crate::git::{has_git_bin_override, Git, How, Ran};
+use fleetd_infra::fs::realpath_lossy as real;
 use crate::settings::FIELD_MAX;
 use fleetd_bones::seat_passes::lifecycle::same_seat;
 use crate::record::Row;
@@ -13,9 +14,9 @@ use crate::gitread::oid;
 use crate::vcs::{self, Repo, SELECTION_ENV};
 use crate::{kept::Kept, vcs::Caps};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const COMMIT_META_CAP: usize = 512;
 const COMMIT_META_MAX_BYTES: usize = 4 << 20;
@@ -410,13 +411,13 @@ pub(crate) fn ref_word(text: &str) -> Option<TaskRef> {
 /// while refusing bare/untyped non-path strings, URL schemes, absolute/tilde paths, and `claimed:` spoofing.
 pub(crate) fn validate_task_ref(raw: &str) -> Result<TaskRef, String> {
     let trimmed = raw.trim();
-    let text = crate::text::field(trimmed);
-    if text.chars().count() > FIELD_MAX {
+    if trimmed.chars().count() > FIELD_MAX {
         return Err(format!(
             "--ref carries {} characters, over the {FIELD_MAX}-character bound",
-            text.chars().count()
+            trimmed.chars().count()
         ));
     }
+    let text = crate::text::field(trimmed);
     if text.is_empty() {
         return Err("--ref names a repo-relative path or typed ref (e.g. src/file.rs, mood:SEAT)".into());
     }
@@ -550,14 +551,10 @@ fn normalize_checkout(dir: PathBuf) -> Option<PathBuf> {
     if dir.file_name().is_some_and(|n| n == ".git") {
         return dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf);
     }
-    if dir.join("commondir").is_file() {
-        if let Ok(bytes) = crate::custody::read_no_follow(&dir.join("commondir")) {
-            let common = real(&dir.join(String::from_utf8_lossy(&bytes).trim()));
-            if common.file_name().is_some_and(|n| n == ".git") {
-                if let Some(parent) = common.parent().filter(|p| p.is_dir()) {
-                    return Some(parent.to_path_buf());
-                }
-            }
+    let common = crate::gitread::commondir_of(&dir);
+    if common.file_name().is_some_and(|n| n == ".git") {
+        if let Some(parent) = common.parent().filter(|p| p.is_dir()) {
+            return Some(parent.to_path_buf());
         }
     }
     Some(dir)
@@ -723,10 +720,10 @@ fn add_tracked_paths(paths: &mut Vec<String>, row: &Row, repos: &[Where], git: &
     untracked
 }
 
-/// danger: false-green — a reader takes a close on the project lead's word for a machine proof of the change. What
-/// a close on a row that names no path of its own is proved on, said in the answer and kept on the row: a machine
-/// proof of an unpathed row does not exist, so the reader must read no more into it than that the cited commit is
-/// on the trunk. One line, and no new refusal.
+/// danger: reached-people — a reader takes a close on the project lead's word for a machine proof of the change.
+/// What a close on a row that names no path of its own is proved on, said in the answer and kept on the row: a
+/// machine proof of an unpathed row does not exist, so the reader must read no more into it than that the cited
+/// commit is on the trunk. One line, and no new refusal.
 pub(crate) const ON_YOUR_WORD: &str = "closed on your word: proven is only that the commit is on main";
 
 /// Candidate checkouts and bound lane names recorded by `fab work claim` (in `<root>/<claims_file>` and in git config
@@ -896,6 +893,16 @@ pub fn project_checkouts(root: &Path, project: &str, union_fab_home: &str) -> Ve
     let declared = project_override_list(&fab_home_for(root, union_fab_home), root, Some(project), EXTRA_REPOS_KEY);
     let extras = extra_repos(root, &projects, project, &declared);
     std::iter::once(registered).chain(extras.into_iter().map(|(path, _)| path)).collect()
+}
+
+/// The declared extra checkouts of `project`, each with the trunk branch its `<repo>@<branch>` spec names, resolved the same way [`project_checkouts`] resolves them.
+pub(crate) fn project_extra_repos(root: &Path, project: &str, union_fab_home: &str) -> Vec<(PathBuf, String)> {
+    let Ok(projects) = read_projects(root) else { return Vec::new() };
+    if checkout(&projects, project).is_none() {
+        return Vec::new();
+    }
+    let declared = project_override_list(&fab_home_for(root, union_fab_home), root, Some(project), EXTRA_REPOS_KEY);
+    extra_repos(root, &projects, project, &declared)
 }
 
 fn registered_checkouts(projects: &serde_json::Map<String, Value>) -> Vec<PathBuf> {
@@ -1102,10 +1109,6 @@ fn same_repo(a: &Path, b: &Path, branch_a: &Option<String>, branch_b: &Option<St
         (Some((_, ca)), Some((_, cb))) => ca == cb,
         _ => false,
     }
-}
-
-fn real(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 pub(crate) fn proved(sha: String, shas: Vec<String>, trunk: String, trunk_sha: String, repo: PathBuf, paths: Vec<String>) -> Value {
@@ -1457,50 +1460,6 @@ fn land_lane_matches_row(landed: &str, lanes: &[String], row_id: Option<&str>) -
     row_id.and_then(|id| helper_lane_for_row(&base, id))
 }
 
-/// True when `target_sha` was reverted by a later commit along `--first-parent` of `trunk_sha` (and that revert was
-/// not itself later reverted/reapplied).
-fn is_reverted_on_trunk(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Git) -> bool {
-    is_reverted_on_trunk_depth(repo, target_sha, trunk_sha, git, 0)
-}
-
-/// What takes the undo back is looked for in whole history: a lane that reverts it lands that commit behind a merge.
-fn is_reverted_on_trunk_depth(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Git, depth: usize) -> bool {
-    if target_sha == trunk_sha || depth >= 8 {
-        return false;
-    }
-    let range = format!("{target_sha}..{trunk_sha}");
-    let grep = format!("--grep=This reverts commit {target_sha}");
-    let mut args = vec!["log", "--fixed-strings", &grep, "--format=%H%x00%B%x1e", &range];
-    if depth == 0 {
-        args.push("--first-parent");
-    }
-    let ran = git.call(
-        repo,
-        &args,
-        How { unset: &SELECTION_ENV, raw: true, ..How::default() },
-    );
-    if !ran.ok() {
-        return false;
-    }
-    for rec in ran.out.split('\x1e') {
-        let rec = rec.trim_start_matches('\n');
-        if rec.is_empty() {
-            continue;
-        }
-        let mut parts = rec.splitn(2, '\0');
-        let (Some(rev_sha), Some(body)) = (parts.next(), parts.next()) else { continue };
-        let reverts_target = body.lines().any(|l| {
-            l.strip_prefix("This reverts commit ")
-                .and_then(|rest| rest.strip_prefix(target_sha))
-                .is_some_and(|tail| tail.is_empty() || tail == "." || !tail.chars().next().unwrap_or(' ').is_ascii_hexdigit())
-        });
-        if reverts_target && !is_reverted_on_trunk_depth(repo, rev_sha, trunk_sha, git, depth + 1) {
-            return true;
-        }
-    }
-    false
-}
-
 /// The bare lane a commit's own message names as its landing (`land lane/<name>` in the subject, or the `Land-Record:` `change` field), stripped of `lane/` and any `~<digits>` re-entry suffix.
 pub fn commit_lane(message: &str) -> Option<String> {
     land_merge_lane_from_message(message).and_then(|landed| land_lane_base(&landed))
@@ -1612,7 +1571,7 @@ fn land_merge_of(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], row_
         if let Some(msg) = commit_message(repo, sha, git) {
             if let Some(landed) = land_merge_lane_from_message(&msg) {
                 if let Some(matched) = land_lane_matches_row(&landed, lanes, row_id) {
-                    if !is_reverted_on_trunk(repo, sha, trunk_sha, git) {
+                    if taken_out(repo, sha, trunk_sha) == Some(false) {
                         return Some((format!("lane/{matched}"), msg));
                     }
                 }
@@ -1654,10 +1613,7 @@ fn land_merge_of(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], row_
         let merged_here = p2 == sha
             || (is_ancestor_commit(repo, sha, p2, git) == Ok(true)
                 && is_ancestor_commit(repo, sha, p1, git) == Ok(false));
-        if merged_here
-            && !is_reverted_on_trunk(repo, merge_sha, trunk_sha, git)
-            && !is_reverted_on_trunk(repo, sha, trunk_sha, git)
-        {
+        if merged_here && taken_out(repo, merge_sha, trunk_sha) == Some(false) && taken_out(repo, sha, trunk_sha) == Some(false) {
             return Some((format!("lane/{matched}"), body.to_owned()));
         }
     }
@@ -1689,34 +1645,309 @@ pub(crate) fn trunk_tip(repo: &Path) -> Option<String> {
     trunk(&repo, &Git { timeout: std::time::Duration::from_secs(30) }, 1 << 20).ok().map(|(_, sha)| sha)
 }
 
-/// Whether `sha`, or the landing that brought it, was taken out of main at `trunk_sha` and has not come back. A commit
-/// stays an ancestor of main after its undo, so ancestry alone reads it as there.
-pub(crate) fn taken_out(repo: &Path, sha: &str, trunk_sha: &str) -> bool {
-    let git = Git { timeout: std::time::Duration::from_secs(30) };
-    if is_reverted_on_trunk(repo, sha, trunk_sha, &git) {
-        return true;
-    }
-    let range = format!("{sha}..{trunk_sha}");
-    let ran = git.call(repo, &["log", "--first-parent", "--merges", "--ancestry-path", "--reverse", "--format=%H %P", &range], How { unset: &SELECTION_ENV, ..How::default() });
-    let first = ran.out.lines().next().filter(|_| ran.ok()).unwrap_or_default();
-    let mut words = first.split_whitespace();
-    let (Some(merge), Some(before)) = (words.next(), words.next()) else { return false };
-    is_ancestor_commit(repo, sha, before, &git) == Ok(false) && is_reverted_on_trunk(repo, merge, trunk_sha, &git)
+/// Whether `sha`, or the landing that brought it, was taken out of main at `trunk_sha` and has not come back.
+pub(crate) fn taken_out(repo: &Path, sha: &str, trunk_sha: &str) -> Option<bool> {
+    let repo = normalize_checkout(repo.to_path_buf()).unwrap_or_else(|| repo.to_path_buf());
+    out_set_answer(&repo, sha, trunk_sha)
 }
 
-static TAKEN_OUT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (String, bool)>>> = OnceLock::new();
+struct OutSet {
+    tip: String,
+    by: HashMap<String, Vec<String>>,
+    main_reverts: HashSet<String>,
+    brought_out: HashSet<String>,
+}
 
-pub fn taken_out_at(repo: &Path, sha: &str, tip: &str) -> Option<bool> {
-    let key = normalize_checkout(repo.to_path_buf())?;
-    let mut c = TAKEN_OUT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, out)) = c.get(&(key.clone(), sha.to_owned())) {
-        if at == tip {
-            return Some(*out);
+/// The undo's own recursion over a kept [`OutSet`]'s maps: `t` is out when a revert names it that is not itself out —
+/// the revert on the first-parent chain at depth 0, anywhere in the history deeper, depth 8 as today.
+fn out_at(by: &HashMap<String, Vec<String>>, main_reverts: &HashSet<String>, tip: &str, t: &str, depth: u32) -> bool {
+    if t == tip || depth >= 8 {
+        return false;
+    }
+    let Some(reverts) = by.get(t) else { return false };
+    reverts.iter().any(|r| (depth > 0 || main_reverts.contains(r)) && !out_at(by, main_reverts, tip, r, depth + 1))
+}
+
+impl OutSet {
+    /// What `taken_out` answers for `sha` at this set's tip: out itself, or brought in by a merge that is.
+    fn taken_out(&self, sha: &str) -> bool {
+        out_at(&self.by, &self.main_reverts, &self.tip, sha, 0) || self.brought_out.contains(sha)
+    }
+}
+
+/// The kept out-sets, one per `(normalized checkout, tip)`, bounded so a tip that moves (a trunk tip per commit)
+/// cannot grow the map without end — a set is a few small maps, never the graph. `building` dedups the one build a
+/// key gets; `failed` keeps a build git could not make from being retried on every call for a minute, the
+/// repository answering as it does today meanwhile.
+#[derive(Default)]
+struct OutSets {
+    sets: HashMap<(PathBuf, String), OutSet>,
+    order: VecDeque<(PathBuf, String)>,
+    building: HashSet<(PathBuf, String)>,
+    failed: HashMap<(PathBuf, String), std::time::Instant>,
+}
+const OUT_SETS_KEPT: usize = 64;
+const OUT_SET_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+static OUT_SETS: OnceLock<(Mutex<OutSets>, Condvar)> = OnceLock::new();
+
+fn out_sets() -> &'static (Mutex<OutSets>, Condvar) {
+    OUT_SETS.get_or_init(|| (Mutex::new(OutSets::default()), Condvar::new()))
+}
+
+/// Clears `key` from `building` and wakes the callers waiting on it when the builder's scope ends, panic or not.
+struct BuildingGuard<'a> {
+    lock: &'a Mutex<OutSets>,
+    cvar: &'a Condvar,
+    key: (PathBuf, String),
+}
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        let mut sets = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        sets.building.remove(&self.key);
+        drop(sets);
+        self.cvar.notify_all();
+    }
+}
+
+/// Keep `built` for `key` (bounded, most-recent first) or remember the failure for [`OUT_SET_RETRY`], then wake
+/// the callers waiting on the build.
+fn finish_out_set(lock: &Mutex<OutSets>, cvar: &Condvar, key: &(PathBuf, String), built: Option<OutSet>) {
+    let mut sets = lock.lock().unwrap_or_else(|p| p.into_inner());
+    match built {
+        Some(set) => {
+            if sets.sets.len() >= OUT_SETS_KEPT {
+                if let Some(old) = sets.order.pop_front() {
+                    sets.sets.remove(&old);
+                }
+            }
+            sets.order.retain(|k| k != key);
+            sets.order.push_back(key.clone());
+            sets.sets.insert(key.clone(), set);
+            sets.failed.remove(key);
+        }
+        None => {
+            sets.failed.insert(key.clone(), std::time::Instant::now());
         }
     }
-    let out = taken_out(&key, sha, tip);
-    c.insert((key, sha.to_owned()), (tip.to_owned(), out));
-    Some(out)
+    drop(sets);
+    cvar.notify_all();
+}
+
+/// Build the out-set for `(repo, tip)` from its two walks, side by side. `None` — a repository or tip git cannot
+/// read whole — keeps nothing, exactly as a failed `taken_out` walk answers today.
+fn build_out_set(repo: &Path, tip: &str) -> Option<OutSet> {
+    let git = Git { timeout: std::time::Duration::from_secs(30) };
+    let how = How { unset: &SELECTION_ENV, raw: true, ..How::default() };
+    // The walks run on threads of their own, and a thread's bound git is its own: the caller's routed git is
+    // carried into them, or a build asked under `Settings.git_bin` would read with the ambient git instead.
+    let bin = crate::git::git_bin();
+    let (reverts, parents) = std::thread::scope(|scope| {
+        let failed = || Ran { code: -1, out: String::new(), err: String::new() };
+        let log = scope.spawn(|| {
+            let bin = bin.clone();
+            crate::git::with_bin(bin.as_deref(), || git.call(repo, &["log", "--fixed-strings", "--grep=This reverts commit ", "--format=%H%x00%B%x1e", tip], how))
+        });
+        let list = scope.spawn(|| {
+            let bin = bin.clone();
+            crate::git::with_bin(bin.as_deref(), || git.call(repo, &["rev-list", "--parents", tip], how))
+        });
+        (log.join().unwrap_or_else(|_| failed()), list.join().unwrap_or_else(|_| failed()))
+    });
+    if !reverts.ok() || !parents.ok() {
+        return None;
+    }
+    // `by`: each commit a revert names -> the commits whose message names it, over the tip's whole history.
+    let mut by: HashMap<String, Vec<String>> = HashMap::new();
+    for rec in reverts.out.split('\x1e') {
+        let rec = rec.trim_start_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(2, '\0');
+        let (Some(revert), Some(body)) = (parts.next(), parts.next()) else { continue };
+        for line in body.lines() {
+            let Some(rest) = line.strip_prefix("This reverts commit ") else { continue };
+            let hex = rest.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
+            if hex != 40 && hex != 64 {
+                continue;
+            }
+            if rest[hex..].chars().next().is_some_and(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            by.entry(rest[..hex].to_owned()).or_default().push(revert.to_owned());
+        }
+    }
+    // `parents`: every commit the tip reaches -> its parents.
+    let mut parents_of: HashMap<String, Vec<String>> = HashMap::new();
+    for line in parents.out.lines() {
+        let mut words = line.split_whitespace();
+        let Some(commit) = words.next() else { continue };
+        parents_of.insert(commit.to_owned(), words.map(str::to_owned).collect());
+    }
+    // `main`: the tip's first-parent chain, tip first.
+    let mut main_chain = Vec::new();
+    let mut at = tip.to_owned();
+    loop {
+        match parents_of.get(&at) {
+            Some(ps) if !ps.is_empty() => {
+                main_chain.push(at.clone());
+                at = ps[0].clone();
+            }
+            Some(_) => {
+                main_chain.push(at);
+                break;
+            }
+            None => return None,
+        }
+    }
+    let main: HashSet<&str> = main_chain.iter().map(String::as_str).collect();
+    // `came`: each commit a main merge brought in through a second parent -> the oldest such merge, walked
+    // oldest merge first so the first to reach a commit is the one `log --ancestry-path --reverse` named.
+    let mut came: HashMap<String, String> = HashMap::new();
+    for merge in main_chain.iter().rev() {
+        let Some(ps) = parents_of.get(merge) else { continue };
+        let mut todo: Vec<&str> = ps.get(1..).unwrap_or(&[]).iter().map(String::as_str).collect();
+        while let Some(x) = todo.pop() {
+            if main.contains(x) || came.contains_key(x) {
+                continue;
+            }
+            came.insert(x.to_owned(), merge.clone());
+            if let Some(xp) = parents_of.get(x) {
+                todo.extend(xp.iter().map(String::as_str));
+            }
+        }
+    }
+    // The depth-0 rule needs the main chain only for the revert commits themselves: `main_reverts` keeps just those.
+    let main_reverts: HashSet<String> = by.values().flatten().filter(|r| main.contains(r.as_str())).cloned().collect();
+    // A brought-in commit is out when its oldest bringing merge is out at depth 0 — decided here, once, so the
+    // kept set holds only the commits of merges that were taken out, never the whole brought-in graph.
+    let out_merges: HashSet<&str> = came
+        .values()
+        .map(String::as_str)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|m| out_at(&by, &main_reverts, tip, m, 0))
+        .collect();
+    let brought_out: HashSet<String> = came
+        .iter()
+        .filter(|(_, m)| out_merges.contains(m.as_str()))
+        .map(|(x, _)| x.clone())
+        .collect();
+    Some(OutSet { tip: tip.to_owned(), by, main_reverts, brought_out })
+}
+
+/// The commit `sha` names: `sha` itself when it is already a full oid, else the commit git resolves it to —
+/// `rev-parse --verify SHA^{commit}`, so a tree, a tag that is not a commit, and a sha that names nothing all read
+/// as no commit. The kept set answers by full oid, so a text that cites a twelve-character sha is asked about the
+/// commit it names, not about the characters (the case of 1-1: a revert named by a short sha read as still on main).
+fn commit_named(repo: &Path, sha: &str, git: &Git) -> Option<String> {
+    if oid(sha) {
+        return Some(sha.to_owned());
+    }
+    let spec = format!("{sha}^{{commit}}");
+    let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
+    let named = ran.out.trim();
+    (ran.ok() && oid(named)).then(|| named.to_owned())
+}
+
+/// The kept out-set's answer for `(repo, sha, tip)`, building it when none is kept and none is being built: the
+/// first caller for a key pays the two walks once, every later caller reads the set, and a caller that arrives
+/// while another builds waits for that build — bounded by the git calls' own timeouts — rather than waiting on a
+/// walk of its own, so the reading is the set's for every caller, warm or not. `None` — a `sha` git names no commit
+/// for, a repository it cannot read, or a build that just failed — so a caller with no answer holds, and is never
+/// told of a landing that may have been taken out.
+fn out_set_answer(repo: &Path, sha: &str, tip: &str) -> Option<bool> {
+    let git = Git { timeout: std::time::Duration::from_secs(30) };
+    let sha = commit_named(repo, sha, &git)?;
+    // A test-routed git answers for a repository it may not be standing in: no set is kept or read across it,
+    // exactly as the other keeps here stand down (`landed_tip`, `commit_message`). One is built for this answer
+    // alone and dropped when it is given, so the answer under a routed git is the set's and not a walk's.
+    if has_git_bin_override() {
+        return Some(build_out_set(repo, tip)?.taken_out(&sha));
+    }
+    let key = (repo.to_path_buf(), tip.to_owned());
+    let (lock, cvar) = out_sets();
+    let waited_since = std::time::Instant::now();
+    let mut sets = lock.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if let Some(set) = sets.sets.get(&key) {
+            let out = set.taken_out(&sha);
+            sets.order.retain(|k| k != &key);
+            sets.order.push_back(key.clone());
+            return Some(out);
+        }
+        if sets.building.contains(&key) {
+            let (guard, _) = cvar.wait_timeout(sets, std::time::Duration::from_secs(90)).unwrap_or_else(|p| p.into_inner());
+            sets = guard;
+            if waited_since.elapsed() > std::time::Duration::from_secs(120) {
+                return None;
+            }
+            continue;
+        }
+        if sets.failed.get(&key).is_some_and(|at| at.elapsed() < OUT_SET_RETRY) {
+            return None;
+        }
+        sets.building.insert(key.clone());
+        let building = BuildingGuard { lock, cvar, key: key.clone() };
+        drop(sets);
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_out_set(repo, tip))).ok().flatten();
+        finish_out_set(lock, cvar, &key, built);
+        drop(building);
+        sets = lock.lock().unwrap_or_else(|p| p.into_inner());
+        continue;
+    }
+}
+
+/// Kick the build of `(repo, tip)`'s out-set on a thread of its own, unless one is kept, building or just failed —
+/// the front-start warm ([`warm_out_sets`]) and `landed_marks`'s first ask so that no caller waits on the two
+/// walks. `repo` reads as [`normalize_checkout`] reads it; one that does not read kicks nothing.
+pub(crate) fn out_set_warm(repo: &Path, tip: &str) {
+    if has_git_bin_override() {
+        return;
+    }
+    let Some(repo) = normalize_checkout(repo.to_path_buf()) else { return };
+    let key = (repo, tip.to_owned());
+    let (lock, cvar) = out_sets();
+    let mut sets = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if sets.sets.contains_key(&key) {
+        sets.order.retain(|k| k != &key);
+        sets.order.push_back(key.clone());
+        return;
+    }
+    if sets.building.contains(&key) || sets.failed.get(&key).is_some_and(|at| at.elapsed() < OUT_SET_RETRY) {
+        return;
+    }
+    sets.building.insert(key.clone());
+    drop(sets);
+    let bin = crate::git::git_bin();
+    let _ = std::thread::Builder::new().name("fleetd-tasks-outset".into()).spawn(move || {
+        let building = BuildingGuard { lock, cvar, key: key.clone() };
+        let (repo, tip) = (key.0.clone(), key.1.clone());
+        let built = crate::git::with_bin(bin.as_deref(), || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_out_set(&repo, &tip))).ok().flatten()
+        });
+        finish_out_set(lock, cvar, &key, built);
+        drop(building);
+    });
+}
+
+pub fn warm_out_sets(rows: &crate::union::Rows, root: &Path) {
+    let Some(live) = fleetd_seats::duty::live_release_commit(root) else { return };
+    let mut repos: Vec<PathBuf> = Vec::new();
+    for row in rows.rows.values() {
+        let Some((repo, _)) = crate::finished::trunk_commit(row) else { continue };
+        let repo = PathBuf::from(repo);
+        if !repos.contains(&repo) {
+            repos.push(repo);
+        }
+    }
+    for repo in repos {
+        out_set_warm(&repo, &live);
+    }
+}
+
+pub fn taken_out_at(repo: &Path, sha: &str, tip: &str) -> Option<bool> {
+    out_set_answer(&normalize_checkout(repo.to_path_buf())?, sha, tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2689,7 +2920,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`, `mood:SEAT`, `pain:SLUG`).
-        assert!(named_paths(&row(&["claimed:fleet-demonc"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demopc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert!(named_paths(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
         assert!(named_dir_prefixes(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
@@ -2991,11 +3222,11 @@ mod close_tests {
             repo.git(&["branch", "-D", tmp]);
             (merge, tip)
         };
-        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demonc-task-15033~3");
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demopc-task-15033~3");
         let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
-        let lane_row = lanes_only(&["lane/helper-fleet-demonc-task-15033"]);
-        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demonc-task-15033");
-        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demonc-task-15033");
+        let lane_row = lanes_only(&["lane/helper-fleet-demopc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demopc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demopc-task-15033");
         assert!(repo.check(&lane_row, &other_merge, true).is_err());
         assert!(repo.check(&lane_row, &other_tip, true).is_err());
 
@@ -3145,6 +3376,66 @@ mod close_tests {
         // Must not change: a row that names no file at all still has no scope.
         let no_file = Row::from_iter([("id".to_owned(), json!("task/25951")), ("refs".to_owned(), json!(["task/25951"]))]);
         assert!(!repo.scope(&no_file));
+    }
+
+    #[test]
+    fn a_commit_below_a_reverted_lanes_tip_is_taken_out() {
+        let repo = Checkout::new("taken-out-below-tip");
+        repo.change("src/base.rs", "base");
+        repo.git(&["checkout", "-q", "-b", "lane/two"]);
+        let first = repo.change("src/one.rs", "the first of two");
+        let second = repo.change("src/two.rs", "the second of two");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/two", "lane/two"]);
+        let landed = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["revert", "--no-edit", "-m", "1", &landed]);
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(taken_out(&repo.0, &first, &tip), Some(true), "the commit below the lane tip is taken out");
+        assert_eq!(taken_out(&repo.0, &second, &tip), Some(true), "the lane tip is taken out");
+        assert_eq!(taken_out(&repo.0, &landed, &tip), Some(true), "the landing itself is taken out");
+        repo.git(&["revert", "--no-edit", &tip]);
+        let back = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(taken_out(&repo.0, &first, &back), Some(false), "the undo undone reads in again");
+        assert_eq!(taken_out(&repo.0, &second, &back), Some(false), "the undo undone reads in again");
+    }
+
+    #[test]
+    fn a_reverted_landing_asked_by_a_short_sha_reads_out() {
+        let repo = Checkout::new("taken-out-short-sha");
+        repo.change("src/base.rs", "base");
+        repo.git(&["checkout", "-q", "-b", "lane/short"]);
+        let inside = repo.change("src/one.rs", "the commit inside the lane");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/short", "lane/short"]);
+        let landed = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["revert", "--no-edit", "-m", "1", &landed]);
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let short = &landed[..12];
+        assert_eq!(taken_out(&repo.0, short, &tip), Some(true), "the landing asked by a short sha reads out");
+        assert_eq!(taken_out_at(&repo.0, short, &tip), Some(true));
+        assert_eq!(taken_out(&repo.0, &inside[..12], &tip), Some(true), "the commit inside it reads out too");
+        assert_eq!(taken_out_at(&repo.0, "deadbeef", &tip), None, "a sha git names no commit for reads as none");
+        assert_eq!(taken_out(&repo.0, "deadbeef", &tip), None, "and no reading is never an answer that it stands");
+    }
+
+    #[test]
+    fn a_kept_out_set_answers_without_asking_git_again() {
+        let repo = Checkout::new("taken-out-set-kept");
+        repo.change("src/base.rs", "base");
+        repo.git(&["checkout", "-q", "-b", "lane/two"]);
+        let first = repo.change("src/one.rs", "the first of two");
+        let second = repo.change("src/two.rs", "the second of two");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/two", "lane/two"]);
+        let landed = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["revert", "--no-edit", "-m", "1", &landed]);
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(taken_out(&repo.0, &first, &tip), Some(true), "the set is built and answers");
+        let execs = crate::git::thread_git_execs();
+        assert_eq!(taken_out_at(&repo.0, &first, &tip), Some(true));
+        assert_eq!(taken_out_at(&repo.0, &second, &tip), Some(true));
+        assert_eq!(taken_out_at(&repo.0, &landed, &tip), Some(true));
+        assert_eq!(crate::git::thread_git_execs(), execs, "the kept set answers with no git call");
     }
 }
 

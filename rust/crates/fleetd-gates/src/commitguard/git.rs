@@ -135,6 +135,28 @@ impl Repo {
             && top.is_some_and(|top| std::fs::canonicalize(&self.root).is_ok_and(|root| root == top))
     }
 
+    /// One git call with a per-call environment overlay, its own deadline and output bound: the push
+    /// rung's live reads (`history.rs`) and the staged rails' bounded reads (`staged::Index`) share it.
+    /// `env` lays over the repository's own and `drop` removes after both. Err when git cannot start;
+    /// `Out::rc` is None when the call missed `timeout`.
+    pub(super) fn git_ex(&self, args: &[&str], stdin: Option<&[u8]>, env: &[(String, String)], drop: &[&str], max_bytes: usize, timeout: Duration) -> Result<Out, std::io::Error> {
+        #[cfg(test)]
+        COMMITGUARD_GIT_EXECS.with(|c| c.set(c.get() + 1));
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(&self.root);
+        for (k, v) in self.env.iter().chain(env.iter()) {
+            cmd.env(k, v);
+        }
+        for key in drop {
+            cmd.env_remove(key);
+        }
+        fleetd_infra::child::capped(&mut cmd, stdin, timeout, max_bytes).map(|b| Out {
+            rc: if b.finished() { Some(b.code().unwrap_or(-1)) } else { None },
+            out: b.out,
+            err: b.err,
+        })
+    }
+
     fn git_bounded(&self, args: &[&str], stdin: Option<&[u8]>, drop: &[&str], max_bytes: usize, timeout: Duration) -> Out {
         if stdin.is_none() && self.can_read_files(drop, |k| std::env::var_os(k)) {
             let hit: Option<String> = match args {
@@ -167,18 +189,8 @@ impl Repo {
                 }
             }
         }
-        #[cfg(test)]
-        COMMITGUARD_GIT_EXECS.with(|c| c.set(c.get() + 1));
-        let mut cmd = Command::new("git");
-        cmd.args(args).current_dir(&self.root);
-        for (k, v) in &self.env {
-            cmd.env(k, v);
-        }
-        for key in drop {
-            cmd.env_remove(key);
-        }
-        match fleetd_infra::child::capped(&mut cmd, stdin, timeout, max_bytes) {
-            Ok(b) => Out { rc: if b.finished() { Some(b.code().unwrap_or(-1)) } else { None }, out: b.out, err: b.err },
+        match self.git_ex(args, stdin, &[], drop, max_bytes, timeout) {
+            Ok(out) => out,
             Err(e) => Out { rc: Some(-1), out: Vec::new(), err: e.to_string().into_bytes() },
         }
     }
@@ -197,6 +209,90 @@ impl Repo {
         let c = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
         let (g, c) = (g.ok().then(|| g.text()), c.ok().then(|| c.text()));
         Some((PathBuf::from(g?.trim_end_matches('\n')), PathBuf::from(c?.trim_end_matches('\n'))))
+    }
+}
+
+pub(super) mod staged {
+    use super::{Repo, GIT_TIMEOUT};
+
+    /// The staged rails' view of a repository.
+    pub struct Index {
+        repo: Repo,
+        env: Vec<(String, String)>,
+    }
+
+    impl Index {
+        /// `repo` as the staged door reads it: original objects, no lazy fetch, no
+        /// protocol helpers. The environment rides each call, so a cloned or shadowed
+        /// repo (change-note's temporary index) cannot lose it.
+        pub fn open(repo: &Repo) -> Index {
+            Index {
+                repo: repo.clone(),
+                env: [
+                    ("GIT_NO_REPLACE_OBJECTS", "1"),
+                    ("GIT_NO_LAZY_FETCH", "1"),
+                    ("GIT_ALLOW_PROTOCOL", ""),
+                ]
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            }
+        }
+
+        /// The repository the reads run against.
+        pub fn repo(&self) -> &Repo {
+            &self.repo
+        }
+
+        /// One bounded git read with the door's flags. None on a failed, timed-out
+        /// or possibly-cut answer — never an empty pass.
+        pub fn read(&self, args: &[&str], stdin: Option<&[u8]>, drop: &[&str], cap: usize) -> Option<Vec<u8>> {
+            // The union of the four copies' flags, the strict end of each difference:
+            // no pager, no replace objects, no optional locks, literal pathspecs,
+            // no fsmonitor, no hooks. No --no-lazy-fetch argv: git older than 2.44
+            // exits 129 on it; GIT_NO_LAZY_FETCH=1 in env covers it and is ignored
+            // harmlessly where unsupported.
+            let mut argv = vec![
+                "--no-pager",
+                "--no-replace-objects",
+                "--no-optional-locks",
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ];
+            argv.extend_from_slice(args);
+            let out = self.repo.git_ex(&argv, stdin, &self.env, drop, cap, GIT_TIMEOUT).ok()?;
+            // A capped child can still exit zero with just a prefix of a stream; a
+            // full buffer on either stream may be a cut, never the whole answer.
+            (out.ok() && out.out.len() < cap && out.err.len() < cap).then_some(out.out)
+        }
+
+        /// `git ls-files --stage -z --full-name --cached -- paths` (no paths: the
+        /// whole index), the one staged-index listing every rung asks for.
+        pub fn entries(&self, paths: &[&str], drop: &[&str], cap: usize) -> Option<Vec<u8>> {
+            let mut args = vec!["ls-files", "--cached", "--stage", "-z", "--full-name", "--"];
+            args.extend_from_slice(paths);
+            self.read(&args, None, drop, cap)
+        }
+
+        /// The NUL-separated records of a `-z` listing, each without its NUL. None
+        /// when a nonempty answer does not end in NUL: a cut stream is not a shorter
+        /// list. Interior empty records are yielded; each rung judges them its own way.
+        pub fn records(raw: &[u8]) -> Option<impl Iterator<Item = &[u8]> + '_> {
+            if !raw.is_empty() && !raw.ends_with(b"\0") {
+                return None;
+            }
+            Some(raw.split_inclusive(|b| *b == 0).map(|row| &row[..row.len() - 1]))
+        }
+
+        /// One index record's `<mode> <oid> <stage>` meta and its path, split at the
+        /// tab. What the fields then mean is the rung's own check.
+        pub fn row(record: &[u8]) -> Option<(&[u8], &[u8])> {
+            let tab = record.iter().position(|b| *b == b'\t')?;
+            Some((&record[..tab], &record[tab + 1..]))
+        }
     }
 }
 
@@ -790,7 +886,6 @@ mod tests {
         assert!(parse_batch_blobs(format!("{oid_bin} blob 3\nabcX").as_bytes()).is_err(), "missing trailing LF");
     }
 
-    /// danger: stuck: live fleetd-front spawns 4-6 git rev-parse/min in commitguard/git.rs:94;
     /// toplevel, dirs, and rev-parse HEAD must answer in-process with 0 git spawns when env is clean.
     #[test]
     fn commitguard_repo_rev_parse_queries_spawn_zero_git() {

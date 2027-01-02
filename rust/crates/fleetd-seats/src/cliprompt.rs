@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
         }
     }
 
-    // danger: stuck: he is told an agent waits and not for what, or is shown words that are not its question.
+    // danger: reached-people: he is told an agent waits and not for what, or is shown words that are not its question.
     /// What a person is shown is the question whole, and a key of his finds the row its cursor is on.
     #[test]
     fn the_words_shown_are_the_pages_own_question() {
@@ -1843,7 +1843,7 @@ pub(crate) mod tests {
         }
     }
 
-    // danger: stuck: a seat stands in its helper's page for good, or an Esc past the helper's pages lands in the chat, where it ends the running turn.
+    // danger: reached-people: a seat stands in its helper's page for good, or an Esc past the helper's pages lands in the chat, where it ends the running turn.
     /// One Esc a page, two at most, the second only on the list of helpers; none once the page is gone.
     #[test]
     fn a_helpers_page_is_left_by_one_esc_a_page_and_never_a_third() {

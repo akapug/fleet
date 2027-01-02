@@ -107,7 +107,8 @@ impl GreenHeads {
         let mut words: Vec<String> = self.red.iter().map(|(t, at)| format!("r{t}@{at}")).collect();
         words.extend(self.green.iter().map(|(t, at)| format!("g{t}@{at}")));
         words.sort();
-        words.join(",")
+        // Kept as `<project>.redask` and only ever compared, so it is the words' sum: written in full it was 2.4 MB a move.
+        fleetd_infra::crypto::sha256_hex(words.join(",").as_bytes())
     }
 }
 

@@ -287,7 +287,7 @@ mod tests {
     }
     fn count(h: &RunHistory, kind: &str) -> usize { h.of_kind("p", "r", kind).iter().count() }
 
-    /// danger: stuck: a bound under a reader's window starves the rule in silence, as 512 runs of everything did.
+    /// danger: reached-people: a bound under a reader's window starves the rule in silence, as 512 runs of everything did.
     #[test]
     fn the_bound_covers_the_widest_window_and_count_a_reader_asks() {
         let config = FabConfig::for_dir(std::path::Path::new("/nonexistent"));

@@ -121,10 +121,12 @@ _pkg_busy() {
 }
 _pkg_missed() {
   # Match a named dependency, not the checkout's ./file, a bare MODULE_NOT_FOUND or the runner's own
-  # lines. A shell's missing command is already handled by lacks_tool.
+  # lines. A shell's missing command is lacks_tool's only at exit 126/127, and `pnpm run` ends 1: pnpm's own
+  # words for that are matched here.
   LC_ALL=C awk '
     /^[[:space:]]*fabd-node:/ { next }
     /ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL.*Command "[[:alnum:]_@-][[:alnum:]_.@-]*" not found/ ||
+    /Local package\.json exists, but node_modules missing/ ||
     /(Cannot find (module|package|type definition file for)|Can\047t resolve|Could not resolve|Failed to resolve (import|entry for package)) ["\047][[:alnum:]_@-]/ { hit=1; exit }
     END { exit !hit }
   ' "$_LOG/$ATT.log" 2>/dev/null

@@ -1,6 +1,6 @@
 
 use crate::backing::{settled_dir_stamp, settled_link_stamp, FileStamp};
-use crate::seat_card::{badge, badge_absent, badge_standing, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
+use crate::seat_card::{badge, badge_absent, badge_standing, json_object, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
 use fleetd_seats::seathooks::{HookRows, OPENCODE_PLUGIN};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -610,8 +610,11 @@ pub(crate) fn eval_skills(
         };
     };
 
+    // A Fleet with no skills of its own to hand out has none missing, and no start brings one (fleetd_seats::home `seat_skills_link`).
+    let none_to_share = || culture.hub.as_deref().is_some_and(|hub| read_skill_names(hub).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |names| names.is_empty()));
     let meta = match fs::symlink_metadata(&dir) {
         Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && none_to_share() => return badge_standing("no skills in its folder, and this Fleet shares none"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return badge("red", format!("skills directory missing ({source})")),
         Err(e) => return badge("red", format!("skills dir unreadable: {e}")),
     };
@@ -653,6 +656,7 @@ pub(crate) fn eval_skills(
         Err(e) => return badge("red", format!("skills dir unreadable: {e}")),
     };
     if names.is_empty() {
+        if none_to_share() { return badge_standing("no skills in its folder, and this Fleet shares none"); }
         return badge("red", format!("no skill by name in {source}/skills{suffix}"));
     }
     if let Some(snap) = hub_snap {
@@ -715,11 +719,7 @@ fn read_json_allow_empty(path: &Path, max_bytes: usize) -> Result<Option<Option<
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Some(None));
     }
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(map)) => Ok(Some(Some(map))),
-        Ok(_) => Err(format!("{} is not a JSON object", path.display())),
-        Err(e) => Err(format!("{} invalid JSON: {e}", path.display())),
-    }
+    json_object(path, Some(bytes)).map(|doc| doc.map(Some))
 }
 
 /// An OpenCode seat's MCP servers: `mcp.servers` (v2) or `mcp` (v1) in its own config folder, the only user-level config
@@ -1077,7 +1077,7 @@ mod claude_json_held_tests {
     #[test]
     fn claude_json_names_holds_an_unsettled_file_by_stamp() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("fleet-demowb-claude-json-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-demoxb-claude-json-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".claude.json");

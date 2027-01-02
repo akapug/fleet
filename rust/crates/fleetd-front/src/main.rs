@@ -40,7 +40,6 @@ fn main() {
         Invocation::Verb("fab-share-check") => fleetd_front::fab_share::cli(&args[1..]),
         Invocation::Verb("twice") => fleetd_hooks::twice::cli(&args[1..]),
         Invocation::Verb("project-setup") => fleetd_front::project_setup::cli(&args[1..]),
-        Invocation::Verb("project-net") => fleetd_front::project_net::cli(&args[1..]),
         Invocation::Verb("guest") => fleetd_seats::guest::cli(&args[1..]),
         Invocation::Verb("watch") => fleetd_seats::duty::watch::cli(&args[1..]),
         Invocation::Verb("desktop-wake") => fleetd_bones::desktop_wake::child_main(&args[1..]),

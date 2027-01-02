@@ -235,7 +235,7 @@ fn slow_session_start_scores_from_ask_time_not_composition_time() {
     .with_fallback_root(fallback);
     ctx.now_epoch = t_ask;
 
-    super::read_compaction_carry(&ctx, &Value::Null).expect("compaction.carry succeeds");
+    let actual = super::read_compaction_carry(&ctx, &Value::Null).expect("compaction.carry succeeds");
     let score_eff = staged
         .lock()
         .unwrap()
@@ -243,13 +243,17 @@ fn slow_session_start_scores_from_ask_time_not_composition_time() {
         .find(|e| e.op == crate::powercompact::SCORE)
         .cloned()
         .expect("powercompact_score staged");
+    let receipt = fleetd_seats::carry::fold_receipt(actual["text"].as_str().unwrap()).expect("actual fold witness");
+    assert_eq!(score_eff.args["row"]["alignment"]["receipt"], receipt);
+    assert_eq!(score_eff.args["row"]["alignment"]["pre_lanes"], json!([]));
     let asked_at = score_eff.args["row"]["asked_at"].as_f64().expect("asked_at present");
     assert!(
         (asked_at - t_ask).abs() < 1e-3,
         "score asked_at ({asked_at}) must reflect call ask time ({t_ask}), not late composition time ({now})"
     );
 
-    crate::powercompact::settle_score(&state_root, &score_eff, std::time::Duration::ZERO, &std::collections::BTreeMap::new());
+    let env = crate::settle::record::Env { global_dir: &global, state_root: &state_root, settings: &ctx.settings, home: None };
+    crate::powercompact::settle_score(&env, None, &score_eff, std::time::Duration::ZERO);
     let rows: Vec<Value> = std::fs::read_to_string(store.join("scores.jsonl"))
         .unwrap()
         .lines()

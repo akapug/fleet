@@ -1,0 +1,34 @@
+#!/usr/bin/env node
+// The one way to the room for a closed box (up --closed), and the place of its key. It runs outside the box, in a container of
+// its own on the box's network. The box asks here without a key; what a box may ask of a room's site goes on to SITE with the
+// key from KEYFILE, and nothing else goes on. So whoever directs the box's agents gets no key out of it, and no other site.
+//   box-door-key https://SITE KEYFILE [PORT]     KEYFILE holds one line: Authorization: Bearer KEY
+"use strict";
+const http = require("http"), fs = require("fs");
+const [site, keyFile, port = 8080] = process.argv.slice(2);
+const BODY_MAX = 16 << 20;
+const passes = (method, path) => method === "GET" ? /^\/v1\/(home|stream|fleet\/events|rooms\/[^/]+\/events(\/[^/]+\/thread)?)$/.test(path)
+  : method === "POST" && /^\/v1\/(fleet\/agents|rooms\/[^/]+\/events)$/.test(path);
+const only = (names, from) => Object.fromEntries(names.filter((n) => typeof from[n] === "string").map((n) => [n, from[n]]));
+const server = http.createServer({headersTimeout: 10000, requestTimeout: 60000}, (asked, answer) => {
+  asked.on("error", () => answer.destroy()); answer.on("error", () => answer.destroy());
+  const no = (status) => void (answer.headersSent || answer.destroyed ? answer.destroy() : answer.writeHead(status, {connection: "close"}).end());
+  const url = asked.url, path = url.split("?")[0];
+  let key = "", to;
+  // As it was written, or not at all: a path that means another one once it is read is none of these.
+  try { if (new URL("http://box" + path).pathname !== path || !passes(asked.method, path)) return no(404); to = new URL(site.replace(/\/+$/, "") + url); } catch { return no(404); }
+  if (Number(asked.headers["content-length"] ?? 0) > BODY_MAX) return no(413);
+  try { key = /^Authorization: (Bearer \S+)\s*$/i.exec(fs.readFileSync(keyFile, "utf8"))[1]; } catch { return no(503); }
+  const headers = {...only(["accept", "content-type", "content-length", "fleet-core", "user-agent"], asked.headers), authorization: key};
+  const out = (to.protocol === "https:" ? require("https") : http).request(to, {method: asked.method, headers}, (got) => {
+    clearTimeout(late);
+    answer.writeHead(got.statusCode, only(["content-type", "content-length", "cache-control"], got.headers)).flushHeaders();
+    got.on("error", () => answer.destroy()).pipe(answer);
+  });
+  const late = setTimeout(() => out.destroy(new Error("no answer")), 600000);
+  out.on("error", () => no(502)); answer.on("close", () => { clearTimeout(late); out.destroy(); });
+  let size = 0;
+  asked.on("data", (d) => { if ((size += d.length) > BODY_MAX) { out.destroy(); asked.socket.destroy(); } }).pipe(out);
+});
+server.maxConnections = 64;
+server.listen(Number(port));

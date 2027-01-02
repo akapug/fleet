@@ -829,7 +829,7 @@ the client hands each back as `chat.delivered` once it printed them. A read by a
 `chat.pending`, the inbox and the wake count a meld read as they count a `chat.read`. The meld's own position stays the
 floor's state (which chunks the seat was handed at its epoch), never a second record of reading.
 
-`short` asks for one line per row nobody owes this reader, the rendering `chat.short_read_families` gets unless it says `full`. A cut row is `Partial`: no
+`short` asks for one line per row nobody owes this reader, the rendering an agent of `chat.short_read_families` gets unless it says `full` or `json`. A cut row is `Partial`: no
 receipt names it, so it stays owed.
 
 `chat.pending` is the outbound view, a caller's own rows awaiting consume. Its
@@ -907,12 +907,13 @@ prove, prints the refusal and joins nothing.
   parked wait walks only the rooms noted. A hold that ends walks every room once, which covers a watch the kernel refused, and a token older
   than a room the plane no longer lists is a look at every room. The token names a place in this instance's stream and nothing else, and one this instance
   did not mint, or none, is a first look: every room, and anything unread rings at once.
-- **No position lives in memory.** The wake cursor (`state/cursor/.beacon-<room>.cursor.<seat>.<sid8>`) and the doorbell state
-  (`.state/beacon-doorbell/<seat>.json`) are renames. A pass saves a row into the doorbell state and then moves the cursor, and a key already
-  held is not recorded again, so a restart between the two repeats nothing.
-- **A ring is an offer.** `ring` is a hash of what it covers, saved with the keys before the answer leaves, so the same rows after a restart are
-  the same ring. The client prints the line, then sends `chat.rung`, retrying across a restart. That moves exactly the offer's rows from new to
-  announced, once. A repeat finds no offer and moves nothing, and a row that arrived after the offer stays new.
+- **Keep the row before moving the wake cursor.** A look writes a draft beside the cursors (`state/doorbell/<seat>.json`). Confirmation
+  atomically replaces the disk list (`.state/beacon-doorbell/<seat>.json`) before advancing `state/cursor/.beacon-<room>.cursor.<seat>.<sid8>`.
+  A draft applies only to the disk version it came from. Losing the draft or stepping back to an older front can repeat an unconfirmed
+  announcement, not skip the row. The disk list needs no conversion in either direction.
+- **A ring is an offer.** The front saves the opaque `ring` and its positions before answering. The client prints the line, then sends
+  `chat.rung`, retrying across a restart. Each room advances only once its last row has been printed. A repeat finds no offer and moves
+  nothing, and a row that arrived after the offer stays new.
 - **A wake is an announcement, never a delivery.** A row a ring counted stays owed to the reader until a read delivers it or an ack clears it.
 - **A later one-shot never ends an earlier one.** A second wait of the same seat, session and command may be refused. One that is let in stands behind the first,
   unanswered, and takes its place when that one ends, or runs out of its own time before that. A wait that is taken down (`chat.wait_down`), or that belongs to a former session of the seat, answers

@@ -5,7 +5,7 @@ use super::git;
 use fleetd_infra::fs::{read_regular, rename_in_dir_noreplace, replace_atomic, ReplaceError, ReplaceOptions};
 use fleetd_infra::same_address::SameAddress;
 pub use fleetd_infra::shell::quote as shell_quote;
-use fleetd_infra::tail::StatKey;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::text::repr as py_repr;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -198,25 +198,18 @@ impl TrunkConfig {
     }
 }
 
-type TrunkConfigEntry = (StatKey, TrunkConfig);
-type PackedRefsEntry = (StatKey, BTreeMap<String, bool>);
-type OverrideDocEntry = (StatKey, Arc<Map<String, Value>>);
+type TrunkConfigEntry = (FileStamp, TrunkConfig);
+type PackedRefsEntry = (FileStamp, BTreeMap<String, bool>);
+type OverrideDocEntry = (FileStamp, Arc<Map<String, Value>>);
 
 static TRUNK_CONFIG_CACHE: Mutex<BTreeMap<PathBuf, TrunkConfigEntry>> = Mutex::new(BTreeMap::new());
 static PACKED_REFS_CACHE: Mutex<BTreeMap<PathBuf, PackedRefsEntry>> = Mutex::new(BTreeMap::new());
 static OVERRIDE_DOC_CACHE: Mutex<BTreeMap<PathBuf, OverrideDocEntry>> = Mutex::new(BTreeMap::new());
 
-/// own-stamp: the lander's StatKey: its own no-follow stat, compared as a whole
-pub(crate) fn stat_no_follow(path: &Path) -> std::io::Result<Option<StatKey>> {
-    use std::os::unix::fs::MetadataExt;
+/// The lander's own stat: no-follow, a regular file only, answered as the workspace's FileStamp.
+pub(crate) fn stat_no_follow(path: &Path) -> std::io::Result<Option<FileStamp>> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => Ok(Some(StatKey {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
-        })),
+        Ok(m) if m.file_type().is_file() => Ok(Some(FileStamp::from_meta(&m))),
         Ok(_) => Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file")),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -261,10 +254,10 @@ pub(crate) fn cached_override_doc(home: &Path) -> Result<Arc<Map<String, Value>>
     Ok(doc)
 }
 
-/// Parse all six trunk declaration keys and `remote.origin.url` from `<common>/config` in ONE pass, cached by `(path, StatKey)`.
+/// Parse all six trunk declaration keys and `remote.origin.url` from `<common>/config` in ONE pass, cached by `(path, FileStamp)`.
 pub(crate) fn trunk_config_in(common: &Path) -> TrunkConfig {
     let path = common.join("config");
-    let stat = fleetd_infra::tail::stat_key(&path);
+    let stat = fleetd_infra::filecache::stat_key(&path);
     let Ok(Some(key)) = stat else {
         TRUNK_CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
         return if stat.is_err() { TrunkConfig::unread() } else { TrunkConfig::default() };
@@ -344,7 +337,7 @@ fn ref_exists(where_: &Path, name: &str) -> bool {
         return true;
     }
     let packed = common.join("packed-refs");
-    let Ok(Some(key)) = fleetd_infra::tail::stat_key(&packed) else {
+    let Ok(Some(key)) = fleetd_infra::filecache::stat_key(&packed) else {
         PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&packed);
         return false;
     };

@@ -1,6 +1,7 @@
 use super::*;
+use std::sync::mpsc;
 
-    /// danger: stuck: every `fleet capacity board` call paid a fresh whole-estate read (~8 GB/hr duty_io)
+    /// danger: money: every `fleet capacity board` call paid a fresh whole-estate read (~8 GB/hr duty_io)
     #[test]
     fn board_fresh_window_serves_the_held_board_without_a_worker() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,21 +18,21 @@ use super::*;
         };
         let t0 = unix_now();
         // The first call of a shape computes.
-        let first = budget.run(shape(), 8.0, 30.0, t0, compute(&calls));
+        let first = budget.run(shape(), 8.0, 30.0, t0, None, compute(&calls));
         assert!(matches!(first, Bounded::Done(Ok(_))), "the first board computes");
         // Inside the window the held board answers and no second compute runs.
-        let second = budget.run(shape(), 8.0, 30.0, t0 + 10.0, compute(&calls));
+        let second = budget.run(shape(), 8.0, 30.0, t0 + 10.0, None, compute(&calls));
         match second {
             Bounded::Done(Ok(got)) => assert_eq!(got["n"], json!(1), "the held board answers inside the window"),
             _ => panic!("inside the board fresh window the held board must answer"),
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "a call inside the fresh window must not start a worker");
         // Past the window the shape computes again.
-        let third = budget.run(shape(), 8.0, 30.0, t0 + 45.0, compute(&calls));
+        let third = budget.run(shape(), 8.0, 30.0, t0 + 45.0, None, compute(&calls));
         assert!(matches!(third, Bounded::Done(Ok(_))), "past the window the shape computes");
         assert_eq!(calls.load(Ordering::Relaxed), 2, "past the window a new read runs");
         // 0 disables the window: every call computes.
-        let fourth = budget.run(shape(), 8.0, 0.0, t0 + 46.0, compute(&calls));
+        let fourth = budget.run(shape(), 8.0, 0.0, t0 + 46.0, None, compute(&calls));
         assert!(matches!(fourth, Bounded::Done(Ok(_))), "fresh_s 0 computes");
         assert_eq!(calls.load(Ordering::Relaxed), 3, "fresh_s 0 reads every call");
         // Another shape is never served this shape's board.
@@ -40,10 +41,81 @@ use super::*;
             8.0,
             30.0,
             t0 + 47.0,
+            None,
             compute(&calls),
         );
         assert!(matches!(other, Bounded::Done(Ok(_))), "another shape computes its own board");
         assert_eq!(calls.load(Ordering::Relaxed), 4, "a different shape is not served the held board");
+    }
+
+    /// Hold a worker on a channel until a watchdog lets it go, `hold_s` after it starts (a watchdog wait, not a sleep:
+    /// the event is the release, the timeout only stands the watchdog down). Returns the compute closure and the
+    /// stand-down sender.
+    fn held_worker(hold: std::time::Duration) -> (impl Fn(&dyn Fn(&str)) -> Result<Value, String>, mpsc::Sender<()>) {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (wd_tx, wd_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if wd_rx.recv_timeout(hold).is_err() {
+                let _ = release_tx.send(());
+            }
+        });
+        let compute = move |_: &dyn Fn(&str)| {
+            let _ = release_rx.recv();
+            Ok(json!({"held": true}))
+        };
+        (compute, wd_tx)
+    }
+
+    #[test]
+    fn a_cold_board_waits_the_maximum_and_answers_done() {
+        let budget = Budget::default();
+        let shape = || Shape { verb: "board", project: None, all: true, written: [None; 2] };
+        let t0 = unix_now();
+        // The worker is held longer than the 0.5 s budget the setting names; the cold branch lifts the wait to
+        // BOARD_BUDGET_MAX_S, so the call waits the worker out and answers Done.
+        let (compute, stand_down) = held_worker(std::time::Duration::from_millis(700));
+        let res = budget.run(shape(), 0.5, 0.0, t0, None, compute);
+        let _ = stand_down.send(());
+        assert!(matches!(res, Bounded::Done(Ok(_))), "a cold board waits the maximum, not the short budget");
+    }
+
+    #[test]
+    fn a_held_board_answers_stale_after_the_short_wait() {
+        let budget = Budget::default();
+        let shape = || Shape { verb: "board", project: None, all: true, written: [None; 2] };
+        let t0 = unix_now();
+        // First call computes a board so one is held.
+        let first = budget.run(shape(), 25.0, 0.0, t0, None, |_: &dyn Fn(&str)| Ok(json!({"held": true})));
+        assert!(matches!(first, Bounded::Done(Ok(_))), "the first call computes the held board");
+        // Second call: a worker held longer than the short wait answers the held board, Stale (the keep: the held
+        // wait stays short, it is not lifted to the maximum).
+        let (compute, stand_down) = held_worker(std::time::Duration::from_millis(700));
+        let res = budget.run(shape(), 0.5, 0.0, unix_now(), None, compute);
+        let _ = stand_down.send(());
+        match res {
+            Bounded::Stale { got, stale } => {
+                assert_eq!(got["held"], json!(true), "the held board answers");
+                assert!(stale["age_s"].is_number(), "the stale board says how old it is");
+            }
+            _ => panic!("a held board past the short wait answers Stale"),
+        }
+    }
+
+    #[test]
+    fn a_cold_call_never_waits_past_its_call_deadline() {
+        let budget = Budget::default();
+        let shape = || Shape { verb: "board", project: None, all: true, written: [None; 2] };
+        let t0 = unix_now();
+        // The worker is held 700 ms; the call's deadline is 300 ms out. Even though the cold wait is lifted to the
+        // maximum, the wait is capped at the deadline, so the call answers inside it (Warming: cold, worker still held).
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+        let (compute, stand_down) = held_worker(std::time::Duration::from_millis(700));
+        let res = budget.run(shape(), 0.5, 0.0, t0, deadline, compute);
+        let _ = stand_down.send(());
+        match res {
+            Bounded::Warming { .. } => {}
+            _ => panic!("a cold call past its deadline answers Warming while the worker runs"),
+        }
     }
 
     #[test]

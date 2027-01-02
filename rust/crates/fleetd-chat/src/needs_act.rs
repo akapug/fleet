@@ -530,7 +530,7 @@ pub(crate) fn has_question_or_ask(text: &str) -> bool {
 /// Does the row plainly ask: a "?", a [CLEAR_ASKS] phrase, or an imperative of `chat.dm_ask_words` (its `^` entries) opening
 /// what follows this seat's own name? A pair room's row that does not name the seat speaks to it from the start. Words that
 /// do not read answer `true`.
-fn clear_ask(_settings: &Settings, text: &str, names: &[String]) -> bool {
+pub(crate) fn clear_ask(_settings: &Settings, text: &str, names: &[String]) -> bool {
     let compile = |w: Vec<String>| AskWords::compile(&w);
     let (Some(words), Some(phrases)) = (
         dm_ask_words_compiled(),
@@ -685,10 +685,15 @@ fn words(clean: &str) -> impl Iterator<Item = &str> { clean.split(|c: char| !c.i
 /// May this row not be held by the gap between two wakes (`beacon_doorbell.min_gap_s`)? A meeting's turn, a [P0] or
 /// [CLEAR] or P0 row, or one that says RED of main. The owner's own rows are read apart, by `owner`.
 pub fn never_waits(row: &Row, room: &str) -> bool {
-    let clean = strip_code_spans(text_of(row).unwrap_or_default());
+    meeting_room(room) || emergency(text_of(row).unwrap_or_default())
+}
+
+/// The row itself is urgent. A meeting bypasses the wake gap but does not change disk durability.
+pub(crate) fn emergency(text: &str) -> bool {
+    let clean = strip_code_spans(text);
     // P0 as a tag anywhere, or as the first word past the leading names and tags ("[ACT] P0: ...").
     let head = words(&clean[lead_tokens(&clean).len()..]).find(|w| !w.is_empty());
-    meeting_room(room) || head == Some("P0") || ["P0", "CLEAR"].iter().any(|tag| has_tag(&clean, tag))
+    head == Some("P0") || ["P0", "CLEAR"].iter().any(|tag| has_tag(&clean, tag))
         || (words(&clean).any(|w| w == "RED") && words(&clean).any(|w| w == "main"))
 }
 

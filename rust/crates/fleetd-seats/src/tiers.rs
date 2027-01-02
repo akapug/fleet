@@ -231,7 +231,6 @@ mod tests {
         assert_eq!(seat_tier_from_table(&table, "unknown-1", &["unlisted"]), None);
     }
 
-    /// danger: stuck: stack-fab calls load_tier_table on every tick; unchanged settled tier-table.json must read ~0 bytes and still invalidate on edit or symlink swap.
     #[cfg(target_os = "linux")]
     #[test]
     fn load_tier_table_caches_unchanged_settled_file_and_invalidates_on_edit() {

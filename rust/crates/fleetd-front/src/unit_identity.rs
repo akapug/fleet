@@ -262,64 +262,11 @@ fn read_identities(global: &Path) -> Result<BTreeMap<String, (String, String)>, 
     Ok(out)
 }
 
+/// A systemd `ExecStart=` argv line: `fleetd_seats::recipe::split_words_rules` with the unit-identity corners;
+/// an unclosed quote falls back to `split_whitespace`, as this split always has.
 fn shlex_split(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut single = false;
-    let mut double = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if single {
-            if c == '\'' {
-                single = false;
-            } else {
-                cur.push(c);
-            }
-        } else if double {
-            if c == '"' {
-                double = false;
-            } else if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
-                        cur.push(chars.next().unwrap_or(next));
-                    } else {
-                        cur.push('\\');
-                    }
-                } else {
-                    cur.push('\\');
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c.is_whitespace() {
-            if in_token {
-                tokens.push(std::mem::take(&mut cur));
-                in_token = false;
-            }
-        } else if c == '\'' {
-            single = true;
-            in_token = true;
-        } else if c == '"' {
-            double = true;
-            in_token = true;
-        } else if c == '\\' {
-            in_token = true;
-            if let Some(next) = chars.next() {
-                cur.push(next);
-            }
-        } else {
-            in_token = true;
-            cur.push(c);
-        }
-    }
-    if single || double {
-        return line.split_whitespace().map(str::to_owned).collect();
-    }
-    if in_token {
-        tokens.push(cur);
-    }
-    tokens
+    fleetd_seats::recipe::split_words_rules(line, fleetd_seats::recipe::UNIT_IDENTITY)
+        .unwrap_or_else(|_| line.split_whitespace().map(str::to_owned).collect())
 }
 
 fn basename(tok: &str) -> &str {
@@ -370,13 +317,7 @@ fn expand_tilde(path: &str, home: &str) -> String {
     if home.is_empty() {
         return path.to_owned();
     }
-    if path == "~" {
-        home.to_owned()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        format!("{home}/{rest}")
-    } else {
-        path.to_owned()
-    }
+    fleetd_infra::fs::configwrite::tilde_path(path, Some(Path::new(home)), fleetd_infra::fs::configwrite::TILDE_SLASH).to_string_lossy().into_owned()
 }
 
 fn expand_token(token: &str, home: &str) -> String {

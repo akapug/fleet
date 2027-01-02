@@ -89,7 +89,7 @@ pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWor
         return RecordWord::Unlanded;
     }
     match doc.rows.get(tip) {
-        // A row of another project does not answer this checkout (fleet-demobc-codex's counterexample): UNKNOWN, never git.
+        // A row of another project does not answer this checkout (fleet-democc-codex's counterexample): UNKNOWN, never git.
         Some(row) if project.is_some_and(|want| *row.project != *want) => RecordWord::Unknown,
         Some(row) if project.is_none() && !row.project.is_empty() => RecordWord::Unknown,
         Some(_) if doc.out.contains(tip) => RecordWord::Unlanded,
@@ -97,6 +97,14 @@ pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWor
         None if doc.out.contains(tip) => RecordWord::Unlanded,
         None => RecordWord::Unmentioned,
     }
+}
+
+pub fn record_waits_only(doc: &LandDoc, tip: &str) -> bool {
+    doc.waits.contains(tip) && !doc.out.contains(tip)
+}
+
+pub fn record_took_out(doc: &LandDoc, tip: &str) -> bool {
+    doc.out.contains(tip)
 }
 
 fn shadow_said_once(path: &Path, lane: &str, tip: &str) -> bool {
@@ -1228,8 +1236,9 @@ impl<'a> Repo<'a> {
         let record = record_word(doc, tip, project);
         if first {
             match record {
+                RecordWord::Unlanded if record_waits_only(doc, tip) => {}
                 RecordWord::Unlanded => {
-                    return Verdict { state: LANE_UNLANDED, proof: "the landing record names this tip as not landed (taken out of main again, or handed in and not answered yet) — git's rules were not asked".into() };
+                    return Verdict { state: LANE_UNLANDED, proof: "the landing record names this tip as taken out of main again: it was landed and taken out, and git's rules were not asked".into() };
                 }
                 RecordWord::Landed => {
                     return Verdict { state: LANE_LANDED, proof: "the landing record holds this tip: landed in, and not taken out — git's rules were not asked".into() };
@@ -1890,7 +1899,6 @@ mod hardening_w2_tests {
         assert_eq!(again.len(), 1, "a second reading of the same lane and tip writes no line: {again:?}");
     }
 
-    /// danger: false-green: measures thread-self rchar around render_patch_ids over 8x~240KB diffs so reading git log -p into fleetd fails.
     #[test]
     #[cfg(target_os = "linux")]
     fn render_patch_ids_streams_diff_directly_into_patch_id_without_reading_it_into_fleetd() {
@@ -1916,7 +1924,6 @@ mod hardening_w2_tests {
         assert!(delta < 256 * 1024, "render_patch_ids read {delta} B into fleetd thread rchar (expected < 256 KiB kernel-piped)");
     }
 
-    /// danger: stuck: advancing trunk by one commit must walk only prev..new instead of re-reading the entire trunk land history.
     #[test]
     #[cfg(target_os = "linux")]
     fn trunk_messages_walks_incrementally_after_trunk_advance() {

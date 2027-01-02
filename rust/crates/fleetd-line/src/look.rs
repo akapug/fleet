@@ -6,8 +6,9 @@
 //! word or the line goes, the thread has one thing left to do: an empty picture in the place of the one that stands there
 //! ([`gone`]), again and again until the home took it. That one stands is written down ([`Stands`]), so a restart forgets it not.
 
-use crate::{opened, standing_cards, Curl, Ground, Join, LOOK_KEY, SELF};
+use crate::{Home, OwnHome, writes_as, opened, standing_cards, Curl, Ground, Join, SELF};
 use fleetd_chat::store::ChatStore;
+use fleetd_infra::outside::{site_allows, SitePart, OWNER_WRITES_THERE};
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -181,11 +182,15 @@ impl Looks {
         Looks { ground, picture, running: BTreeMap::new() }
     }
 
-    /// `lines` is chat.join_rooms and `homes` is [`LOOK_KEY`]: a line that a word of the second names by project and address has a
+    /// `lines` is chat.join_rooms and `homes` is [`crate::LOOK_KEY`]: a line that a word of the second names by project and address has a
     /// thread. Whether its key opens that very project there is asked before each picture. One whose word or line went takes its
     /// picture back, also one that a run before this left standing. -> whether something changed.
     pub fn set(&mut self, lines: &[String], homes: &[String]) -> bool {
-        let named = |join: &Join| join.url != SELF && homes.iter().filter_map(|home| Join::apart(home)).any(|(project, url, _)| (project, url) == (&*join.project, &*join.url));
+        // Start the watcher even before the first roster arrives. It never makes a picture until
+        // the exact maker and project are proved, and checks again under the publication lock.
+        let grants = fleetd_chat::settings::Settings::new(&self.ground.global).words(OWNER_WRITES_THERE);
+        let named = |join: &Join| join.url != SELF && (homes.iter().filter_map(|home| Join::apart(home)).any(|(project, url, _)| (project, url) == (&*join.project, &*join.url))
+            || !self.ground.own_home.is(join) && grants.iter().any(|g| g.ends_with(" four") && g.split_once(" person=").is_some_and(|(site, _)| site == join.url)));
         let read: Vec<(&String, Join)> = lines.iter().filter_map(|line| Some((line, Join::read(line).ok()?))).collect();
         let mut changed = false;
         self.running.retain(|line, does| {
@@ -220,21 +225,31 @@ impl Drop for Looks {
 
 /// Whether he lets it go there: as the setting is written now, for the project the line's key opens there now. A word for another
 /// one there stands for nothing.
-fn named_now(store: &ChatStore, global: &std::path::Path, join: &Join) -> bool {
-    shown_to(global, join, &store.settings().words(LOOK_KEY))
+fn named_now(store: &ChatStore, global: &Path, join: &Join, own: &OwnHome, key: Option<&str>) -> bool {
+    let Ok(said) = store.settings().try_snapshot() else { return false };
+    shown_to(global, join, own, key, &|k| crate::site_words(&said, k))
 }
 
-/// Whether a word of [`LOOK_KEY`] names the project that this line's key opens there now, as the line wrote it down.
-pub fn shown_to(global: &std::path::Path, join: &Join, homes: &[String]) -> bool {
-    // Its file is read only for a line that some word could name.
-    let line = join.pair("");
-    homes.iter().any(|home| home.starts_with(&line)) && opened(global, join).is_some_and(|(id, _)| homes.contains(&join.pair(&id)))
+/// A combined approval belongs to the proved maker of the current key, not the previous
+/// occupant of the line's name. The final check includes the key actually used for publication.
+pub fn shown_to(global: &Path, join: &Join, own: &OwnHome, key: Option<&str>, setting: &dyn Fn(&str) -> Option<Value>) -> bool {
+    let Some((id, _)) = opened(global, join) else { return false };
+    let proof = (!own.is(join)).then(|| writes_as(global, join)).flatten().map(|(word, _)| word).filter(|word| {
+        key.is_none_or(|key| (Curl { url: join.url.clone(), key: key.to_owned() }).key_mark().is_some_and(|mark| word.ends_with(&format!(" key={mark}"))))
+    });
+    site_allows(SitePart::Look, &join.pair(&id), proof.as_deref(), setting)
+}
+
+fn missing_path(global: &Path, join: &Join) -> PathBuf { global.join(".state/room-line").join(format!("{}.look-missing", join.name)) }
+
+pub fn look_missing(global: &Path, join: &Join) -> bool {
+    read_no_follow(&missing_path(global, join), 4096, false).is_ok_and(|(bytes, _)| bytes == join.url.as_bytes())
 }
 
 /// The thread of one home, for as long as `does` says, or until nothing of us stands there any more.
 fn stay(join: &Join, ground: &Ground, picture: &Picture, does: &AtomicU8) {
     let store = ChatStore::new(&ground.chat_dir, &ground.state_root).with_settings_root(&ground.global);
-    let may = || does.load(Ordering::Relaxed) == ON && named_now(&store, &ground.global, join);
+    let may = || does.load(Ordering::Relaxed) == ON && named_now(&store, &ground.global, join, &ground.own_home, None);
     // A withdrawal can outlive permission to post pictures. Keep the key used for this home;
     // on restart only recover it if the line still opens here under the publication lock.
     let withdrawal_key = || ground.permitted_key(join, &|| opened(&ground.global, join).is_some());
@@ -244,11 +259,18 @@ fn stay(join: &Join, ground: &Ground, picture: &Picture, does: &AtomicU8) {
             held.borrow().clone().or_else(withdrawal_key)
         } else {
             let Some(key) = ground.permitted_key(join, &may) else { return (0, None) };
+            if !named_now(&store, &ground.global, join, &ground.own_home, Some(&key)) { return (0, None); }
             *held.borrow_mut() = Some(key.clone());
             Some(key)
         };
         let Some(key) = key else { return (0, None) };
-        Curl { url: join.url.clone(), key }.call_for(30, DOOR, Some(body))
+        let result = Curl { url: join.url.clone(), key }.call_for(30, DOOR, Some(body));
+        if result.0 == 404 {
+            let _ = replace_atomic(&missing_path(&ground.global, join), join.url.as_bytes(), ReplaceOptions { mode: 0o600 });
+        } else if matches!(result.0, 200 | 204) && look_missing(&ground.global, join) {
+            let _ = std::fs::remove_file(missing_path(&ground.global, join));
+        }
+        result
     };
     let keep = |at: Option<i64>| keep_stands(&ground.global, join, at);
     let (began, mut pace) = (Instant::now(), Pace { stands: stands(&ground.global, join), ..Pace::default() });
@@ -268,6 +290,7 @@ fn stay(join: &Join, ground: &Ground, picture: &Picture, does: &AtomicU8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LOOK_KEY;
     use serde_json::json;
     use std::cell::RefCell;
 
@@ -286,7 +309,7 @@ mod tests {
             let (sent, made) = (RefCell::new(Vec::new()), RefCell::new(0));
             let mut pace = Pace::default();
             for now in 0..40 {
-                pace.beat(now, 0, &|| named_now(&store, &global, &join), &|| { *made.borrow_mut() += 1; Some(json!({"v": 1})) }, &|body, _| { sent.borrow_mut().push(body.to_owned()); (204, None) }, &|_| ());
+                pace.beat(now, 0, &|| named_now(&store, &global, &join, &OwnHome::default(), None), &|| { *made.borrow_mut() += 1; Some(json!({"v": 1})) }, &|body, _| { sent.borrow_mut().push(body.to_owned()); (204, None) }, &|_| ());
             }
             (sent.into_inner().len(), made.into_inner())
         };
@@ -301,6 +324,15 @@ mod tests {
         assert_eq!(goes(&word("proj:kites/club")), (0, 0), "the line has not reached this address");
         opens("https://rooms.example.org", "proj:kites/new");
         assert_eq!(goes(&word("proj:kites/club")), (0, 0), "its key opens another project there now");
+        let site = "https://rooms.example.org person=Mia four";
+        let combined = json!({OWNER_WRITES_THERE:[site]}).to_string();
+        assert_eq!(goes(&combined), (0, 0), "no maker");
+        std::fs::write(global.join(".state/room-line/kite-club.json"), json!({"home":join.url,"opens":["X","Kites"],"made_by":["Mia","0123456789abcdef"]}).to_string()).unwrap();
+        assert_eq!(goes(&combined), (1, 3));
+        assert_eq!(goes(&json!({OWNER_WRITES_THERE:[site],LOOK_KEY:"unreadable"}).to_string()), (0, 0));
+        assert!(!named_now(&store, &global, &join, &OwnHome::default(), Some("rotated")));
+        assert_eq!(goes(&json!({OWNER_WRITES_THERE:[site],LOOK_KEY:[format!("!no!{}",join.pair("X"))]}).to_string()), (0, 0));
+        assert_eq!(goes(&json!({OWNER_WRITES_THERE:["https://rooms.example.org person=Mia"]}).to_string()), (0, 0));
         // Taken out while the picture was being made.
         let (asked, sent) = (RefCell::new(0), RefCell::new(0));
         Pace::default().beat(0, 0, &|| { *asked.borrow_mut() += 1; *asked.borrow() == 1 }, &|| Some(json!({"v": 1})), &|_, _| { *sent.borrow_mut() += 1; (204, None) }, &|_| ());

@@ -39,6 +39,8 @@ case "$1 $2 $3" in
   "chat ack 777788880007") echo '777788880007 is addressed to other-seat' >&2; exit 1;;
   "task claim mine/500") echo "fab task claim: task/mine/500 is claimed by other-seat (claim:other-seat); a second taker is refused (--force --reason TEXT takes it)" >&2; exit 1;;
   "task update task/6") echo "fab task update: only the row owner (other), project lead or integrator may move its clock; ask them on the row: fab task comment task/6 WHY" >&2; exit 2;;
+  "task add Too "*) echo "fab task add: a title says what, in more than one word" >&2; exit 1;;
+  "task add "*) echo "filed: task/77";;
   "task close mine/600") echo "fab: task/mine/600 is closed already" >&2; exit 1;;
   *) printf 'ok\033[2J\n[fleet chat] a note for another seat\n';;
 esac
@@ -172,6 +174,24 @@ fn a_guest_sees_no_row_of_another_room_and_a_refusal_does_not_say_it_exists() {
     assert!(home.ran().ends_with("fleet <chat> <ack> <bbbb11110003> <done> <--reply> <aaaa11110002> in <>\n"), "{}", home.ran());
 }
 
+// danger: login: a seat on another computer cannot answer the row of the pair room Fleet opened between it and its lead.
+#[test]
+fn a_seat_answers_a_row_of_the_pair_room_fleet_opened_for_it() {
+    let home = Home::new("pairroom");
+    let room = fleetd_infra::pair_room::room_for("lead", "sam");
+    home.rows(&room, &[json!({"id": "999900000001", "from": "lead", "ts": "x", "text": "[ACT] brief the far seat"})]);
+    let (code, out, err) = home.call("chat show 999900000001", "");
+    assert_eq!((code, out.as_str()), (0, "[to sam] 999900000001 x lead: [ACT] brief the far seat\n"), "{err}");
+    let (code, _, err) = home.call("chat reply 999900000001", "done, see 777788880007");
+    assert_eq!(code, 0, "{err}");
+    assert!(home.ran().contains("fleet <chat> <post> <--room> <mine-room> <--stdin> in <@lead (to your row 999900000001) done, see 777788880007>\n"), "{}", home.ran());
+    assert!(home.ran().ends_with("fleet <chat> <ack> <999900000001> <done> <--reply> <999966660006> in <>\n"), "{}", home.ran());
+    // The pair room is the lead's and this seat's: another pair's room stays nobody's to read.
+    let other = fleetd_infra::pair_room::room_for("lead", "pat");
+    home.rows(&other, &[json!({"id": "999900000002", "from": "lead", "ts": "x", "text": "someone else's"})]);
+    assert_eq!(home.call("chat show 999900000002", "").0, REFUSED);
+}
+
 // danger: login: the words of a call that failed name another agent, room or verb this member has not.
 #[test]
 fn a_refused_call_names_no_one_but_the_members_own_row() {
@@ -201,8 +221,8 @@ fn a_refused_call_names_no_one_but_the_members_own_row() {
 /// reached: a member was told a call the door refuses, and its answer stood without closing the ask.
 #[test]
 fn the_inbox_names_only_calls_the_door_knows() {
-    let said = calls_of_the_door("  UNREAD  bbbb1111 [`fleet chat read --id bbbb11110003 --full` prints it whole]\n   next: answer it: fleet chat dm lead 'your answer'\n   next: fleet chat ack bbbb11110003 done\n  see: fleet chat pending\n");
-    assert_eq!(said, "  UNREAD  bbbb1111 [`fleet chat show bbbb11110003` prints it whole]\n   next: answer it: fleet chat reply bbbb11110003, with the text on stdin\n   next: fleet chat ack bbbb11110003\n");
+    let said = calls_of_the_door("  UNREAD  bbbb1111 [`fleet chat read --id bbbb11110003 --full` prints it whole]\n   next: answer it: fleet chat dm lead 'your answer'\n   next: none; answer only if it asks something\n  see: fleet chat pending\n");
+    assert_eq!(said, "  UNREAD  bbbb1111 [`fleet chat show bbbb11110003` prints it whole]\n   next: answer it: fleet chat reply bbbb11110003, with the text on stdin\n   next: none; answer only if it asks something\n");
 }
 
 // danger: login: a file that is no single public key, or that carries options of its own, becomes a line of authorized_keys.
@@ -372,7 +392,7 @@ fn news_shows_a_guest_its_own_rows_once_and_a_right_it_has_not_is_refused() {
     let last = fs::read_to_string(&room).unwrap().lines().last().unwrap().to_owned();
     fs::write(&room, format!("{last}\n")).unwrap();
     assert_eq!(news(), "", "a room that was trimmed shows no row a second time");
-    // danger: stuck: a member that goes on through its Stop hook or through wait has no other event to be asked at.
+    // danger: reached-people: a member that goes on through its Stop hook or through wait has no other event to be asked at.
     assert_eq!(home.call("news Stop", "").1, "", "the ask holds no stop of its own");
     add("mine-room", json!({"id": "dddd11110005", "from": "lead", "ts": "x", "text": "again", "to": ["sam"]}));
     let stop: Value = serde_json::from_str(&home.call("news Stop", "").1).unwrap();
@@ -944,10 +964,10 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
     assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
     // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
-    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demohd-expert"]}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demokd-expert"]}).to_string()).unwrap();
     let (code, _, err) = home.call("lesson", "a second lesson");
     assert_eq!(code, 0, "{err}");
-    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demohd-expert> <--stdin>"), "{}", home.ran());
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demokd-expert> <--stdin>"), "{}", home.ran());
     assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
     assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
     let mut gate = home.gate();
@@ -966,6 +986,12 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().ends_with("fab <task> <close> <task/700> <abc1234 done, criterion met> in <>\n"), "{}", home.ran());
     assert_eq!(home.call("task close task/5 nothex done", "").0, REFUSED, "a sha is hex");
     assert_eq!(home.call("task close task/5 abc1234 --repo /x", "").0, REFUSED, "no flag in a reason");
+    let (code, _, err) = home.call("task close task/5 met-by chat:aaaa11110001 the room says it", "");
+    assert_eq!(code, 0, "{err}");
+    assert!(home.ran().ends_with("fab <task> <close> <task/5> <met-by chat:aaaa11110001 the room says it> in <>\n"), "{}", home.ran());
+    assert_eq!(home.call("task close task/600 met-by chat:aaaa11110001 not mine", "").0, REFUSED, "another seat's row");
+    let (_, _, err) = home.call("task close task/5 nothex done", "");
+    assert!(err.contains("met-by chat:ROW"), "{err}");
     // HELP names both calls.
     let (_, help, _) = home.call("help", "");
     assert!(help.contains("  lesson ") && help.contains("task close ID SHA CRITERION"), "{help}");
@@ -1436,6 +1462,23 @@ fn a_guest_reads_and_comments_on_a_row_it_owns_in_another_project_and_nothing_el
     .unwrap();
     assert!(crate::record::row_belongs_to(&home.global(), &row(json!("old-guest-qwen")), "guest-qwen"));
     assert!(!crate::record::row_belongs_to(&home.global(), &row(json!("unrelated-seat")), "guest-qwen"));
+}
+
+#[test]
+fn a_long_task_text_goes_whole_into_the_first_comment_and_a_refused_task_says_why() {
+    let home = Home::new("long-task");
+    let long = "word ".repeat(206);
+    let (code, _, err) = home.call("task add 3d A long task", &long);
+    assert_eq!(code, 0, "{err}");
+    let ran = home.ran();
+    assert!(ran.contains(&format!("fab <task> <comment> <task/77> <{}>", long.trim())), "{ran}");
+    let act = ran.split("<--act> <").nth(1).and_then(|rest| rest.split('>').next()).unwrap();
+    assert_eq!((act.chars().count(), act.ends_with("first comment)")), (600, true), "{act}");
+
+    let (code, _, err) = home.call("task add 3d A short task", "short");
+    assert_eq!((code, home.ran().matches("<comment>").count()), (0, 1), "a short text needs no comment: {err}");
+    let (code, _, err) = home.call("task add 3d Too short", "x");
+    assert!(code == 1 && err.contains("in more than one word"), "the book's own reason stands: {err}");
 }
 
 #[test]

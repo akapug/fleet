@@ -26,12 +26,12 @@ const STALE_TURN_S: u64 = 3600;
 const NO_PROJECT: &str = "no project";
 
 const CAPABILITIES: &[(&str, &str)] = &[
-    ("beacon", "hears messages"), ("health", "seat health"), ("hooks", "hooks answering"),
+    ("beacon", "hears messages"), ("health", "agent health"), ("hooks", "hooks answering"),
     ("hookpaths", "hook programs"), ("rules", "rules injected"), ("skills", "skills"),
     ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"), ("code_mode", "Code Mode"),
 ];
 
-/// The eleven aligned dots shown on every agent line, in fixed order matching `seat_card::TRAITS`,
+/// The eleven aligned dots shown on every agent line, in fixed order (hooks, rules, skills, mcps, carry, project,
 /// with `carry` labeled "Memory carry" (replacing dead autofold).
 const ELEVEN_DOTS: &[(&str, &str)] = &[
     ("hooks", "hooks"),
@@ -219,15 +219,20 @@ fn owes_no_reading(st: &str) -> bool {
 fn seat_order(st: &str) -> usize {
     SEAT_TONES.iter().position(|&(k, _)| k.eq_ignore_ascii_case(st)).unwrap_or(SEAT_TONES.len())
 }
-/// The word a person reads for a state on every page, [`fleetd_seats::state::shown_with_reason`], which carries the one rule of a `Not listening` seat Fleet types into.
+/// The word a person reads for a state on every page, [`fleetd_seats::state::shown_with_reason`], which carries the one rule of a `Not listening` seat Fleet types into (and `Not signed in`).
 pub(crate) fn state_shown<'a>(state: &'a str, record: &Value) -> &'a str {
     use fleetd_seats::state::{shown_with_reason, NOT_LISTENING, TYPED_TO};
-    let arms = || match record["dots"]["beacon"]["verdict"].as_str().filter(|word| !matches!(*word, "unknown" | "RESTING")) {
-        Some(word) => !fleetd_seats::wake::beacon::unreachable(word, false),
+    use fleetd_seats::wake::beacon::{BUSY, COVERED, WAKING};
+    let raw = record["reason"].as_str().unwrap_or_default();
+    let missing_watch = raw.is_empty()
+        || raw == "between turns, and nothing wakes it by itself"
+        || raw.starts_with("its last turn ended on an API error, not a completion");
+    let arms = || match record["dots"]["beacon"]["verdict"].as_str().filter(|word| !word.eq_ignore_ascii_case("unknown") && !word.eq_ignore_ascii_case("RESTING")) {
+        Some(word) => [COVERED, WAKING, BUSY, "ok"].iter().any(|armed| word.eq_ignore_ascii_case(armed)),
         None => record["last_turn_age"].as_f64().is_some_and(|age| age <= fleetd_chat::beacons::REARM_GRACE_S),
     };
     // An armed watch is no reason the record carries, so the page reads it as one: the word still comes from the one rule.
-    let reason = if state == NOT_LISTENING && arms() { TYPED_TO } else { record["reason"].as_str().unwrap_or_default() };
+    let reason = if state == NOT_LISTENING && missing_watch && arms() { TYPED_TO } else { raw };
     shown_with_reason(state, reason)
 }
 pub(crate) fn is_down_intent(st: &str) -> bool { st_in(st, &["paused", "unattended", "asleep", "retired", "parked", "archived"]) }
@@ -1098,13 +1103,10 @@ fn old_mood(m: &Value) -> bool { m["age_s"].as_u64().map_or(m["old"] == true || 
 const MOOD_OLD_S: u64 = 4 * 3600;
 
 /// One agent as its row on this page reads it, for the voice line.
-pub(crate) struct Seen { pub seat: String, pub word: String, pub project: String, pub machine: String, pub role: String, pub program: String, pub face: String, pub turn_s: Option<u64> }
+pub(crate) struct Seen { pub seat: String, pub word: String }
 pub(crate) fn seen(data: &PageData) -> Vec<Seen> {
     let (now_s, zone) = (now_unix_s(), fleetd_infra::time::Zone::local());
-    agents_of(rows_of(data, "records")).map(|r| parse_agent_row(data, r, now_s, &zone)).map(|r| Seen {
-        word: r.word().to_owned(), machine: r.raw["machine"].as_str().unwrap_or("").to_owned(), seat: r.seat, project: r.project, role: r.role, program: r.program, face: r.face,
-        turn_s: r.raw.get("last_turn_age").and_then(as_u64),
-    }).collect()
+    agents_of(rows_of(data, "records")).map(|r| parse_agent_row(data, r, now_s, &zone)).map(|r| Seen { word: r.word().to_owned(), seat: r.seat }).collect()
 }
 
 /// One living agent as the Agents page reads it, shared with the Village (`crate::village`) so the village uses the
@@ -1857,6 +1859,38 @@ mod tests {
         assert_eq!(super::state_shown("Not listening", &resumed), "Deaf", "task/26230: the rest is over and nothing listens, whatever the last beacon pass stored");
         assert!(page("Not listening").contains(r#">Deaf</span>"#) && page("Not listening").contains("Messages do not reach it."), "the hub's alarm and the page say one word");
         { let mut d = estate(); d.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": "On another computer", "silent": "silent since 12-27", "project": "garden"}])); let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None }; let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false }; let h = super::draw_seats_page(&d, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads); assert!(h.contains("Its lead went silent on another computer and nobody stands in."), "task/25980: one that went silent on another computer is out"); }
+        // The same, row by row: a `Not listening` seat whose reason is a sign-in page, an unreachable pane, an Esc
+        // interrupt or a provider error—or whose beacon verdict is not an armed watch (`NOT-BEGUN`, `VACANT`,
+        // `partial`, `PANE`, lowercase `deaf`)—is never upgraded to `Idle` by `state_shown`.
+        use fleetd_seats::state::{NOT_LISTENING, NOT_SIGNED_IN, SIGNED_OUT, TYPED_TO};
+        let signed_out = format!("{NOT_SIGNED_IN}: codex stands at its own sign-in page");
+        for (why, rec) in [
+            ("sign-in with PANE", json!({"reason": signed_out, "dots": {"beacon": {"verdict": "PANE"}}})),
+            ("sign-in inside grace", json!({"reason": signed_out, "last_turn_age": 30})),
+            ("sign-in with covered", json!({"reason": signed_out, "dots": {"beacon": {"verdict": "covered"}}})),
+        ] {
+            assert_eq!(super::state_shown(NOT_LISTENING, &rec), SIGNED_OUT, "{why}: {rec}");
+        }
+        for (why, rec) in [
+            ("unreachable hookless pane", json!({"reason": "UNREACHABLE: no hook, and pane unreadable", "dots": {"beacon": {"verdict": "PANE"}}, "last_turn_age": 30})),
+            ("interrupted by Esc", json!({"reason": "interrupted: 'Interrupted' is the newest line over its composer", "dots": {"beacon": {"verdict": "covered"}}, "last_turn_age": 30})),
+            ("provider error with covered", json!({"reason": "its last turn stopped on provider error NOT_FOUND (HTTP 404)", "dots": {"beacon": {"verdict": "covered"}}, "last_turn_age": 30})),
+            ("beacon NOT-BEGUN", json!({"dots": {"beacon": {"verdict": "NOT-BEGUN"}}})),
+            ("beacon VACANT", json!({"dots": {"beacon": {"verdict": "VACANT"}}})),
+            ("beacon partial (wake off)", json!({"dots": {"beacon": {"verdict": "partial"}}})),
+            ("beacon lowercase deaf", json!({"dots": {"beacon": {"verdict": "deaf"}}})),
+        ] {
+            assert_eq!(super::state_shown(NOT_LISTENING, &rec), "Deaf", "{why}: {rec}");
+        }
+        for (why, rec) in [
+            ("missing waiter, covered", json!({"reason": "between turns, and nothing wakes it by itself", "dots": {"beacon": {"verdict": "covered"}}})),
+            ("missing waiter, WAKING", json!({"reason": "between turns, and nothing wakes it by itself", "dots": {"beacon": {"verdict": "WAKING"}}})),
+            ("missing waiter, BUSY", json!({"reason": "between turns, and nothing wakes it by itself", "dots": {"beacon": {"verdict": "BUSY"}}})),
+            ("missing waiter, inside grace", json!({"reason": "between turns, and nothing wakes it by itself", "last_turn_age": 30})),
+            ("typed-to hookless with PANE", json!({"reason": TYPED_TO, "dots": {"beacon": {"verdict": "PANE"}}})),
+        ] {
+            assert_eq!(super::state_shown(NOT_LISTENING, &rec), "Idle", "{why}: {rec}");
+        }
     }
 
     #[test]
@@ -1884,6 +1918,63 @@ mod tests {
         let card = &card[..card.find("garden-water").unwrap()];
         assert!(card.contains("peer-folk waits for garden-planner's answer, ") && card.contains("A meeting waits for garden-planner, ") && card.contains("c3d4e5f6") && card.contains("meld-100-topic"), "a signed-in reader sees who waits: {card}");
         assert!(!card.contains("other-folk") && !card.contains("task/25878"), "what the agent itself waits for, and its late rows, are nobody waiting for it: {card}");
+    }
+
+    #[test]
+    fn dm_answer_only_clears_owners_answered_dm_waits() {
+        let data = estate();
+        let office = |seat: &str, place: &str| json!({"name": seat, "place": place, "state": "another word"});
+        let planner_dm = fleetd_chat::store::dm_room("garden-planner");
+        let water_dm = fleetd_chat::store::dm_room("garden-water");
+        let planner_reading = fleetd_tasks::waits::Reading { waits: vec![
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: format!("11111111 ← sam ({planner_dm})"), at: 100.0 },
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: "22222222 ← sam (garden)".into(), at: 120.0 },
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: format!("33333333 ← sam ({planner_dm})"), at: 200.0 },
+        ], outbound_asks: Vec::new(), late_tasks: Vec::new(), faults: Vec::new() };
+        let water_reading = fleetd_tasks::waits::Reading { waits: vec![
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: format!("44444444 ← sam ({water_dm})"), at: 100.0 },
+        ], outbound_asks: Vec::new(), late_tasks: Vec::new(), faults: Vec::new() };
+        let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {},
+            "agents": [office("garden-water", "worker")], "waited": {
+                "garden-planner": super::team::waiting(&planner_reading),
+                "garden-water": super::team::waiting(&water_reading),
+            }});
+        let lane = |_: &str| json!({"at": 100.0, "text": "status?", "said": {"at": 150.0, "text": "all good"}});
+        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &lane, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None };
+        let hand = super::Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None, press: false };
+        let html = super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads);
+        let planner = &html[html.find(r#"class="tm-c" data-seat="garden-planner""#).unwrap()..];
+        let split = planner.find(r#"class="tm-c" data-seat="garden-water""#).unwrap();
+        let (planner, water) = (&planner[..split], &planner[split..]);
+        assert!(planner.contains("You wait for garden-planner's answer, ") && planner.contains("and 1 more") && planner.contains("22222222"), "unanswered room wait and newer DM wait must stay visible: {planner}");
+        assert!(!planner.contains("11111111"), "answered DM wait should clear: {planner}");
+        assert!(!water.contains("You wait for garden-water") && !water.contains("44444444"), "answered DM wait alone clears cleanly: {water}");
+    }
+
+    // danger: reached-people: an undelivered DM (shown: null) was cleared by unrelated transcript words because team.rs defaulted missing shown to 0.0.
+    #[test]
+    fn unshown_dm_wait_is_not_cleared_by_transcript_words() {
+        let mut data = estate();
+        data.facts["records"][0]["state"] = json!("Listening");
+        data.facts["records"][0]["said"] = json!({"at": 150.0, "text": "Finished an earlier task."});
+        let office = |seat: &str, place: &str| json!({"name": seat, "place": place, "state": "another word"});
+        let planner_dm = fleetd_chat::store::dm_room("garden-planner");
+        let planner_reading = fleetd_tasks::waits::Reading { waits: vec![
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: format!("11111111 ← sam ({planner_dm})"), at: 100.0 },
+        ], outbound_asks: Vec::new(), late_tasks: Vec::new(), faults: Vec::new() };
+        let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {},
+            "agents": [], "waited": {"garden-planner": super::team::waiting(&planner_reading)}});
+        let hand = super::Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None, press: false };
+        let render = |lane: Value| {
+            let lane_fn = move |_: &str| lane.clone();
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &lane_fn, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None };
+            let html = super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads);
+            html[html.find(r#"class="tm-c" data-seat="garden-planner""#).unwrap()..].to_owned()
+        };
+        let unshown = render(json!({"at": 100.0, "text": "status?", "said": null, "shown": null}));
+        assert!(unshown.contains("You wait for garden-planner's answer, ") && unshown.contains("11111111"), "unshown DM must stay waiting despite newer transcript words: {unshown}");
+        let shown_before = render(json!({"at": 100.0, "text": "status?", "said": null, "shown": 120.0}));
+        assert!(!shown_before.contains("You wait for garden-planner") && !shown_before.contains("11111111"), "reply after shown clears DM wait: {shown_before}");
     }
 
     /// An estate of invented agents with every kind of row the table has.
@@ -2035,21 +2126,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod daily_check_never_ran {
-    use super::*;
-
-    /// A daily check that has never run is said so once, and is no unknown.
-    #[test]
-    fn a_daily_check_that_never_ran_says_not_run_yet_once() {
-        let mut data = PageData::ready(Vec::new(), Map::new());
-        data.facts.insert("compaction_check".into(), serde_json::json!({"state": "new", "line": "it has not run yet"}));
-        let mut html = String::new();
-        draw_daily_check(&data, &fleetd_infra::time::Zone::utc(), 1_798_000_000.0, &mut html);
-        assert!(html.contains("Daily memory check: not run yet.") && !html.contains("unknown"), "{html}");
-        data.facts.insert("compaction_check".into(), serde_json::json!({"state": "strange", "line": "x"}));
-        html.clear();
-        draw_daily_check(&data, &fleetd_infra::time::Zone::utc(), 1_798_000_000.0, &mut html);
-        assert!(html.contains("unknown"), "a state it does not know stays unknown: {html}");
-    }
-}

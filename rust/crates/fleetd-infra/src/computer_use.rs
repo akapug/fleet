@@ -245,7 +245,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    // danger: false-green: a program that acts without asking, hangs, is too old or is gone is shown as plain on
     #[test]
     fn only_a_program_that_answers_and_asks_is_shown_as_on() {
         let dir = std::env::temp_dir().join(format!("computer-use-{}", std::process::id()));

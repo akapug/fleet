@@ -505,6 +505,11 @@ pub fn catalog_default(key: &str) -> Option<&'static Value> {
     defaults.get(canon)
 }
 
+/// A key's value from `settings`, else its shipped default from [`catalog_default`]: the shipped default stands in.
+pub(crate) fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
+    settings.get(key).or_else(|| catalog_default(key))
+}
+
 /// Load effective hook settings for `global_dir` through `fleetd-store`'s `settings::products::Product`: [`hooks_catalog`]'s defaults
 /// (plus any `<global_dir>/defaults.d` keys), then the culture, `<global_dir>/settings.json` and project overrides, each
 /// read against the key's own type.
@@ -769,21 +774,6 @@ pub(crate) fn read_json_opt(path: &std::path::Path) -> Result<Option<Value>, Str
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Why a declared-fact ask was rejected.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AskError {
-    Undeclared(String),
-    Unresolved(String),
-}
-
-impl std::fmt::Display for AskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Undeclared(why) | Self::Unresolved(why) => write!(f, "{why}"),
-        }
-    }
-}
-
 /// Custom fact reader callback.
 pub type FactReader = Box<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
@@ -948,21 +938,6 @@ impl CallFactHost {
             }
         }
         false
-    }
-
-    /// Ask a fact with declared-fact enforcement, memoization, and per-fact JSON byte cap checks.
-    pub fn ask(
-        &mut self,
-        declared: &[String],
-        name: &str,
-        args: &Value,
-    ) -> Result<Value, AskError> {
-        if !Self::is_declared(declared, name, args) {
-            return Err(AskError::Undeclared(format!(
-                "rule asked undeclared fact {name:?}"
-            )));
-        }
-        self.read(name, args).map_err(AskError::Unresolved)
     }
 
     fn read_uncached(&self, name: &str, args: &Value) -> Result<Value, String> {

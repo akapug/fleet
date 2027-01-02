@@ -176,7 +176,7 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
     label_lists(&got.opts)
 }
 
-const ONE_OF: &str = "--priority RANK, --project NAME, --due WHEN, --recheck DUR, label edits (--add-label/--remove-label), --ref PATH [--ref PATH]..., --criterion TEXT [--criterion TEXT]..., --replace-criterion TEXT [--replace-criterion TEXT]..., --intent probe|scale, --after task/N|live:SHA|at:STAMP|his:call|none, --waits-for none, --do/--where/--takes/--if-not/--tried TEXT, or --look 'KIND ARG' --look-must 'PHRASE'";
+const ONE_OF: &str = "--priority RANK, --project NAME, --due WHEN, --recheck DUR, label edits (--add-label/--remove-label), --ref PATH [--ref PATH]..., --criterion TEXT [--criterion TEXT]..., --replace-criterion TEXT [--replace-criterion TEXT]..., --intent probe|scale, --after task/N|live:SHA|at:STAMP|his:call|his:back|his:computer|none, --waits-for none, --do/--where/--takes/--if-not/--tried TEXT, or --look 'KIND ARG' --look-must 'PHRASE'";
 
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
@@ -283,11 +283,19 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         for raw in &refs {
             // Accepts repo-relative paths and well-formed typed non-path refs (`mood:SEAT`, `meld:...`, `waits-on:...`)
             // while refusing bare/untyped non-path strings, URL schemes, and `claimed:` spoofing.
+            let trimmed = raw.trim();
             let item = match crate::commitproof::validate_task_ref(raw) {
                 Ok(crate::commitproof::TaskRef::Path(p) | crate::commitproof::TaskRef::Typed(p)) => p,
                 // A slash word with no extension: only git can say it names a file, so the verb asks the row's
-                // repositories before anything is written (`commitproof::untracked_ref`).
-                Err(_) if crate::commitproof::slash_word(raw.trim()) => raw.trim().to_owned(),
+                // repositories before anything is written (`commitproof::untracked_ref`). Never override the
+                // `FIELD_MAX` bound or whitespace/control-byte checks from `validate_task_ref`.
+                Err(_)
+                    if trimmed.chars().count() <= FIELD_MAX
+                        && !trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                        && crate::commitproof::slash_word(trimmed) =>
+                {
+                    trimmed.to_owned()
+                }
                 Err(refused) => return Err(refused),
             };
             if !validated.contains(&item) {
@@ -608,6 +616,12 @@ pub(crate) fn update(
     answered: bool,
     helper: Option<&str>,
 ) -> Result<(Done, Option<(String, String)>), String> {
+    if fleetd_infra::owner_wait::CARD_ANSWERS.iter().any(|(key, _)| got.opts.contains_key(*key)) && !labels_asked(got) {
+        let row = got.id.as_deref().unwrap_or("ID");
+        return Err(format!(
+            "fab task update {row} --do/--where/--takes/--if-not: a card answer is the answer of a card on his page, and this call asks no card; it would be dropped. For the row's next step: fleet step {row} --act TEXT --due WHEN. Nothing was written"
+        ));
+    }
     let why = because(got);
     record.locked(|r| {
         let current = editable_row(r, id, scope)?;
@@ -871,9 +885,10 @@ pub(crate) fn update(
             (row, note, format!("updated {id}"))
         };
         if let Some(asker) = crate::fromoutside::asker(r.root(), by, helper) {
-            crate::fromoutside::mark(&mut row, &asker);
+            crate::fromoutside::wrote(&mut row, &current, &asker);
         } else {
             crate::fromoutside::taken_up(&mut row, r.root(), by, helper);
+            crate::fromoutside::unstamp(&mut row, r);
         }
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
@@ -1497,6 +1512,40 @@ mod ref_fields_tests {
         let err = ref_fields(empty_row, &["not a ref".to_owned()]).unwrap_err();
         assert!(err.contains("not a ref"), "the error names the word: {err}");
     }
+
+    // danger: refusal: without this, a slash-containing --ref over FIELD_MAX or carrying whitespace/control bytes
+    // overrides validate_task_ref's error in update::checked and writes an unbounded or malformed ref to the ledger.
+    #[test]
+    fn slash_word_fallback_does_not_bypass_field_max_or_control_checks() {
+        let settings = crate::settings::Settings::from_values(&Map::new()).unwrap();
+        let run = |raw: &str| {
+            let args: Vec<String> = ["task/1", "--ref", raw, "--because", "test bound"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let mut got = crate::argv::parse_with_appends(
+                &args,
+                &super::OPTS,
+                false,
+                &super::UPDATE_APPENDS,
+                &|_, _| None,
+            )
+            .expect("the call parses");
+            super::checked(&mut got, &settings)
+        };
+        let over_path = format!("a/{}.rs", "x".repeat(crate::settings::FIELD_MAX));
+        let err = run(&over_path).expect_err("path ref over FIELD_MAX must be refused");
+        assert!(err.contains("character bound"), "expected FIELD_MAX refusal, got: {err}");
+        let over_dir = format!("a/b/{}", "x".repeat(crate::settings::FIELD_MAX));
+        let err = run(&over_dir).expect_err("dir ref over FIELD_MAX must be refused");
+        assert!(err.contains("character bound"), "expected FIELD_MAX refusal, got: {err}");
+        let over_extless = format!("scripts/{}", "x".repeat(crate::settings::FIELD_MAX));
+        let err = run(&over_extless).expect_err("extensionless ref over FIELD_MAX must be refused");
+        assert!(err.contains("character bound"), "expected FIELD_MAX refusal, got: {err}");
+        assert!(run("scripts/foo\nbar").is_err(), "embedded newline in slash word must be refused");
+        assert!(run("scripts/foo bar").is_err(), "embedded space in slash word must be refused");
+        assert!(run("scripts/public-release").is_ok(), "clean extensionless slash word still passes checked");
+    }
 }
 
 #[cfg(test)]
@@ -1638,5 +1687,81 @@ mod wait_guard_tests {
         assert_eq!(wait_names("never held for Zed"), Vec::<String>::new());
         assert_eq!(wait_names("knot waiting on Zed"), vec!["Zed".to_owned()]);
         assert_eq!(wait_names("whenever waiting on Zed"), vec!["Zed".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod update_drops_no_word {
+    use super::update;
+    use crate::argv;
+    use crate::record::{Expect, Record, Row};
+    use crate::settings::Settings;
+    use crate::verbs::Done;
+    use fleetd_infra::duty::Roster;
+    use serde_json::{json, Value};
+
+    /// The roster answers UNKNOWN for every name: the clock leg asks no roster right, and the card leg asks none either.
+    struct NoRoster;
+    impl Roster for NoRoster {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    /// danger: refusal: without this a `--do` asked beside a clock move is silently dropped, the call answers
+    /// "updated", and nobody is told the word never reached the row.
+    #[test]
+    fn a_do_with_a_due_is_refused_in_one_line_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-drops-no-word-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_700_000_000.0;
+        let filed = json!({
+            "id": "task/1", "kind": "task", "state": "open", "owner": "tester", "project": "fleet",
+            "at": now, "created": now, "ev": "add", "by": "tester", "title": "hello", "rev": 1,
+        });
+        let mut record = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        record.publish(filed.as_object().unwrap().clone(), Expect::Absent).unwrap();
+
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            argv::parse_with_appends(&args, &super::OPTS, false, &super::UPDATE_APPENDS, &|_, _| None)
+                .expect("the call parses")
+        };
+
+        // THE TOOTH: a `--do` beside a clock move is refused in one line that names the call that works, and the row
+        // is unchanged — the word is never dropped into silence.
+        let got = parse(&["task/1", "--do", "look at the night", "--due", "2027-01-04T18:00:00Z", "--because", "moved it"]);
+        let err = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None)
+            .err()
+            .expect("a card answer beside a clock move is refused");
+        assert_eq!(err.lines().count(), 1, "the refusal is one line: {err}");
+        assert!(err.contains("fleet step task/1 --act TEXT --due WHEN"), "the refusal names the call that works: {err}");
+        let row: Row = record.full("task/1").unwrap().unwrap();
+        assert_eq!(row.get("rev").and_then(Value::as_u64), Some(1), "the row is unchanged: {row:?}");
+        assert!(row.get("do").is_none() && row.get("due").is_none(), "nothing was written: {row:?}");
+
+        // The same for a card answer beside --priority and beside --criterion.
+        let got = parse(&["task/1", "--do", "look at the night", "--priority", "P3"]);
+        let err = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None)
+            .err()
+            .expect("a card answer beside --priority is refused");
+        assert!(err.contains("fleet step task/1 --act TEXT"), "names the call that works: {err}");
+        let got = parse(&["task/1", "--do", "look at the night", "--criterion", "done is this", "--because", "stated now"]);
+        let err = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None)
+            .err()
+            .expect("a card answer beside --criterion is refused");
+        assert!(err.contains("fleet step task/1 --act TEXT"), "names the call that works: {err}");
+
+        // --add-label waits:owner with the four answers goes on: the label leg reads its card, and the row is written.
+        let got = parse(&["task/1", "--add-label", "waits:owner", "--do", "Pick the tag for the gate",
+            "--where", "the Settings page", "--takes", "about a minute", "--if-not", "the gate stays untagged"]);
+        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false, None)
+            .expect("the label leg takes its card answers");
+        assert!(matches!(done, Done::Wrote(_)), "the card write goes on");
+        let row: Row = record.full("task/1").unwrap().unwrap();
+        assert_eq!(row.get("do").and_then(Value::as_str), Some("Pick the tag for the gate"), "the card answer is held: {row:?}");
+        assert!(row.get("where").is_some() && row.get("takes").is_some() && row.get("if_not").is_some(), "the four answers stand: {row:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

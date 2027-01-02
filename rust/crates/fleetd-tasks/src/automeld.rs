@@ -659,7 +659,7 @@ fn reconcile_room(
     )
     .map_err(|e| fleetd_infra::fs::lock_refusal(&lock_path, &e, "auto-meld reconciliation lock unavailable: another pass holds it"))?;
 
-    let mut rows = fleetd_chat::rows::read_checked(store, room).rows.clone();
+    let mut rows = fleetd_chat::rows::read_checked_render(store, room).rows.clone();
     let token = format!("AUTO_TASK {rid}");
     let mut epochs: BTreeSet<String> = BTreeSet::new();
     for r in &rows {
@@ -730,7 +730,7 @@ fn reconcile_room(
             )
             .map_err(|e| format!("auto-meld invite post failed: {e}"))?;
         }
-        rows = fleetd_chat::rows::read_checked(store, &invited_room).rows.clone();
+        rows = fleetd_chat::rows::read_checked_render(store, &invited_room).rows.clone();
     }
 
     if let Some(cv) = prior_asks_cv(st)?.filter(|_| !rows.iter().any(|r| row_text(r).contains("PRIOR ASKS"))) {

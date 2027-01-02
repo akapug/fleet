@@ -1,21 +1,13 @@
 
 use crate::kernel::clock_hm;
 use fleetd_infra::json::decode;
-use fleetd_infra::time::{age_m_hm, state_age, UtcTimestamp};
+use fleetd_infra::time::{age_m_hm, state_age};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Shared time / formatting helpers
-pub fn clock_day_hm(at: Option<f64>) -> String {
-    match at {
-        Some(t) if t >= 0.0 => UtcTimestamp::from_unix_parts(t as i64, 0).map_or_else(
-            || "?".into(),
-            |ts| { let s = ts.format_utc_seconds(); format!("{} {}Z", &s[5..10], &s[11..16]) },
-        ),
-        _ => "?".into(),
-    }
-}
+pub use fleetd_infra::time::clock_day_hm;
 
 pub fn format_span(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;

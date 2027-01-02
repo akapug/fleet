@@ -22,12 +22,12 @@ const HEAD_END: &str = ", dearest first, <= 6000 chars):";
 /// `compaction.fold_journal_dirs` (crate::fold::JOURNAL_DIRS_SETTING): a page named without a folder is read from the first.
 fn journal_dir(setting: Option<&Value>, home: &Path) -> Option<PathBuf> {
     let first = setting?.as_array()?.iter().find_map(Value::as_str).filter(|d| !d.trim().is_empty())?;
-    Some(crate::home::expand_tilde(first, home))
+    Some(fleetd_infra::fs::configwrite::expand_path(first, Some(home)))
 }
 
 /// Where the record's page is: the name as an absolute path, `~/` under `home`, else under the first journal folder.
 pub fn resolve(file: &str, journal_dirs: Option<&Value>, home: &Path) -> Option<PathBuf> {
-    let path = crate::home::expand_tilde(file.trim(), home);
+    let path = fleetd_infra::fs::configwrite::expand_path(file.trim(), Some(home));
     if path.is_absolute() {
         return Some(path);
     }

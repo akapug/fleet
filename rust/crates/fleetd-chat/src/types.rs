@@ -45,6 +45,7 @@ pub struct ChatRow {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub chain: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub payload: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub call: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub foreign: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub idem_key: Option<String>,
@@ -61,9 +62,8 @@ impl ChatRow {
         Self { ts: ts.into(), from: from.into(), text: Some(text.into()), ..Self::default() }
     }
 
-    /// Durability only, never authority. These are producer fields, not a
-    /// search of text, quoted replies, a helper's label, or operation keys.
-    /// Dispatch kinds are build/review, not risk labels. Untagged agent orders batch too.
+    /// Durability only, never authority. Producer metadata and the doorbell's explicit
+    /// emergencies require a journal barrier. Untagged agent orders still batch.
     pub(crate) fn immediate_ack(&self, settings: &crate::settings::Settings) -> bool {
         let origin = self.origin.as_deref().unwrap_or_default();
         crate::needs_act::owner_message_origin(origin)
@@ -73,16 +73,13 @@ impl ChatRow {
             || self.extra.contains_key(crate::ownerproof::FIELD)
             || self.from.eq_ignore_ascii_case(crate::owner_cards::OWNER)
             || crate::needs_act::owner_names(settings).contains(&self.from.to_lowercase())
+            || self.text.as_deref().is_some_and(crate::needs_act::emergency)
     }
 
     pub fn is_reply(&self) -> bool {
         !non_empty(self.react.as_deref()) && (non_empty(self.reply_to.as_deref()) || non_empty(self.rts.as_deref()))
     }
     pub fn is_verdict(&self) -> bool { non_empty(self.vtip.as_deref()) && non_empty(self.vrid.as_deref()) }
-    pub fn has_signed_material(&self) -> bool {
-        self.ksig.is_some() || self.chain.is_some()
-            || ["turn", "receipt"].iter().any(|k| self.extra.get(*k).is_some_and(|v| !v.is_null()))
-    }
 }
 
 /// Signature verification verdict for a single row.

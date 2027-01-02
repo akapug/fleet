@@ -2,9 +2,8 @@
 
 use super::tone::Tone;
 use fleetd_chat::settings::Settings as ChatSettings;
-use serde_json::Value;
 #[cfg(test)]
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 
 /// Virtual DM seat name for the fast voice front lane.
 const DEFAULT_FRONT_SEAT: &str = "voice-front";
@@ -13,7 +12,7 @@ pub(crate) const NO_MODEL: &str = "Calls need a model that answers: set console.
 /// Default model name sent to the fast front OpenAI-compatible endpoint (`console.voice_front_model`).
 const DEFAULT_FRONT_MODEL: &str = "qwenlocal";
 /// Default ordinary chat room for forwarded deep asks (`console.voice_front_room`).
-const DEFAULT_FRONT_ROOM: &str = "main";
+pub(super) const DEFAULT_FRONT_ROOM: &str = "main";
 /// Default fast-model HTTP timeout in seconds (`console.voice_front_timeout_s`).
 const DEFAULT_TIMEOUT_S: f64 = 4.0;
 const MIN_TIMEOUT_S: f64 = 0.2;
@@ -29,13 +28,12 @@ pub(crate) struct FrontConfig {
     pub seat: String,
     pub room: String,
     pub lead: String,
-    pub loop_md: String,
-    pub node_seat: String,
-    pub assistant_name: String,
     pub timeout_s: f64,
     pub wait_s: f64,
-    /// A turn goes to the model with one tool (`one_loop`, `console.voice_one_loop`), not through the look-ups.
-    pub one_loop: bool,
+    /// What commands and agents call the man she speaks to.
+    pub his_names: Vec<String>,
+    /// `console.voice_card_yes`: whether a plain yes he speaks on a bound phone call rules the card just read aloud.
+    pub card_yes: bool,
     /// Default starting tone before the owner changes it by word (persisted in `<state>/voice-calls/tone`).
     pub tone: Tone,
 }
@@ -44,6 +42,11 @@ pub(crate) struct FrontConfig {
 #[cfg(test)]
 pub(crate) fn asks_at(url: &str) -> Map<String, Value> {
     [("console.voice_front_url", url), ("console.voice_front_room", "main")].into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect()
+}
+
+pub(super) fn no_longer_heeded(settings: &ChatSettings) -> Vec<&'static str> {
+    let set = |key: &str| settings.foreign(key).is_some_and(|v| v.as_str().is_some_and(|path| !path.is_empty()) || v.as_bool() == Some(true));
+    ["console.voice_one_loop", "console.voice_front_loop_md", "land.late.node_seat"].into_iter().filter(|key| set(key)).collect()
 }
 
 impl FrontConfig {
@@ -64,22 +67,6 @@ impl FrontConfig {
                 .map(|s| s.trim().to_owned())
                 .unwrap_or_default()
         };
-        let assistant_name = settings
-            .foreign("assistant.command")
-            .and_then(|v| {
-                let words: Vec<String> = if let Some(arr) = v.as_array() {
-                    arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-                } else if let Some(s) = v.as_str() {
-                    vec![s.to_owned()]
-                } else {
-                    Vec::new()
-                };
-                fleetd_infra::assistant::effective_command(&words)
-                    .into_iter()
-                    .next()
-                    .map(|s| s.to_ascii_lowercase())
-            })
-            .unwrap_or_default();
         let num = |k: &str, default: f64, min: f64, max: f64| -> f64 {
             settings
                 .foreign(k)
@@ -94,12 +81,10 @@ impl FrontConfig {
             seat: DEFAULT_FRONT_SEAT.to_owned(),
             room: text("console.voice_front_room", DEFAULT_FRONT_ROOM),
             lead: opt_text("console.voice_front_lead"),
-            loop_md: opt_text("console.voice_front_loop_md"),
-            node_seat: opt_text("land.late.node_seat"),
-            assistant_name,
             timeout_s: num("console.voice_front_timeout_s", DEFAULT_TIMEOUT_S, MIN_TIMEOUT_S, MAX_TIMEOUT_S),
             wait_s: DEFAULT_WAIT_S,
-            one_loop: settings.foreign("console.voice_one_loop").and_then(|v| v.as_bool()).unwrap_or(false),
+            his_names: settings.foreign("chat.owner_names").into_iter().flat_map(|v| v.as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_str().map(|n| n.trim().to_owned())).filter(|n| !n.is_empty()).collect(),
+            card_yes: settings.foreign("console.voice_card_yes").and_then(|v| v.as_bool()).unwrap_or(false),
             tone: Tone::default(),
         }
     }

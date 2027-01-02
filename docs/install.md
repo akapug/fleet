@@ -23,6 +23,7 @@ Put the three `export` lines into the startup file that the installer names too.
 - **Read it first.** Download `install` from the [release page](https://github.com/akapug/fleet/releases/latest) and run `sh install` in its folder. It checks the archive against the SHA-256 in the script: the pair, not the publisher.
 - **Without a network.** Put `install` and your archive from the same release, `fleet-linux-x86_64.tar.gz` or `fleet-darwin-arm64.tar.gz`, in one folder and run `sh install` there.
 - **[Start at login](running.md#start-at-login)**, on Linux and macOS.
+- **[In a container](https://github.com/akapug/fleet/tree/main/contrib/box#readme)**, by one command, with a small team of agents. It needs docker and a model server of your own.
 
 ## 2. Start the server
 
@@ -40,7 +41,7 @@ Put the three `export` lines into the startup file that the installer names too.
 
 `fleet projects add` asks what to keep; with `--apply` it doesn't. [More](landing.md#set-it-up-once).
 
-`fleet seat add app-claude --approve-start` takes the project, folder and chat room from the folder you are in. It prints [what it chose](which-agent-runs-best-where.md#what-fleet-chooses-for-you) and the flag that changes it; with `--dry-run` it only prints. A seat is a named agent; its name is the project and the maker of its model: `app-claude`, or `app-qwen` for a Qwen model in any program. Once the project has a second Claude agent, that one is named after its area, like `app-review-claude`. With Codex signed in (`codex login`), `fleet seat add app-codex` uses your own Codex login with no key or proxy needed, and `fleet seat spawn app-codex` starts it. Fleet looks for the program on your own `PATH` first, then on the server's, then in `~/.local/bin` and the usual install folders, so `add` finds one you installed after `fleetd` started. If the start then says it is not installed, start `fleetd` again from a terminal that finds it. Our own release checks ran this wiring against a stand-in agent rather than a real Codex sign-in, so the first `codex login` run is the real test. Look at two things:
+`fleet seat add app-claude --approve-start` takes the project, folder and chat room from the folder you are in. It prints [what it chose](which-agent-runs-best-where.md#what-fleet-chooses-for-you) and the flag that changes it; with `--dry-run` it only prints. A seat is a named agent; its name is the project and the maker of its model: `app-claude`, or `app-qwen` for a Qwen model in any program. Once the project has a second Claude agent, that one is named after its area, like `app-review-claude`. With Codex signed in (`codex login`), `fleet seat add app-codex` uses your own Codex login with no key or proxy needed, and `fleet seat spawn app-codex` starts it. Fleet looks for the program on your own `PATH` first, then on the server's, then in `~/.local/bin` and the usual install folders, so `add` finds one you installed after `fleetd` started. If the start then says it is not installed, start `fleetd` again from a terminal that finds it (if the login service runs it, [stop that first](running.md#start-at-login)). Our own release checks ran this wiring against a stand-in agent rather than a real Codex sign-in, so the first `codex login` run is the real test. Look at two things:
 
 - **Its key**, which proves to Fleet who it is. `ENROLLED`: it has one. If the key **is owed** (not made yet), run the command that `add` names. With more than one project, also run the `fleet team set` command it names: it lets the agent land here.
 - **Its model.** Claude agents start on Opus; `fleet seat add` says which version. For another, add `--model MODEL`, a full name in that form. For Claude agents that have no model of their own (not other agent programs, non-Claude model families, or seats pinned by `--model`, `fleet seat model`, `seat.model_optouts`, or `seat.models_by_name`): `fleet settings set seat.start_model MODEL --because "my plan"`.
@@ -115,7 +116,7 @@ fleet settings set console.voice_kokoro_url http://127.0.0.1:8880/v1/audio/speec
 2. Open **Menu**, **Settings**, then **Calls** under **This device**, and do the three steps there: get the app and allow what it asks for, add the account `me@fleet` in it, press **Use this phone for calls**.
 3. Press **Make a test call**. The app opens and the call connects. Speak, and the voice answers. The red button ends the call.
 
-A plain `http` page is enough for these calls. HTTPS is needed only to talk in the page itself. If something is missing on the computer, **Calls** names it. **Turn calls off** there ends it.
+A plain `http` page is enough for these calls. HTTPS is needed only to talk in the page itself, and for the set-up link of Fleet's own calling app. If something is missing on the computer, **Calls** names it. **Turn calls off** there ends it.
 
 ## On Windows
 
@@ -134,14 +135,14 @@ fleetd
 
 Wait for the `fleetd: console` line, then work in a second terminal that has the same three `export` lines.
 
-To start Fleet at login, add `[boot]` and `systemd=true` to `/etc/wsl.conf`, run `wsl --shutdown` in Windows, then run `sh install --service` again. Keep projects in the Linux home, not under `/mnt/c`: that file system is slow. More on WSL: <https://learn.microsoft.com/en-us/windows/wsl/>
+To start Fleet at login, add `[boot]` and `systemd=true` to `/etc/wsl.conf`, run `wsl --shutdown` in Windows, then run the install line again, ending in `sh -s -- --service` in place of `sh`. Keep projects in the Linux home, not under `/mnt/c`: that file system is slow. More on WSL: <https://learn.microsoft.com/en-us/windows/wsl/>
 
 ## macOS notes
 
 What we ran on a Mac, and what not, is on [What we tested](what-we-tested.md#on-a-mac). With an earlier version we also ran a single Claude Code seat there.
 
-- **Services:** `sh install --service` writes the login service on a Mac too: two LaunchAgents, `fleet-fleetd-current.plist` and `fleet-fabd.plist`, in `~/Library/LaunchAgents`. They load at your next login, or now with the `launchctl bootstrap gui/$(id -u)` lines the installer prints. On Linux the same flag writes the two systemd user units, unless systemd is not running there (a container): then it writes no unit and says so. Fleet's own proxy service stays a systemd user unit, Linux only. To keep a Mac from sleeping under an always-on front, `fleet settings set fleetd.keep_awake true --because "this Mac runs Fleet at login"` holds `caffeinate -i` for `fleetd`'s life (off by default).
-- **Fab jobs** that this Mac runs for itself run without memory or CPU limits, and without a sandbox, as on every computer Fleet itself runs on. Fleet can't read how loaded a Mac is.
-- **`brew install tmux coreutils`:** macOS has no window program, and Fleet needs `timeout` to check the sign-in of `agy`, `codex`, `devin`, `grok` or `opencode`. If `command -v timeout` then prints nothing, put `$(brew --prefix coreutils)/libexec/gnubin` in your `PATH`.
+- **Services:** `sh install --service` (after the one-line install: that line, ending in `sh -s -- --service`) writes the login service on a Mac too: two LaunchAgents, `fleet-fleetd-current.plist` and `fleet-fabd.plist`, in `~/Library/LaunchAgents`. They load at your next login, or now with the `launchctl bootstrap gui/$(id -u)` lines the installer prints. On Linux the same flag writes the two systemd user units, unless systemd is not running there (a container): then it writes no unit and says so. Fleet's own proxy service stays a systemd user unit, Linux only. To keep a Mac from sleeping under an always-on front, `fleet settings set fleetd.keep_awake true --because "this Mac runs Fleet at login"` makes `fleetd`, from its next start, hold `caffeinate -i` while it runs (off by default).
+- **Fab jobs** that this Mac runs for itself run without memory or CPU limits. They also run without a sandbox, as on every computer Fleet itself runs on. Fleet can't read how loaded a Mac is.
+- **`brew install tmux coreutils`:** macOS has no window program. Some of Fleet's agent sign-in checks still name `timeout`; the [guard on commits and pushes](landing.md#a-guard-on-commits-and-pushes) does not — it bounds its scans with `timeout`, `gtimeout` (the name brew's coreutils gives it) or perl's alarm, and perl is on every Mac. If `command -v timeout` then prints nothing, put `$(brew --prefix coreutils)/libexec/gnubin` in your `PATH` for the checks that do.
 - **Claude Code's own installer** puts `claude` in `~/.local/bin`, which is not in the default `PATH`. Add it, or point `seats.claude_exe` at the program.
 - **Short, real paths:** the path of Fleet's socket file can have at most 103 bytes. For `FLEET_HOME` and `--config-home` use folders without links, such as `/private/tmp`, not `/tmp`.

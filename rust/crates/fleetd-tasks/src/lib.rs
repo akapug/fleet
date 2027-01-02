@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+
 // The one wait for an event (rust/testsupport/wait.rs).
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
@@ -41,6 +42,7 @@ pub mod handoff;
 pub mod health;
 pub mod kept;
 pub mod lane_census;
+pub mod lanes_unlanded;
 pub mod moved;
 pub mod movein;
 pub mod lane_ledger;
@@ -88,6 +90,7 @@ pub mod wallhandoff;
 pub mod warmup;
 pub mod work;
 pub mod workgc;
+pub mod workgc_rescue;
 pub mod workgc_rotation;
 
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
@@ -122,7 +125,6 @@ pub const SERVED_OPS: &[&str] = &[
     "work.claim",
     "work.list",
     "work.peek",
-    "work.repair-remote",
     "work.release",
     "work.stash",
     "work.gc",
@@ -324,6 +326,18 @@ impl Folds {
         f: impl FnOnce(&mut record::Record) -> Result<T, String>,
     ) -> Result<T, String> {
         self.with_record_wait(root, settings, WRITE_LOCK_WAIT_MS, Some(by), WRITE_LOCK_LABEL, f)
+    }
+
+    /// [`Folds::with_record`] that NAMES `by` as the hold while it works, keeping the read's own wait (`settings.follow_read_lock_wait_ms`).
+    pub(crate) fn with_record_named<T>(
+        &self,
+        root: &Path,
+        settings: settings::Settings,
+        by: &str,
+        f: impl FnOnce(&mut record::Record) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let wait_ms = settings.follow_read_lock_wait_ms;
+        self.with_record_wait(root, settings, wait_ms, Some(by), READ_LOCK_LABEL, f)
     }
 
     /// [`Folds::with_record`], bounded by `wait_ms` and naming `by` as this call's holder while it works.
@@ -627,6 +641,12 @@ pub enum NativeOnly {
 /// The merged task view paired with the routed union rows that back it.
 pub type TaskUnion = (std::sync::Arc<union::View>, std::sync::Arc<union::Rows>);
 
+fn keep_books(books: &mut [owner::Book]) {
+    for book in books {
+        if let Err(why) = book.keep() { eprintln!("fleetd: the fold of {} is not kept: {why}", book.path()); }
+    }
+}
+
 impl Tasks {
     /// The duty over `root`. Nothing is read until the first call: a duty never holds the front's start (docs/duty1-front.md
     /// "Duty contract").
@@ -667,13 +687,24 @@ impl Tasks {
             return;
         };
         let tasks = std::sync::Arc::clone(self);
+        let git_bin = crate::git::git_bin();
         let _ = std::thread::Builder::new().name("fleetd-tasks-warm".into()).spawn(move || {
             let guard = guard;
             match settings::Settings::load(&tasks.root) {
                 Ok(st) => {
-                    let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || {
+                    // The owner's two books beside the record: On You and every other reader of them goes on from what is
+                    // kept here, and no page of his reads the whole history.
+                    let mut books = [
+                        owner::Book::new(tasks.root.join(&st.decisions_file), st.ledger, true),
+                        owner::Book::new(tasks.root.join(&st.asks_file), st.ledger, false),
+                    ];
+                    keep_books(&mut books);
+                    let warmed = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || {
                         tasks.folds.task_union_warm(&tasks.root, &st)
                     });
+                    if let Ok((_, rows)) = &warmed {
+                        crate::git::with_bin(git_bin.as_deref(), || commitproof::warm_out_sets(rows, &tasks.root));
+                    }
                     tasks.folds.keep_record(false);
                     drop(guard);
                     let weak = std::sync::Arc::downgrade(&tasks);
@@ -685,6 +716,7 @@ impl Tasks {
                         fleetd_infra::dutyio::fold("fleetd-tasks-keep", || {
                             tasks.folds.prove_aged(&tasks.root, &st);
                             tasks.folds.keep_record(false);
+                            keep_books(&mut books);
                         });
                     }
                 }
@@ -1333,6 +1365,16 @@ impl Tasks {
         self.folds.with_record_write(&self.root, settings, by, f)
     }
 
+    /// [`Tasks::with_record`] that NAMES `by` as the hold while it works, keeping the read's own wait (`settings.follow_read_lock_wait_ms`).
+    pub(crate) fn with_record_named<T>(
+        &self,
+        by: &str,
+        f: impl FnOnce(&mut record::Record) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let settings = settings::Settings::load(&self.root)?;
+        self.folds.with_record_named(&self.root, settings, by, f)
+    }
+
     pub fn union_rows(&self, st: &settings::Settings) -> Result<std::sync::Arc<union::Rows>, String> {
         self.folds.union_rows(&self.root, st, true)
     }
@@ -1616,6 +1658,10 @@ impl Tasks {
                             row.insert("due".into(), Value::from(now + (due - filed).max(0.0)));
                         }
                     }
+                }
+                if because.is_none() && resident::after::his_word(&current).is_some() {
+                    row.insert("state".into(), Value::from("done"));
+                    row.insert("closed".into(), serde_json::json!({"why": note, "by": "fleetd", "at": now}));
                 }
                 verbs::stamp(&mut row, "update", "fleetd", Value::from(note), now);
                 row.insert("rev".into(), Value::from(rev + 1));
@@ -2376,4 +2422,88 @@ mod task_union_nonblocking_tests {
         let line: u32 = busy.split(&named).nth(1).unwrap_or("").split_whitespace().next().unwrap_or("").parse().unwrap_or(0);
         assert!(line > 0, "the hold must name <file>:<line>: {busy}");
     }
+
+    #[test]
+    fn a_write_verb_waits_behind_a_held_record_and_a_read_answers_unknown() {
+        struct AllKnown;
+        impl fleetd_infra::duty::Roster for AllKnown {
+            fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        }
+        let dir = tmp_root("write-waits-behind-hold");
+        let row = json!({
+            "id": "task/1", "kind": "task", "state": "open", "rev": 1,
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let tasks = Arc::new(Tasks::open(&dir));
+
+        // A thread takes the record's fold lock and holds it until the test says let go (a channel, never a clock):
+        // the hold outlasts the read's 1 s wait but not the write's 15 s.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let tasks = Arc::clone(&tasks);
+            std::thread::spawn(move || {
+                tasks.with_record_write("tester", move |record| {
+                    record.refresh()?;
+                    let _ = held_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            })
+        };
+        held_rx.recv().expect("the holder took the record's lock");
+
+        // `fab task comment` waits behind the hold and then writes (it does not die in its preparation).
+        let caller = json!({"name": "tester", "seat_id": "tester", "project_id": "fleet", "principal_id": "tester"});
+        let request = json!({"args": ["task/1", "a note that waits"]});
+        let commented = {
+            let tasks = Arc::clone(&tasks);
+            let caller = caller.clone();
+            std::thread::spawn(move || {
+                tasks.call(&Call {
+                    op: "task.comment",
+                    request: request.as_object().unwrap(),
+                    caller: Some(&caller),
+                    roster: &AllKnown,
+                    deadline: Instant::now() + Duration::from_secs(30),
+                })
+            })
+        };
+
+        // `fab task show` still answers UNKNOWN after its own short read wait (it does not wait the write's 15 s).
+        let show_request = json!({"args": ["task/1"]});
+        let shown = tasks
+            .call(&Call {
+                op: "task.show",
+                request: show_request.as_object().unwrap(),
+                caller: Some(&caller),
+                roster: &AllKnown,
+                deadline: Instant::now() + Duration::from_secs(30),
+            });
+        // A contended record answers UNKNOWN: `show` returns a refusal (Err), never a successful read.
+        let shown_err = match &shown {
+            Err(refusal) => format!("{} {}", refusal.reason, refusal.detail.clone().unwrap_or_default()),
+            Ok(value) => value.to_string(),
+        };
+        assert!(
+            shown.is_err() || shown_err.contains("UNKNOWN") || shown_err.contains("busy") || shown_err.contains("could not be read"),
+            "show answers UNKNOWN behind the held record, got: {shown_err}"
+        );
+
+        release_tx.send(()).expect("the holder is told to let go");
+        holder.join().expect("the holder's write answered").expect("the holder's write landed");
+
+        // The comment lands once the hold ends: the event, not a clock.
+        let reply = commented.join().expect("comment answered").expect("comment answers");
+        assert_eq!(reply["exit"].as_i64(), Some(0), "the comment waits behind the hold and then writes: {reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+// This crate by its own name, so `src/custody_fixtures.rs` — read by this crate's unit tests below and by the
+// suite's `tests/actuator.rs` through its own `#[path]` — names its types one way in both builds.
+extern crate self as fleetd_tasks;
+
+// The custody estate fixtures the wall handoff teeth and the actuator suite stand on, each thing once.
+#[cfg(test)]
+mod custody_fixtures;

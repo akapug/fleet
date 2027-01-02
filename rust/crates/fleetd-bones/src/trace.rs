@@ -21,7 +21,6 @@ const GRAIN: u64 = 1 << 20;
 const SEEK_STOP_SPAN: u64 = 64 << 10;
 /// Initial backward step for chat/delivery tail scans, doubling up to `GRAIN` (1 MiB) so short recent tails avoid reading 1 MiB.
 const TAIL_STEP_START: u64 = 64 << 10;
-const TRACE_TAIL_HASH_BYTES: usize = 4096;
 /// Fixed chunk size for bounded transcript seek probes so giant snapshot lines never pull tens of MiB per midpoint.
 const SEEK_PROBE_CHUNK: usize = 16 * 1024;
 /// Exponentially spaced offsets within a probe when a midpoint lands inside a multi-MiB snapshot/flow line.
@@ -1009,16 +1008,7 @@ fn entry_heap_bytes(path: &Path, shapes: &ShapeStore) -> usize {
 }
 
 fn read_tail_sha256(file: &mut File, end_offset: u64) -> std::io::Result<[u8; 32]> {
-    if end_offset == 0 {
-        return Ok(fleetd_infra::crypto::sha256(&[&[]]));
-    }
-    let tail_len = usize::try_from(end_offset.min(TRACE_TAIL_HASH_BYTES as u64))
-        .unwrap_or(TRACE_TAIL_HASH_BYTES);
-    let start = end_offset.saturating_sub(tail_len as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = [0u8; TRACE_TAIL_HASH_BYTES];
-    file.read_exact(&mut buf[..tail_len])?;
-    Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
+    fleetd_infra::crypto::tail_sha256(file, end_offset)
 }
 
 fn prune_entry(path: &Path, entry: &mut TraceShapeEntry, prune_before: f64) -> bool {
@@ -3197,7 +3187,7 @@ mod tests {
         // Build > 5 KiB identical tail so a rename-replacement with a different head record preserves both
         // `file_len >= cached_offset` AND the exact 4 KiB tail SHA-256 at `cached_offset` — isolating the inode check.
         let shared_tail = padded_assistant_line(now_ts - 300.0, "msg_inode_tail", "claude-opus-5-5", 5200);
-        assert!(shared_tail.len() > TRACE_TAIL_HASH_BYTES);
+        assert!(shared_tail.len() > fleetd_infra::crypto::TAIL_HASH_BYTES);
 
         let orig_head = padded_assistant_line(now_ts - 1800.0, "msg_inode_orig_head", "claude-opus-5-5", 200);
         std::fs::write(&path, format!("{orig_head}{shared_tail}")).unwrap();
@@ -4253,7 +4243,6 @@ mod tests {
         assert_eq!(data.last().unwrap()["ts"], json!(1_700_000_000_000_000i64 + 399 * 1_000));
     }
 
-    /// danger: stuck: live 24h /trace mix (queues + dup-mid streaming + tool calls/results + attachments) overflowed
     /// the 64 MiB byte cap at 137 B/shape and re-read uncached subagents cold (518 MiB/build) on every refresh.
     #[cfg(target_os = "linux")]
     #[test]
@@ -4310,7 +4299,6 @@ mod tests {
         );
     }
 
-    /// danger: stuck: unstamped telemetry lines in seek overshoot clear prefix_end and force full cold rescans when widening /trace windows
     #[test]
     #[cfg(target_os = "linux")]
     fn unstamped_telemetry_in_seek_overshoot_preserves_prefix_end_for_window_widening() {

@@ -57,7 +57,7 @@ pub fn guard_kind(rule_id: &str, verdict_name: Option<&str>) -> Option<&'static 
         "actions" | "fable-spawn" => Some("money"),
         "force-push" | "no-such-remote" | "kept-main" => Some("landing"),
         "hub-cost" | "hub-load-guard" | "max-command-chars" => Some("cost"),
-        "shared-checkout" | "stash-lane" | "seat-attribution" => Some("git"),
+        "shared-checkout" | "rooms" | "forced-room" | "address" | "stash-lane" | "seat-attribution" => Some("git"),
         "protected-write"
         | "shared-write"
         | "home-write"

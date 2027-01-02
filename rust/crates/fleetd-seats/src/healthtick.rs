@@ -118,6 +118,8 @@ pub struct Bindings {
     pub hang_confirm_s: Option<f64>,
     pub hang_proof_s: Option<f64>,
     pub hang_cpu_share: Option<f64>,
+    /// A test's proof runs 2 s, not 60: the same 60 sleeps are 30 a second there.
+    pub hang_min_sleeps_per_s: Option<f64>,
     pub hang_min_age_s: Option<f64>,
     pub hang_detect_enabled: Option<bool>,
     pub hang_restart_enabled: Option<bool>,
@@ -317,7 +319,7 @@ impl Settings {
             hang: HangSettings {
                 enabled: bind.hang_detect_enabled.unwrap_or_else(|| flag("seats.hang_detect.enabled", true)),
                 cpu_share: bind.hang_cpu_share.unwrap_or(HANG_CPU_SHARE),
-                min_sleeps_per_s: HANG_MIN_SLEEPS_PER_S,
+                min_sleeps_per_s: bind.hang_min_sleeps_per_s.unwrap_or(HANG_MIN_SLEEPS_PER_S),
                 confirm_s: bind.hang_confirm_s.unwrap_or(HANG_CONFIRM_S),
             },
             hang_restart: HangRestart {
@@ -2155,7 +2157,7 @@ enum Continued {
 
 fn continue_line(reading: &str) -> String {
     let said: String = reading.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-    format!("[fleet seat-health] your last turn ended on an API error and nothing ran after it ({said}). Please continue the work you were doing, and re-arm your beacon if it is down.")
+    format!("[fleet seat-health] your last turn ended on an API error and nothing ran after it ({said}). Please continue the work you were doing.")
 }
 
 impl Pager {
@@ -3083,7 +3085,7 @@ mod crash_watch_tests {
         assert_eq!(CrashWatch::default().observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 0, 300.0, None), None, "0 turns the read off");
     }
 
-    // danger: stuck: a seat killed by an Orca restart stays dead when runtime.json rewrites in place, crashes land off-tick, or an old episode still has a stale seat.
+    // danger: reached-people: a seat killed by an Orca restart stays dead when runtime.json rewrites in place, crashes land off-tick, or an old episode still has a stale seat.
     #[test]
     fn orca_start_raises_below_min_across_timing_edges_and_stale_episodes() {
         let none = BTreeSet::new();
@@ -3430,7 +3432,7 @@ mod working_pane_tests {
             blocked: Some(Arc::new(|_| None)),
             hang_confirm_s: Some(1.0),
             hang_proof_s: Some(2.0),
-            hang_cpu_share: Some(0.3),
+            hang_cpu_share: Some(0.3), hang_min_sleeps_per_s: Some(30.0),
             hang_min_age_s: Some(0.0),
             leads: Some(Arc::new(|_, _| vec![("the-keeper".to_owned(), "its keeper".to_owned())])),
             tell: Some(Arc::new(move |_to: &str, text: &str, _key: &str| { let _ = hold(&tx).send(text.to_owned()); Ok(()) })),
@@ -3604,7 +3606,7 @@ mod working_pane_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: a hung agent beside a hard worker is never rescued if raw sensors block it, or two proven hangs stop retrying.
+    /// danger: reached-people: a hung agent beside a hard worker is never rescued if raw sensors block it, or two proven hangs stop retrying.
     #[cfg(target_os = "linux")]
     #[test]
     fn hung_beside_hard_worker_is_rescued_while_two_proven_hung_retry_once_told() {
@@ -3653,7 +3655,7 @@ mod working_pane_tests {
                 resume: Some(Arc::new(move |s| { let _ = hold(&rtx).send(s.to_owned()); Ok(String::new()) })),
                 hang_confirm_s: Some(1.0),
                 hang_proof_s: Some(2.0),
-                hang_cpu_share: Some(0.3),
+                hang_cpu_share: Some(0.3), hang_min_sleeps_per_s: Some(30.0),
                 hang_min_age_s: Some(0.0),
                 ..Bindings::default()
             }).unwrap();
@@ -3687,10 +3689,12 @@ mod working_pane_tests {
             let m = obs(b);
             ["hung-a", "hung-b"].iter().all(|s| m.get(*s).is_some_and(|h| h.state == State::Open && h.deadline > first[*s]))
         });
-        assert!(told.try_iter().next().is_none() && resumed.try_iter().next().is_none() && e2.1.iter_mut().all(|c| c.try_wait().unwrap().is_none()));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), Vec::<String>::new(), "told of the pair once");
+        assert_eq!(resumed.try_iter().collect::<Vec<_>>(), Vec::<String>::new(), "neither of the pair is resumed");
+        assert!(e2.1.iter_mut().all(|c| c.try_wait().unwrap().is_none()), "neither of the pair is ended");
     }
 
-    /// danger: stuck: an end that gives up after its evidence is the last look anybody takes at a hung agent. It is
+    /// danger: reached-people: an end that gives up after its evidence is the last look anybody takes at a hung agent. It is
     /// proven again and then restarted, with the evidence it had; and a row a stopped server left unsent is sent once.
     #[cfg(target_os = "linux")]
     #[test]
@@ -3786,7 +3790,7 @@ mod working_pane_tests {
     }
 
     #[cfg(target_os = "linux")]
-    // danger: stuck: a hung agent whose fleetd is replaced between end_one and resume is left down, or cut mid-open starts twice.
+    // danger: reached-people: a hung agent whose fleetd is replaced between end_one and resume is left down, or cut mid-open starts twice.
     #[test]
     fn hang_restart_writes_relaunch_intent_and_stamps_opening_for_replay_lost() {
         use std::os::unix::process::CommandExt;
@@ -3833,7 +3837,7 @@ mod working_pane_tests {
             })),
             hang_confirm_s: Some(1.0),
             hang_proof_s: Some(2.0),
-            hang_cpu_share: Some(0.3),
+            hang_cpu_share: Some(0.3), hang_min_sleeps_per_s: Some(30.0),
             hang_min_age_s: Some(0.0),
             ..Bindings::default()
         }).unwrap();
@@ -4030,7 +4034,7 @@ mod working_pane_tests {
         }
     }
 
-    // danger: stuck: a seat that stands still and is told to nobody loses every row owed to it.
+    // danger: reached-people: a seat that stands still and is told to nobody loses every row owed to it.
     /// The seat's own state decides: at rest with a waiter, or in a turn, it is not paged and the reading says so; with
     /// no waiter, with a turn nobody closed, or under a CLI's page, it is.
     #[test]
@@ -4184,7 +4188,7 @@ mod working_pane_tests {
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::create_dir_all(root.join(".state")).unwrap();
         let (bones, mut tick) = tick_over(&root, "idle\n");
-        // proxywatch watches a route of watched-seat only (the fleet-demovc-qwen-2 shape: absent means unwatched).
+        // proxywatch watches a route of watched-seat only (the fleet-demoxc-qwen-2 shape: absent means unwatched).
         std::fs::write(root.join(".state/proxywatch.json"), json!({
             "ts": 2000.0,
             "upstream": {"qwen4": {"seats": {"watched-seat": {"state": "OK"}}}}

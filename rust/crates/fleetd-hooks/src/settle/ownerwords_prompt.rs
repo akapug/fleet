@@ -34,7 +34,7 @@ const RECORD_POLL_SLOW: Duration = Duration::from_secs(1);
 const RECORD_WAITS_MAX: usize = 256;
 /// Byte needle identifying mid-turn `queued_command` attachment lines in a Claude Code transcript.
 const QUEUED_NEEDLE: &str = "\"queued_command\"";
-/// Bounded tail read used when `find_prompt_in_tail` reports `NotFound` to inspect an already-flushed
+/// Bounded tail read used when `transcript_tail::find_prompt_in_tail` reports `NotFound` to inspect an already-flushed
 /// mid-turn `queued_command` attachment without cold-reading 8 MiB.
 const QUEUED_TAIL_BYTES: u64 = 256 * 1024;
 /// Allowed clock skew between `UserPromptSubmit`'s arrival clock (`s.at`) and a `queued_command`
@@ -351,18 +351,6 @@ fn scan_prompt_delta(
     Some(DeltaScan { found, next_end: advanced, observed_len: meta.len() })
 }
 
-/// Bounded tail scan of `transcript_path` for `prompt_id` + `session_id`, returning
-/// `(parsed_record, byte_offset_of_line)`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn find_prompt_in_tail(
-    settings: &BTreeMap<String, Value>,
-    transcript_path: &str,
-    session_id: &str,
-    prompt_id: &str,
-) -> Option<(Map<String, Value>, u64)> {
-    scan_prompt_in_tail(settings, transcript_path, session_id, Some(prompt_id), "", 0.0).and_then(|s| s.found)
-}
-
 fn write_if_owner(
     env: &Env<'_>,
     transcript_path: &str,
@@ -371,7 +359,7 @@ fn write_if_owner(
     prompt_text: &str,
     record: Map<String, Value>,
     offset: u64,
-) {
+) -> Result<(), String> {
     let uuid = record
         .get("uuid")
         .and_then(Value::as_str)
@@ -381,10 +369,10 @@ fn write_if_owner(
     let tp = Path::new(transcript_path);
     if let Some(reason) = reader.scratch_skip_reason(Some(&record), extra_cwd, Some(tp)) {
         reader.record_skip(reason);
-        return;
+        return Ok(());
     }
     let Ok(maybe_row) = reader.backfill_row_at(&Value::Object(record.clone()), Some(tp)) else {
-        return;
+        return Ok(());
     };
     let Some(mut row) = maybe_row else {
         if let Some((via, to)) = reader.last_blind_send() {
@@ -406,13 +394,13 @@ fn write_if_owner(
                 append_unknown_row(&path, unknown_row);
             }
         }
-        return;
+        return Ok(());
     };
     if row.get("text").and_then(Value::as_str) != Some(prompt_text) {
-        return;
+        return Ok(());
     }
     let Some(row_id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned) else {
-        return;
+        return Ok(());
     };
     row.insert(
         "seat".into(),
@@ -428,25 +416,17 @@ fn write_if_owner(
     );
 
     let path = fleetd_infra::ownerwords::record_path(env.global_dir, env.settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), env.home);
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if create_private_dirs(parent).is_err() {
-        return;
+    let parent = path.parent().ok_or("the owner record has no folder")?;
+    create_private_dirs(parent).map_err(|e| format!("owner record folder: {e}"))?;
+    let guard = LockGuard::dir_until(parent, Instant::now() + LOCK_WAIT, LOCK_STEP)
+        .map_err(|e| format!("owner record lock: {e}"))?;
+    if crate::facts::ownerwords::recorded(&path, env.settings, &row_id).map_err(|()| "cannot read owner record")? {
+        return fleetd_infra::ownerwords::sync_existing(&path);
     }
-    let Ok(guard) = LockGuard::dir_until(parent, Instant::now() + LOCK_WAIT, LOCK_STEP) else {
-        return;
-    };
-    match crate::facts::ownerwords::recorded(&path, env.settings, &row_id) {
-        Ok(false) => {}
-        Ok(true) | Err(()) => return,
-    }
-    if let Err(e) = fleetd_infra::ownerwords::append_rows(&path, &[Value::Object(row.clone())]) {
-        eprintln!("owner words: a prompt was not recorded: {e}");
-        return;
-    }
+    fleetd_infra::ownerwords::append_rows(&path, &[Value::Object(row.clone())])?;
     drop(guard);
-    tell_lead(env.global_dir, &row);
+    he_wrote(env.global_dir, &row);
+    Ok(())
 }
 
 pub(crate) fn unknown_path(record: &Path) -> PathBuf {
@@ -532,29 +512,30 @@ pub(crate) fn append_unknown_row(record: &Path, row: Value) {
     }
 }
 
-/// A row this pass or the prompt-time writer put into the record: its project's lead hears that he wrote (fleetd-chat
-/// `ownerrelay::tell_lead`), through the store the front keeps.
-pub(crate) fn tell_lead(global: &Path, row: &serde_json::Map<String, Value>) {
+/// A row this pass or the prompt-time writer put into the record: what follows from a word of his (fleetd-chat
+/// `ownerrelay::he_wrote`), through the store the front keeps.
+pub(crate) fn he_wrote(global: &Path, row: &serde_json::Map<String, Value>) {
     let store = fleetd_chat::store::resolve_chat_store(global, None);
-    if let Err(why) = fleetd_chat::ownerrelay::tell_lead(&store, row, fleetd_infra::time::now_epoch()) {
-        eprintln!("owner words: the lead was not told he wrote to an agent: {why}");
+    if let Err(why) = fleetd_chat::ownerrelay::he_wrote(&store, row, fleetd_infra::time::now_epoch()) {
+        eprintln!("owner words: {why}");
     }
 }
 
-/// Prompt-time owner-words recording on an allowed `UserPromptSubmit` (`settle::rung_writes`).
-pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
+/// Save an already attributable prompt before the hook answers. A harness may only append
+/// its transcript after that answer; only the delivered settlement may queue that later look.
+pub(crate) fn record(env: &Env<'_>, s: &Settlement, delivered: bool) -> Result<(), String> {
     if !record_prompts_enabled(env.settings) {
-        return;
+        return Ok(());
     }
     let Some(fields) = extract_fields(&s.payload) else {
-        return;
+        return Ok(());
     };
     let tp = Path::new(fields.transcript_path);
     if let Some(reason) = Ledgers::new(env.global_dir, env.settings)
         .scratch_skip_reason(Some(&s.payload), fields.cwd, Some(tp))
     {
         super::owner_provenance::note_scratch_skip(reason);
-        return;
+        return Ok(());
     }
     let initial = scan_prompt_in_tail(
         env.settings,
@@ -565,11 +546,10 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
         s.at,
     );
     if let Some(TailScan { found: Some((rec, offset)), .. }) = initial {
-        write_if_owner(env, fields.transcript_path, fields.cwd, s.chat_name.as_deref(), fields.prompt_text, rec, offset);
-        return;
+        return write_if_owner(env, fields.transcript_path, fields.cwd, s.chat_name.as_deref(), fields.prompt_text, rec, offset);
     }
-    if !tp.exists() && !tp.parent().is_some_and(Path::is_dir) {
-        return;
+    if !delivered || (!tp.exists() && !tp.parent().is_some_and(Path::is_dir)) {
+        return Ok(());
     }
     let (dev, ino, seen_len, scanned_end) = match initial {
         Some(scan) => (Some(scan.dev), Some(scan.ino), Some(scan.file_len), scan.scanned_end),
@@ -598,6 +578,7 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
         seen_len,
         scanned_end,
     });
+    Ok(())
 }
 
 struct Deferred {
@@ -715,7 +696,9 @@ impl Deferred {
             settings: &self.settings,
             home: self.home.as_deref(),
         };
-        write_if_owner(&env, &self.transcript_path, self.cwd.as_deref(), self.seat.as_deref(), &self.prompt_text, rec, offset);
+        if let Err(e) = write_if_owner(&env, &self.transcript_path, self.cwd.as_deref(), self.seat.as_deref(), &self.prompt_text, rec, offset) {
+            eprintln!("owner words: a deferred prompt was not recorded: {e}");
+        }
     }
 }
 
@@ -824,9 +807,9 @@ mod hardening_w4_tests {
         let dev_settings = BTreeMap::new();
         // One call before the count: the first one reads the shipped settings catalogs off the tree (1.4 MiB in a
         // debug build, `fleetd_infra::tree_text!`), which is not a read of /dev/zero.
-        let _ = find_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", "prompt-1");
+        let _ = scan_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", Some("prompt-1"), "", 0.0).and_then(|s| s.found);
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let got = find_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", "prompt-1");
+        let got = scan_prompt_in_tail(&dev_settings, "/dev/zero", "sess-1", Some("prompt-1"), "", 0.0).and_then(|s| s.found);
         let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(got.is_none());
         assert!(

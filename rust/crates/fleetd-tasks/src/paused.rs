@@ -6,14 +6,12 @@ use crate::verbs::CLAIM_REF;
 use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const LANE_CONFIG_MAX_BYTES: u64 = 1 << 20;
-const PACKED_REFS_MAX_BYTES: u64 = 16 << 20;
 const LANE_BINDINGS_CACHE_CAP: usize = 256;
-const PACKED_LANE_REFS_CACHE_CAP: usize = 32;
 
 struct ConfigMeta {
     bindings: Arc<Vec<(String, String)>>,
@@ -27,14 +25,8 @@ struct LaneBindingsEntry {
     meta: Arc<ConfigMeta>,
 }
 
-struct PackedLaneRefsEntry {
-    path: PathBuf,
-    stamp: FileStamp,
-    refs: Arc<BTreeMap<String, String>>,
-}
 
 static LANE_BINDINGS_CACHE: OnceLock<Mutex<Vec<LaneBindingsEntry>>> = OnceLock::new();
-static PACKED_LANE_REFS_CACHE: OnceLock<Mutex<Vec<PackedLaneRefsEntry>>> = OnceLock::new();
 
 fn lane_bindings_cache() -> &'static Mutex<Vec<LaneBindingsEntry>> {
     LANE_BINDINGS_CACHE.get_or_init(|| {
@@ -42,11 +34,6 @@ fn lane_bindings_cache() -> &'static Mutex<Vec<LaneBindingsEntry>> {
     })
 }
 
-fn packed_lane_refs_cache() -> &'static Mutex<Vec<PackedLaneRefsEntry>> {
-    PACKED_LANE_REFS_CACHE.get_or_init(|| {
-        Mutex::new(Vec::new())
-    })
-}
 
 fn seat_family(state_root: &Path, global: &Path, seat: &str) -> Option<String> {
     let register = fleetd_seats::record::Register::new(state_root.join("seats"), state_root.join("seats"));
@@ -358,6 +345,9 @@ pub struct Tips {
     roots: Vec<PathBuf>,
     indexes: Vec<BTreeMap<String, String>>,
     commons_read: bool,
+    /// What a checkout's own git files refused, as one line per checkout that refused: a `packed-refs` that is there
+    /// and will not read. A row whose tip came from such a checkout is UNKNOWN (why), never "never pushed".
+    git_unread: Vec<String>,
 }
 
 impl Tips {
@@ -388,17 +378,30 @@ impl Tips {
                 }
             }
         }
+        let mut indexes: Vec<BTreeMap<String, String>> = Vec::new();
+        let indexed: Vec<(BTreeMap<String, String>, Vec<String>)> =
+            commons.iter().map(|c| tip_index(c)).collect();
+        let mut git_unread: Vec<String> = Vec::new();
+        for (index, unread) in indexed {
+            git_unread.extend(unread);
+            indexes.push(index);
+        }
         Tips {
             commons_read: !commons.is_empty(),
-            indexes: commons.iter().map(|c| tip_index(c)).collect(),
+            indexes,
+            git_unread,
             roots,
         }
     }
 
-    /// (the pushed lane tip of the row's lane, or None; why when no checkout read).
+    /// (the pushed lane tip of the row's lane, or None; why when no checkout read, or when a checkout's own git
+    /// files refused the reading).
     pub fn tip_of(&self, rid: &str) -> (Option<String>, Option<String>) {
         if let Some(tip) = self.indexes.iter().find_map(|i| i.get(rid)) {
             return (Some(tip.clone()), None);
+        }
+        if !self.git_unread.is_empty() {
+            return (None, Some(self.git_unread.join("; ")));
         }
         if !self.commons_read {
             let whys: Vec<String> = self
@@ -418,31 +421,7 @@ impl Tips {
     }
 }
 
-fn is_safe_rel_ref(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(['\\', '\0'])
-        && Path::new(name)
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-}
 
-fn read_bounded_no_follow(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    // fail-open-allow: best-effort git metadata probe (.git/commondir/packed-refs/loose ref/config); absent or unreadable file returns None for fallback
-    match fleetd_infra::filecache::read_bounded(path, cap) {
-        Ok(bytes) => return Some(bytes.to_vec()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
-        Err(_) => return None,
-    }
-    // fail-open-allow: oversized git metadata fallback (> cap); unreadable or non-regular file returns None
-    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut out = Vec::new();
-    file.take(cap).read_to_end(&mut out).ok()?;
-    Some(out)
-}
 
 fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     let mut here = path.to_path_buf();
@@ -455,91 +434,11 @@ fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn packed_refs(common: &Path) -> Arc<BTreeMap<String, String>> {
-    let path = common.join("packed-refs");
-    let Some(stamp) = FileStamp::of_file(&path) else {
-        if let Ok(mut held) = packed_lane_refs_cache().lock() {
-            held.retain(|e| e.path != path);
-        }
-        return Arc::new(BTreeMap::new());
-    };
-    if stamp.settled() {
-        if let Ok(mut held) = packed_lane_refs_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
-                let hit = Arc::clone(&held[pos].refs);
-                touch(&mut held, pos);
-                return hit;
-            }
-        }
-    }
-    // fail-open-allow: best-effort git metadata probe (.git/packed-refs); absent or unreadable file returns empty map
-    let Ok(file) = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) else {
-        return Arc::new(BTreeMap::new());
-    };
-    let Ok(meta) = file.metadata() else {
-        return Arc::new(BTreeMap::new());
-    };
-    if !meta.file_type().is_file() {
-        return Arc::new(BTreeMap::new());
-    }
-    let mut out = BTreeMap::new();
-    let mut reader = BufReader::new(file.take(PACKED_REFS_MAX_BYTES));
-    let mut buf = Vec::with_capacity(256);
-    let mut read_ok = true;
-    loop {
-        buf.clear();
-        let n = match reader.read_until(b'\n', &mut buf) {
-            Ok(n) => n,
-            Err(_) => {
-                read_ok = false;
-                break;
-            }
-        };
-        if n == 0 {
-            break;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\r', '\n']);
-        if let Some((sha, name)) = line.split_once(' ') {
-            let name = name.trim();
-            if (name.starts_with("refs/heads/lane/") || name.starts_with("refs/remotes/origin/lane/"))
-                && crate::gitread::oid(sha)
-            {
-                out.entry(name.to_owned()).or_insert_with(|| sha.to_owned());
-            }
-        }
-    }
-    let file = reader.into_inner().into_inner();
-    let refs = Arc::new(out);
-    if read_ok
-        && stamp.settled()
-        && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == stamp)
-    {
-        if let Ok(mut held) = packed_lane_refs_cache().lock() {
-            hold_newest(
-                &mut held,
-                PACKED_LANE_REFS_CACHE_CAP,
-                PackedLaneRefsEntry { path, stamp, refs: Arc::clone(&refs) },
-                |a, b| a.path == b.path,
-            );
-        }
-    }
-    refs
+fn ref_sha(common: &Path, name: &str) -> Option<String> {
+    crate::gitread::ref_sha(common, name)
 }
 
-fn ref_sha(common: &Path, packed: &BTreeMap<String, String>, name: &str) -> Option<String> {
-    let loose = is_safe_rel_ref(name)
-        .then(|| read_bounded_no_follow(&common.join(name), 128))
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
-    match loose {
-        Some(sha) if crate::gitread::oid(&sha) => Some(sha),
-        _ => packed.get(name).cloned(),
-    }
-}
-
-fn tip_index(common: &Path) -> BTreeMap<String, String> {
-    let packed = packed_refs(common);
+fn tip_index(common: &Path) -> (BTreeMap<String, String>, Vec<String>) {
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (lane, task) in lane_bindings(common).iter() {
         bound.entry(task.clone()).or_default().push(lane.clone());
@@ -551,13 +450,20 @@ fn tip_index(common: &Path) -> BTreeMap<String, String> {
                 .collect()
         })
         .unwrap_or_default();
-    branches.retain(|n| ref_sha(common, &packed, &format!("refs/heads/lane/{n}")).is_some());
-    for name in packed
-        .keys()
-        .filter_map(|r| r.strip_prefix("refs/heads/lane/"))
-    {
-        if !branches.iter().any(|b| b == name) {
-            branches.push(name.to_owned());
+    branches.retain(|n| ref_sha(common, &format!("refs/heads/lane/{n}")).is_some());
+    let mut git_unread: Vec<String> = Vec::new();
+    match fleetd_infra::revlist_cache::packed_refs_under_prefix(common, "refs/heads/lane/") {
+        Ok(packed) => {
+            for name in packed.iter().filter_map(|r| r.strip_prefix("refs/heads/lane/")) {
+                if !branches.iter().any(|b| b == name) {
+                    branches.push(name.to_owned());
+                }
+            }
+        }
+        // No file at all is no names and nothing wrong: only a file that IS there and was refused says why.
+        Err(fleetd_infra::revlist_cache::PackedRefsReadErr::Missing) => {}
+        Err(why) => {
+            git_unread.push(format!("{}: {why}", common.join("packed-refs").display()));
         }
     }
     for name in branches {
@@ -574,14 +480,11 @@ fn tip_index(common: &Path) -> BTreeMap<String, String> {
             .or_else(|| literal.get(task))
             .cloned()
             .unwrap_or_default();
-        if let Some(sha) = names
-            .iter()
-            .find_map(|n| ref_sha(common, &packed, &format!("{REMOTE}lane/{n}")))
-        {
+        if let Some(sha) = names.iter().find_map(|n| ref_sha(common, &format!("{REMOTE}lane/{n}"))) {
             out.insert(task.clone(), sha);
         }
     }
-    out
+    (out, git_unread)
 }
 
 fn load_config_meta(common: &Path) -> Option<Arc<ConfigMeta>> {
@@ -612,39 +515,29 @@ fn load_config_meta(common: &Path) -> Option<Arc<ConfigMeta>> {
     let mut limited = file.take(LANE_CONFIG_MAX_BYTES);
     limited.read_to_end(&mut raw_bytes).ok()?;
     let file = limited.into_inner();
-    let has_include = raw_bytes
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"[include"));
-    let text = String::from_utf8_lossy(&raw_bytes);
-    let (mut out, mut lane): (Vec<(String, String)>, Option<String>) = (Vec::new(), None);
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+    let Some(entries) = crate::gitread::parse_config(&String::from_utf8_lossy(&raw_bytes)) else {
+        if let Ok(mut held) = lane_bindings_cache().lock() {
+            held.retain(|e| e.path != path);
+        }
+        return None;
+    };
+    let has_include = entries.iter().any(|(k, _)| k.starts_with("include.") || k.starts_with("includeif."));
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (key, value) in &entries {
+        let Some(rest) = key.strip_prefix("branch.") else { continue };
+        let Some((lane, var)) = rest.rsplit_once('.') else { continue };
+        if !matches!(var, "fabtask" | "fleettask") {
             continue;
         }
-        if let Some(head) = line.strip_prefix('[') {
-            let head = head.trim_end_matches(']').trim();
-            lane = head
-                .strip_prefix("branch")
-                .filter(|r| r.starts_with(char::is_whitespace))
-                .map(str::trim)
-                .and_then(|r| r.strip_prefix('"')?.strip_suffix('"'))
-                .and_then(|r| {
-                    let lower = r.to_ascii_lowercase();
-                    lower.starts_with("lane/").then(|| r[5..].to_owned())
-                })
-                .filter(|n| !n.is_empty());
+        if !lane.to_ascii_lowercase().starts_with("lane/") {
             continue;
         }
-        let (Some(name), Some((key, value))) = (&lane, line.split_once('=')) else {
+        let name = lane[5..].to_owned();
+        if name.is_empty() || out.iter().any(|(l, _)| *l == name) {
             continue;
-        };
-        if matches!(
-            key.trim().to_ascii_lowercase().as_str(),
-            "fabtask" | "fleettask"
-        ) && !out.iter().any(|(l, _)| l == name)
-        {
-            out.push((name.clone(), value.trim().to_owned()));
+        }
+        if let Some(v) = value {
+            out.push((name, v.trim().to_owned()));
         }
     }
     let parsed = Arc::new(ConfigMeta {
@@ -963,6 +856,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_refused_packed_refs_says_why_and_raises_no_alarm() {
+        let dir = std::env::temp_dir().join(format!("g5-paused-packed-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = serde_json::json!({
+            "id": "demo/101", "kind": "task", "state": "open", "title": "claimed row",
+            "owner": "claude-seat", "refs": ["claimed:claude-seat"],
+            "next": "do it", "due": 1_800_000_000.0, "created": 1.0, "rev": 1, "ev": "add", "by": "claude-seat", "at": 100.0
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let st = Settings::load(&dir).unwrap();
+        let rec = Record::open(&dir, st).unwrap();
+        let open = open_owned(&rec);
+
+        let repo = dir.join("repo");
+        let git = repo.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+
+        // No `packed-refs` at all: no names, and nothing unread — the claim is the plain never-pushed one.
+        let (stalled, unread) = stalled_claims(&rec, &open, 10_000.0, 0.0, &Tips::of_roots(vec![repo.clone()]));
+        assert_eq!((stalled.len(), unread.len()), (1, 0), "no packed-refs is no why: {unread:?}");
+        assert_eq!(
+            Tips::of_roots(vec![repo.clone()]).tip_of("demo/101"),
+            (None, None),
+            "a checkout with no packed-refs reads as never pushed, with no why"
+        );
+
+        // A `packed-refs` that is a symlink: the why, and no alarm.
+        let target = dir.join("packed-refs-elsewhere");
+        std::fs::write(&target, format!("{}\nrefs/heads/lane/feat-101\n", "a".repeat(40))).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, git.join("packed-refs")).unwrap();
+        let (tip, why) = Tips::of_roots(vec![repo.clone()]).tip_of("demo/101");
+        assert_eq!(tip, None, "a refused packed-refs answers no tip");
+        assert!(why.is_some(), "a symlinked packed-refs must say why it read nothing: {why:?}");
+        let (stalled, unread) = stalled_claims(&rec, &open, 10_000.0, 0.0, &Tips::of_roots(vec![repo.clone()]));
+        assert!(stalled.is_empty(), "a refused packed-refs must raise no unpushed claim: {:?}", stalled.iter().map(|s| &s.why).collect::<Vec<_>>());
+        assert_eq!(unread.len(), 1, "the claim is UNKNOWN with its why: {unread:?}");
+
+        // A `packed-refs` holding a name that is not UTF-8: the same why, and no alarm.
+        std::fs::remove_file(git.join("packed-refs")).unwrap();
+        std::fs::write(
+            git.join("packed-refs"),
+            b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef refs/heads/lane/\xff\xfe\n",
+        )
+        .unwrap();
+        let (tip, why) = Tips::of_roots(vec![repo.clone()]).tip_of("demo/101");
+        assert_eq!(tip, None, "a refused packed-refs answers no tip");
+        assert!(why.is_some(), "a packed-refs that is not UTF-8 must say why it read nothing: {why:?}");
+        let (stalled, unread) = stalled_claims(&rec, &open, 10_000.0, 0.0, &Tips::of_roots(vec![repo.clone()]));
+        assert!(stalled.is_empty(), "a not-UTF-8 packed-refs must raise no unpushed claim: {:?}", stalled.iter().map(|s| &s.why).collect::<Vec<_>>());
+        assert_eq!(unread.len(), 1, "the claim is UNKNOWN with its why: {unread:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -979,7 +929,7 @@ mod hardening_w2_tests {
         let common = outer.join("repo/.git");
         std::fs::create_dir_all(common.join("refs/remotes/origin/lane")).unwrap();
         std::fs::write(outer.join("secret"), format!("{}\n", "a".repeat(40))).unwrap();
-        let got = ref_sha(&common, &BTreeMap::new(), "refs/remotes/origin/lane/../../../../../../secret");
+        let got = ref_sha(&common, "refs/remotes/origin/lane/../../../../../../secret");
         let _ = std::fs::remove_dir_all(&outer);
         assert_eq!(got, None, "ref_sha must reject .. traversal outside common dir");
     }
@@ -1000,7 +950,7 @@ mod hardening_w2_tests {
         for (i, (body, reads)) in cases.iter().enumerate() {
             let name = format!("refs/heads/case{i}");
             std::fs::write(common.join(&name), format!("{body}\n")).unwrap();
-            let got = ref_sha(&common, &BTreeMap::new(), &name);
+            let got = ref_sha(&common, &name);
             assert_eq!(got.is_some(), *reads, "{name} holds {} chars", body.len());
             assert_eq!(got.as_deref(), reads.then_some(body.as_str()), "{name} reads the id it holds");
         }

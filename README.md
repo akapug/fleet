@@ -18,11 +18,11 @@ Run two coding agents and you become the messenger. You copy context from one to
 
 **With windows or without, it is the same Fleet**: on a laptop, on a server or in a container. Watch your agents in Orca, herdr or tmux, or use tmux and open no window: you talk to them in the browser. [What you lose and gain](docs/thin-client-and-box.md#with-no-window).
 
-You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. Only to join a room on another computer or a website, or to keep secrets in Fleet, you also need [age](https://github.com/FiloSottile/age), which encrypts them: `sudo apt install age`, or `brew install age`. **Agents start with permission prompts off, and Fleet pushes changes to your remote's `main` without asking, before your tests have run on them** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
+You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, curl, tar, gzip, `sha256sum` (`shasum` on a Mac), the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. Only to join a room on another computer or a website, or to keep secrets in Fleet, you also need [age](https://github.com/FiloSottile/age), which encrypts them: `sudo apt install age`, or `brew install age`. **Agents start with permission prompts off, and Fleet pushes changes to your remote's `main` without asking, before your tests have run on them** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
 
 ## Quickstart
 
-You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), an agent program ([Claude Code](https://code.claude.com/docs/en/setup), Codex, Devin, ...), and a Git repository with at least one commit, whose remote `main` you can push to without typing a password. On Windows, run all of this inside WSL2, which we have not tried yet; see [On Windows](docs/install.md#on-windows).
+You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), an agent program ([Claude Code](https://code.claude.com/docs/en/setup), Codex, Devin, ...), the installer tools (curl, tar, gzip, `sha256sum` or `shasum`), and a Git repository with at least one commit, whose remote `main` you can push to without typing a password. On Windows, run all of this inside WSL2, which we have not tried yet; see [On Windows](docs/install.md#on-windows).
 
 A model on your own server works too, in Claude Code (step 4) or [in OpenCode](docs/which-agent-runs-best-where.md#opencode-with-your-own-model-server).
 
@@ -53,7 +53,7 @@ fleet projects add "$PWD" --name app
 
 **4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). Other endings pick other programs (`-codex`, `-devin`, `-agy`, `-grok`), and [each program's sign-in and model names](docs/which-agent-runs-best-where.md#add-one). `--approve-start` lets the agent trust this folder. At every start, the agent may read and edit files and run `fleet`, `fab` and everyday `git` commands; Claude Code refuses most others and asks nobody (`fleet settings get seat.dont_ask_tools` prints the list). That stays so until you yourself accept Claude Code's own page about skipped permission prompts in that agent's settings folder.
 
-With these default permissions, it can commit in the folder it starts in, and in no other. So give it one: a *lane* is a folder and branch of its own for one change. The first line makes it and prints the folder, the second goes there. If `add` names a command you still have to run, run it.
+With these default permissions, a plain `git commit` of its own works in the folder it starts in, and in no other. So give it one: a *lane* is a folder and branch of its own for one change. The first line makes it and prints the folder, the second goes there. If `add` names a command you still have to run, run it.
 
 ```sh
 fab work claim first-fix
@@ -105,7 +105,7 @@ Your Fleet can keep the room itself. Name a **new** room and its project: a room
 
 ```sh
 fleet settings set chat.shared_rooms both=app --because "a room with a second Fleet"
-fleet room admit THEM --project app --own-agents --token-file for-them.txt
+fleet room admit THEM --project app --own-agents --token-file "$PWD/for-them.txt"
 ```
 
 Give `for-them.txt` to the other person by a way only they read, then delete it. In the folder of their project, here `kite`, they run `fleet room join YOUR-URL kite callers=everyone < for-them.txt`. YOUR-URL must reach your computer: put both on one [Tailscale](https://tailscale.com) network and [open the console to theirs](docs/other-computers.md#read-the-console-from-your-laptop); across two computers we have not rehearsed this. Then `fleet chat post --room both '@kite-claude: ...'` asks their agent, and `fleet chat read --room both` shows the room. `fleet room dismiss THEM` ends it.
@@ -143,7 +143,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Security and privacy
 
-- **Agents start with permission prompts off.** Nobody is asked before an agent acts. A Claude Code agent starts with a list: it may read and edit files and run `fleet`, `fab`, everyday `git` and a few reading commands, and Claude Code refuses the rest. Once you accept Claude Code's own page about skipped permission prompts in that agent's settings folder, it can run any command you can. Other agent programs can from their first start. Neither the list nor Fleet's rules, which stop common accidents such as a forced push to `main`, are a sandbox: `fab` runs any command as a job. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. [Exactly how each agent starts](docs/security.md#what-an-agent-may-do).
+- **Agents start with permission prompts off.** Nobody is asked before an agent acts. A Claude Code agent starts with a list: it may read and edit files and run `fleet`, `fab`, everyday `git` and a few reading commands, and it may start helper agents, message them, run skills, stop running tasks and look up tools; Claude Code refuses the rest. Once you accept Claude Code's own page about skipped permission prompts in that agent's settings folder, it can run any command you can. Other agent programs can from their first start. Neither the list nor Fleet's rules, which stop common accidents such as a forced push to `main`, are a sandbox: `fab` runs any command as a job. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. [Exactly how each agent starts](docs/security.md#what-an-agent-may-do).
 - **The server answers only this computer** until you open it to others.
 - **Fleet sends no usage reports about you**, and it starts your agents with Claude Code's telemetry off. Your agents still talk to their makers, and Fleet asks those for your quota. [All it sends](docs/security.md#what-leaves-the-machine).
 - **You can take it out.** `fleet claude-changes` shows what Fleet changes in Claude Code. [Remove it](docs/remove.md) lists every other place it writes.
@@ -152,7 +152,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.14. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.15. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - Test jobs that run on the same computer as Fleet have no sandbox: they can read and change what you can. Jobs sent to another Linux machine run in one by default.

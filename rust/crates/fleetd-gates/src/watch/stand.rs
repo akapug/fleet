@@ -2164,7 +2164,7 @@ mod tests {
         needs
     }
 
-    /// danger: false-green: a change was asked and nobody answered, and only a red test of main without a hunt was ever paged
+    /// danger: reached-people: a change was asked and nobody answered, and only a red test of main without a hunt was ever paged
     #[test]
     fn an_enter_with_no_answer_is_paged_and_a_young_one_or_an_answered_one_is_not() {
         let mut rows = beats_at(0);
@@ -2184,7 +2184,7 @@ mod tests {
         assert_eq!(owed("enter-done", &done, 12), Vec::<String>::new());
     }
 
-    /// danger: false-green: eight landings in a row ran no test at all and the watch said every part went round
+    /// danger: reached-people: eight landings in a row ran no test at all and the watch said every part went round
     #[test]
     fn landings_with_no_test_chosen_are_paged_and_ones_with_tests_are_not() {
         let line = |chosen: bool| {
@@ -2200,7 +2200,7 @@ mod tests {
         assert_eq!(owed("choose-some", &line(true), 20), Vec::<String>::new());
     }
 
-    /// danger: false-green: a head stands on main and no round ever asks a test on it
+    /// danger: reached-people: a head stands on main and no round ever asks a test on it
     #[test]
     fn a_head_that_no_test_was_asked_on_is_paged_and_one_that_was_asked_is_not() {
         let line = |answer: bool| {
@@ -2217,7 +2217,7 @@ mod tests {
         assert_eq!(owed("head-asked", &line(true), 12), Vec::<String>::new());
     }
 
-    /// danger: false-green: a quiet landing system with nothing to do is paged by the very part that learned to page
+    /// danger: reached-people: a quiet landing system with nothing to do is paged by the very part that learned to page
     #[test]
     fn a_quiet_landing_system_with_nothing_to_land_owes_nothing() {
         let mut rows = beats_at(0);
@@ -2225,7 +2225,7 @@ mod tests {
         assert_eq!(owed("quiet", &rows, 30), Vec::<String>::new());
     }
 
-    /// danger: stuck: the check behind main hangs for hours; nothing watched it, because only the parts of the engine's first three beat
+    /// danger: reached-people: the check behind main hangs for hours; nothing watched it, because only the parts of the engine's first three beat
     #[test]
     fn a_stuck_lint_or_scan_is_paged_and_one_that_goes_round_is_not() {
         let line = |lints: u64, scans: u64| {
@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(owed("lints-ok", &line(11, 11), 12), Vec::<String>::new());
     }
 
-    /// danger: false-green: an engine that died, or a log nobody writes, must ring, and nothing else would run main's tests
+    /// danger: reached-people: an engine that died, or a log nobody writes, must ring, and nothing else would run main's tests
     #[test]
     fn a_dead_landing_system_is_a_red_line_within_ten_minutes_and_its_seat_is_told_once_an_hour() {
         let home = Home::new("dead");
@@ -2374,7 +2374,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: a red test of main that nobody mends must become a red line, whatever became of its hunt
+    /// danger: reached-people: a red test of main that nobody mends must become a red line, whatever became of its hunt
     #[test]
     fn a_red_test_of_main_rings_after_its_minutes_and_its_cure_ends_it() {
         let home = Home::new("red");
@@ -2903,7 +2903,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: `fleet q main` says "green" of a head; it must say how many of the head's
+    /// danger: reached-people: `fleet q main` says "green" of a head; it must say how many of the head's
     /// tests have an answer that holds there — a test that did not run again on the same inputs still
     /// counts, one with no answer does not — and how the last whole round ended.
     #[test]
@@ -2999,7 +2999,7 @@ mod tests {
         assert!(!first.ends_with("): green"), "a round that skipped or left unanswered is not green: {first}");
     }
 
-    /// danger: stuck: the front has no key, so every order is lost before the engine, and the page about it needs that key too
+    /// danger: reached-people: the front has no key, so every order is lost before the engine, and the page about it needs that key too
     #[test]
     fn a_front_that_can_not_sign_is_told_past_the_key_it_lacks() {
         use fleetd_infra::crypto::{ed25519_public_key, ed25519_sign, hex_encode};
@@ -3058,7 +3058,7 @@ mod tests {
         }}).to_string()).unwrap();
     }
 
-    /// danger: stuck: a change waits for a reader, its author is gone, and nobody ever hears of it
+    /// danger: reached-people: a change waits for a reader, its author is gone, and nobody ever hears of it
     #[test]
     fn a_refused_change_that_nobody_takes_up_is_told_once() {
         let root = std::env::temp_dir().join(format!("fleetd-gates-stand-left-{}", std::process::id()));
@@ -3134,8 +3134,8 @@ mod tests {
     fn a_lane_of_an_ended_row_does_not_ring_and_an_open_or_absent_row_does() {
         // The task record under the fleet home's _global, as `Tasks::row_strict` reads it.
         let rows = [
-            json!({"id": "task/24551", "kind": "task", "state": "abandoned", "ev": "abandoned", "at": 1798107582.0, "by": "fleet-demovc-qwen-2"}),
-            json!({"id": "task/24576", "kind": "task", "state": "done", "ev": "close", "at": 1798108763.0, "by": "fleet-demonc"}),
+            json!({"id": "task/24551", "kind": "task", "state": "abandoned", "ev": "abandoned", "at": 1798107582.0, "by": "fleet-demoxc-qwen-2"}),
+            json!({"id": "task/24576", "kind": "task", "state": "done", "ev": "close", "at": 1798108763.0, "by": "fleet-demopc"}),
             json!({"id": "task/1234", "kind": "task", "state": "open", "ev": "add", "at": 1798100000.0, "by": "ann"}),
         ];
         // One lane per estate: a round tells of every lane the estate holds, so a lane rung here and a lane rung there
@@ -3148,14 +3148,14 @@ mod tests {
             std::fs::remove_dir_all(&root).unwrap();
             lines
         };
-        assert!(rung("row-ended-a", "lane/helper-fleet-demovc-qwen-2-task-14551", 'a', None).is_empty(), "an abandoned row's lane does not ring");
+        assert!(rung("row-ended-a", "lane/helper-fleet-demoxc-qwen-2-task-14551", 'a', None).is_empty(), "an abandoned row's lane does not ring");
         assert!(rung("row-ended-b", "lane/neon-task-14576-foo", 'b', None).is_empty(), "a done row's lane does not ring");
         assert!(!rung("row-ended-c", "lane/t1234-still-open", 'c', None).is_empty(), "an open row's lane rings");
         assert!(!rung("row-ended-e", "lane/no-row-here", 'e', None).is_empty(), "a lane naming no row rings");
         assert!(!rung("row-ended-f", "lane/task-14551-and-task-1234", 'f', None).is_empty(), "a lane naming an ended and an open row rings");
         let home = Home::new("row-ended-g");
         let root = std::fs::canonicalize(&home.0).unwrap();
-        let lane = "lane/helper-fleet-demovc-qwen-2-task-14551";
+        let lane = "lane/helper-fleet-demoxc-qwen-2-task-14551";
         write_rows(&root, &rows);
         write_left_log(&root, "toy", vec![
             json!({"seq": 1, "at_ms": 1000, "event": {"asked": {"id": lane, "project": "toy", "author": "ann", "author_family": "red", "tip": "1".repeat(40), "base": "d".repeat(40), "asked_at_ms": 1000, "read": null, "because": "asked for by the lead"}}}),
@@ -3180,7 +3180,7 @@ mod tests {
         std::fs::create_dir_all(&global).unwrap();
         let asked = |seq: u64, id: &str, c: char| json!({"seq": seq, "at_ms": 1000, "event": {"asked": {"id": id, "project": "toy", "author": "ann", "author_family": "red", "tip": c.to_string().repeat(40), "base": "d".repeat(40), "asked_at_ms": 1000, "read": null}}});
         let refused = |seq: u64, id: &str| json!({"seq": seq, "at_ms": 1000, "event": {"refused": {"change": id, "author": "ann", "why": {"read_first": ["guard"]}}}});
-        let ended = "lane/helper-fleet-demovc-qwen-2-task-14551";
+        let ended = "lane/helper-fleet-demoxc-qwen-2-task-14551";
         let open = "lane/task-1234-still-open";
         let heard = Arc::new(Mutex::new(Vec::new()));
         let tell = Arc::clone(&heard);
@@ -3193,7 +3193,7 @@ mod tests {
             std::fs::write(global.join(fleetd_tasks::settings::FOLLOW_LEDGER_FILE), format!("{record}\n")).unwrap();
             watch.round(6_000.0).unwrap();
         };
-        let abandoned = "{\"id\": \"task/24551\", \"kind\": \"task\", \"state\": \"abandoned\", \"ev\": \"abandoned\", \"at\": 1798107582.0, \"by\": \"fleet-demovc-qwen-2\"}";
+        let abandoned = "{\"id\": \"task/24551\", \"kind\": \"task\", \"state\": \"abandoned\", \"ev\": \"abandoned\", \"at\": 1798107582.0, \"by\": \"fleet-demoxc-qwen-2\"}";
         // Both lanes are judged in ONE tell: the ended one first, then the open one.
         let both = vec![asked(1, ended, 'a'), refused(2, ended), asked(3, open, 'b'), refused(4, open)];
         round(both.clone(), abandoned);
@@ -3316,7 +3316,7 @@ mod tests {
         );
     }
 
-    /// danger: stuck: landing speed regressions (ask to main, round duration, first red to out) had no alarm
+    /// danger: reached-people: landing speed regressions (ask to main, round duration, first red to out) had no alarm
     #[test]
     fn speed_regression_falsifiers_quiet_on_rounds_23_to_25_and_once_on_5x_slower_week() {
         let mk_watch = |home: &Home| {
@@ -3960,7 +3960,7 @@ mod tests {
         assert_eq!(parsed_second.findings.len(), 1, "the placeless second print stands no finding of its own: {:?}", parsed_second.findings);
         assert_eq!(finding_name(&parsed_second.findings[0]), "crates/mycrate/src/x.rs:10:5", "the placed one is the finding: {:?}", parsed_second.findings);
         // A placeless warning whose words no placed line carries stands its own finding: only a second print of the
-        // SAME warning is dropped, never a different one that happens to lack a place (fleet-demozb-claude-32's read-first).
+        // SAME warning is dropped, never a different one that happens to lack a place (fleet-demobc-claude-32's read-first).
         let parsed_different = parse_findings("crates/mycrate/src/x.rs:10:5: warning: unused variable: `asker`\nwarning: unused manifest key: mycrate.lints\n");
         assert_eq!(parsed_different.findings.len(), 2, "a placeless warning of different words stands its own finding, it is not another warning's second print: {:?}", parsed_different.findings);
 

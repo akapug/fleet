@@ -1149,7 +1149,6 @@ mod claim_tests {
         assert_eq!(reason(&inconsistent, &full_window), None);
     }
 
-    // danger: stuck: without post-grow settle and docker grow_share, restored jobs get chopped back down in 0.3s.
     #[test]
     fn contested_shrink_waits_for_post_grow_window_then_lends_if_still_idle() {
         let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
@@ -1183,7 +1182,6 @@ mod claim_tests {
         assert_eq!(idle_claim(&state, &s, 300.0, &policy).unwrap().target, 7, "60s tail 5.125 must not over-shrink to 4");
     }
 
-    // danger: stuck: without an unused-GROW cap, single-threaded work loops 1->6->1->6 and holds phantom debt.
     #[test]
     fn unused_grow_cap_stops_single_threaded_thrash_lifts_on_burst_and_backs_off_docker() {
         let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
@@ -1291,7 +1289,6 @@ mod claim_tests {
         assert_eq!(forced.unused_grow, UnusedGrowState::default());
     }
 
-    // danger: stuck: a shrunk metered docker job re-entering blind ceiling grow loops and starves peers.
     #[test]
     fn metered_docker_job_never_reenters_blind_ceiling_grow_after_shrink() {
         let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
@@ -1393,7 +1390,7 @@ mod claim_tests {
         assert_eq!((u_ok[0].1.direction, unmet.granted), (GrantDirection::Grow, Some(16)));
     }
 
-    // danger: stuck: without exponential backoff after unused grows, wavy jobs swing 2->7->2 every minute and starve queued work.
+    // danger: reached-people: without exponential backoff after unused grows, wavy jobs swing 2->7->2 every minute and starve queued work.
     #[test]
     fn unused_grow_exponential_backoff_stops_crest_chasing_and_resets_when_used() {
         let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };

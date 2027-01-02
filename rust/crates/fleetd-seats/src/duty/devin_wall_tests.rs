@@ -304,13 +304,6 @@ fn fresh_daily() -> Value {
     snapshot
 }
 
-fn configure(world: &World, key: &str, value: Value) {
-    let path = world.duty.global_dir.join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings[key] = value;
-    fs::write(path, settings.to_string()).unwrap();
-}
-
 #[test]
 fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     use crate::{wake::{read, Reader}, walldoor::{self, Door, Seams}};
@@ -336,7 +329,7 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     let settings = DutyRecipeSettings { global };
     let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, asking: None };
     let seams = Seams { lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None), stop: None, resume: None,
-        waker: Some(&waker), quiet: None, tell: &|_, _, _| {}, hands: None };
+        waker: Some(&waker), quiet: None, tell: &|_, _, _| {}, hands: None, page: None };
     let tick = |now| world.duty.wall_door_turn(&door, &seams, &|_| None,
         &|_, _, _| panic!("a pane-only wall must not borrow the host meter"), now);
     assert!(tick(until - 1.0).is_empty());
@@ -351,7 +344,9 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
 
 #[test]
 fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
-    for (key, value) in [("/measured_at", json!(T0 - 121.0)), ("/measured_at", json!(T0 + 1.0)),
+    // Two missed money reads of the fixed cadence (duty/wall.rs): anything older than
+    // 2 * 1800 s is not one fresh owned measured spent window.
+    for (key, value) in [("/measured_at", json!(T0 - 4000.0)), ("/measured_at", json!(T0 + 1.0)),
         ("/measured_at", Value::Null), ("/seats", json!(["another"])), ("/families", json!(["another"])),
         ("/windows/0/source", json!("estimated")), ("/windows/0/used_percent", json!(99)),
         ("/windows/0/reset_at", json!(T0)), ("no_seats", Value::Null), ("two_windows", Value::Null), ("duplicate", Value::Null)] {
@@ -369,7 +364,6 @@ fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
             *snapshot["readings"][0].pointer_mut(key).unwrap() = value;
         }
         let world = World::new(DSFLASH, Some(snapshot));
-        configure(&world, "moneyread.interval_s", json!(60));
         let lines = world.pass(T0);
         assert_eq!(world.entry(), Value::Null, "{key}: {lines:?}");
         assert!(!crate::walldoor::Door::new(&world.duty.global_dir).owed().unwrap().contains_key(SEAT), "{key}");

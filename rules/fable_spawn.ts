@@ -19,7 +19,7 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: ["payload:tool_input", "payload:tool_name", "setting:capacity.fable_lanes_allowed", "payload:agent_id",
     "payload:transcript_path", "transcript.model", "seat.of", "seat.record", "seat.chat_name",
-    "setting:capacity.fable_reasoned_spawns_per_day", "setting:capacity.fable_reason_min_chars", "friction.bypass_prefix",
+    "setting:capacity.fable_reasoned_spawns_per_day", "friction.bypass_prefix",
     "friction.passes", "payload:tool_use_id", "payload:session_id", "setting:seat.helper_kind_models",
     "setting:seat.model_tier_models", "setting:seat.helper_kind_model_wins",
     "env:FLEET_MODEL_BACKEND", "env:ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -37,7 +37,7 @@ const TAIL_BYTES = 1 << 20;
 /** The reasoned door: `_FABLE_LINE` (rungs/_brief.py `line("FABLE")`), its two settings, its friction row, its window. */
 const FABLE_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?FABLE`?[ \t]*:[ \t]*([^\n]*)/iu;
 const PER_DAY = "capacity.fable_reasoned_spawns_per_day";
-const MIN_CHARS = "capacity.fable_reason_min_chars";
+const MIN_CHARS = 40;
 const GUARD = "fable-spawn";
 const PASS_REASON = "fable-reasoned";
 const WINDOW_S = 86400;
@@ -322,7 +322,7 @@ function door(perDay: number, least: number): string {
 function shortRefusal(tool: Json, model: string, chars: number, perDay: number, least: number): string {
   return (
     "this " + String(tool) + " spawn asks for the Fable model " + repr(model) + " and its FABLE: line gives " + String(chars) +
-    " characters of reason, fewer than capacity.fable_reason_min_chars (" + String(least) + "): say why this work needs " +
+    " characters of reason, fewer than the Fable reason floor (" + String(least) + "): say why this work needs " +
     "Fable and not Opus, or name opus. " + door(perDay, least)
   );
 }
@@ -357,7 +357,7 @@ function passedNote(tool: Json, model: string, count: number, perDay: number): s
 function reasoned(host: Host, tool: Json, model: string, named: string): Verdict {
   const perDay = whole(host.fact("setting", PER_DAY));
   if (perDay === 0) return { kind: "refuse", reason: named };
-  const least = Math.max(1, whole(host.fact("setting", MIN_CHARS)));
+  const least = Math.max(1, MIN_CHARS);
   const input = host.fact("payload", "tool_input");
   const fields = input !== null && typeof input === "object" && !Array.isArray(input)
     ? input as { readonly [key: string]: Json } : null;

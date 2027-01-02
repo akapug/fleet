@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::census::{self, Census, Row};
-use crate::health::FoldReceipt;
 use crate::host::{self, BoxClock, Draft, DraftState, Hold, Holds, HostError, PaneHost, Settings};
 use crate::lifecycle::{self, ProcessRow};
 use crate::recipe::{self, FoldPort};
@@ -21,8 +20,20 @@ use crate::{record, Error, SeatRecord};
 
 pub const OBSERVED_TAIL: u64 = 1 << 20;
 pub const RESUME_TAIL: u64 = 64 << 20;
-/// The one line queued into a pane right after a placed fold moves a seat onto it, so the seat re-arms its beacon and resumes open work instead of sitting idle at the prompt.
-pub const CONTINUE_LINE: &str = "continue: re-arm your beacon (fleet chat wait), then resume your open work";
+/// The head of the one line queued into a pane right after a placed fold moves a seat onto it, so the seat resumes open work instead of sitting idle at the prompt.
+pub const CONTINUE_LINE: &str = "continue: resume your open work";
+/// [`CONTINUE_LINE`] with the seat's wait words behind it: [`crate::wake::waiters::Arm::typed`] of its [`Arm`], which is
+/// empty when fleet's own hook waits for the seat (`chat.hook_wait`, as [`crate::waketick`]'s nag asks it). A hooked seat
+/// is never told to arm a wait its hook already holds, because a wait typed into its pane takes the hook wait's place;
+/// a program the hook does not wait for keeps its own words.
+pub fn continue_line(global: &Path, record: Option<&Map<String, Value>>, seat: &str) -> String {
+    let arm = crate::wake::waiters::seat_arm(global, record, seat).typed();
+    if arm.is_empty() {
+        CONTINUE_LINE.to_owned()
+    } else {
+        format!("{CONTINUE_LINE}; then arm {arm}")
+    }
+}
 pub const TRANSITIONS: &str = "fold-transitions";
 pub const IDLE: &str = "IDLE";
 pub const ERRORED: &str = "ERRORED";
@@ -722,51 +733,6 @@ fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Optio
     Ok(Target { host: host_name, pane, pid, birth, leader, home, project, session: session.to_owned(), source, port: None })
 }
 
-pub fn observed_resume(verbs: &dyn Verbs, seat: &str, target: &Target, session: &str) -> bool {
-    let Some(record) = local_record(verbs, seat) else { return false };
-    let host_name = match text(&record, "pane_host").filter(|name| !name.is_empty()) {
-        Some(name) => name.to_owned(),
-        None => match verbs.settings().text(PANE_HOST_KEY) {
-            Ok(name) => name,
-            Err(_) => return false,
-        },
-    };
-    let admitted = matches!(crate::walldoor::Door::new(&verbs.global_dir()).admission_reason(seat, crate::record::now_epoch()), Ok(None));
-    let home_binds = text(&record, "config_home").is_some_and(|home| !home.is_empty() && realpath(home) == target.home);
-    if !admitted || !home_binds || host_name != target.host {
-        return false;
-    }
-    let Ok(census) = verbs.census(seat, &record, true) else { return false };
-    if !census.complete() {
-        return false;
-    }
-    let Ok(windows) = own_window(&record, &seat_rows(&census, seat)) else { return false };
-    if windows.len() != 1 {
-        return false;
-    }
-    let proc = windows[0];
-    if (i64::from(proc.pid), proc.starttime as i64, proc.leader.map(i64::from), proc.session.as_deref())
-        != (target.pid, target.birth, Some(target.leader), Some(session))
-    {
-        return false;
-    }
-    if proc.session_via != Some("harness")
-        || proc.session_shared
-        || proc.home.as_deref().is_none_or(|own| own.is_empty() || realpath(own) != target.home)
-        || proc.cwd.as_deref().is_none_or(str::is_empty)
-    {
-        return false;
-    }
-    match session_transcript(&target.home, session, None, false) {
-        Ok((project, _)) if project == target.project => {}
-        _ => return false,
-    }
-    let Ok(host) = verbs.host(&target.host) else { return false };
-    let Ok(panes) = host.list(None) else { return false };
-    host::pane_of(proc.leader.map(i64::from), proc.pane.as_deref(), &panes)
-        .is_some_and(|pane| pane.handle == target.pane && pane.leader == Some(target.leader))
-}
-
 
 /// A custody check run at a delivery step: `Err(words)` refuses with nothing of the line typed.
 pub type Check<'a> = &'a dyn Fn() -> Result<(), String>;
@@ -875,36 +841,6 @@ fn submit_line(
     guarded_send(&*host, target, &value, text)
 }
 
-fn continue_delivery(
-    verbs: &dyn Verbs,
-    host: &dyn PaneHost,
-    target: &Target,
-    ready: Check<'_>,
-    final_check: Check<'_>,
-) -> Result<(), String> {
-    let (raw, state) = match host.draft(&target.pane) {
-        None => return Err("its input box cannot be read".to_owned()),
-        Some(Err(_)) => return Err("its input box could not be read".to_owned()),
-        Some(Ok(read)) => read,
-    };
-    if state == DraftState::String && !raw.is_empty() {
-        return Err("its input box holds text".to_owned());
-    }
-    if state == DraftState::Missing && host.reads_composer() {
-        return probed_line(verbs, host, target, CONTINUE_LINE, ready, final_check);
-    }
-    if state != DraftState::String {
-        return Err("its input box is unknown".to_owned());
-    }
-    if host.conditional_send() {
-        ready()?;
-        final_check()?;
-        final_check()?;
-        return guarded_send(host, target, "", CONTINUE_LINE);
-    }
-    type_into_empty(verbs, host, &target.pane, CONTINUE_LINE, ready, final_check)
-}
-
 /// The hold gate every typer shares (holdtell.refuse): a held seat is told once and typed nothing.
 fn refuse_held(verbs: &dyn Verbs, seat: &str) -> Result<(), Error> {
     match host::hold_gate(verbs.holds(), seat) {
@@ -914,38 +850,6 @@ fn refuse_held(verbs: &dyn Verbs, seat: &str) -> Result<(), Error> {
             Err(Error::refused(format!("the seat is held: {why}")))
         }
     }
-}
-
-pub fn continue_pane(
-    verbs: &dyn Verbs,
-    seat: &str,
-    target: &Target,
-    session: &str,
-    admit: &dyn Fn() -> Option<String>,
-) -> Result<(), Error> {
-    if !census::valid_session_id(session) || session == target.session {
-        return Err(Error::refused("the destination is not a different session ID"));
-    }
-    let _custody = record::enter_custody(&verbs.chat_dir(), seat)?;
-    let counters = crate::gather::counters_path(&verbs.global_dir(), session);
-    let runtime = counters.with_file_name("runtime-session.json");
-    let ready = || -> Result<(), String> {
-        if let Some(why) = admit() {
-            return Err(why);
-        }
-        if !observed_resume(verbs, seat, target, session) {
-            return Err("the destination no longer holds the original process and pane".to_owned());
-        }
-        // A turn record (UserPromptSubmit, Stop, tool hooks) means the seat is in or past a turn: never type into it.
-        if lexists(&counters) || lexists(&runtime) {
-            return Err("the destination already has a turn record; no continue line is needed".to_owned());
-        }
-        Ok(())
-    };
-    refuse_held(verbs, seat)?;
-    ready().map_err(Error::refused)?;
-    let host = verbs.host(&target.host)?;
-    continue_delivery(verbs, &*host, target, &ready, &ready).map_err(Error::refused)
 }
 
 
@@ -1071,19 +975,6 @@ pub fn way_back(global_dir: &Path, seat: &str, target: &Target) -> Result<String
         return Err(unbound());
     }
     Ok(previous)
-}
-
-pub fn fold_receipt(global_dir: &Path, seat: &str, session: Option<&str>) -> Result<Option<FoldReceipt>, String> {
-    let Some(session) = session.filter(|session| !session.is_empty()) else { return Ok(None) };
-    match read_transition(global_dir, seat, session) {
-        Ok(transition) => Ok(Some(FoldReceipt {
-            at: transition.at,
-            new_session: session.to_owned(),
-            harness_size: whole(transition.row.get("harness_size")),
-        })),
-        Err(Error::Unreadable(why)) => Err(why),
-        Err(_) => Ok(None),
-    }
 }
 
 
@@ -1260,5 +1151,43 @@ mod hardening_w3_tests {
         std::fs::write(&path, format!("{row}\n")).unwrap();
         assert_eq!(context_tokens(&path.to_string_lossy(), 65_536), Some(i64::MAX));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod continue_line_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An estate whose settings name `words` for `chat.hook_wait`, as the shipped `["*"]` does for every Claude Code seat.
+    fn estate(tag: &str, words: serde_json::Value) -> PathBuf {
+        let global = std::env::temp_dir().join(format!("fleetd-seats-cont-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), json!({ "chat.hook_wait": words }).to_string()).unwrap();
+        global
+    }
+
+    fn record(harness: &str) -> Map<String, Value> {
+        json!({ "seat": "ann", "harness": harness }).as_object().unwrap().clone()
+    }
+
+    // danger: reached-people: a hooked seat told to arm a wait fleet's own hook already holds takes that wait's place.
+    #[test]
+    fn the_continue_line_asks_only_the_seat_the_hook_does_not_wait_for() {
+        let global = estate("hook", json!(["*"]));
+        let hooked = continue_line(&global, Some(&record("claude-native")), "ann");
+        assert_eq!(hooked, CONTINUE_LINE, "fleet's hook waits for this seat, so it arms nothing: {hooked}");
+        assert!(!hooked.contains("fleet chat wait"), "no wait of its own is named to a hooked seat: {hooked}");
+
+        let kept = continue_line(&global, Some(&record("vendor-cli")), "ann");
+        assert!(kept.starts_with(CONTINUE_LINE), "the head stands for every seat: {kept}");
+        assert!(kept.contains("fleet chat wait"), "a program the hook does not wait for keeps its wait words: {kept}");
+
+        let no_hook = estate("nohook", json!([]));
+        let again = continue_line(&no_hook, Some(&record("claude-native")), "ann");
+        assert!(again.contains("fleet chat wait"), "with nobody waited for by the hook, it arms its own: {again}");
+        let _ = std::fs::remove_dir_all(&global);
+        let _ = std::fs::remove_dir_all(&no_hook);
     }
 }

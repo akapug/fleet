@@ -9,7 +9,7 @@ use std::path::Path;
 
 pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD [--with-rights] | --drop-right CAPABILITY --why TEXT | --area TEXT|none | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
-| --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
+| --until T|none | --repo PATH | --model M | --launcher PATH|none | --proxy-exe PATH|none | --engine-held TEXT|none [--until T] \
 | --chats-to-training TEXT|true|false|none | --test none --because WHY | --stays | (--env KEY=VALUE | --unset-env KEY)...\n\
 --stays makes an expert a seat that stays: no clock stops it, and its topic is still asked.\n\
 --test none takes a test mark off an agent that stays: no end refuses its starts, and its next start says no TEST.\n\
@@ -34,6 +34,10 @@ A running seat whose room is gone is refused: a missing room is no proof its pro
 --launcher PATH records the seat's own launcher, an executable on the host this verb runs on: a start\n\
 runs `PATH --fleet SEAT CWD -- [--resume SESSION] [FIRST TURN]` in the seat's pane, and that script is its\n\
 recipe (a direct-vendor node seat: its node kit's launch script). `none` clears it.\n\
+--proxy-exe PATH records the seat's own proxy binary (its record's `proxy_exe`), an absolute executable\n\
+file on the host this verb runs on: starts, restarts and reboots run that exact binary instead of\n\
+`seats.proxy_exe_families`, `seats.proxy_exe` or a template unit running another binary. Writing it does\n\
+not touch a running proxy. `none` clears it.\n\
 --until T|none, --repo PATH and --model M are a DRIVEN vendor-cli seat's driver fields: the coordinator's stop instant, the clone it confirms a claimed sha in, and the model\n\
 its command runs. --model moves the record's model, the `--model` token in `agent_cmd` and the model its\n\
 `require_cmd` names, because those three are one fact; --repo moves the clone and the `cd` the command\n\
@@ -56,8 +60,8 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 18] = ["--test", "--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
-    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training", "--area", "--drop-right"];
+const LEGS: [&str; 19] = ["--test", "--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+    "--qualified", "--repo", "--model", "--launcher", "--proxy-exe", "--engine-held", "--role", "--effort", "--chats-to-training", "--area", "--drop-right"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
@@ -120,7 +124,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) || (has("--with-rights") && !has("--role")) {
         return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --role WORD [--with-rights], --drop-right CAPABILITY --why TEXT, --area TEXT|none, --cwd PATH [--move], \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
---launcher PATH|none, --engine-held TEXT|none, --test none --because WHY, --stays or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
+--launcher PATH|none, --proxy-exe PATH|none, --engine-held TEXT|none, --test none --because WHY, --stays or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
     let seat = words[0].as_str();
     if !until_companion && (has("--until") || has("--repo") || has("--model")) { return set_driver(duty, call, seat, &flags); }
@@ -138,6 +142,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--qualified" => set_qualified(duty, call, seat, &flags),
         "--pane-host" => set_pane_host(duty, call, seat, &val("--pane-host")),
         "--launcher" => set_launcher(duty, call, seat, &val("--launcher")),
+        "--proxy-exe" => set_proxy_exe(duty, call, seat, &val("--proxy-exe")),
         "--engine-held" => set_engine_held(duty, call, seat, &flags),
         "--chats-to-training" => set_chats_to_training(duty, call, seat, &val("--chats-to-training")),
         "--env" => set_env(duty, call, seat, &env),
@@ -751,7 +756,7 @@ ask again once it rests (`fleet seat stop {seat}` ends it)")));
         transcript_move(&rec, &old, &made.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
         if let Some(w) = wait_for_trust(duty, seat, &rec, &old, &made.new, by, Some(&made.main)) { return w; }
         if let Some(reads) = runs {
-            return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new() }, by, &reads);
+            return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new(), relink: false }, by, &reads);
         }
         return room_make(duty, seat, &rec, &old, new, Some(made));
     }
@@ -1027,7 +1032,7 @@ fn config_port(record: &Map<String, Value>) -> Result<Option<u64>, String> {
 
 fn launcher_conflict(record: &Map<String, Value>) -> Vec<String> {
     if record.get("launcher").is_none_or(Value::is_null) { return Vec::new(); }
-    let mut said: Vec<String> = ["front_route", "proxy_port", "proxy_external"].iter().filter(|k| crate::pytext::py_truthy(record.get(**k))).map(|k| (*k).to_owned()).collect();
+    let mut said: Vec<String> = ["front_route", "proxy_port", "proxy_external", "proxy_exe"].iter().filter(|k| crate::pytext::py_truthy(record.get(**k))).map(|k| (*k).to_owned()).collect();
     if !crate::pytext::py_truthy(record.get("proxy_port")) {
         match config_port(record) {
             Ok(Some(_)) => said.push("a proxy config.yaml port".into()),
@@ -1096,6 +1101,34 @@ fn set_launcher(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> Cl
         let both = launcher_conflict(&with);
         if !both.is_empty() {
             return Err(refuse(format!("{seat} runs through a fleet proxy ({}), and a launched seat reads no proxy, wall hold or freeze", both.join(", "))));
+        }
+        Ok(())
+    })
+}
+
+fn set_proxy_exe(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    if path == "none" {
+        return put_one_checked(duty, seat, "proxy_exe", "proxy_exe", Value::Null, Map::new(), |rec| {
+            if rec.get("proxy_exe").is_none_or(Value::is_null) {
+                return Err(CliAnswer::out(0, vec![format!("fleet seat set {seat}: unchanged; it names no proxy_exe")]));
+            }
+            Ok(())
+        });
+    }
+    if !is_abs_path(path) { return refuse(format!("--proxy-exe {} is not an absolute path", crate::pytext::py_repr(path))); }
+    let executable = std::fs::metadata(path).is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    if !executable { return refuse(format!("--proxy-exe {} is not an executable file on this host", crate::pytext::py_repr(path))); }
+    put_one_checked(duty, seat, "proxy_exe", "proxy_exe", json!(path), Map::new(), |rec| {
+        let mut check_rec = rec.clone();
+        if check_rec.get("seat").and_then(Value::as_str).is_none_or(str::is_empty) {
+            check_rec.insert("seat".to_owned(), json!(seat));
+        }
+        if let Some(why) = crate::proxy::own(&check_rec) {
+            return Err(refuse(why));
+        }
+        if rec.get("launcher").is_some_and(|l| !l.is_null()) {
+            return Err(refuse(format!("{seat} names its own launcher, which reads no proxy; `fleet seat set {seat} --launcher none` first")));
         }
         Ok(())
     })

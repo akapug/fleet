@@ -126,7 +126,8 @@ var shippedRouteLaws = map[string]*fabsettings.Law{
 	boxRootKey:      {Type: "text", Default: "", EmptyOK: true},
 	namePrefixKey:   {Type: "text", Default: "fabd-n-"},
 	moduleRunnerKey: {Type: "words", Scope: "project", Default: []any{}, EmptyOK: true},
-	boundMaxKey:     {Type: "int", Default: json.Number("8"), Min: json.Number("0"), Max: jsonNumPtr("1024")},
+	TestByNameKey: {Type: "words", Scope: "project", Default: []any{}, EmptyOK: true},
+	boundMaxKey:   {Type: "int", Default: json.Number("8"), Min: json.Number("0"), Max: jsonNumPtr("1024")},
 	// The attached client's hub-port carrier (hubports.go).
 	HubPortAllowedKey: {Type: "bool", Default: true},
 	// Submission disk cushion (diskcushion.go).
@@ -223,6 +224,35 @@ func (s *RouteState) text(key, project string) (string, error) {
 	}
 	text, _ := value.(string)
 	return text, nil
+}
+
+const TestByNameKey = "test.by_name"
+
+// TestByNameWords reads test.by_name for project through the one Go fab settings reader (newRouteSettings: the release
+// catalog's law, the embedded shippedRouteLaws, then <fab home>/_global/settings.json and <fab home>/<project>/
+// settings.json), as its words. Each word is "ENDING=COMMAND": the ending of a file asked and the command that runs it,
+// {files} standing for the files of that ending asked and {sha} for the commit this job ships. A project's own layer is
+// a list-delta over the host's (ResolveWordsDelta), so its words stand beside the host's.
+//
+// Empty is no answer: a home that does not resolve, a file that does not read, or a value the law refuses all answer
+// nil, and the built-in guess (internal/byname) stands as it always has.
+func TestByNameWords(project string) []string {
+	state, err := NewRouteState("")
+	if err != nil {
+		return nil
+	}
+	value, err := state.Setting(TestByNameKey, project)
+	if err != nil {
+		return nil
+	}
+	list, _ := value.([]any)
+	words := make([]string, 0, len(list))
+	for _, w := range list {
+		if word, ok := w.(string); ok && strings.TrimSpace(word) != "" {
+			words = append(words, word)
+		}
+	}
+	return words
 }
 
 // ---------------------------------------------------------------------------------------- projects, roots and records

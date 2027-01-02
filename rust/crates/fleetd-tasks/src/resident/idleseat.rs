@@ -1691,7 +1691,7 @@ mod hardening_tests {
         assert!(parse_undercap_waiting_row_ids(non_undercap).is_none());
     }
 
-    /// danger: stuck: BlockerAcks::undercap_suppressed and undercap_wake_row_ids_in_dm call read_room_all on every seat DM every 90s idle-seat pass (~5.8 MB/pass live)
+    /// danger: reached-people: BlockerAcks::undercap_suppressed and undercap_wake_row_ids_in_dm call read_room_all on every seat DM every 90s idle-seat pass (~5.8 MB/pass live)
     #[cfg(target_os = "linux")]
     #[test]
     fn blocker_acks_caches_dm_undercap_rows_across_warm_passes() {

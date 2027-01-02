@@ -32,7 +32,7 @@ type Verb struct {
 	// that tells a caller his flag does not exist.
 	Flags []string
 	// IndexExtra is a word the index page prints before the flags to name a positional it does not spell out
-	// (`list [selectors]`).
+	// (`list [LANE]`).
 	IndexExtra string
 	// AlsoIndex and AlsoLine are a second clause on the same row ("release <lane> --stale").
 	AlsoIndex, AlsoLine string
@@ -50,21 +50,20 @@ func Rows() []Verb { return append([]Verb(nil), verbs...) }
 // header and footer are the index page's frame.
 const (
 	header = "usage: fab work <verb> [--repo PATH]"
-	footer = "fleetd serves list, claim, release, stash, gc and repair-remote; peek runs locally."
+	footer = "fleetd serves list, claim, release, stash and gc; peek runs locally."
 )
 
 // helpProse is what the usage line is followed by: how each verb's read reaches the resident.
 const helpProse = "fleetd serves each: the list reads the lane board of YOUR project (--all walks every registered " +
-	"project, past one page, and wants --timeout), and claim, release, stash, gc and repair-remote are one call to the " +
+	"project, past one page, and wants --timeout), and claim, release, stash and gc are one call to the " +
 	"resident, which holds the claims lock and the one lease store the list reads; gc moves finished rooms to the trash, " +
-	"dry by default; repair-remote puts back a turned remote origin address of a shared checkout, read from the records " +
-	"that hold it, never from the caller. Peek runs locally."
+	"dry by default. Peek runs locally."
 
 var verbs = []Verb{
 	{
 		Name: "list", Served: true,
-		Index: "list", Line: "list",
-		IndexExtra: "[selectors]",
+		Index: "list", Line: "list [LANE]",
+		IndexExtra: "[LANE]",
 		Flags:      []string{"[--json]", "[--all]", "[--repo PATH]"},
 		Gloss:      []string{"the lane board: worktree registry x leases, your own lease ids"},
 	},
@@ -104,13 +103,6 @@ var verbs = []Verb{
 			"occupied, pane-bound or leased room, a seat's home or the shared",
 			"checkout; collected rooms move to the trash, branches stay.",
 			"`fab work reap` is the same pass"},
-	},
-	{
-		Name: "repair-remote", Served: true,
-		Index: "repair-remote", Line: "repair-remote",
-		Flags: []string{"[--dry-run]"},
-		Gloss: []string{"put back a turned remote origin address of a shared checkout, read from",
-			"the records that hold it, never from the caller; --dry-run only says what it would write"},
 	},
 	{
 		Name:  "install-guard",

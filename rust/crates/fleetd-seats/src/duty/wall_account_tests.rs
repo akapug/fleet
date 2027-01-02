@@ -115,7 +115,7 @@ impl Estate {
     fn look(&self, now: f64) -> Vec<String> {
         let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
         let tell = |_: &str, text: &str, _: &str| self.told.borrow_mut().push(text.to_owned());
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&self.pane), quiet: None, tell: &tell, hands: None };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&self.pane), quiet: None, tell: &tell, hands: None, page: None };
         let ending = |_: &Map<String, Value>| self.page.borrow().map(|at| json!({"uuid": format!("p-{at}"), "at": at, "error": "rate_limit", "text": PAGE}));
         self.duty.wall_door_turn(&self.door, &seams, &ending, &|_, _, _| Err("no meter is bound here".into()), now)
     }
@@ -183,7 +183,7 @@ fn a_home_that_moved_under_a_process_that_may_hold_the_old_login_lifts_nothing()
 }
 
 /// A second move inside minutes is another login to prove: it is asked again.
-// danger: stuck: the second account is never asked for, and its seat rests to the first wall's date.
+// danger: reached-people: the second account is never asked for, and its seat rests to the first wall's date.
 #[test]
 fn a_home_that_moves_again_is_asked_again() {
     let e = Estate::new(yesterday(), false);
@@ -309,7 +309,7 @@ fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
     let now = t("00:45:00");
     let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
     let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
-        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None };
     let walled = |minutes: f64| Ok(PoolLook::Walled(now + minutes * 60.0));
     let unknown = Err("stale pool".to_owned());
     for (first, later, effective_minutes, moved) in [
@@ -374,7 +374,7 @@ fn wall_move_all_min_s_zero_moves_all_unfinished_work_on_short_wall() {
     let now = t("00:45:00");
     let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
     let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
-        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None, page: None };
     let e = Estate::new(yesterday(), false);
     fs::write(e.global.join("settings.json"), json!({(MOVE_ALL_KEY): 0}).to_string()).unwrap();
     let rows: crate::healthtick::RowsFn = Arc::new(|| {

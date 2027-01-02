@@ -11,7 +11,7 @@
         let state = root.join(".state");
         let path = state.join("friction-autopilot.json");
         let map = settings_map();
-        let status = || serve(&root, &map, &["autopilot".into(), "--status".into()], 2_000.0).unwrap();
+        let status = || serve_with(&root, &root, &map, &["autopilot".into(), "--status".into()], 2_000.0, None, None, None).unwrap();
         let none = CliAnswer::out(0, vec![
             "friction autopilot: no resident pass has run yet and the state file carries none (every 900s)".into()
         ]);
@@ -45,7 +45,7 @@
         let call = |map: &BTreeMap<String, Value>, flags: &[&str]| {
             let mut args = vec!["autopilot".to_owned()];
             args.extend(flags.iter().map(|s| (*s).to_owned()));
-            serve(&root, map, &args, 2_000.0).unwrap()
+            serve_with(&root, &root, map, &args, 2_000.0, None, None, None).unwrap()
         };
         let bad = ["--zzz", "--status", "--aaa", "--tick"];
         let off = BTreeMap::from([("frictionpilot.enabled".to_owned(), json!(false))]);
@@ -78,7 +78,7 @@
         std::fs::create_dir_all(root.join(".state")).unwrap();
         std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let refusal = match serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], bad) {
+            let refusal = match serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], bad, None, None, None) {
                 Err(refusal) => refusal,
                 Ok(answer) => {
                     let doc: Value = answer.lines.first()
@@ -103,7 +103,7 @@
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state")).unwrap();
         std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
-        let answer = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0)
+        let answer = serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0, None, None, None)
             .expect("a real instant answers");
         let doc: Value = serde_json::from_str(&answer.lines[0]).unwrap();
         assert_eq!(doc["total"], json!(1), "{doc}");
@@ -155,14 +155,14 @@
         let root = std::env::temp_dir().join(format!("g5f-friction-unreadable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state/friction.jsonl")).unwrap();
-        let text = serve(&root, &settings_map(), &["--days".into(), "1".into()], 1_796_504_400.0).unwrap();
+        let text = serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into()], 1_796_504_400.0, None, None, None).unwrap();
         assert_eq!(text.rc, 1, "{text:?}");
         assert!(text.lines.is_empty(), "a text caller gets no stdout line: {text:?}");
         assert!(
             text.notes.iter().any(|n| n.contains("UNREADABLE") && n.contains("NOT zero refusals")),
             "{text:?}"
         );
-        let json = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
+        let json = serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0, None, None, None).unwrap();
         assert_eq!(json.rc, 1, "{json:?}");
         let doc: Value = serde_json::from_str(&json.lines[0]).unwrap();
         assert_eq!(doc["total"], Value::Null, "an unreadable ledger is null, never 0: {doc}");
@@ -175,8 +175,8 @@
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state")).unwrap();
         std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
-        let bare = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        let alias = serve(&root, &settings_map(), &["report".into(), "--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
+        let bare = serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0, None, None, None).unwrap();
+        let alias = serve_with(&root, &root, &settings_map(), &["report".into(), "--days".into(), "1".into(), "--json".into()], 1_796_504_400.0, None, None, None).unwrap();
         assert_eq!(alias.lines, bare.lines, "report is an alias for the bare verb");
         assert_eq!(alias.rc, bare.rc);
     }
@@ -210,7 +210,7 @@
         writeln!(f, "\n{refusal}").unwrap();
         drop(f);
         let now = 1_796_504_400.0;
-        let census = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let census = serve_with(&root, &root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now, None, None, None).unwrap();
         let cost = cost_serve_with_source_bytes_cap(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now, None).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(census.rc, 0, "{census:?}");
@@ -266,15 +266,15 @@
         let census_args = vec!["--days".into(), "1".into(), "--json".into()];
         let cost_args = vec!["cost".into(), "--days".into(), "1".into(), "--json".into()];
         // Fill the warm cache with a full scan whose window holds every row.
-        let _ = serve(&warm, &map, &["--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0).unwrap();
-        let _ = serve(&warm, &map, &["cost".to_owned(), "--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0).unwrap();
+        let _ = serve_with(&warm, &warm, &map, &["--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0, None, None, None).unwrap();
+        let _ = serve_with(&warm, &warm, &map, &["cost".to_owned(), "--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0, None, None, None).unwrap();
         // Clocks mid-hour (both window ends split an hour that holds rows on each side) and on an hour edge.
         for (k, now) in [1_796_452_200.0, 1_796_454_000.0, 1_796_458_333.5, 1_796_400_000.0].into_iter().enumerate() {
             let cold = base.join(format!("cold-{k}"));
             write_ledger(&cold);
             for args in [&census_args, &cost_args] {
                 let read = |dir: &Path| {
-                    let ans = serve(dir, &map, args, now).unwrap();
+                    let ans = serve_with(dir, dir, &map, args, now, None, None, None).unwrap();
                     let root = dir.display().to_string();
                     (ans.rc, ans.lines.iter().map(|l| l.replace(&root, "<root>")).collect::<Vec<_>>(), ans.notes)
                 };
@@ -360,16 +360,16 @@
         let census_args = vec!["--days".into(), "7".into(), "--json".into()];
         let cost_args = vec!["cost".into(), "--days".into(), "7".into(), "--json".into()];
 
-        let cold_census = serve(&root, &map, &census_args, now).unwrap();
-        let cold_cost = serve(&root, &map, &cost_args, now).unwrap();
+        let cold_census = serve_with(&root, &root, &map, &census_args, now, None, None, None).unwrap();
+        let cold_cost = serve_with(&root, &root, &map, &cost_args, now, None, None, None).unwrap();
         assert_eq!(cold_census.rc, 0);
         assert_eq!(cold_cost.rc, 0);
 
         // Repeat calls on unchanged files must read bounded steady-state bytes (well below 1 MiB across 15 calls).
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..5 {
-            assert_eq!(serve(&root, &map, &census_args, now).unwrap(), cold_census);
-            assert_eq!(serve(&root, &map, &cost_args, now).unwrap(), cold_cost);
+            assert_eq!(serve_with(&root, &root, &map, &census_args, now, None, None, None).unwrap(), cold_census);
+            assert_eq!(serve_with(&root, &root, &map, &cost_args, now, None, None, None).unwrap(), cold_cost);
         }
         if let Some(warm_rchar) = fleetd_infra::proc::thread_read_delta(mark) {
             assert!(
@@ -391,10 +391,10 @@
             }));
         }
         let upd_census: Value =
-            serde_json::from_str(&serve(&root, &map, &census_args, now).unwrap().lines[0]).unwrap();
+            serde_json::from_str(&serve_with(&root, &root, &map, &census_args, now, None, None, None).unwrap().lines[0]).unwrap();
         assert_eq!(upd_census["total"], json!(3), "appended refusal must invalidate census cache");
         let upd_cost: Value =
-            serde_json::from_str(&serve(&root, &map, &cost_args, now).unwrap().lines[0]).unwrap();
+            serde_json::from_str(&serve_with(&root, &root, &map, &cost_args, now, None, None, None).unwrap().lines[0]).unwrap();
         assert_eq!(
             upd_cost["rankings"]["refusals"][0]["observed_events"],
             json!(2),
@@ -405,8 +405,8 @@
         std::fs::write(&decoy, "{}\n").unwrap();
         std::fs::remove_file(&rotated).unwrap();
         symlink(&decoy, &rotated).unwrap();
-        assert_eq!(serve(&root, &map, &census_args, now).unwrap().rc, 1);
-        assert_eq!(serve(&root, &map, &cost_args, now).unwrap().rc, 1);
+        assert_eq!(serve_with(&root, &root, &map, &census_args, now, None, None, None).unwrap().rc, 1);
+        assert_eq!(serve_with(&root, &root, &map, &cost_args, now, None, None, None).unwrap().rc, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -465,7 +465,7 @@
         let map = settings_map();
         let run = |args: &[&str]| -> Value {
             let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-            let ans = serve(&root, &map, &owned, now).unwrap();
+            let ans = serve_with(&root, &root, &map, &owned, now, None, None, None).unwrap();
             assert_eq!(ans.rc, 0, "{:?}: {:?}", args, ans.lines);
             serde_json::from_str(&ans.lines[0]).unwrap()
         };
@@ -507,7 +507,7 @@
         let map = settings_map();
         let ask = || -> Value {
             let args: Vec<String> = ["autopilot", "--dry-run", "--json"].iter().map(|s| (*s).to_owned()).collect();
-            let ans = serve(&root, &map, &args, now).unwrap();
+            let ans = serve_with(&root, &root, &map, &args, now, None, None, None).unwrap();
             assert_eq!(ans.rc, 0, "{:?}", ans.lines);
             serde_json::from_str(&ans.lines[0]).unwrap()
         };
@@ -556,13 +556,13 @@
             autopilot::clear_cache();
         };
 
-        let cold: Vec<_> = verbs.iter().map(|a| serve(&root, &map, a, now).unwrap()).collect();
+        let cold: Vec<_> = verbs.iter().map(|a| serve_with(&root, &root, &map, a, now, None, None, None).unwrap()).collect();
         assert!(cold.iter().all(|a| a.rc == 0));
 
         clear_all();
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for (a, want) in verbs.iter().zip(&cold) {
-            assert_eq!(&serve(&root, &map, a, now).unwrap(), want);
+            assert_eq!(&serve_with(&root, &root, &map, a, now, None, None, None).unwrap(), want);
         }
         let restart_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(restart_read < 256 * 1024, "restart across 3 friction verbs over {len} B read {restart_read} B");
@@ -570,7 +570,7 @@
         append_refusal_row(&active, "ckpt-inc-1", "2026-12-05T18:10:00Z", "inc-1");
         clear_all();
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let after: Vec<Value> = verbs.iter().map(|a| serde_json::from_str(&serve(&root, &map, a, now).unwrap().lines[0]).unwrap()).collect();
+        let after: Vec<Value> = verbs.iter().map(|a| serde_json::from_str(&serve_with(&root, &root, &map, a, now, None, None, None).unwrap().lines[0]).unwrap()).collect();
         let inc_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert_eq!(after[0]["total"], json!(2));
         assert_eq!(after[1]["rankings"]["refusals"][0]["observed_events"], json!(2));
@@ -619,7 +619,7 @@
             "id": "r1",
             "ts": "2026-12-05T18:03:00Z",
             "guard": "argv-guard",
-            "seat": "fleet-demonc",
+            "seat": "fleet-demopc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:hub-cost",
             "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
@@ -628,7 +628,7 @@
             "id": "r2",
             "ts": "2026-12-05T18:04:00Z",
             "guard": "push-guard",
-            "seat": "fleet-demonc",
+            "seat": "fleet-demopc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:push",
             "facts": {"tool_use_id": "toolu_real_2"},
@@ -643,13 +643,13 @@
         let now = 1_796_504_400.0;
         let map = settings_map();
 
-        let census_ans = serve(&root, &map, &["--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let census_ans = serve_with(&root, &root, &map, &["--days".into(), "1".into(), "--json".into()], now, None, None, None).unwrap();
         assert_eq!(census_ans.rc, 0);
         let cdoc: Value = serde_json::from_str(&census_ans.lines[0]).unwrap();
         assert_eq!(cdoc["total"], json!(2), "only the 2 real refusals should count: {cdoc}");
         assert_eq!(cdoc["command_shapes"], json!({"git:arg": 1}), "probe shapes must be excluded: {cdoc}");
 
-        let cost_ans = serve(&root, &map, &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let cost_ans = serve_with(&root, &root, &map, &["cost".into(), "--days".into(), "1".into(), "--json".into()], now, None, None, None).unwrap();
         assert_eq!(cost_ans.rc, 0);
         let kdoc: Value = serde_json::from_str(&cost_ans.lines[0]).unwrap();
         let total_cost_events: i64 = kdoc["rankings"]["refusals"]
@@ -660,7 +660,7 @@
             .sum();
         assert_eq!(total_cost_events, 2, "cost must exclude probe rows: {kdoc}");
 
-        let ap_ans = serve(&root, &map, &["autopilot".into(), "--dry-run".into(), "--json".into()], now).unwrap();
+        let ap_ans = serve_with(&root, &root, &map, &["autopilot".into(), "--dry-run".into(), "--json".into()], now, None, None, None).unwrap();
         assert_eq!(ap_ans.rc, 0);
         let adoc: Value = serde_json::from_str(&ap_ans.lines[0]).unwrap();
         let ap_hits: i64 = adoc["causes"].as_array().unwrap().iter().filter_map(|c| c["hits"].as_i64()).sum();

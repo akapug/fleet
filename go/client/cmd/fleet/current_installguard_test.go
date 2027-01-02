@@ -64,7 +64,7 @@ func TestInstallGuardApplyRunsTheLiveFleetdAndReadsArmedBack(t *testing.T) {
 	if len(*calls) != 2 || !reflect.DeepEqual((*calls)[1], want) {
 		t.Fatalf("installer argv %v, want %v", *calls, want)
 	}
-	if rc != 1 || !strings.Contains(out, "armed") || !strings.Contains(errw, "the leak profile was REFUSED by the guard installer (exit 3)") {
+	if rc != 1 || !strings.Contains(out, ": still armed as before this call (") || !strings.Contains(errw, "the leak profile was REFUSED by the guard installer (exit 3)") {
 		t.Fatalf("a refused profile: rc %d out %s err %s", rc, out, errw)
 	}
 	other := filepath.Join(filepath.Dir(f.repo), "other")
@@ -141,7 +141,7 @@ func TestInstallGuardRailPassesThroughAndReadsTheRailBackArmed(t *testing.T) {
 	// fleetd refusing the rail conversion fails the call and names the profile, though the rail armed before still reads armed.
 	refused = true
 	rc, out, errw = runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
-	if rc != 1 || !strings.Contains(out, ": armed (") || !strings.Contains(errw, "the rail profile was REFUSED by the guard installer (exit 1)") {
+	if rc != 1 || !strings.Contains(out, ": still armed as before this call (") || !strings.Contains(errw, "the rail profile was REFUSED by the guard installer (exit 1)") {
 		t.Fatalf("a refused rail: rc %d out %s err %s", rc, out, errw)
 	}
 	f.arm(f.own(), f.guard)

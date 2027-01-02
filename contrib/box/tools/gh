@@ -1,0 +1,9 @@
+#!/bin/bash
+# GitHub from the command line: gh. It needs a sign-in of the project's own
+set -euo pipefail
+check() { gh --version | head -1; }
+[ "${1:-}" != --check ] || { check; exit; }
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" >/etc/apt/sources.list.d/github-cli.list
+apt-get update -q && apt-get install -yq --no-install-recommends "gh${BOX_TOOL_VERSION:+=$BOX_TOOL_VERSION}"
+check

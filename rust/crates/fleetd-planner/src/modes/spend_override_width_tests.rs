@@ -85,7 +85,7 @@ use super::*;
             "lanes": 6, "lanes_since": NOW - 7200.0, "read_pct": 20.0, "pool": "codex pool",
             "why": "override until 2026-12-28T04:00:00Z", "basis": "measured over 2 running"
         }))]);
-        let seats = [Spender { name: "fleet-demobc-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
+        let seats = [Spender { name: "fleet-democc-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
         let empty = Pool::of(&json!({
             "name": "codex pool", "pool_id": "codex pool", "family": "codex", "scope": "shared", "capacity_pct": 100.0,
             "state": "WALL", "quota_known": true, "remaining_pct": 0.0, "burn_pct_h": 4.0,

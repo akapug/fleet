@@ -74,9 +74,7 @@ const TOOL_STALL_S: f64 = 300.0;
 /// Consecutive slow hub looks before ANDON is pulled.
 const ANDON_READINGS: usize = 20;
 
-pub(super) fn safe_duration_secs(secs: f64) -> Duration {
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+pub(super) use fleetd_infra::time::safe_duration_secs;
 
 fn is_safe_rel_path(raw: &str) -> bool {
     !raw.is_empty()
@@ -179,6 +177,8 @@ const DISCARD_PROBE_TIMEOUT_S: u64 = 3;
 const DEFAULT_BOX_WEIGHT: u64 = 40;
 /// Expected `cpu.weight` on the fleet service slice (`fleet.slice`).
 const SLICE_CPU_WEIGHT: u64 = 100;
+/// IOWeight of one tool call scope.
+const TOOL_IO_WEIGHT: u64 = 1;
 
 impl LookSettings {
     pub fn read(values: &Map<String, Value>) -> Result<LookSettings, String> {
@@ -217,7 +217,7 @@ impl LookSettings {
             pane_pass_s: PANE_PASS_S,
             tool_scopes: TOOL_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
             tool_memory_high_mb: get("box_weight.tool_memory_high_mb")?.as_u64().unwrap_or_default(),
-            tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
+            tool_io_weight: TOOL_IO_WEIGHT,
             tool_watch: true,
             tool_pass_s: 5.0,
             tool_call: toolcall::CallSettings {
@@ -314,7 +314,7 @@ impl LookSettings {
         self.pane_want(slice).is_some()
     }
 
-    /// (memory.high bytes or None, io weight or None) from `box_weight.tool_memory_high_mb` and `box_weight.tool_io_weight`.
+    /// (memory.high bytes or None, io weight or None) from `box_weight.tool_memory_high_mb` and the fixed tool IOWeight.
     pub fn tool_want(&self) -> (Option<u64>, Option<u64>) {
         let high = (self.tool_memory_high_mb > 0).then(|| self.tool_memory_high_mb.saturating_mul(1_048_576));
         let io = (self.tool_io_weight > 0).then_some(self.tool_io_weight);
@@ -1475,6 +1475,7 @@ impl Body for Look {
         let stalled = toolcall::stalls(&got.tools, tool_want.0);
         let mut front_reads = None;
         let front_from = fleetd_infra::proc::thread_cpu();
+        let front_began = std::time::Instant::now();
         if let Some(front) = self.front.as_ref().filter(|f| !f.root.as_os_str().is_empty()) {
             let reader: &dyn Fn() -> io::Result<super::acceptq::ListenerTable> = match front.listeners.as_deref() {
                 Some(f) => f,
@@ -1500,7 +1501,7 @@ impl Body for Look {
             front_reads = Some((sample, phase_pid, candidates));
         }
         if let (Some(from), Some(to)) = (front_from, fleetd_infra::proc::thread_cpu()) {
-            costs.push(SourceCost { source: "accept queue", cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), read_bytes: None });
+            costs.push(SourceCost { source: "accept queue", cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), wall_ms: 1000.0 * front_began.elapsed().as_secs_f64(), read_bytes: None });
         }
         let attempt_reader = hold(&self.hub).attempt_reader.clone();
         let attempt_sample = attempt_reader.as_ref().map(|r| r.read());
@@ -2278,17 +2279,6 @@ pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
     })
 }
 
-pub fn mount(
-    bones: &Bones,
-    roots: Roots,
-    run: Option<Run>,
-    hook: Option<HookCalls>,
-    front: Option<FrontRead>,
-) -> Result<Held, String> {
-    mount_with(bones, roots, run, hook, Some(hub::clock_cost(bones.job_costs())), front)
-}
-
-/// The same over a clock cost read of the caller's (None: no clock item).
 pub fn mount_with(
     bones: &Bones,
     roots: Roots,
@@ -2573,7 +2563,7 @@ mod hardening_w2_tests {
 
     #[test]
     fn two_headless_helpers_of_one_seat_are_distinguishable_and_opaque_ids_are_untouched() {
-        let seat = "fleet-demobc-codex";
+        let seat = "fleet-democc-codex";
         let one = format!("helper-{seat}-task-1");
         let two = format!("helper-{seat}-task-2");
         let a = short_helper_id(seat, &one);

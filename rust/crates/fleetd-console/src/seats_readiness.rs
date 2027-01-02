@@ -65,16 +65,8 @@ fn preview_list(items: &[String]) -> String {
 }
 
 fn expand_path(raw: &str) -> PathBuf {
-    let expanded = if raw == "~" {
-        std::env::var("HOME").unwrap_or_else(|_| raw.to_owned())
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        std::env::var("HOME")
-            .map(|h| format!("{}/{rest}", h.trim_end_matches('/')))
-            .unwrap_or_else(|_| raw.to_owned())
-    } else {
-        raw.to_owned()
-    };
-    PathBuf::from(expanded)
+    let home = std::env::var("HOME").ok();
+    fleetd_infra::fs::configwrite::tilde_path(raw, home.as_deref().map(Path::new), fleetd_infra::fs::configwrite::TILDE_TRIM_BARE)
 }
 
 struct SettingsView<'a> {

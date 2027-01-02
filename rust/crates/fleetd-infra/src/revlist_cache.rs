@@ -178,10 +178,10 @@ fn ancestor_cache() -> &'static Mutex<OidPairCache<bool>> {
 
 fn normalize_sha(s: &str) -> Option<String> {
     let trimmed = s.trim();
-    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::crypto::is_full_sha(trimmed) {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    Some(trimmed.to_owned())
 }
 
 const SHA1_OID_HEX_LEN: usize = 40;
@@ -444,8 +444,8 @@ pub fn count_first_parent<E: CachedFailure>(
 
 /// Cached `git rev-list --left-right --count <base_sha>...<tip_sha>` returning `(left_behind, right_ahead)`.
 ///
-/// - If `base_sha` and `tip_sha` are equal valid 40-hex SHAs, returns `Ok((0, 0))` without invoking `compute`.
-/// - If either is not a valid 40-hex SHA, invokes `compute` directly without caching.
+/// - If `base_sha` and `tip_sha` are equal valid 40/64-hex SHAs, returns `Ok((0, 0))` without invoking `compute`.
+/// - If either is not a valid 40/64-hex SHA, invokes `compute` directly without caching.
 /// - On cache hit, returns the cached `(left, right)` pair without invoking `compute`.
 /// - A permanent failure is held against the repository's object store exactly as [`count_one_way`] holds one.
 pub fn count_left_right<E: CachedFailure>(
@@ -814,6 +814,10 @@ struct PackedRefsEntry {
     seq: u64,
     stamp: FileStamp,
     data: PackedRefsData,
+    /// The names held under each prefix asked for, kept beside `data` and never inside it: enumeration answers
+    /// from these alone, so a multi-MB `packed-refs` leaves only the names it was asked for behind, and a lookup's
+    /// own memo is not thrown away by an enumeration (nor the other way round).
+    prefixes: HashMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -840,7 +844,10 @@ impl PackedRefsCache {
         self.ensure_slot(&key);
         let seq = self.seq.wrapping_add(1);
         self.seq = seq;
-        self.repos.insert(key, PackedRefsEntry { seq, stamp, data: PackedRefsData::Full(refs) });
+        self.repos.insert(
+            key,
+            PackedRefsEntry { seq, stamp, data: PackedRefsData::Full(refs), prefixes: HashMap::new() },
+        );
     }
 
     fn put_sparse_ref(&mut self, key: PathBuf, stamp: FileStamp, full_ref: &str, status: PackedRefStatus) {
@@ -866,6 +873,7 @@ impl PackedRefsCache {
                         seq,
                         stamp,
                         data: PackedRefsData::Sparse { refs, prefixes: HashMap::new() },
+                        prefixes: HashMap::new(),
                     },
                 );
             }
@@ -895,6 +903,37 @@ impl PackedRefsCache {
                         seq,
                         stamp,
                         data: PackedRefsData::Sparse { refs: HashMap::new(), prefixes },
+                        prefixes: HashMap::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Hold the names under `prefix` for the file this stamp settled to. The bound is [`PACKED_REFS_SPARSE_CAP`]
+    /// prefixes per repository, oldest first out when it is past.
+    fn put_prefix_names(&mut self, key: PathBuf, stamp: FileStamp, prefix: &str, names: Vec<String>) {
+        self.ensure_slot(&key);
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        match self.repos.get_mut(&key) {
+            Some(entry) if entry.stamp == stamp => {
+                entry.seq = seq;
+                if entry.prefixes.len() >= PACKED_REFS_SPARSE_CAP && !entry.prefixes.contains_key(prefix) {
+                    entry.prefixes.clear();
+                }
+                entry.prefixes.insert(prefix.to_owned(), names);
+            }
+            _ => {
+                let mut prefixes = HashMap::new();
+                prefixes.insert(prefix.to_owned(), names);
+                self.repos.insert(
+                    key,
+                    PackedRefsEntry {
+                        seq,
+                        stamp,
+                        data: PackedRefsData::Sparse { refs: HashMap::new(), prefixes: HashMap::new() },
+                        prefixes,
                     },
                 );
             }
@@ -933,32 +972,71 @@ pub enum PackedRefStatus {
     Unreadable,
 }
 
+/// One line of `packed-refs` as git writes it: a comment or a blank line is nothing, a `^<oid>` line peels the ref
+/// above it, and a ref line is an id and a name. `last` carries the ref a peel line peels, so a caller that keeps no
+/// map of its own still reads the peel beside the ref it belongs to.
+enum PackedLine<'a> {
+    Nothing,
+    Peeled(&'a str),
+    Ref { oid: &'a str, name: String },
+}
+
+/// The estate's ONE `packed-refs` line reader: every caller of [`parse_packed_refs`] and of
+/// [`names_under_prefix`] walks these same lines, so enumeration and lookup never disagree about what the file holds.
+fn packed_line<'a>(line: &'a str, last: &mut Option<String>) -> PackedLine<'a> {
+    if line.starts_with('#') || line.is_empty() {
+        return PackedLine::Nothing;
+    }
+    if let Some(peeled) = line.strip_prefix('^') {
+        return PackedLine::Peeled(peeled);
+    }
+    let Some((oid, refname)) = line.split_once(' ') else {
+        *last = None;
+        return PackedLine::Nothing;
+    };
+    let name = refname.trim().to_owned();
+    *last = Some(name.clone());
+    PackedLine::Ref { oid, name }
+}
+
 fn parse_packed_refs(text: &str) -> HashMap<String, Option<String>> {
     let mut refs: HashMap<String, Option<String>> = HashMap::new();
     let mut last_ref: Option<String> = None;
     for line in text.lines() {
-        if line.starts_with('#') || line.is_empty() {
-            continue;
-        }
-        if let Some(peeled) = line.strip_prefix('^') {
-            if let Some(ref prev) = last_ref {
-                if let Some(Some(_)) = refs.get(prev) {
-                    if let Some(sha) = normalize_sha(peeled) {
-                        refs.insert(prev.clone(), Some(sha));
+        match packed_line(line, &mut last_ref) {
+            PackedLine::Nothing => {}
+            PackedLine::Peeled(peeled) => {
+                if let Some(ref prev) = last_ref {
+                    if let Some(Some(_)) = refs.get(prev) {
+                        if let Some(sha) = normalize_sha(peeled) {
+                            refs.insert(prev.clone(), Some(sha));
+                        }
                     }
                 }
             }
-            continue;
+            PackedLine::Ref { oid, name } => {
+                refs.insert(name.clone(), normalize_sha(oid));
+            }
         }
-        let Some((oid, refname)) = line.split_once(' ') else {
-            last_ref = None;
-            continue;
-        };
-        let key = refname.trim().to_owned();
-        refs.insert(key.clone(), normalize_sha(oid));
-        last_ref = Some(key);
     }
     refs
+}
+
+/// The ref names `text` holds under `prefix`, sorted, from the estate's one line reader. Only the NAMES are kept:
+/// a name whose own id does not read is still listed, the id being the caller's to validate through the estate's one
+/// id reader, and a multi-MB `packed-refs` leaves nothing of the whole map behind.
+fn names_under_prefix(text: &str, prefix: &str) -> Vec<String> {
+    let mut last_ref: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let PackedLine::Ref { name, .. } = packed_line(line, &mut last_ref) {
+            if name.starts_with(prefix) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 fn evict_packed_refs(key: &Path) {
@@ -974,9 +1052,89 @@ fn answer_from_map(refs: &HashMap<String, Option<String>>, full_ref: &str) -> Pa
     }
 }
 
-enum PackedRefsReadErr {
+/// Why `<common>/packed-refs` gave nothing: it is not there at all ([`Self::Missing`]), or it is there and this
+/// reader refused it, with what it refused ([`Self::Unreadable`]). The two never merge: a file that is not there
+/// answers no names and says nothing wrong, while a file that is there and will not read says WHY, so a caller
+/// reports "could not read" rather than "holds none".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackedRefsReadErr {
+    /// `<common>/packed-refs` does not exist.
     Missing,
-    Unreadable,
+    /// `<common>/packed-refs` is there and this reader refused it: symlinked, not a regular file, over
+    /// [`REF_FILE_MAX`], unreadable, or not UTF-8.
+    Unreadable(&'static str),
+}
+
+impl std::fmt::Display for PackedRefsReadErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PackedRefsReadErr::Missing => write!(f, "no packed-refs"),
+            PackedRefsReadErr::Unreadable(why) => write!(f, "packed-refs could not be read: {why}"),
+        }
+    }
+}
+
+/// Read `<common>/packed-refs` whole, by the estate's one no-follow read and its caps, and hand the text to `query`.
+/// The stamp is what the file settled to, so a caller may memoize what it made of the text against it.
+fn read_packed_refs_text<R>(
+    packed_path: &Path,
+    query: impl FnOnce(&str, FileStamp) -> R,
+) -> Result<R, PackedRefsReadErr> {
+    let key = cache_repo_key(packed_path.parent().unwrap_or(packed_path));
+    match std::fs::symlink_metadata(packed_path) {
+        Ok(md) if md.is_file() && md.len() <= REF_FILE_MAX => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_packed_refs(&key);
+            return Err(PackedRefsReadErr::Missing);
+        }
+        Ok(md) => {
+            evict_packed_refs(&key);
+            return Err(PackedRefsReadErr::Unreadable(if md.is_file() { "over 16 MiB" } else { "not a regular file" }));
+        }
+        Err(_) => {
+            evict_packed_refs(&key);
+            return Err(PackedRefsReadErr::Unreadable("could not be stat-ed"));
+        }
+    };
+    let file = match crate::fs::open_no_follow(packed_path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_packed_refs(&key);
+            return Err(PackedRefsReadErr::Missing);
+        }
+        Err(_) => {
+            evict_packed_refs(&key);
+            return Err(PackedRefsReadErr::Unreadable("could not be opened"));
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        evict_packed_refs(&key);
+        return Err(PackedRefsReadErr::Unreadable("could not be stat-ed"));
+    };
+    if !meta.is_file() {
+        evict_packed_refs(&key);
+        return Err(PackedRefsReadErr::Unreadable("not a regular file"));
+    }
+    if meta.len() > REF_FILE_MAX {
+        evict_packed_refs(&key);
+        return Err(PackedRefsReadErr::Unreadable("over 16 MiB"));
+    }
+    let actual_stamp = FileStamp::from_meta(&meta);
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(REF_FILE_MAX.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || (buf.len() as u64) > REF_FILE_MAX
+    {
+        evict_packed_refs(&key);
+        return Err(PackedRefsReadErr::Unreadable("could not be read"));
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        evict_packed_refs(&key);
+        return Err(PackedRefsReadErr::Unreadable("not UTF-8"));
+    };
+    Ok(query(text, actual_stamp))
 }
 
 fn with_packed_refs<R>(
@@ -993,7 +1151,7 @@ fn with_packed_refs<R>(
         }
         _ => {
             evict_packed_refs(&key);
-            return Err(PackedRefsReadErr::Unreadable);
+            return Err(PackedRefsReadErr::Unreadable("not a regular file"));
         }
     };
     {
@@ -1009,41 +1167,7 @@ fn with_packed_refs<R>(
             }
         }
     }
-    let file = match crate::fs::open_no_follow(&packed_path, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evict_packed_refs(&key);
-            return Err(PackedRefsReadErr::Missing);
-        }
-        Err(_) => {
-            evict_packed_refs(&key);
-            return Err(PackedRefsReadErr::Unreadable);
-        }
-    };
-    let Ok(meta) = file.metadata() else {
-        evict_packed_refs(&key);
-        return Err(PackedRefsReadErr::Unreadable);
-    };
-    if !meta.is_file() || meta.len() > REF_FILE_MAX {
-        evict_packed_refs(&key);
-        return Err(PackedRefsReadErr::Unreadable);
-    }
-    let actual_stamp = FileStamp::from_meta(&meta);
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    if file
-        .take(REF_FILE_MAX.saturating_add(1))
-        .read_to_end(&mut buf)
-        .is_err()
-        || (buf.len() as u64) > REF_FILE_MAX
-    {
-        evict_packed_refs(&key);
-        return Err(PackedRefsReadErr::Unreadable);
-    }
-    let Ok(text) = std::str::from_utf8(&buf) else {
-        evict_packed_refs(&key);
-        return Err(PackedRefsReadErr::Unreadable);
-    };
-    let refs = parse_packed_refs(text);
+    let (refs, actual_stamp) = read_packed_refs_text(&packed_path, |text, stamp| (parse_packed_refs(text), stamp))?;
     let answer = query(&refs);
     {
         let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -1454,7 +1578,7 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
     match with_packed_refs(common, |refs| answer_from_map(refs, full_ref)) {
         Ok(status) => status,
         Err(PackedRefsReadErr::Missing) => PackedRefStatus::Missing,
-        Err(PackedRefsReadErr::Unreadable) => PackedRefStatus::Unreadable,
+        Err(PackedRefsReadErr::Unreadable(_)) => PackedRefStatus::Unreadable,
     }
 }
 
@@ -1512,7 +1636,7 @@ pub fn packed_refs_has_prefix_status(common: &Path, prefix: &str) -> PackedPrefi
         Ok(true) => PackedPrefixStatus::Present,
         Ok(false) => PackedPrefixStatus::Absent,
         Err(PackedRefsReadErr::Missing) => PackedPrefixStatus::Missing,
-        Err(PackedRefsReadErr::Unreadable) => PackedPrefixStatus::Unreadable,
+        Err(PackedRefsReadErr::Unreadable(_)) => PackedPrefixStatus::Unreadable,
     }
 }
 
@@ -1532,6 +1656,42 @@ fn lookup_packed_ref(common: &Path, full_ref: &str) -> Option<String> {
         PackedRefStatus::Resolved(sha) => Some(sha),
         _ => None,
     }
+}
+
+/// The ref names `<common>/packed-refs` holds under `prefix`, from the SAME line reader the ref lookups use
+/// ([`lookup_packed_ref_status`]), so enumeration and lookup never disagree about what the file holds. Only the names
+/// under `prefix` are kept and memoized: a multi-MB `packed-refs` never leaves the whole map behind.
+///
+/// `Ok(names)` covers both "the file is not there" (no names, and nothing wrong) and "read, and it holds these
+/// names" — a name whose own id does not read is still listed: the id is the caller's to validate through the
+/// estate's one id reader. `Err` is the file that IS there and this reader refused, with why ([`PackedRefsReadErr`]),
+/// so a caller says "could not read" and never reads a refusal as "holds none".
+pub fn packed_refs_under_prefix(common: &Path, prefix: &str) -> Result<Vec<String>, PackedRefsReadErr> {
+    let key = cache_repo_key(common);
+    let packed_path = key.join("packed-refs");
+    if let Ok(md) = std::fs::symlink_metadata(&packed_path) {
+        if md.is_file() && md.len() <= REF_FILE_MAX {
+            let stamp = FileStamp::from_meta(&md);
+            let held = PACKED_REFS_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .repos
+                .get(&key)
+                .filter(|e| e.stamp == stamp)
+                .and_then(|e| e.prefixes.get(prefix).cloned());
+            if let Some(names) = held {
+                return Ok(names);
+            }
+        }
+    }
+    let (names, stamp) = read_packed_refs_text(&packed_path, |text, stamp| {
+        (names_under_prefix(text, prefix), stamp)
+    })?;
+    PACKED_REFS_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .put_prefix_names(key, stamp, prefix, names.clone());
+    Ok(names)
 }
 
 fn resolve_exact_ref(gitdir: &Path, common: &Path, name: &str, depth: usize) -> Option<String> {
@@ -1664,7 +1824,30 @@ mod tests {
         (base, git)
     }
 
-    /// danger: stuck: cold or unsettled lookups against multi-MB sorted packed-refs read the entire file every call
+    #[test]
+    fn packed_ref_id_is_the_estates_one_id_reader_not_a_second_width_or_case_rule() {
+        let sha256 = "b".repeat(64);
+        let upper40 = "E".repeat(40);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("fleet-packed-id-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git = base.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("packed-refs"), format!("{sha256} refs/heads/lane/x\n")).unwrap();
+        assert_eq!(
+            lookup_packed_ref_status(&git, "refs/heads/lane/x"),
+            PackedRefStatus::Resolved(sha256.clone()),
+            "a SHA-256 repository's packed lane ref reads its 64-hex id"
+        );
+        std::fs::write(git.join("packed-refs"), format!("{upper40} refs/heads/lane/up\n")).unwrap();
+        assert_eq!(
+            lookup_packed_ref_status(&git, "refs/heads/lane/up"),
+            PackedRefStatus::PresentInvalid,
+            "an upper-case id is not a full id, so it reads as no id, never as a tip"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn sorted_packed_refs_lookup_uses_binary_search_instead_of_full_read() {
         let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
@@ -1726,7 +1909,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// danger: stuck: prefix lookup on multi-MB sorted packed-refs reads the entire file on cold or unsettled misses
     #[test]
     fn sorted_packed_refs_prefix_uses_binary_search_instead_of_full_read() {
         let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");

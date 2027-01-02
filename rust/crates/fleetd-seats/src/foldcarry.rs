@@ -165,7 +165,7 @@ pub fn launch_home_for(agent_cmd: &str, user_home: &Path) -> Option<PathBuf> {
         match word.split_once('=') {
             Some(("HOME", home)) if home.starts_with('/') => return Some(PathBuf::from(home)),
             Some(("HOME", home)) if home == "~" || home.starts_with("~/") => {
-                return Some(crate::home::expand_tilde(home, user_home));
+                return Some(fleetd_infra::fs::configwrite::expand_path(home, Some(user_home)));
             }
             Some(_) => continue,
             None if matches!(word.as_str(), "env" | "exec") => continue,

@@ -143,12 +143,7 @@ pub(super) fn mtime(st: &fs::Metadata) -> f64 {
     st.mtime() as f64 + st.mtime_nsec() as f64 / 1e9
 }
 
-pub(super) fn budget_deadline(start: Instant, budget_s: f64) -> Instant {
-    let secs = if budget_s.is_finite() { budget_s.clamp(0.0, 3600.0) } else { 0.0 };
-    start
-        .checked_add(fleetd_infra::time::safe_duration_secs(secs))
-        .unwrap_or(start)
-}
+pub(super) use fleetd_seats::helperdoor::budget_deadline;
 
 pub(super) const SHARED_WALK_S: f64 = 2.0;
 /// The most verdicts the shared walk remembers; past it the table empties (entries live seconds anyway).

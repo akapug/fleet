@@ -890,11 +890,7 @@ fn outcome(line: &str) -> Option<Row> {
 }
 
 fn day_hm(v: Option<&Value>) -> String {
-    let stamp = crate::clock::iso(v.and_then(Value::as_f64).unwrap_or(0.0));
-    if stamp.len() < 16 {
-        return stamp;
-    }
-    format!("{} {}Z", &stamp[5..10], &stamp[11..16])
+    fleetd_infra::time::clock_day_hm(v.and_then(Value::as_f64))
 }
 
 fn held_by(row: &Row) -> Option<String> {
@@ -1146,7 +1142,7 @@ mod acts_cache_tests {
     use serde_json::json;
     use std::time::{Duration, SystemTime};
 
-    /// danger: stuck: unrelated settings.json writes bust ACTS_ROOMS_CACHE and force fresh_acts to re-read multi-MiB chat rooms on PostToolUse
+    /// danger: revert: unrelated settings.json writes bust ACTS_ROOMS_CACHE and force fresh_acts to re-read multi-MiB chat rooms on PostToolUse
     #[test]
     fn fresh_acts_cache_survives_unrelated_settings_write_and_invalidates_on_law_change() {
         let dir = std::env::temp_dir().join(format!("fleet-books-acts-law-{}", std::process::id()));
@@ -1272,7 +1268,7 @@ mod one_owed_reading_tests {
         owedasks::work(&store, "seat-a", &names, &[], true, now, &limits).unwrap();
         // The front holds the rooms it serves; the wake's and the asker's judge read the held rows.
         for (id, ..) in &rows {
-            fleetd_chat::rows::read_checked(&store, &format!("r-{id}"));
+            fleetd_chat::rows::read_checked_render(&store, &format!("r-{id}"));
         }
 
         let pending: Vec<String> = Pending { store: &store, settings: &settings }.comms_owed_rows("seat-a").unwrap().1.into_iter().map(|r| r.id).collect();

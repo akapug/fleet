@@ -66,10 +66,13 @@ pub fn touch<T>(held: &mut Vec<T>, pos: usize) {
 }
 
 /// What names one state of a file on disk: the one stamp every stat-keyed cache in the workspace compares.
+/// `len` reads an older `size` key too: fleetd-tasks' `workgc-cache.json` wrote the length under that
+/// name before the stamps were one (disk version 3), and a stamp written before must still read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileStamp {
     pub dev: u64,
     pub ino: u64,
+    #[serde(alias = "size")]
     pub len: u64,
     pub mtime: i64,
     pub mtime_nsec: i64,
@@ -403,10 +406,6 @@ where
         self.total_bytes
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &S, &V, usize)> {
-        self.entries.iter().map(|(k, (_, _, s, b, v))| (k, s, v, *b))
-    }
-
     pub fn get_if<Q: ?Sized + Hash + Eq>(&mut self, key: &Q, pred: impl FnOnce(&S, &V) -> bool) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -675,6 +674,18 @@ pub fn settled_file_at(path: &Path, now_s: f64) -> Option<(FileStamp, bool)> {
     FileStamp::of_file(path).map(|stamp| (stamp, stamp.settled_at(now_s)))
 }
 
+/// The stamp of the file at `path` THROUGH any link that names it, or `None` when nothing is there; an unreadable
+/// path is an `Err` the caller reads. Follows where [`FileStamp::of_file`] refuses: a reader of a path a seat or the
+/// kernel itself links (/proc/<pid>/exe, a seat's `current` name) wants the target's stamp, and says so at its own
+/// call. The key a cursor compares: equal stamps mean no change a reader could see.
+pub fn stat_key(path: &Path) -> io::Result<Option<FileStamp>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(FileStamp::from_meta(&m))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
@@ -842,7 +853,6 @@ mod tests {
         assert_eq!(all.len(), 100);
     }
 
-    /// danger: stuck: live infra.filecache hit its 4096-entry cap at only ~13 MiB of its 64 MiB byte budget,
     /// evicting small JSON files on every sweep and re-reading them from disk.
     #[cfg(target_os = "linux")]
     #[test]

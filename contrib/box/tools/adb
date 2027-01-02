@@ -1,0 +1,8 @@
+#!/bin/bash
+# Android Debug Bridge (adb): it reaches a phone or an emulator that runs elsewhere, not one in this box
+set -euo pipefail
+check() { adb version | head -1; }
+[ "${1:-}" != --check ] || { check; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "tools/adb is written for x86_64, this is $(uname -m)" >&2; exit 1; }
+apt-get update -q && apt-get install -yq --no-install-recommends adb
+check

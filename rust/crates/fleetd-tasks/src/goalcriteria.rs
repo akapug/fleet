@@ -588,7 +588,7 @@ pub(crate) fn locate_chat_row(t: &Tasks, ref_id: &str, verb: &str) -> Result<(Ro
         .into_iter()
         .next()
         .ok_or_else(|| format!("chat row not found: {ref_id}"))??;
-    let checked = fleetd_chat::rows::read_checked(&store, &room);
+    let checked = fleetd_chat::rows::read_checked_render(&store, &room);
     let found = checked
         .rows
         .iter()

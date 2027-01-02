@@ -89,7 +89,6 @@ fn a_queued_restart_past_its_deadline_takes_its_word_back_once_and_still_cuts_no
     assert!(said.iter().any(|l| l.contains("fired at its turn end")), "{said:?}");
 }
 
-// danger: stuck: taking back a fresh-start queue at 10 minutes refills the seat before its helpers drain, or never ends if wedged
 #[test]
 fn a_fresh_start_relaunch_drains_past_ten_minutes_and_ends_its_pause_after_its_hours_bound() {
     use crate::relaunchqueue as q;

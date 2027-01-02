@@ -102,6 +102,9 @@ fn read_checked_lines(
 }
 
 /// Strictly read all valid rows from one pinned room file, returning `CheckedWithTail`.
+/// Its own line pass, not [`crate::read::read_checked_path_typed`]: the flush needs the last
+/// newline-terminated row's span, the offset past every byte read (an unterminated tail included)
+/// and the file's dev/ino from the same open — none of which `CheckedRead` carries.
 fn read_checked_with_tail(path: &Path) -> Result<CheckedWithTail> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -328,13 +331,12 @@ pub fn row_line(row: &ChatRow, room: &str) -> Result<String> {
     };
 
     let mut body_lines: Vec<String> = head.split('\n').map(String::from).collect();
-    // Whose words from outside it bears has to stand in the journal too, signed or not.
-    if !row.has_signed_material() && row.foreign.is_none() && ![fleetd_infra::outside::LABEL, fleetd_infra::outside::MEMBER_LABEL].iter().any(|field| row.extra.contains_key(*field)) {
+    let val = serde_json::to_value(row)?;
+    if val.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ts" | "from" | "id" | "text" | "to"))) {
         if let (Some(id), Some(last)) = (row.id.as_deref().filter(|id| fleetd_infra::crypto::is_lower_hex(id, 12)), body_lines.last_mut()) {
             last.push_str(&format!(" {{event-id:{id}}}"));
         }
     } else {
-        let val = serde_json::to_value(row)?;
         let canon = String::from_utf8(canonical_json_bytes(&val)?)
             .map_err(|e| ChatError::FlushFault(format!("non-utf8 canonical row: {e}")))?;
         if let Some(last) = body_lines.last_mut() {
@@ -712,6 +714,13 @@ pub fn log_flush(store: &ChatStore, date_override: Option<&str>, room: Option<&s
                 continue;
             }
         };
+        // A log lying under a room's second name: the room itself is on this list, and its rows are journaled there. A lane
+        // that a rename left is journaled under its own name, from its own log: the restore takes its rows along.
+        let resolved = if room.starts_with(DM_PREFIX) { room.clone() } else { resolved };
+        if resolved != room {
+            rooms_ok += 1;
+            continue;
+        }
         let room_path = store.room_path(&resolved);
         let settled_stamp = statkey::settled(&room_path);
         let cached = flush_clean()
@@ -914,8 +923,13 @@ pub fn log_flush(store: &ChatStore, date_override: Option<&str>, room: Option<&s
             }
         }
     }
-    if room.is_none() {
-        read_to().lock().unwrap_or_else(|e| e.into_inner()).insert(store.journal_dir(), began);
+    // A quarantined room can already have frames in the journal but still have its old mark.
+    // Keep those frames visible to deduplication on both the next pass and a restart.
+    if room.is_none() && quarantined.is_empty() {
+        let before = read_to().lock().unwrap_or_else(|e| e.into_inner()).insert(store.journal_dir(), began.clone());
+        if before.as_ref() != Some(&began) {
+            save_upto(store, &began);
+        }
     }
 
     Ok(FlushReport {
@@ -1618,16 +1632,40 @@ fn journal_end(path: &Path) -> Upto {
     (path.file_name().unwrap_or_default().to_os_string(), ino, len)
 }
 
-/// The close digests of the records the journal holds since the last pass began; a process's first pass reads from
-/// yesterday's file. A file rewritten since (a redaction) is read whole.
+/// Beside the marks: [`read_to`] as the last pass over every room left it, so a new process goes on from there instead
+/// of reading yesterday's and today's journals whole. Written after the marks, so it is never ahead of them.
+const FLUSH_UPTO_FILE: &str = ".chat-flush-upto.json";
+
+fn save_upto(store: &ChatStore, (name, ino, len): &Upto) {
+    let (Some(name), Some(boot)) = (name.to_str(), fleetd_infra::proc::host_boot_id()) else { return };
+    let path = store.journal_dir().join(FLUSH_UPTO_FILE);
+    if let Err(e) = serde_json::to_vec(&(boot, name, ino, len)).map_err(ChatError::from).and_then(|b| atomic_write(&path, &b)) {
+        eprintln!("fleet chat: where the flush pass read to is not kept, so the next start reads two days of the journal: {e}");
+    }
+}
+
+/// The kept point, if this boot kept it (a wiped bus is restored from the journal, and dedupes against whole days), it
+/// names a journal no older than `oldest` and the marks it goes with stand. None otherwise, and the pass reads whole
+/// files: a doubt here costs a read, never a row.
+fn load_upto(store: &ChatStore, oldest: &std::ffi::OsStr) -> Option<Upto> {
+    if !marks_path(store).is_file() {
+        return None;
+    }
+    // fail-open-allow: no kept point reads the two days whole, the wider read
+    let raw = fs::read(store.journal_dir().join(FLUSH_UPTO_FILE)).ok()?;
+    let (boot, name, ino, len) = serde_json::from_slice::<(String, String, u64, u64)>(&raw).ok()?;
+    (Some(boot) == fleetd_infra::proc::host_boot_id() && std::ffi::OsStr::new(&name) >= oldest).then(|| (name.into(), ino, len))
+}
+
+/// The close digests of the records the journal holds since the last pass began; a process's first pass goes on from the
+/// point the last one kept, else reads from yesterday's file. A file rewritten since (a redaction) is read whole.
 fn journaled_since(store: &ChatStore, target: &Path) -> Result<BTreeSet<String>> {
     let from = read_to().lock().unwrap_or_else(|e| e.into_inner()).get(&store.journal_dir()).cloned();
     let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
     let yesterday = yesterday.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let oldest: std::ffi::OsString = match &from {
-        Some(f) => f.0.clone(),
-        None => format!("chat-{}.log", &crate::store::format_unix_ts(yesterday)[..10]).into(),
-    };
+    let yesterday: std::ffi::OsString = format!("chat-{}.log", &crate::store::format_unix_ts(yesterday)[..10]).into();
+    let from = from.or_else(|| load_upto(store, &yesterday));
+    let oldest = from.as_ref().map_or(yesterday, |f| f.0.clone());
     let oldest = target.file_name().map_or(oldest.clone(), |t| oldest.clone().min(t.to_os_string()));
     let mut held = BTreeSet::new();
     for path in journal_files(&store.journal_dir())? {
@@ -1783,10 +1821,10 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     let mut outside_window = 0usize;
     let mut repeats = 0usize;
     let retired = retired_through(&jdir);
-    // Each journaled lane and the lane its rows go to (`lane_now`).
+    // Each journaled room or lane and the one its rows go to (`lane_now`).
     let mut lanes: BTreeMap<String, String> = BTreeMap::new();
     let mut keep = |room: String, row: ChatRow| {
-        let room = if room.starts_with(DM_PREFIX) { lanes.entry(room).or_insert_with_key(|lane| lane_now(store, lane, now_s as i64)).clone() } else { room };
+        let room = lanes.entry(room).or_insert_with_key(|lane| lane_now(store, lane, now_s as i64)).clone();
         if retired.get(&room).is_some_and(|through| row.ts <= *through) {
             return;
         }
@@ -2109,8 +2147,6 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     })
 }
 
-/// The lane a journaled lane's rows go back to: a redirect's target, else the lane of the live seat that a name the roster
-/// no longer holds was renamed to (`roster::resolve_live_seat`), else itself.
 fn lane_now(store: &ChatStore, lane: &str, now: i64) -> String {
     let target = store.resolve_dm_target(lane).unwrap_or_else(|_| lane.to_owned());
     let name = target.strip_prefix(DM_PREFIX).and_then(|rest| rest.rsplit_once('-')).map(|(name, _)| name);
@@ -2768,11 +2804,56 @@ mod flush_crash_tooth {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    // danger: lost-data: advancing past a quarantined room loses the evidence that its unmarked post was already journaled.
+    #[test]
+    fn restart_after_quarantined_retry_keeps_one_copy() {
+        let (d, store) = store("quarantined-retry");
+        post(&store, "00000002a89b", "earlier row");
+        log_flush(&store, None, None).unwrap();
+        post(&store, "000000020df0", "unmarked post");
+        let row = read_checked_with_tail(&store.room_path("ops")).unwrap().checked.rows.pop().unwrap();
+        journal_posted(&store, "ops", &row, true).unwrap();
+        let retry = journal_retry(&store, "ops");
+        fs::create_dir(&retry).unwrap(); // repair can read the room but cannot unlink the retry marker
+        let failed = log_flush(&store, None, None).unwrap();
+        assert!(failed.quarantined.contains_key("ops"));
+        assert_eq!(load_flush_marks(&store).unwrap()["ops"].n, 1);
+        assert_eq!(journal(&store).matches("unmarked post").count(), 1);
+        fs::remove_dir(&retry).unwrap();
+        read_to().lock().unwrap().remove(&store.journal_dir());
+        flush_clean().lock().unwrap().remove(&store.room_path("ops"));
+        log_flush(&store, None, None).unwrap();
+        assert_eq!(load_flush_marks(&store).unwrap()["ops"].n, 2);
+        assert_eq!(journal(&store).matches("unmarked post").count(), 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     fn thread_rchar() -> u64 {
         let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
         raw.lines()
             .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
             .expect("rchar line")
+    }
+
+    #[test]
+    fn a_new_process_reads_the_journal_past_the_kept_point_only() {
+        let (d, store) = store("upto");
+        post(&store, "00000002a89b", &"x".repeat(4 << 20));
+        log_flush(&store, None, None).unwrap();
+        post(&store, "000000020df0", "journaled, never marked");
+        let marks = fs::read(marks_path(&store)).unwrap();
+        let upto = fs::read(store.journal_dir().join(".chat-flush-upto.json")).unwrap_or_default();
+        log_flush(&store, None, None).unwrap();
+        fs::write(marks_path(&store), marks).unwrap();
+        fs::write(store.journal_dir().join(".chat-flush-upto.json"), upto).unwrap();
+        read_to().lock().unwrap().remove(&store.journal_dir());
+        let before = thread_rchar();
+        journaled_since(&store, &store.journal_dir().join(format!("chat-{}.log", today_utc_date()))).unwrap();
+        let spent = thread_rchar() - before;
+        assert!(spent < 64 * 1024, "a new process read {spent} B of a journal it had read");
+        log_flush(&store, None, None).unwrap();
+        assert_eq!(journal(&store).matches("journaled, never marked").count(), 1);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -2901,7 +2982,7 @@ mod flush_crash_tooth {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// danger: stuck: window_retention rewrites busy rooms on a new inode without seeding FLUSH_CLEAN, causing the next log_flush to re-read the entire kept room from byte 0
+    /// danger: revert: window_retention rewrites busy rooms on a new inode without seeding FLUSH_CLEAN, causing the next log_flush to re-read the entire kept room from byte 0
     #[test]
     fn window_retention_seeds_flush_clean_so_next_log_flush_is_incremental() {
         let (d, store) = store("window-retention-flush-clean");
@@ -3178,7 +3259,6 @@ mod flush_crash_tooth {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// danger: stuck: a room with a torn line in its cut prefix could never be trimmed by window_retention until repaired by hand
     #[test]
     fn window_retention_quarantines_torn_line_in_cut_prefix_whole_and_remaps_cursors() {
         let (d, store) = retention_store("retention-quarantine-torn");

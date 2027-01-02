@@ -1,0 +1,106 @@
+#!/bin/bash
+# gate-suite: 15 ^contrib/box/(up|test-up|setup\.json)$
+# Offline startup checks. No daemon, network, or real time delay.
+set -eu
+cd "$(dirname "$0")"
+TMPDIR=$(mktemp -d)
+export TMPDIR
+trap 'rm -rf -- "$TMPDIR"' EXIT
+unset BOX_BUILD BOX_IMAGE
+sleep() { echo tick >>"$TMPDIR/ticks"; }
+docker() {
+  case $1 in
+    build)
+      [[ " $* " == *' FLEET_RELEASE=download/v'[0-9]* ]] || return 2
+      if [[ $scenario == failure ]]; then echo 'build failed'; return 1; fi
+      echo '#1 CACHED' ;;
+    volume)
+      case $2 in
+        create) [[ $3 == --label ]]; echo "${4#*=}" >"$TMPDIR/mark" ;;
+        inspect)
+          case $scenario in
+            unreadable) return 1 ;;
+            existing) echo 'another run' ;;
+            replaced) if [[ -s $TMPDIR/runs ]]; then echo replacement; else cat "$TMPDIR/mark"; fi ;;
+            *) cat "$TMPDIR/mark" ;;
+          esac ;;
+        rm) echo removed >>"$TMPDIR/runs" ;;
+        *) return 2 ;;
+      esac ;;
+    container)
+      [[ $2 == ls ]] || return 2
+      case $scenario in
+        list-error) return 1 ;;
+        occupied) echo 'id1 box box'; echo 'id2 box-door ' ;;
+        other) echo 'id1 box other' ;;
+        ours) echo 'id1 box box'; echo 'id2 box-door box'; echo 'id3 box-copy box' ;;
+      esac ;;
+    rm) echo "removed ${*:3}" >>"$TMPDIR/runs" ;;
+    run)
+      if [[ " $* " == *' --entrypoint bash '* ]]; then
+        echo setup >>"$TMPDIR/runs"
+        [[ $scenario == fresh ]]
+      else echo run >>"$TMPDIR/runs"; fi ;;
+    ps) echo running ;;
+    update) : ;;
+    logs)
+      case $scenario in
+        absent) echo 'Starting' ;;
+        delayed) if [[ -s $TMPDIR/ticks ]]; then echo 'Ready: box'; else echo 'Starting'; fi ;;
+        noisy) echo 'Ready: box'; printf '%262144s\n' 'later log output' ;;
+        *) echo 'Ready: box' ;;
+      esac ;;
+    *) return 2 ;;
+  esac
+}
+export -f docker sleep
+export scenario
+for scenario in cached failure delayed absent noisy; do
+  : >"$TMPDIR/ticks"; : >"$TMPDIR/runs"
+  rc=0
+  bash ./up http://example.invalid/v1 --network none >"$TMPDIR/out" 2>&1 || rc=$?
+  ticks=$(wc -l <"$TMPDIR/ticks")
+  echo "$scenario: exit=$rc runs=$(wc -l <"$TMPDIR/runs") sleeps=$ticks"
+  if [[ $scenario == failure ]]; then
+    [[ $rc == 1 && ! -s $TMPDIR/runs ]]
+    grep -q '^build failed' "$TMPDIR/out"
+    continue
+  fi
+  [[ $rc == 0 && $(wc -l <"$TMPDIR/runs") == 1 ]]
+  case $scenario in
+    absent) [[ $ticks == 300 ]]; grep -q '^== not ready after ' "$TMPDIR/out"; continue ;;
+    delayed) [[ $ticks == 1 ]] ;;
+    *) [[ $ticks == 0 ]] ;;
+  esac
+  grep -q '^== ready in ' "$TMPDIR/out"
+done
+
+# An unavailable lookup is not permission to run setup again or erase a month of work.
+for scenario in list-error occupied other ours; do
+  : >"$TMPDIR/runs"; rc=0
+  bash ./up http://127.0.0.1:8000/v1 --closed --prepare false --network none >"$TMPDIR/out" 2>&1 || rc=$?
+  actions=$(<"$TMPDIR/runs")
+  echo "$scenario: exit=$rc actions=${actions//$'\n'/,}"
+  [[ $rc != 0 ]]
+  case $scenario in
+    list-error) [[ -z $actions ]]; grep -q 'cannot check' "$TMPDIR/out" ;;
+    occupied|other) [[ -z $actions ]]; grep -q -- '--name' "$TMPDIR/out" ;;
+    ours) [[ $actions == $'removed id1 id2\nsetup\nremoved' ]] ;;
+  esac
+done
+
+for scenario in unreadable existing fresh failed replaced; do
+  : >"$TMPDIR/runs"; : >"$TMPDIR/mark"
+  rc=0; opts=()
+  [[ $scenario != unreadable ]] || opts=(--closed)
+  bash ./up http://127.0.0.1:8000/v1 --repo . --prepare true ${opts[@]+"${opts[@]}"} --network none >"$TMPDIR/out" 2>&1 || rc=$?
+  actions=$(<"$TMPDIR/runs")
+  echo "$scenario: exit=$rc actions=${actions//$'\n'/,}"
+  case $scenario in
+    unreadable) [[ $rc != 0 && -z $actions ]]; grep -q 'cannot check' "$TMPDIR/out" ;;
+    existing) [[ $rc == 0 && $actions == run ]] ;;
+    fresh) [[ $rc == 0 && $actions == $'setup\nsetup\nrun' ]] ;;
+    failed) [[ $rc != 0 && $actions == $'setup\nremoved' ]] ;;
+    replaced) [[ $rc != 0 && $actions == setup ]] ;;
+  esac
+done

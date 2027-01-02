@@ -723,7 +723,11 @@ impl ChatStore {
     const DEFAULT_SESSION_FENCE_RETRY_S: f64 = 0.5;
     const DEFAULT_ROOM_WINDOW_S: f64 = 604_800.0;
     const DEFAULT_DUP_SEND_WINDOW_S: f64 = 30.0;
-    pub const DEFAULT_ROOM_SIZE_CAP_BYTES: u64 = 2_097_152;
+    /// A room keeps its week (`DEFAULT_ROOM_WINDOW_S`): the inbox, the page and `--id` read only the room, so this is
+    /// the brake for a room that runs away, never the everyday length.
+    pub const DEFAULT_ROOM_SIZE_CAP_BYTES: u64 = 64 << 20;
+    /// The window sweep leaves a room below this alone.
+    pub(crate) const ROOM_WINDOW_FLOOR_BYTES: u64 = 2 << 20;
     pub const DEFAULT_SCAN_CAP_BYTES: usize = 524_288;
     pub const DEFAULT_REACH_MAX_AGE_S: i64 = 259_200;
     pub const POSITIONS_KEEP_EVERY_S: i64 = 180;
@@ -931,7 +935,22 @@ impl ChatStore {
         Ok(self.dm_lanes(room)?.pop().unwrap_or_default())
     }
 
+    /// The lane that the agent behind `room` has now, by the rename on record ([`crate::roster::seat_now`]); None while the name
+    /// is its own. The notes beside the rooms are in memory and a restart takes them; the record is on disk.
+    fn renamed_lane(&self, room: &str) -> Option<String> {
+        if let Some((agent, key)) = fleetd_infra::text::person_lane(room) {
+            return self.renamed_lane(agent).map(|now| format!("{now}--{key}"));
+        }
+        let (name, _) = room.strip_prefix(DM_PREFIX)?.rsplit_once('-')?;
+        if dm_room(name) == room { return crate::roster::seat_now(self, name).map(|now| dm_room(&now)); }
+        // A name with a sign that a file name does not keep is found by its lane.
+        let names = fleetd_infra::seat_name::current_names(self.fleet_global());
+        let old = names.keys().find(|old| dm_room(old) == room)?;
+        crate::roster::seat_now(self, old).map(|now| dm_room(&now))
+    }
+
     /// Every lane a DM to `room` may stand in, the one a new row goes to last: a rename leaves the old rows where they were.
+    /// A lane's own note says where it leads; one without a note is asked of the rename record.
     pub fn dm_lanes(&self, room: &str) -> Result<Vec<String>> {
         let mut target = slug(room);
         let mut lanes = Vec::new();
@@ -943,8 +962,10 @@ impl ChatStore {
             if lanes.contains(&target) {
                 return Err(ChatError::RedirectLoop(target));
             }
-            let next = self.read_dm_redirect(&target)?;
+            let noted = self.read_dm_redirect(&target)?;
             lanes.push(target);
+            // While a rename is on its way the record may still name the lane that the note leads away from.
+            let next = noted.or_else(|| self.renamed_lane(lanes.last()?).filter(|now| !lanes.contains(now)));
             match next {
                 None => return Ok(lanes),
                 Some(next) => target = next,
@@ -2375,10 +2396,6 @@ impl RoomVerifyCursor {
         self.initialized && self.offset >= self.stat.len
     }
 
-    /// Current verified byte offset inside the room file.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
 }
 
 /// Atomic file write via temp file in same directory + rename.
@@ -2547,8 +2564,8 @@ mod incremental_seek_tests {
             1 << 20,
             &mut cur,
         );
-        assert!(cur.caught_up(), "fast-seek must catch up in one pass: offset={} len={clean_len}", cur.offset());
-        assert_eq!(cur.offset(), clean_len);
+        assert!(cur.caught_up(), "fast-seek must catch up in one pass: offset={} len={clean_len}", cur.offset);
+        assert_eq!(cur.offset, clean_len);
         assert_eq!(v1.bad_sig, 0);
         assert_eq!(v1.mismatch, 0);
         assert_eq!(v1.fault, None);
@@ -2630,7 +2647,7 @@ mod incremental_seek_tests {
             &mut old_cur,
         );
         assert!(old_cur.caught_up());
-        assert_eq!(old_cur.offset(), old_len);
+        assert_eq!(old_cur.offset, old_len);
         assert_eq!(v_old.bad_sig, 0);
         assert!(
             v_old.bytes_read <= 8192,
@@ -2770,7 +2787,7 @@ mod incremental_seek_tests {
             &mut cur,
         );
         assert!(cur.caught_up());
-        assert_eq!(cur.offset(), len);
+        assert_eq!(cur.offset, len);
         assert_eq!(v.bad_sig, 0);
         assert_eq!(v.mismatch, 0);
         assert_eq!(v.fault, None);

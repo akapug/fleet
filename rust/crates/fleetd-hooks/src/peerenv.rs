@@ -65,7 +65,6 @@ pub(crate) const HELD_BACK: &[(&str, &str)] = &[
     ("FLEET_RELEASE_ROOT", "the front's own release, read from its process"),
     ("FLEET_ADOPTED_DIR", "read from the front's process"),
     ("MELD_ADOPTED_DIR", "read from the front's process"),
-    ("MELD_CHAT_DIR", "a former name; a launch sets FLEET_CHAT_DIR"),
     // An exported one is not seen by the push checks, only one written on the command itself.
     ("GIT_CONFIG_COUNT", GIT),
     ("GIT_CONFIG_GLOBAL", GIT),
@@ -156,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    // danger: false-green: a rule reads "not set" for a word the seat did set, answers wrongly for it, and says nothing
+    // danger: reached-people: a rule reads "not set" for a word the seat did set, answers wrongly for it, and says nothing
     fn every_name_a_hook_asks_of_its_caller_is_handed_over_or_held_back_with_a_reason() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let (mut rust, mut rules) = (Vec::new(), Vec::new());
@@ -177,7 +176,7 @@ mod tests {
             }
             for n in asks(&code) {
                 let n = match n.as_str() {
-                    "const PANE_ENV" => fleetd_seats::host::PANE_ENV.to_owned(),
+                    "const PANE_ENV" => fleetd_seats::freezer::PANE_ENV.to_owned(),
                     "const ENV_ENABLE" => crate::powercompact::ENV_ENABLE.to_owned(),
                     "const HELPER_AGENT_ENV" => fleetd_chat::delivery::HELPER_AGENT_ENV.to_owned(),
                     // Read from the whole request, not from the list.

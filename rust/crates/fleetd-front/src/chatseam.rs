@@ -41,7 +41,7 @@ impl ChatBoundary for Seam {
             store,
             Some(self.chat.wake()),
             Some(self.chat.room_watch()),
-            &Ask { seat: ask.seat, session: ask.session, primary: &primary, sidechain: ask.sidechain, helper_to: ask.helper_to },
+            &Ask { seat: ask.seat, session: ask.session, primary: &primary, sidechain: ask.sidechain, helper_to: ask.helper_to, owner_opened: ask.owner_opened },
             ask.resting,
             ask.stamps,
         );
@@ -59,5 +59,9 @@ impl ChatBoundary for Seam {
 
     fn spend(&self, moves: &[Value]) -> Result<(), String> {
         boundary::spend(self.chat.store(), moves)
+    }
+
+    fn notify_idle(&self, seat: &str) {
+        self.chat.wake().notify_idle(seat);
     }
 }

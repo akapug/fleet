@@ -350,15 +350,8 @@ fn line_gate_args(settings: &ReleaseSettings) -> Vec<String> {
 
 /// Expand a leading `~` to `$HOME`; any other path is returned unchanged.
 pub(crate) fn expand_home(path: &str) -> String {
-    if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty()) {
-        if let Some(rest) = path.strip_prefix("~/") {
-            return Path::new(&home).join(rest).display().to_string();
-        }
-        if path == "~" {
-            return home;
-        }
-    }
-    path.to_owned()
+    let home = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty());
+    fleetd_infra::fs::configwrite::tilde_path(path, home.as_deref().map(Path::new), fleetd_infra::fs::configwrite::TILDE_PATH).to_string_lossy().into_owned()
 }
 
 /// Resolve the start-rehearsal program for a release (`settings.door.gate_start_rehearsal_rel`).

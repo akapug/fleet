@@ -417,11 +417,10 @@ pub fn expand(path: &str) -> PathBuf {
 }
 
 /// One reader's bounds: (max age of a fresh reading, seconds; probe period, seconds or None).
-fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
-    let number = |key: &str, fallback: f64| s.number(key).unwrap_or(fallback);
+fn bounds(_s: &Settings, reader: &str) -> (f64, Option<f64>) {
     match reader {
         "money" => {
-            let period = number("moneyread.interval_s", 1800.0);
+            let period = crate::moneyread::INTERVAL_S;
             (2.0 * period, Some(period))
         }
         "vendor" => (

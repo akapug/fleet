@@ -13,6 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use fleetd_infra::fs::realpath_lossy as canon;
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::Product;
 
@@ -319,10 +320,6 @@ fn chained_notices(runs: &Path, venue_dir: &Path) -> Vec<String> {
         }
     }
     out
-}
-
-pub(crate) fn canon(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn checked_profile(repo: &Repo) -> Result<bool, String> {
@@ -921,10 +918,12 @@ fn rendered_rungs(text: &str) -> std::collections::BTreeSet<&str> {
         let line = line.strip_prefix("FAB_NEVER_TRACK_DOOR=merge ").unwrap_or(line);
         // A pre-push rung reads git's ref lines from the hook's one read of its stdin (hooks.rs RAIL_PUSH).
         let line = line.strip_prefix("fab_push_refs | ").unwrap_or(line);
-        // The private-name change rung (hooks.rs CHANGE_RUNG) runs under `timeout`, so its verdict is booked by its own
-        // `case "$fab_change_rc"` and is not on this line. Only that bounded form runs without an `||` refusal, and the
-        // bound is the whole call: nothing else here reads without one.
-        let bounded = line.strip_prefix("timeout \"$fab_change_time\" ");
+        // The private-name change rung (hooks.rs CHANGE_RUNG) runs under the hook's own bound (`fab_timeout`, `timeout`
+        // in hooks an older release wrote), so its verdict is booked by its own `case "$fab_change_rc"` and is not on
+        // this line. Only that bounded form runs without an `||` refusal, and the bound is the whole call: nothing
+        // else here reads without one.
+        let bounded = line.strip_prefix("fab_timeout \"$fab_change_time\" ")
+            .or_else(|| line.strip_prefix("timeout \"$fab_change_time\" "));
         let line = bounded.unwrap_or(line);
         let call = line.strip_prefix("\"$native_fleetd\" commit-guard ")?;
         let (cmd, refusal) = match call.split_once(" || ") {

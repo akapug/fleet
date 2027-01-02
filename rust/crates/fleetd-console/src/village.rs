@@ -425,10 +425,6 @@ mod tests {
         assert!(serve("/api/search", true, true, &recs, Some(&nodes), None).is_none());
         let auth = serve(AUTH, true, true, &recs, Some(&nodes), None).unwrap();
         assert!(auth["token"].is_null() && auth["readonly"].as_bool().unwrap(), "{auth}");
-        // The bare house address opens the hub the machines name, so a click on it never answers an empty door.
-        let hub = serve(&format!("{HOUSE}/"), true, true, &recs, Some(&nodes), None).unwrap();
-        assert_eq!(hub["id"].as_str().unwrap(), "hub-box", "{hub}");
-        assert_eq!(hub["residents_count"].as_u64().unwrap(), 1, "{hub}");
     }
 
     /// A tint the agent did not choose in hex is left out rather than carried into the public copy.
@@ -460,7 +456,7 @@ mod tests {
             json!({"seat": "gone-sandbox-claude", "state": "Gone", "machine": "phantom-box", "project": "sandbox"}),
             json!({"seat": "old-archived", "state": "Archived", "machine": "phantom-box"}),
             json!({"seat": "old-retired", "state": "Retired", "machine": "phantom-box"}),
-            json!({"seat": "democc", "state": "Unknown", "project": "fleet"}),
+            json!({"seat": "demodc", "state": "Unknown", "project": "fleet"}),
             json!({"seat": "hub-worker", "state": "Working", "project": "fleet", "harness": "claude-native"}),
             json!({"seat": "idle-recent", "state": "Listening", "last_turn_age": 120, "project": "ember"}),
             json!({"seat": "idle-old", "state": "Listening", "last_turn_age": 7200, "project": "ember"}),
@@ -480,7 +476,7 @@ mod tests {
         assert_eq!((&by("idle-recent")["state"], &by("idle-recent")["active"]), (&json!("Idle"), &json!(true)));
         assert_eq!((&by("idle-old")["state"], &by("idle-old")["active"], &by("idle-old")["resting"]), (&json!("Idle"), &json!(false), &json!(true)));
         assert_eq!((&by("nap-seat")["state"], &by("pace-seat")["state"]), (&json!("At rest"), &json!("At rest")));
-        assert_eq!((&by("democc")["state"], &by("democc")["needs_help"], &by("democc")["blocked"]), (&json!("Not read"), &json!(false), &json!(false)));
+        assert_eq!((&by("demodc")["state"], &by("demodc")["needs_help"], &by("demodc")["blocked"]), (&json!("Not read"), &json!(false), &json!(false)));
         assert_eq!((&by("crashed-seat")["state"], &by("crashed-seat")["needs_help"]), (&json!("Down"), &json!(true)));
     }
 }

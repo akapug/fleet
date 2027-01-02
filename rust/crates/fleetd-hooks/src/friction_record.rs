@@ -1102,17 +1102,17 @@ mod repeat_agent_tests {
 
         // Helper A in lane 1: its FIRST refusal is its own first, not the seat's fifth.
         let a = lane("a");
-        let a_first = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
+        let a_first = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demokd-expert", Some("helper-a"));
         assert!(a_first.lines.is_empty(), "helper-a's first refusal is its own first, not the seat's fifth: {a_first:?}");
 
         // Helper B in lane 2: its FIRST refusal is its own first, not helper-a's second or the seat's sixth.
         let b = lane("b");
-        let b_first = record_as(&dir, &chat, &settings, &b, "sess-17887", "fleet-demohd-expert", Some("helper-b"));
+        let b_first = record_as(&dir, &chat, &settings, &b, "sess-17887", "fleet-demokd-expert", Some("helper-b"));
         assert!(b_first.lines.is_empty(), "helper-b's first refusal is its own first: {b_first:?}");
 
         // Helper A's own three refusals stop it, under its own count.
-        record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
-        let a_stop = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demohd-expert", Some("helper-a"));
+        record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demokd-expert", Some("helper-a"));
+        let a_stop = record_as(&dir, &chat, &settings, &a, "sess-17887", "fleet-demokd-expert", Some("helper-a"));
         assert_eq!(a_stop.lines.len(), 1, "helper-a's own three stop it: {a_stop:?}");
         assert!(a_stop.lines[0].contains("helper-a") && a_stop.lines[0].contains("3 times"), "{}", a_stop.lines[0]);
 

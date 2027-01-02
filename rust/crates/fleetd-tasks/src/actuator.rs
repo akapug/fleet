@@ -2170,9 +2170,6 @@ pub fn row_reason_map_in_at(row: &Map<String, Value>, seat: &str, global: Option
     if !owner.eq_ignore_ascii_case(seat) {
         return Ok(Some((format!("owned by {}", if owner.is_empty() { "nobody" } else { owner.as_str() }), false)));
     }
-    if let Some(hold) = crate::brief::no_cure_hold(global, row) {
-        return Ok(Some((hold.why(), false)));
-    }
     Ok(None)
 }
 
@@ -2360,20 +2357,26 @@ fn unblock_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     })
 }
 
-/// Authorized non-owner unblockers for `(root, project)`: project lead, integrator seat, and human owner names.
-/// Cached per `<global>` by `FileStamp` on `registry.json`, `settings.json`, and `registry-authored.json` so hot loops pay 0 reads.
-pub(crate) fn unblock_authority(root: Option<&Path>, project: Option<&str>) -> Vec<String> {
-    let mut allowed = vec!["owner".to_owned()];
-    let Some(root) = root else {
-        return allowed;
-    };
-    let reg_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("registry.json"));
-    let set_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("settings.json"));
-    let authored_stamp = fleetd_infra::filecache::FileStamp::of_file(&fleetd_seats::team::authored_path(root));
-    if reg_stamp.is_none() && set_stamp.is_none() && authored_stamp.is_none() {
-        return allowed;
-    }
-    let mut guard = unblock_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// The three stamps [`unblock_authority`] and [`project_lead`] refresh their cache entry by; None when
+/// none of the three files exists (nothing authored here, the cache untouched).
+type UnblockStamps = (Option<fleetd_infra::filecache::FileStamp>, Option<fleetd_infra::filecache::FileStamp>, Option<fleetd_infra::filecache::FileStamp>);
+
+fn unblock_stamps(root: &Path) -> Option<UnblockStamps> {
+    let stamps = (
+        fleetd_infra::filecache::FileStamp::of_file(&root.join("registry.json")),
+        fleetd_infra::filecache::FileStamp::of_file(&root.join("settings.json")),
+        fleetd_infra::filecache::FileStamp::of_file(&fleetd_seats::team::authored_path(root)),
+    );
+    (stamps.0.is_some() || stamps.1.is_some() || stamps.2.is_some()).then_some(stamps)
+}
+
+/// The cached entry for `root`, refreshed when any of its three stamps moved.
+fn fresh_cache_entry<'a>(
+    guard: &'a mut std::collections::HashMap<PathBuf, UnblockCacheEntry>,
+    root: &Path,
+    stamps: UnblockStamps,
+) -> &'a mut UnblockCacheEntry {
+    let (reg_stamp, set_stamp, authored_stamp) = stamps;
     let fresh = guard
         .get(root)
         .is_some_and(|e| e.reg_stamp == reg_stamp && e.set_stamp == set_stamp && e.authored_stamp == authored_stamp);
@@ -2398,7 +2401,21 @@ pub(crate) fn unblock_authority(root: Option<&Path>, project: Option<&str>) -> V
             },
         );
     }
-    let entry = guard.get_mut(root).expect("just inserted");
+    guard.get_mut(root).expect("just inserted")
+}
+
+/// Authorized non-owner unblockers for `(root, project)`: project lead, integrator seat, and human owner names.
+/// Cached per `<global>` by `FileStamp` on `registry.json`, `settings.json`, and `registry-authored.json` so hot loops pay 0 reads.
+pub(crate) fn unblock_authority(root: Option<&Path>, project: Option<&str>) -> Vec<String> {
+    let mut allowed = vec!["owner".to_owned()];
+    let Some(root) = root else {
+        return allowed;
+    };
+    let Some(stamps) = unblock_stamps(root) else {
+        return allowed;
+    };
+    let mut guard = unblock_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = fresh_cache_entry(&mut guard, root, stamps);
     allowed.extend(entry.base_allowed.iter().cloned());
     if let Some(proj) = project {
         if let Some(lead) = cached_project_lead(root, entry, proj) {
@@ -2426,38 +2443,9 @@ fn cached_project_lead(root: &Path, entry: &mut UnblockCacheEntry, proj: &str) -
 /// Authored project lead for `project` under `root`, cached per `FileStamp` alongside [`unblock_authority`].
 pub(crate) fn project_lead(root: &Path, project: Option<&str>) -> Option<String> {
     let proj = project.map(str::trim).filter(|p| !p.is_empty())?;
-    let reg_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("registry.json"));
-    let set_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("settings.json"));
-    let authored_stamp = fleetd_infra::filecache::FileStamp::of_file(&fleetd_seats::team::authored_path(root));
-    if reg_stamp.is_none() && set_stamp.is_none() && authored_stamp.is_none() {
-        return None;
-    }
+    let stamps = unblock_stamps(root)?;
     let mut guard = unblock_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fresh = guard
-        .get(root)
-        .is_some_and(|e| e.reg_stamp == reg_stamp && e.set_stamp == set_stamp && e.authored_stamp == authored_stamp);
-    if !fresh {
-        if guard.len() >= UNBLOCK_CACHE_MAX && !guard.contains_key(root) {
-            guard.clear();
-        }
-        let mut base = fleetd_seats::wake::rest::owner_names(root);
-        if let Ok(st) = crate::settings::Settings::load(root) {
-            if !st.integrator_seat.trim().is_empty() {
-                base.push(st.integrator_seat.trim().to_owned());
-            }
-        }
-        guard.insert(
-            root.to_path_buf(),
-            UnblockCacheEntry {
-                reg_stamp,
-                set_stamp,
-                authored_stamp,
-                base_allowed: base,
-                project_leads: std::collections::HashMap::new(),
-            },
-        );
-    }
-    let entry = guard.get_mut(root).expect("just inserted");
+    let entry = fresh_cache_entry(&mut guard, root, stamps);
     cached_project_lead(root, entry, proj)
 }
 
@@ -2802,9 +2790,6 @@ fn advise(
     }
     row_ready_in(row, seat_name, moving, global)?;
     if let Some(map) = row.as_object() {
-        if let Some(hold) = crate::brief::no_cure_hold(global, map) {
-            return Err(refused("FAIL", hold.why()));
-        }
         if let Some(hold) = row_hold_or_drop(map, now, crate::resident::idleassigned::STANDDOWN_LIFT_S) {
             return Err(refused(
                 "FAIL",

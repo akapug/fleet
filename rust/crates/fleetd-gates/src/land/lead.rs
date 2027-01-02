@@ -548,7 +548,7 @@ mod live_register_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    // danger: stuck: land-told calls room_of and land_lead on every landing; uncached reads of settings, registry, authored and all seat files burn MB/s on the front.
+    // danger: reached-people: land-told calls room_of and land_lead on every landing; uncached reads of settings, registry, authored and all seat files burn MB/s on the front.
     #[cfg(target_os = "linux")]
     #[test]
     fn land_lead_and_room_of_read_zero_warm_bytes_across_landings() {

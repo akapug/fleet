@@ -2571,6 +2571,29 @@ impl SeatsDuty {
         out
     }
 
+    /// Only an agent whose own window still stands is started: a program that died leaves its window ("exited" on
+    /// Orca). A window that is gone was closed by a person, or the hub or its pane host came up anew, and then the boot
+    /// pass rebinds what was restored and starts the rest; a start from here beside it would be a second copy.
+    pub fn resume_as_seat_events(&self, seat: &str) -> Result<bool, String> {
+        if !self.boot_auto() {
+            return Err("bringing agents back by itself is switched off".into());
+        }
+        if crate::waketick::held(&self.global_dir, crate::waketick::host_btime()) {
+            return Err("a hold on every automatic start stands".into());
+        }
+        let record = self.register().get_map(seat).map_err(|e| format!("its record does not read ({e})"))?;
+        let handle = record.as_ref().and_then(|r| r.get("handle")).and_then(Value::as_str).filter(|h| !h.is_empty());
+        let panes = self.read_panes().map_err(|why| format!("the windows do not read ({why})"))?;
+        if !handle.is_some_and(|own| panes.iter().any(|p| p.handle == own)) {
+            return Err("its window is gone: a person closed it, or the computer or its window program started anew".into());
+        }
+        let out = super::as_kernel(crate::waketick::SENDER, |call| {
+            said(&super::start::seat_resume_no_restore(self, call, seat))
+        });
+        self.invalidate_census_cache();
+        out.map(|_| true)
+    }
+
     /// `fleet seat stop SEAT` as the wall door's own act (walldoor step 3), over the same stop-first ([`end_seat_pane`]). A
     /// walled seat's own timers and monitors start a turn into the wall each time they fire, so its process goes until the
     /// reset. Its live session is never cut: a turn, a tool call, a subagent or a background shell still running, a wall park
@@ -2793,5 +2816,28 @@ mod help_pages {
             assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
             assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_switch {
+    use super::*;
+
+    #[test]
+    fn the_seat_events_resume_refuses_while_the_boot_switch_is_off() {
+        let root = std::env::temp_dir().join(format!("g5-resume-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("fleetd-front/seats")).unwrap();
+        let write = |body: &str| std::fs::write(root.join("settings.json"), body).unwrap();
+        let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None);
+        write(r#"{"seats.seat_wake":true,"seats.boot_resume_mode":"auto"}"#);
+        assert!(duty.boot_auto(), "auto: the switch reads on");
+        write(r#"{"seats.seat_wake":true,"seats.boot_resume_mode":"manual"}"#);
+        assert!(!duty.boot_auto(), "manual: the switch reads off");
+        assert_eq!(duty.resume_as_seat_events("nobody").unwrap_err(), "bringing agents back by itself is switched off");
+        write(r#"{"seats.seat_wake":false,"seats.boot_resume_mode":"auto"}"#);
+        assert!(!duty.boot_auto(), "waking off: the switch reads off");
+        assert_eq!(duty.resume_as_seat_events("nobody").unwrap_err(), "bringing agents back by itself is switched off");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -54,8 +54,6 @@ impl Table {
     }
 
     pub fn get(&self, op: &str) -> Option<&Route> { self.routes.get(op) }
-    pub fn len(&self) -> usize { self.routes.len() }
-    pub fn is_empty(&self) -> bool { self.routes.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Route> { self.routes.values() }
 
     /// Effective client read deadline in ms for `op`, floored at the op's handler deadline
@@ -101,9 +99,9 @@ mod tests {
     fn the_ledger_reads_and_names_each_duty_as_plan_does() {
         let table = Table::ledger();
         assert!(
-            table.len() >= 97,
+            table.routes.len() >= 97,
             "every routed op, and the transport's own words: {}",
-            table.len()
+            table.routes.len()
         );
         for op in [
             "hello",
@@ -130,8 +128,13 @@ mod tests {
             // `parseChatReadArgs` (go/client/cmd/fleet/main.go): `--json` was served by the duty and refused here.
             ("chat.read", &["client", "session", "dm", "positional", "full", "short", "json", "room", "seat", "last", "limit", "since",
                             "after", "recent", "id", "seq", "offset", "artifact", "reviewed-tip", "output"]),
-            // `runSettingsRevert`, the same file: `--default` likewise.
+            // `runChatWait` (main.go): `sent` while a ring is on its way into the session's inbox.
+            ("chat.rung", &["ring", "sent", "session"]),
+            // `serveChatSearch` (route.go): --meaning must reach the joined-room checks in ChatDuty.
+            ("chat.search", &["pattern", "room", "seat", "since", "until", "count", "full", "literal", "meaning"]),
+            // `runSettingsRevert` (main.go): `--default` likewise.
             ("settings.revert", &["key", "keys", "all", "default", "because", "expected_version", "held_by", "accept_loss"]),
+            ("chat.wait", &["session", "token", "hold_ms", "ambient", "room", "client", "follow", "idle"]),
         ] {
             let fields = table.get(op).expect(op).fields.clone();
             for f in sent {
@@ -149,11 +152,12 @@ mod tests {
             .map(|r| r.op.as_str())
             .collect();
         native.sort();
-        let mut served: Vec<&str> = crate::server::TRANSPORT_OPS
-            .iter()
-            .chain(crate::duty::FRONT_OPS.iter())
-            .chain([fleetd_infra::duty::WORDS_OP].iter())
-            .copied()
+        // The words the transport answers itself, before any duty (server.rs kept no list: the front matches these
+        // words itself). With duty 1's handlers (crate::duty::FRONT_OPS) they are exactly the ledger's `native` ops.
+        let mut served: Vec<&str> = ["hello", "page.next", "ping"]
+            .into_iter()
+            .chain(crate::duty::FRONT_OPS.iter().copied())
+            .chain([fleetd_infra::duty::WORDS_OP].iter().copied())
             .collect();
         served.sort();
         assert_eq!(native, served);

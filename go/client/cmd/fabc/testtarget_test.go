@@ -121,6 +121,8 @@ func TestMissingTestTarget(t *testing.T) {
 		{script("cp -t /tmp " + own), "is a file of this machine"},
 		{script("pip install -r " + own), "is a file of this machine"},
 		{script("cp target/app " + own + " && bash " + own), ""},
+		{script("cp target/app " + own + " 2>/dev/null && bash " + own), ""},
+		{script("cp target/app " + own + " > log; bash " + own), ""},
 		{script("install -d " + own), ""},
 		{script("install -m 644 /tmp/x " + own + " && cat " + own), ""},
 		{script("bash " + own), "is a file of this machine"},
@@ -264,9 +266,23 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 		return file
 	}
 	write(repo, "spec/requests/x_spec.rb", "RSpec.describe do\nend\n", 0o644)
+	write(repo, "spec/KEEP", "the folder git holds, so its read is of the tree and not of the disk\n", 0o644)
 	write(repo, "package.json", `{"name":"app","devDependencies":{"vitest":"^3"}}`, 0o644)
 	write(repo, "test/routes/a.test.ts", "test('a', () => {})\n", 0o644)
 	write(repo, "test/routes/b.test.ts", "test('b', () => {})\n", 0o644)
+	write(repo, "apps/web/package.json", `{"name":"web","devDependencies":{"vitest":"^3"}}`, 0o644)
+	write(repo, "apps/web/vitest.config.ts", "import { defineConfig } from 'vitest/config'\n", 0o644)
+	write(repo, "apps/web/src/example.test.ts", "test('example', () => {})\n", 0o644)
+	write(repo, "apps/api/package.json", `{"name":"api","scripts":{"test":"vitest run"}}`, 0o644)
+	write(repo, "apps/api/src/example.test.ts", "test('example', () => {})\n", 0o644)
+	write(repo, "services/goapi/go.mod", "module example/target\n\ngo 1.22\n", 0o644)
+	write(repo, "services/goapi/assets/package.json", `{"name":"assets"}`, 0o644)
+	write(repo, "services/goapi/example_test.go", "package target\n", 0o644)
+	write(repo, "services/gopkg/plain.go", "package gopkg\n", 0o644)
+	write(repo, "services/gopkg/plain_test.go", "package gopkg\n\nimport \"testing\"\n\nfunc TestPlain(t *testing.T) {}\n", 0o644)
+	write(repo, "services/rustcrate/Cargo.toml", "[package]\nname = \"rustcrate\"\n", 0o644)
+	write(repo, "services/rustcrate/src/lib.rs", "#[test]\nfn works() {}\n", 0o644)
+	write(repo, "services/plain/README.md", "No test runner configured here.\n", 0o644)
 	addProgram(t, repo, "bin/run.sh", "#!/bin/sh\necho hi\n")
 	input := write(t.TempDir(), "ctx1/run.sh", "#!/bin/sh\n", 0o755)
 	other := "/bin/sh"
@@ -284,7 +300,19 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 		{"a flag word after -- leaves no line", []string{"--", "test/routes/a.test.ts", "--env", "MSG=hi there"}, false, "not a program"},
 		{"an executable script with the bit", []string{"--", "./bin/run.sh"}, true, ""},
 		{"an executable script of the tree", []string{"--", "bin/run.sh"}, true, ""},
-		{"a first word that names a folder", []string{"--", "spec"}, true, ""},
+		// A bare word with no slash is still a program of PATH, even where a folder of the tree shares its name.
+		{"a bare word that names a folder of the tree", []string{"--", "spec"}, true, ""},
+		{"a vitest folder as first word", []string{"--", "apps/web"}, false, "npx vitest run --root apps/web"},
+		{"a package.json folder as first word", []string{"--", "apps/api"}, false, "npx vitest run --root apps/api"},
+		{"a Go folder as first word", []string{"--", "services/goapi"}, false, "go -C services/goapi test ./..."},
+		{"a Go folder with no go.mod of its own", []string{"--", "services/gopkg"}, false, "go test ./services/gopkg/..."},
+		{"a Rust folder as first word", []string{"--", "services/rustcrate"}, false, "cargo test -p rustcrate"},
+		{"a folder with no known runner", []string{"--", "services/plain"}, false, "is a folder of the repository and not a program"},
+		// Parent folder with no manifest of its own does not borrow a nested child manifest.
+		{"a parent folder holding child manifests", []string{"--", "apps/"}, false, "is a folder of the repository and not a program"},
+		{"a folder by the trailing slash it was typed with", []string{"--", "apps/web/"}, false, "npx vitest run --root apps/web"},
+		{"a folder with repeated trailing slashes", []string{"--", "apps/web//"}, false, "npx vitest run --root apps/web"},
+		{"repo root dot slash as first word", []string{"--", "./"}, false, "npx vitest run"},
 		{"a bare word that shares a name with a file here", []string{"--", "f.txt"}, true, ""},
 		{"a word under --input", []string{"--input", filepath.Dir(input), "--", "bash", input}, true, ""},
 		{"a word that is not under --input", []string{"--input", filepath.Dir(input), "--", "bash", other}, true, ""},
@@ -310,6 +338,9 @@ func TestInputWordAndNonExecutableFile(t *testing.T) {
 			}
 			if tc.refusal != "" && (!strings.Contains(said, tc.refusal) || submits != 0) {
 				t.Fatalf("the refusal does not say %q, or a job was spent: %s", tc.refusal, said)
+			}
+			if tc.name == "a parent folder holding child manifests" && strings.Contains(said, "vitest") {
+				t.Fatalf("parent folder with no manifest of its own must not suggest child runner: %s", said)
 			}
 			if tc.name == "a .test.ts file after --" || tc.name == "two .test.ts files after --" ||
 				tc.name == "a value with a space before -- is quoted" {

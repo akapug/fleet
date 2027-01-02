@@ -1574,7 +1574,7 @@ printf '{"test":%s,"passed":true}\n' "${names%]}" >"$at/said-$job"
 printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"two"}\n' "$job" "$key" "$tree"
 "#;
 
-    /// danger: stuck: one of three boxes hangs, the round's time is over, and 4,211 tests wait for it while two boxes stand idle
+    /// danger: reached-people: one of three boxes hangs, the round's time is over, and 4,211 tests wait for it while two boxes stand idle
     #[test]
     fn one_box_that_hangs_holds_up_neither_the_others_nor_its_own_tests() {
         let (home, mut boxes) = by("hangs", HANGS);
@@ -1607,7 +1607,7 @@ echo "fab: job $job ACCEPTED" >&2
 printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"one"}\n' $job "$key" "$tree"
 "#;
 
-    /// danger: stuck: a test is red two minutes after its job begins, and the job runs for twenty more before anybody hears of it; then
+    /// danger: reached-people: a test is red two minutes after its job begins, and the job runs for twenty more before anybody hears of it; then
     /// it is cut, and everything it had answered is lost
     #[test]
     fn a_red_is_told_while_its_job_runs_and_what_a_job_told_before_it_was_cut_is_not_asked_again() {
@@ -1697,7 +1697,7 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: stuck: a process that starts again with other words for its jobs is refused every check it asked before
+    /// danger: refusal: a process that starts again with other words for its jobs is refused every check it asked before
     #[test]
     fn the_same_check_is_the_same_job_only_with_the_same_words() {
         let home = std::env::temp_dir().join(format!("land-keys-{}", std::process::id()));
@@ -1755,7 +1755,6 @@ fi
 cat "$at/rec-$key"
 "#;
 
-    /// danger: stuck: every head is listed again, for half an hour, after the words that place its jobs changed
     #[test]
     fn a_check_asked_again_with_other_job_words_hears_the_job_that_ran_it() {
         let home = std::env::temp_dir().join(format!("land-words-{}", std::process::id()));
@@ -1828,7 +1827,7 @@ cat "$at/rec-$key"
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: false-green: Boxes did not delegate Run::words to ByFab, so many-reds behind main read no job log in production
+    /// danger: login: Boxes did not delegate Run::words to ByFab, so many-reds behind main read no job log in production
     #[test]
     fn boxes_words_delegates_to_fab_job_log() {
         let (home, boxes) = by("words", CLIENT);
@@ -1897,7 +1896,7 @@ fi
 printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"box-a"}\n' $job "$key" "$tree"
 "#;
 
-    /// danger: stuck: each half of a proof waits for the other, and the red stays on main for a job longer
+    /// danger: release: each half of a proof waits for the other, and the red stays on main for a job longer
     #[test]
     fn the_halves_of_a_proof_start_together_on_two_boxes_where_no_proof_needs_the_time_between_them() {
         let (home, mut boxes) = by("pair", PAIR);
@@ -2011,7 +2010,6 @@ printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_c
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: stuck: a 1-test `again` or concurrent confirm job steals the 0-diff warm listing slot from the full `each` round
     #[test]
     fn again_and_concurrent_confirm_yield_the_warm_listing_box_to_primary_each() {
         let (home, boxes) = warm_host_shop("warm-yield");
@@ -2176,7 +2174,7 @@ printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_c
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// danger: stuck: excluding prior-red boxes hard when < 2 other boxes remain stalls hunts while those boxes stand idle;
+    /// danger: reached-people: excluding prior-red boxes hard when < 2 other boxes remain stalls hunts while those boxes stand idle;
     /// danger: revert: caller's hard not_on (two-box proof) must stay in FAB_EXCLUDE_HOSTS so two reds come from two boxes.
     #[test]
     fn boxes_left_out_from_prior_red_become_a_wish_when_fewer_than_two_others_can_take_a_job() {
@@ -2328,7 +2326,7 @@ printf '{"job_id":"job_1","idempotency_key":"%s","terminal":true,"tree":"%s","ex
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: false-green: a dead-parts count on the page with nothing behind it is a story, not a reading.
+    /// danger: reached-people: a dead-parts count on the page with nothing behind it is a story, not a reading.
     #[test]
     fn the_dead_parts_reading_lands_as_the_estates_reading_file() {
         let words = "PASS reach\nDEAD_PARTS {\"count\":242,\"lines\":11455,\"head\":\"abc123\",\"largest\":[{\"file\":\"a.rs\",\"line\":1,\"lines\":900,\"kind\":\"fn\",\"name\":\"x\"}]}\n";
@@ -2348,7 +2346,6 @@ printf '{"job_id":"job_1","idempotency_key":"%s","terminal":true,"tree":"%s","ex
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: false-green: the reading's head was the box's own HEAD, which the farm's checkout commits for itself, so
     /// it named a tree that is no object of this repository while the page printed it as the tree judged.
     #[test]
     fn the_head_written_is_the_trees_commit_and_not_the_boxs_own() {
@@ -2396,7 +2393,7 @@ exit 1
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// danger: false-green: a non-Behind `Check::Lints` ask (e.g. a pre-land lane check) must not stamp an unlanded
+    /// danger: reached-people: a non-Behind `Check::Lints` ask (e.g. a pre-land lane check) must not stamp an unlanded
     /// commit into the estate's `<global>/dead-parts.json` as if it were main's reading.
     #[test]
     fn only_a_behind_main_lints_check_writes_the_estates_dead_parts_reading() {
@@ -2682,7 +2679,6 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: false-green: a part job that is taken over says again what the log holds already, and one red told twice would
     /// pass for two; danger: lost-data: with no round that asks for them, the parts left are heard all the same
     #[test]
     fn parts_left_over_tell_no_row_twice_and_are_heard_when_no_round_comes() {
@@ -2784,7 +2780,6 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: false-green: Boxes::round_parts must reject a part dying before its whole-line, deduplicate cross-part tests, and preserve whole listing on post-list cut
     #[test]
     fn boxes_round_parts_guards_whole_line_dedups_and_streams_answers() {
         let (home, mut boxes) = parts_shop("guards", &["p0", "p1"], Arc::default());
@@ -2924,7 +2919,6 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: stuck: launching all parts concurrently on a new commit raced uploads into empty-bundle failures; siblings must wait until part 0's upload is taken, then run in parallel.
     #[test]
     fn boxes_round_parts_starts_siblings_only_after_first_part_upload_is_taken() {
         let (home, boxes) = parts_shop("staged-upload", &["p0", "p1", "p2"], Arc::default());
@@ -2960,7 +2954,6 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: stuck: part "source" must stream its Class A red immediately while slower parts still run, and deduplicate against Cargo's later answer
     #[test]
     fn source_part_streams_early_red_before_slow_parts_and_dedups_against_cargo() {
         const PER_PART_HOLD: &str = r#"#!/bin/sh
@@ -3121,7 +3114,7 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// danger: false-green: after a job switch or `Goes::Anew`, `heard()` must strip already-heard rows so no test is counted twice
+    /// danger: reached-people: after a job switch or `Goes::Anew`, `heard()` must strip already-heard rows so no test is counted twice
     #[test]
     fn heard_does_not_double_deliver_after_job_switch_or_anew() {
         const SWITCH_CLIENT: &str = r#"#!/bin/sh
@@ -3332,7 +3325,6 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         std::fs::remove_dir_all(&h).unwrap();
     }
 
-    /// danger: false-green: Boxes::round_parts writes compact land-carried-v1 input ONLY for land-tests/land-tests-cargo parts,
     /// leaving foreign runners completely untouched (names.json input, unchanged argv).
     #[test]
     fn round_parts_passes_carried_file_only_to_land_tests_runners_and_leaves_foreign_runners_unchanged() {

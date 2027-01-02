@@ -1,8 +1,7 @@
 //! What she says becomes a row of the lane, and each turn a line of the ledger.
 
-use super::briefing::LiveDigest;
 use super::front::FrontRuntime;
-use super::lookups::LookResult;
+use super::heard::{CallKey, HisTurn};
 use super::settings::FrontConfig;
 use super::text::{clip_chars, single_line};
 use fleetd_chat::post::{dm as chat_dm, reply as chat_reply, PostOptions};
@@ -15,26 +14,39 @@ use std::time::Instant;
 /// Plain failure line spoken when the quick model returns unuseable JSON or drops out without an order.
 pub(super) const PLAIN_FAILURE_LINE: &str = "I lost my words for a moment, and nothing was sent. Say that again, please.";
 
+/// One command the model called for, for the ledger and for the model.
+pub(super) struct Ran {
+    pub what: String,
+    pub ms: u64,
+    pub ok: bool,
+    pub text: String,
+    /// It stands with an agent now.
+    pub sent: bool,
+}
+
 /// His words, and an answer to them that no model is asked for.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn say_without_model(
     store: &ChatStore,
     cfg: &FrontConfig,
     rt: &FrontRuntime,
-    digest: &LiveDigest,
+    his: &HisTurn,
     started: Instant,
     his_words: &str,
     said: &str,
     why: &str,
 ) {
-    rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_owner_turn(&digest.ask_id, his_words, digest.via);
-    match append_front_reply_or_dm(store, &cfg.seat, &digest.ask_id, said) {
-        Ok(rid) => rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_front_row(&rid, &digest.ask_id, said),
+    rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_owner_turn(&his.ask_id, his_words, his.via);
+    match append_front_reply_or_dm(store, &cfg.seat, &his.ask_id, said, &call_mark(rt, &his.call)) {
+        Ok(rid) => {
+            rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_front_row(&rid, &his.ask_id, said);
+            heard_card_read(rt, his, said, &rid);
+        }
         Err(e) => eprintln!("fleetd-console: voice-front answer not written ({why}): {e}"),
     }
     let ms = started.elapsed().as_millis() as u64;
     append_triage_ledger(
-        store, &digest.ask_id, None, his_words, &cfg.seat, &[], Some(1.0), false, why, ms, ms, &[], said, "",
+        store, &his.ask_id, None, his_words, &cfg.seat, &[], Some(1.0), false, why, ms, ms, &[], said, "",
     );
 }
 
@@ -53,7 +65,7 @@ pub(super) fn append_triage_ledger(
     reason: &str,
     latency_ms: u64,
     first_ms: u64,
-    looks: &[LookResult],
+    looks: &[Ran],
     answer: &str,
     cut_off: &str,
 ) {
@@ -99,8 +111,21 @@ pub(super) fn append_triage_ledger(
     }
 }
 
-pub(super) fn append_front_say_id(store: &ChatStore, front_seat: &str, text: &str) -> Result<String, String> {
-    let opts = PostOptions { origin: Some("voice-front".into()), ..Default::default() };
+pub(super) fn call_mark(rt: &FrontRuntime, call: &CallKey) -> String {
+    if call.name.is_empty() {
+        return String::new();
+    }
+    let ended = rt.overheard.lock().unwrap_or_else(|e| e.into_inner()).ended(call);
+    let latest = rt.call.lock().unwrap_or_else(|e| e.into_inner()).is_latest_call(call.window.as_deref(), &call.name);
+    if ended || !latest {
+        String::new()
+    } else {
+        call.name.clone()
+    }
+}
+
+pub(super) fn append_front_say_id(store: &ChatStore, front_seat: &str, text: &str, call: &str) -> Result<String, String> {
+    let opts = PostOptions { origin: Some("voice-front".into()), call: (!call.is_empty()).then(|| call.to_owned()), ..Default::default() };
     chat_dm(store, front_seat, front_seat, text, &opts)
         .map(|(_, row)| row.id.unwrap_or_default())
         .map_err(|e| e.to_string())
@@ -113,23 +138,25 @@ pub(super) fn append_front_reply_or_dm(
     front_seat: &str,
     ask_id: &str,
     text: &str,
+    call: &str,
 ) -> Result<String, String> {
-    let opts = PostOptions { origin: Some("voice-front".into()), ..Default::default() };
+    let opts = PostOptions { origin: Some("voice-front".into()), call: (!call.is_empty()).then(|| call.to_owned()), ..Default::default() };
     if !ask_id.is_empty() {
         let lane = dm_room(front_seat);
         if let Ok(row) = chat_reply(store, &lane, front_seat, ask_id, text, &opts) {
             return Ok(row.id.unwrap_or_default());
         }
     }
-    append_front_say_id(store, front_seat, text)
+    append_front_say_id(store, front_seat, text, call)
 }
 
 /// Append the front line tied to `ask_id` and record it on the call sheet: one thing written once,
 /// for every site that speaks the front's own line. `true` when the row was written (and recorded).
-pub(super) fn say_front(store: &ChatStore, cfg: &FrontConfig, digest: &LiveDigest, rt: &FrontRuntime, text: &str) -> bool {
-    match append_front_reply_or_dm(store, &cfg.seat, &digest.ask_id, text) {
+pub(super) fn say_front(store: &ChatStore, cfg: &FrontConfig, his: &HisTurn, rt: &FrontRuntime, text: &str) -> bool {
+    match append_front_reply_or_dm(store, &cfg.seat, &his.ask_id, text, &call_mark(rt, &his.call)) {
         Ok(rid) => {
-            rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_front_row(&rid, &digest.ask_id, text);
+            rt.call.lock().unwrap_or_else(|e| e.into_inner()).record_front_row(&rid, &his.ask_id, text);
+            heard_card_read(rt, his, text, &rid);
             true
         }
         Err(e) => {
@@ -139,20 +166,27 @@ pub(super) fn say_front(store: &ChatStore, cfg: &FrontConfig, digest: &LiveDiges
     }
 }
 
+pub(super) fn heard_card_read(rt: &FrontRuntime, his: &HisTurn, spoken: &str, row_id: &str) {
+    let mut call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(read) = call.take_card_read_staged(&his.call, spoken) {
+        call.await_card_read_heard(&read.id, read.rev, &read.call, row_id);
+    }
+}
+
 /// `say_front`, and when the row was written: set `row1_ms` if none is set yet, and push `text` to
 /// `spoken_log`. A failed append records nothing and leaves both alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn say_front_spoken(
     store: &ChatStore,
     cfg: &FrontConfig,
-    digest: &LiveDigest,
+    his: &HisTurn,
     rt: &FrontRuntime,
     started: Instant,
     row1_ms: &mut Option<u64>,
     spoken_log: &mut Vec<String>,
     text: &str,
 ) {
-    if say_front(store, cfg, digest, rt, text) {
+    if say_front(store, cfg, his, rt, text) {
         if row1_ms.is_none() {
             *row1_ms = Some(started.elapsed().as_millis() as u64);
         }

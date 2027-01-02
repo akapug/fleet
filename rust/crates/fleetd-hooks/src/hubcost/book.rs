@@ -99,7 +99,7 @@ struct BookDeltaLine<'a> {
 /// line without a terminating newline, stop replay safely without failing the read.
 pub(crate) fn replay_book_delta(
     doc: &mut Value,
-    base_sig: fleetd_infra::tail::StatKey,
+    base_sig: fleetd_infra::filecache::FileStamp,
     delta_path: &Path,
 ) {
     let Ok(buf) = read_regular(delta_path) else {
@@ -122,7 +122,7 @@ pub(crate) fn replay_book_delta(
             break;
         }
         if delta.get("base_ino").and_then(Value::as_u64) != Some(base_sig.ino)
-            || delta.get("base_size").and_then(Value::as_u64) != Some(base_sig.size)
+            || delta.get("base_size").and_then(Value::as_u64) != Some(base_sig.len)
         {
             break;
         }
@@ -1753,7 +1753,7 @@ struct PublishState {
     base_disk_at: Option<f64>,
     base_pub_at: Option<f64>,
     base_size: u64,
-    last_disk_sig: Option<fleetd_infra::tail::StatKey>,
+    last_disk_sig: Option<fleetd_infra::filecache::FileStamp>,
     last_rows: usize,
     last_programs: usize,
     delta_bytes: u64,
@@ -1761,7 +1761,7 @@ struct PublishState {
 }
 
 impl PublishState {
-    fn tick_fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::tail::StatKey> {
+    fn tick_fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::filecache::FileStamp> {
         if self.initialized
             && self.last_disk_path.as_deref() == Some(path)
             && self.last_disk_at.is_some_and(|t| now >= t && now - t < (ttl_s * 0.5).max(1.0))
@@ -1772,7 +1772,7 @@ impl PublishState {
         }
     }
 
-    fn fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::tail::StatKey> {
+    fn fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::filecache::FileStamp> {
         if self.delta_lines == 0 {
             self.tick_fresh_stamp(path, ttl_s, now)
         } else {
@@ -2068,9 +2068,9 @@ impl SharedBook {
         })
     }
 
-    fn refresh_if_unchanged(&self, path: &Path, sig: fleetd_infra::tail::StatKey, pub_at: f64) -> bool {
+    fn refresh_if_unchanged(&self, path: &Path, sig: fleetd_infra::filecache::FileStamp, pub_at: f64) -> bool {
         let _write = crate::published::write_guard();
-        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(sig) {
+        if fleetd_infra::filecache::stat_key(path).ok().flatten() != Some(sig) {
             return false;
         }
         crate::published::refresh_book_at(path, sig, pub_at, Arc::clone(&self.book));
@@ -2102,7 +2102,7 @@ impl SharedBook {
         let Some(base_pub_at) = state.base_pub_at else {
             return Ok(false);
         };
-        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(base_sig) {
+        if fleetd_infra::filecache::stat_key(path).ok().flatten() != Some(base_sig) {
             return Ok(false);
         }
 
@@ -2146,7 +2146,7 @@ impl SharedBook {
         let line = BookDeltaLine {
             v: crate::hubcost::BOOK_VERSION,
             base_ino: base_sig.ino,
-            base_size: base_sig.size,
+            base_size: base_sig.len,
             base_at: base_pub_at,
             published_at: pub_at,
             ttl_s: clean_finite(ttl_s),
@@ -2166,7 +2166,7 @@ impl SharedBook {
 
         let delta = book_delta_path(path);
         let _write = crate::published::write_guard();
-        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(base_sig) {
+        if fleetd_infra::filecache::stat_key(path).ok().flatten() != Some(base_sig) {
             return Ok(false);
         }
         if state.delta_lines == 0 {

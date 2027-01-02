@@ -144,6 +144,9 @@ func TestMain(m *testing.M) {
 
 func buildClient(t *testing.T) string {
 	t.Helper()
+	if prebuilt := os.Getenv("FLEET_TEST_CLIENT_BIN"); prebuilt != "" {
+		return prebuilt
+	}
 	builtClient.once.Do(func() {
 		builtClient.dir, builtClient.err = os.MkdirTemp("", "fleetc-test-")
 		if builtClient.err != nil {

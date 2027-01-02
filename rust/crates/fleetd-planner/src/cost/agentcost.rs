@@ -724,9 +724,7 @@ fn sensor_offset(period: Duration) -> Duration {
     (period / 3).clamp(Duration::from_millis(200), Duration::from_secs(5))
 }
 
-fn hold(r: &Mutex<Reading>) -> std::sync::MutexGuard<'_, Reading> {
-    r.lock().unwrap_or_else(|p| p.into_inner())
-}
+use fleetd_infra::heap::locked as hold;
 
 pub struct Pass {
     root: PathBuf,

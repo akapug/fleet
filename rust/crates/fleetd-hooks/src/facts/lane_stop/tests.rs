@@ -214,11 +214,15 @@ mod pkill_reach_security_tests {
         let _ = fs::remove_dir_all(&tmp);
         let global_dir = tmp.join("global");
         let wt_dir = tmp.join("wt-lane-dirty-sentinel");
-        fs::create_dir_all(global_dir.join(".state/lanes")).unwrap();
+        fs::create_dir_all(&global_dir).unwrap();
         fs::create_dir_all(&wt_dir).unwrap();
+        // A helper's worktree is a linked checkout (`.git` a file); its row comes off its transcript.
+        fs::write(wt_dir.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let sess = tmp.join("sess");
+        fs::create_dir_all(sess.join("subagents")).unwrap();
         fs::write(
-            global_dir.join(".state/lanes/ledger.json"),
-            json!([{"agent": "test-lane", "worktree": wt_dir.to_string_lossy()}]).to_string(),
+            sess.join("subagents").join("agent-test-lane.jsonl"),
+            format!("{}\n", json!({"type": "user", "cwd": wt_dir.to_string_lossy()})),
         )
         .unwrap();
 
@@ -239,7 +243,10 @@ mod pkill_reach_security_tests {
         .unwrap();
         fs::set_permissions(&git_stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let payload = Map::new();
+        let payload = Map::from_iter([
+            ("cwd".to_owned(), json!(tmp.to_string_lossy())),
+            ("transcript_path".to_owned(), json!(sess.with_extension("jsonl").to_string_lossy())),
+        ]);
         let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::Stop, &payload, payload.get("seat").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
         let ctx = LiveFactContext::new(
             global_dir.clone(),
@@ -288,17 +295,22 @@ mod pkill_reach_security_tests {
             let tmp = std::env::temp_dir().join(format!("fleetd-hooks-lane-dirty-{tag}-{}-{nanos}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp);
             let global_dir = tmp.join("global");
-            fs::create_dir_all(global_dir.join(".state/lanes")).unwrap();
+            fs::create_dir_all(&global_dir).unwrap();
             let mut dirs = Vec::new();
-            let mut ledger = Vec::new();
+            // Each helper's row comes off its transcript; its worktree is a linked checkout (`.git` a file).
+            let sess = tmp.join("sess");
+            fs::create_dir_all(sess.join("subagents")).unwrap();
             for &(agent, name) in repos {
                 let d = tmp.join(name);
                 fs::create_dir_all(&d).unwrap();
-                Self::git(&d, &["init", "-q"]);
-                ledger.push(json!({"agent": agent, "worktree": d.to_string_lossy()}));
+                Self::git(&d, &["init", "-q", "--separate-git-dir", tmp.join(format!("{name}.git")).to_str().unwrap()]);
+                fs::write(
+                    sess.join("subagents").join(format!("agent-{agent}.jsonl")),
+                    format!("{}\n", json!({"type": "user", "cwd": d.to_string_lossy()})),
+                )
+                .unwrap();
                 dirs.push(d);
             }
-            fs::write(global_dir.join(".state/lanes/ledger.json"), Value::Array(ledger).to_string()).unwrap();
             let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
             let log = tmp.join("launches.log");
             let stub = tmp.join("git-counting");
@@ -318,7 +330,10 @@ mod pkill_reach_security_tests {
             fs::read_to_string(&self.log).unwrap_or_default().lines().count()
         }
         fn read(&self, args: Value, settings: BTreeMap<String, Value>) -> Value {
-            let payload = Map::new();
+            let payload = Map::from_iter([
+                ("cwd".to_owned(), json!(self.tmp.to_string_lossy())),
+                ("transcript_path".to_owned(), json!(self.tmp.join("sess.jsonl").to_string_lossy())),
+            ]);
             let ctx = LiveFactContext::new(
                 self.global_dir.clone(), self.global_dir.clone(),
                 crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, None),
@@ -848,32 +863,6 @@ mod pkill_reach_security_tests {
 }
 
 #[cfg(test)]
-mod nested_run_tests {
-    use super::chat_stop::runs_under_another;
-
-    /// A seat's own session holds a turn end for the seat; a helper run of the same program under its name does not.
-    #[test]
-    fn only_a_nearer_run_of_the_same_program_is_nested() {
-        let tree = |pid: u32| {
-            let row = |comm: &str, up: u32| Some((comm.to_owned(), up));
-            match pid {
-                100 => row("agy", 1),     // the seat's enrolled session
-                110 => row("bash", 100),  // its hook shell
-                200 => row("agy", 110),   // a one-shot run it started
-                210 => row("sh", 200),    // that run's hook shell
-                300 => row("node", 1),    // another program altogether
-                _ => None,
-            }
-        };
-        let nested = |from: Option<u32>| runs_under_another(from, 100, "agy", tree);
-        assert!(nested(Some(210)) && nested(Some(200)), "the one-shot run's own Stop");
-        assert!(!nested(Some(110)) && !nested(Some(100)), "the seat's own Stop holds as before");
-        assert!(!nested(Some(300)) && !nested(Some(999)) && !nested(None), "what cannot be told is the seat's own");
-        assert!(!runs_under_another(Some(5), 100, "agy", |_| Some(("sh".into(), 5))), "a tree with no end stops reading");
-    }
-}
-
-#[cfg(test)]
 mod stop_ordered_tests {
     use super::*;
     use super::pkill::{count_pkill_matches_in, parse_pkill_argv};
@@ -923,7 +912,6 @@ mod stop_ordered_tests {
         }
     }
 
-    /// danger: stuck: pkill pattern queries must check comm/cmdline before reading every PID's /proc/<pid>/status so non-matching processes do not cost ~3 MB per rulehost call.
     #[test]
     #[cfg(target_os = "linux")]
     fn pkill_matches_skips_proc_status_for_nonmatching_comm_on_positive_query() {
@@ -1002,7 +990,6 @@ mod stop_ordered_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: read_transcript_model and read_lane_stop_ordered read 4-8 MiB cold tails instead of expanding progressively
     #[cfg(target_os = "linux")]
     #[test]
     fn transcript_model_and_stop_ordered_expand_progressively_without_full_tail_read() {

@@ -3,6 +3,9 @@
 .rx .opts :is(button,li:not(:has(button))){padding:8px 14px;font:inherit;text-align:left;overflow-wrap:anywhere;color:inherit;background:var(--elev);border:1px solid var(--accent);border-radius:8px}
 .rx .opts button{cursor:pointer}.rx .opts button:hover{background:var(--hover)}
 .rx [data-thread]{color:var(--accent)}.thread{margin:6px 0 0 10px;padding-left:8px;border-left:2px solid var(--line2)}
+
+.rx .take-back{padding:1px 7px;font-size:var(--t-xs);border-radius:99px;border:1px solid var(--line2);background:var(--elev);color:var(--mut);cursor:pointer}
+.rx .take-back:hover{border-color:var(--accent);color:var(--accent)}
 /* The bar comes over a card's row, never into it: a line more would move the choices from under the mouse. */
 #rows article:has(.card){position:relative}#rows article:has(.card) .reacts{position:absolute;top:4px;right:6px;background:var(--card)}
 /* The owner keeps an agent quiet for a time: folded away until wanted. */

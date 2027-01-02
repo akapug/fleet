@@ -27,6 +27,10 @@ fn numbered_by_the_home(kind: &Value, field: &str) -> bool { kind == "card" && m
 #[derive(Clone, Debug)]
 pub struct Known { pub fleet: String, pub name: String, pub key: String }
 
+/// The Fleet a forgotten key is kept under. No Fleet is called so: such a word names nobody, it only keeps the word of an old
+/// room's keeper from letting the key in again, until somebody here says yes to it.
+pub const FORGOTTEN: &str = "-";
+
 impl Known {
     /// The machines of one home's line, from the words of `chat.room_machines`: `LINE/FLEET=KEY NAME`, NAME to the end.
     /// A word that is none gives none: its machine stays unknown.
@@ -41,7 +45,29 @@ impl Known {
         };
         words.iter().filter_map(one).collect()
     }
+
+    /// What is held of the computer a home names `fleet`, before a move `old`, with `key`. One computer is one key, and
+    /// both names are the same Fleet: a pin under either decides. `vouched` (old name to key, the keeper's signed word of a
+    /// move) counts only for a computer of which no pin says anything. A forgotten key is kept under [`FORGOTTEN`], which
+    /// is no Fleet's name: it never answers here, so a home cannot offer its way back in under it.
+    pub fn held(known: &[Known], vouched: &BTreeMap<String, String>, fleet: &str, old: Option<&str>, key: &str) -> Held {
+        let mut named = known.iter().filter(|k| k.fleet != FORGOTTEN && (k.fleet == fleet || Some(k.fleet.as_str()) == old));
+        if let Some(pin) = named.clone().find(|k| k.key == key) {
+            return Held::Known(pin.clone());
+        }
+        if let Some(pin) = named.next() {
+            return Held::Other(pin.clone());
+        }
+        match old.filter(|old| vouched.get(*old).is_some_and(|k| k == key) && !known.iter().any(|k| k.key == key)) {
+            Some(old) => Held::Known(Known { fleet: old.into(), name: old.into(), key: key.into() }),
+            None => Held::Unknown,
+        }
+    }
 }
+
+/// [`Known::held`]: this very computer, another key under one of its names, or nothing.
+#[derive(Debug)]
+pub enum Held { Known(Known), Other(Known), Unknown }
 
 /// A machine's key as two people compare it aloud: six groups of four digits, the same on every computer. They come from a
 /// hash of the key and are worth 79 bits, so nobody finds a second key with the same groups.
@@ -115,7 +141,7 @@ pub fn look(event: &Value, known: &[Known]) -> Seen {
         return if theirs.is_empty() { Seen::Unknown } else { Seen::Altered { why: "its mark is gone" } };
     }
     let key = mark["key"].as_str().unwrap_or("");
-    let Some(signer) = theirs.iter().find(|k| k.key == key) else {
+    let Some(signer) = theirs.iter().find(|k| k.fleet != FORGOTTEN && k.key == key) else {
         let elsewhere = !theirs.is_empty() || known.iter().any(|k| k.key == key);
         return if elsewhere { Seen::Altered { why: "another machine's mark" } } else { Seen::Unknown };
     };

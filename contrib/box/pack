@@ -1,0 +1,69 @@
+#!/bin/sh
+# Keep a copy of a running Fleet outside it, and bring it back: a box, or this computer's own Fleet (--here).
+#   contrib/box/pack save BOX FOLDER   one file in FOLDER with all that can come back; no sign-in or key in it
+#   contrib/box/pack open FILE VOLUME  put it into a new, empty volume; then start the box on that volume as always
+#   contrib/box/pack status BOX        when the last good pack was made
+#   contrib/box/pack save --here FOLDER   the same of the Fleet installed on this computer; its file opens on another one, and in a box
+#   contrib/box/pack open FILE --here     put it into this computer's newly installed Fleet, one nobody has worked with
+#   contrib/box/pack wake --here          after that, once Fleet runs: its projects and its agents
+#   contrib/box/pack status --here
+#   contrib/box/pack free --here          whether a pack may be opened here: 0 when nobody has worked with this Fleet yet
+# PACK_LEAN=1 before a save: of a project whose code is on its remote (GitHub), only the commits that are nowhere but here. hub-backup asks so.
+# BOX_IMAGE names the box's image (fleet-box). --here needs Node 22.13 or newer, git, tar and zstd, and Fleet 0.1.12 or newer.
+set -eu
+usage() { sed -n '3,10s/^# *//p' "$0" >&2; exit 2; }
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then _sum=$(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then _sum=$(shasum -a 256)
+  else echo "pack: this computer has neither sha256sum nor shasum." >&2; return 1; fi
+  set -- $_sum
+  printf '%s\n' "${1:-}"
+}
+sync_file() {
+  if [ "$(uname -s)" = Linux ]; then
+    sync "$1" 2>/dev/null || sync
+  else
+    sync
+  fi
+}
+packer() {
+  if [ "$box" != --here ]; then docker exec "$box" box-pack "$@"; return; fi
+  [ "${FLEET_HOME:-$HOME/.fleet}" = "$HOME/.fleet" ] || { echo "pack: --here is for the Fleet in ~/.fleet, and FLEET_HOME names $FLEET_HOME." >&2; return 1; }
+  for tool in git tar zstd; do command -v $tool >/dev/null || { echo "pack: this computer has no $tool; install it with your system's package manager." >&2; return 1; }; done
+  node -e 'const [a, b] = process.versions.node.split("."); process.exit(+a > 22 || (+a === 22 && +b >= 13) ? 0 : 1)' 2>/dev/null ||
+    { echo "pack: --here needs Node 22.13 or newer on this computer; install nodejs with your system's package manager, or from https://nodejs.org." >&2; return 1; }
+  live=$HOME/.fleet/_global/artifacts/fleet/runtime/live
+  if ! command -v fleetd >/dev/null; then PATH=$live/entry-points:$live/bin:$PATH FLEET_ARTIFACT_ROOT=${live%/live}; export PATH FLEET_ARTIFACT_ROOT; fi
+  # The person's own key, as the installer's lines have it.
+  FLEETD_KEY_FILE=${FLEETD_KEY_FILE:-$HOME/.fleet/_global/fleetd-front/admin-key.json} PACK_HERE=1 NODE_NO_WARNINGS=1 node "$(dirname "$0")/box-pack.js" "$@"
+}
+case "${1:-}" in
+  save)
+    box=${2:-}; folder=${3:-}; [ -n "$box" ] && [ -d "$folder" ] || usage
+    name=$box; [ "$box" != --here ] || name=$(uname -n)
+    name=$name-$(date -u +%Y%m%d-%H%M%S)-$$.fleetpack
+    part=$folder/.$name.part
+    trap 'rm -f "$part"' EXIT INT TERM
+    umask 077
+    packer save >"$part" || { echo "pack: no pack was made." >&2; exit 1; }
+    # What reached this disk is what was made?
+    read -r _ _ sum bytes <<HEAD
+$(head -n 1 "$part")
+HEAD
+    actual_sum=$(tail -n +2 "$part" | sha256_stdin) || { echo "pack: the copy in $folder is not whole; no pack was made." >&2; exit 1; }
+    [ -n "${sum:-}" ] && [ "$(tail -n +2 "$part" | wc -c)" -eq "${bytes:-0}" ] && [ "$actual_sum" = "$sum" ] ||
+      { echo "pack: the copy in $folder is not whole; no pack was made." >&2; exit 1; }
+    sync_file "$part" && mv "$part" "$folder/$name"
+    packer mark "$name"
+    echo "$folder/$name"
+    ;;
+  open)
+    file=${2:-}; box=${3:-}; [ -f "$file" ] && [ -n "$box" ] || usage
+    if [ "$box" = --here ]; then packer open <"$file"
+    else docker run --rm -i --network none -v "$box:/state" --entrypoint box-pack "${BOX_IMAGE:-fleet-box}" open <"$file"; fi
+    ;;
+  wake) box=${2:-}; [ "$box" = --here ] || usage; packer wake ;;
+  free) box=${2:-}; [ "$box" = --here ] || usage; packer free ;;
+  status) box=${2:-}; [ -n "$box" ] || usage; packer status ;;
+  *) usage ;;
+esac

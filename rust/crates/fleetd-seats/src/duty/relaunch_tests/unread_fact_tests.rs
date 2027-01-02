@@ -50,7 +50,6 @@ fn a_start_during_a_relaunch_of_the_seat_starts_no_second_process() {
     assert!(env.duty.relaunching.lock().unwrap().is_empty(), "the seat is free again");
 }
 
-// danger: stuck: the agent stays down and nothing starts it
 /// A relaunch that ended the old process and whose start the pane host then refused leaves the seat queued, and says it
 /// is stopped: the seat waker's look starts it once the host takes it.
 #[test]
@@ -95,7 +94,6 @@ fn a_close_whose_seat_did_not_read_down_writes_nothing() {
     assert!(env.events().is_empty(), "{:?}", env.events());
 }
 
-// danger: false-green: a turn that runs is said to have ended
 /// A rest whose seat's processes did not read whole never says plainly that the seat was at rest.
 #[test]
 fn a_rest_says_when_whether_a_turn_runs_did_not_read() {
@@ -106,7 +104,7 @@ fn a_rest_says_when_whether_a_turn_runs_did_not_read() {
     assert!(text.contains("UNKNOWN"), "{text}");
 }
 
-// danger: stuck: an agent that nobody can wake
+// danger: reached-people: an agent that nobody can wake
 /// `fleet seat supervise --apply SEAT` settles the waiters of the seats it was asked about: another T3 seat's waiter runs on,
 /// and one whose record does not read is kept. A seat that is gone still loses its waiter.
 #[test]
@@ -141,7 +139,7 @@ fn supervising_one_seat_leaves_another_t3_seats_waiter_armed() {
     assert_eq!(armed(), ["ta"], "a seat that is gone keeps no waiter");
 }
 
-// danger: false-green: a pass that looked at nobody says all is well
+// danger: reached-people: a pass that looked at nobody says all is well
 /// A register whose folder does not read is no empty fleet: the pass refuses, where it answered rc 0 with nothing done.
 #[test]
 fn supervise_over_a_register_that_did_not_read_is_refused() {
@@ -187,7 +185,6 @@ fn supervise_continue_types_nothing_into_a_running_turn() {
     }
 }
 
-// danger: stuck: the agent stays down and nothing starts it
 /// A queued relaunch that did not read stays queued: its exit may already be typed, so dropping it leaves the seat down.
 #[test]
 fn a_queue_that_did_not_read_is_kept() {
@@ -202,7 +199,6 @@ fn a_queue_that_did_not_read_is_kept() {
     assert!(said.iter().any(|s| s.contains("an unreadable queued relaunch was removed")) && !path.exists(), "{said:?}");
 }
 
-// danger: stuck: the agent stays down and nothing starts it
 /// A `--now --session X` whose new process never proves itself comes back on its recorded session: its old process has ended,
 /// so the unproven pane is closed and the relaunch is queued without the move, which would open and close a pane each look.
 #[test]

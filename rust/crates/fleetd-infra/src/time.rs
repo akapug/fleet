@@ -4,6 +4,7 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod age;
+mod clock;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/test_wall.rs"]
 #[doc(hidden)]
@@ -12,6 +13,7 @@ mod test_wall;
 #[doc(hidden)]
 pub use test_wall::{node_core_speed, node_wall_scale, scaled_wall, wall_scale, MAX_WALL_SCALE};
 pub use age::{age_dh, age_hm, age_m_dh, age_m_hm, ago_words, pk_span, span_hours, state_age, WholeSeconds};
+pub use clock::{clock_day_hm, clock_hm, TimeOf};
 
 const DAY: i64 = 86_400;
 const MIN_UNIX_SECONDS: i64 = -62_135_596_800;

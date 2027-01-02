@@ -13,23 +13,14 @@ export const descriptor: RungDescriptor = {
   events: ["PreToolUse:Bash", "PreToolUse:Monitor"],
   phase: "judge",
   cost: "cheap",
-  facts: ["setting:judge.call_nice", "setting:judge.call_nice_heavy", "shell.parse"],
+  facts: ["setting:judge.call_nice_heavy", "shell.parse"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
+const CALL_NICE = 19;
 
 /** Python's str.isspace() set: what `str.lstrip()` takes off the front. */
 const PY_LEADING_BLANK = /^[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
-
-/** Python's int() of a setting value: a number truncates toward zero, a string of digits parses, anything else throws. */
-function pyInt(value: Json, key: string): number {
-  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "string" && /^[\t-\r\x1c-\x20\x85\xa0]*[+-]?[0-9]+(?:_[0-9]+)*[\t-\r\x1c-\x20\x85\xa0]*$/.test(value)) {
-    return Number(value.replace(/[^0-9+-]/g, ""));
-  }
-  throw new TypeError(key + " is not an integer: " + JSON.stringify(value));
-}
 
 /** One piece of a parsed pattern: a code point, any one code point, a run of any, or a set of code-point ranges. */
 type Piece =
@@ -202,7 +193,7 @@ function patternsOf(value: Json): readonly string[] {
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
-  const level = pyInt(host.fact("setting", "judge.call_nice"), "judge.call_nice");
+  const level = CALL_NICE;
   if (!level) return ABSTAIN;
   if (facts.command === null) throw new TypeError("the call carries no command text");
   if (facts.command.replace(PY_LEADING_BLANK, "").startsWith("renice ")) return ABSTAIN;

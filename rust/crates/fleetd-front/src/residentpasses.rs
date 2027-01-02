@@ -17,6 +17,10 @@ impl Setting {
         Setting(duty)
     }
 
+    pub fn duty(&self) -> &Arc<fleetd_store::SettingsDuty> {
+        &self.0
+    }
+
     /// Use the same live fold for the stack's census and its threshold lookups.
     pub(super) fn off_census(&self, now: f64, tree: Option<&str>) -> Result<fleetd_store::settings::off_census::CensusReading, String> {
         // The caller names the tree; an unnameable one is a tree that reads UNKNOWN, never a false name.
@@ -32,6 +36,14 @@ impl Setting {
             .get("fleet")
             .and_then(|p| p.lookup(key, None))
             .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
+    }
+
+    /// Strict lookup that returns None instead of falling back to shipped defaults on malformed overrides.
+    pub fn found_strict(&self, key: &str) -> Option<Value> {
+        self.0
+            .fold()
+            .get("fleet")
+            .and_then(|p| p.lookup_strict(key, None).ok())
     }
 
     pub fn value(&self, key: &str) -> Value {
@@ -106,6 +118,30 @@ impl Body for ComputerUseSource {
         }
         ctx.wake_in(COMPUTER_USE_LOOK);
         Outcome::Unchanged
+    }
+}
+
+/// How often `timer:kernel:source:his-computers` looks at the network's own list.
+const HIS_COMPUTERS_LOOK: Duration = Duration::from_secs(30);
+/// The most the daemon's status may hold: a large network's is some hundred KB.
+const TAILNET_STATUS_MAX: usize = 4 * 1024 * 1024;
+
+/// `timer:kernel:source:his-computers`: when the computers the owner writes from leave his network and return
+/// (`fleetd_chat::hiscomputers`), from the system daemon's own socket. No program is started and nothing leaves this computer.
+pub struct HisComputersSource {
+    global: PathBuf,
+}
+
+impl Body for HisComputersSource {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(HIS_COMPUTERS_LOOK);
+        let Some(status) = crate::server::owner_peer::status(TAILNET_STATUS_MAX, Duration::from_secs(2)) else { return Outcome::Unchanged };
+        let store = fleetd_chat::store::resolve_chat_store(&self.global, None);
+        match fleetd_chat::hiscomputers::look(&store, &status, fleetd_infra::time::now_epoch() as i64) {
+            Ok(0) => Outcome::Unchanged,
+            Ok(_) => Outcome::Changed,
+            Err(why) => Outcome::Failed(format!("his computers: {why}")),
+        }
     }
 }
 
@@ -326,6 +362,9 @@ impl fleetd_seats::seatevents::Seams for SeatEventsSeams {
     fn tell_go_on(&self, seat: &str) -> Result<bool, String> {
         self.roots.seats.tell_go_on(seat)
     }
+    fn resume(&self, seat: &str) -> Result<bool, String> {
+        self.roots.seats.resume_as_seat_events(seat)
+    }
 }
 
 const SEATEVENTS_PASS_EVERY_S: f64 = 300.0;
@@ -395,7 +434,7 @@ impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
     }
     fn arm(&self, seat: &str) -> String {
         let record = self.roots.seats.records().ok().and_then(|mut all| all.remove(seat)).unwrap_or_default();
-        fleetd_chat::beaconcensus::own_arm(&fleetd_chat::settings::Settings::new(&self.roots.global), &record, seat).said()
+        fleetd_chat::beaconcensus::own_arm(&fleetd_chat::settings::Settings::new(&self.roots.global), &record, seat).typed()
     }
     /// The first name in duty 2's paging order (the seat's register record through lead.rs `candidates`) that is not the
     /// seat itself: the same walk seat-events takes, so a rested lead is reached through its stand-in here too.
@@ -1782,6 +1821,15 @@ pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting, task
         })
         .map_err(|e| format!("duty 2 computer-use: {e}"))?;
     bones
+        .mount("timer:kernel:source:his-computers", Mount {
+            inputs: Vec::new(),
+            due_in: Some(HIS_COMPUTERS_LOOK),
+            at_start: true,
+            doc: "when the computers the owner writes from leave his network and return".into(),
+            body: Box::new(HisComputersSource { global: global.to_path_buf() }),
+        })
+        .map_err(|e| format!("duty 2 his-computers: {e}"))?;
+    bones
         .project("sessions", 2, Mount {
             inputs: Vec::new(),
             due_in: None,
@@ -1981,7 +2029,7 @@ mod tests {
 
     // danger: reached-people: a resting fleet lead's stand-in must not outrank the seats keeper, nor duplicate it.
     #[test]
-    fn seat_events_puts_keeper_before_rested_fleet_demomc_stand_in_and_dedups() {
+    fn seat_events_puts_keeper_before_rested_fleet_demonc_stand_in_and_dedups() {
         use fleetd_seats::seatevents::Seams as _;
         let global = scratch("seat-events-keeper-stand-in");
         let state_root = global.join("fleetd-front");
@@ -1999,11 +2047,11 @@ mod tests {
             serde_json::json!({"standin-lead": {}, "seat-keeper": {}, "other-lead": {}}).to_string(),
         )
         .unwrap();
-        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demomc");
+        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demonc");
         std::fs::create_dir_all(rest.parent().unwrap()).unwrap();
         std::fs::write(
             &rest,
-            serde_json::json!({"v": 1, "seat": "fleet-demomc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
+            serde_json::json!({"v": 1, "seat": "fleet-demonc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
         )
         .unwrap();
         let home = global.to_string_lossy().into_owned();
@@ -2016,7 +2064,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demomc", "alive.notifications": false}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demonc", "alive.notifications": false}).to_string(),
         )
         .unwrap();
         let roots = Roots {
@@ -2029,11 +2077,11 @@ mod tests {
         let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
         let seams = SeatEventsSeams { roots: roots.clone(), setting, reads: Vec::new(), progress: Value::Null };
 
-        // Fleet seat: keeper must precede fleet-demomc's live stand-in.
+        // Fleet seat: keeper must precede fleet-demonc's live stand-in.
         let fleet_rec = serde_json::json!({"project": "noteam"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper", "standin-lead"]);
 
-        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demomc's stand-in.
+        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demonc's stand-in.
         let other_rec = serde_json::json!({"project": "other", "room": "other"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-other", &other_rec), vec!["other-lead", "seat-keeper", "standin-lead"]);
 

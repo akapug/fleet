@@ -392,8 +392,9 @@ fn start_vm_boot(launch: Option<&Launch>, global: &Path, state_dir: &Path, relea
     start_run(launch, &run, state_dir, &repo, sha, now_secs)
 }
 
-// The 900 s timer leaves at least 45 minutes after the first eligible pass. One fixed
-// unit serializes all three walks, even across flips. This is not a public cut receipt.
+// The walks take the version's folder, not the running server, so they start on the version live now, one every
+// two hours at most: none of 129 versions stood two hours. One fixed unit serializes them. This is not a public
+// cut receipt.
 const WALKS: &str = "live Linux pack, stop and Remove it";
 
 fn live_walks(launch: Option<&Launch>, state: &Path, follower: &Path, dir: &Path, sha: &str, now: u64) -> Option<RunStart> {
@@ -412,10 +413,8 @@ fn live_walks(launch: Option<&Launch>, state: &Path, follower: &Path, dir: &Path
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Some(Refused(format!("{}: {e}", receipt.display()))),
     }
-    // A flip in progress still has the previous release's timestamp.
-    let doc = read_regular(&follower.join(FOLLOWER_STATE_FILE)).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())?;
-    let at = parse_ts_u64(doc.get("last_flip_at"))?;
-    if at == 0 || now.saturating_sub(at) < 7200 || follow_link_sha(&follower.join(crate::release_follower::LIVE_LINK)).as_deref() != Some(sha)
+    let last = read_regular(&state.join("walks-run.json")).ok().and_then(|raw| serde_json::from_slice::<RunRecord>(&raw).ok());
+    if last.is_some_and(|r| r.sha != sha && now < r.at.saturating_add(7200)) || follow_link_sha(&follower.join(crate::release_follower::LIVE_LINK)).as_deref() != Some(sha)
         || read_regular(&follower.join(FOLLOWER_ACTIVATION_FILE)).map_or_else(|e| e.kind() != ErrorKind::NotFound, |raw| !matches!(serde_json::from_slice(&raw), Ok(Value::Null))) {
         return None;
     }
@@ -425,7 +424,7 @@ fn live_walks(launch: Option<&Launch>, state: &Path, follower: &Path, dir: &Path
     };
     let author = git_cmd(&repo, &["show", "-s", "--format=%H%n%B", sha], None, &[]).ok().filter(|ran| ran.ok())
         .and_then(|ran| crate::route_unit_install::parse_commit_author(&ran.out_text()).1);
-    let Some(author) = author.filter(|a| !a.starts_with('-')) else { return Some(Refused("no landing author for live walks".into())); };
+    let Some(author) = author.filter(|a| !a.starts_with('-')) else { return Some(Pending(format!("no {WALKS}: its commit names no landing author to tell"))); };
     let run = OwedRun {
         what: WALKS, unit: "fleet-release-live-walks".into(), record: "walks-run.json",
         words: vec!["python3".into(), "-I".into(), "scripts/release-live-walks".into(), "job".into(),

@@ -99,8 +99,9 @@ struct RecordingHost {
 impl fleetd_release::release_follower::Host for RecordingHost {
     fn run(&mut self, argv: &[String], _cwd: &Path) -> (i32, String) {
         self.calls.push(argv.to_vec());
+        if argv.iter().any(|a| a == "probe-cases") { return (0, fleetd_release::release_follower::probe_cases_json()); }
         if argv.iter().any(|a| a == "hook-certify") {
-            let deny = argv.last().is_some_and(|e| e.contains("find /"));
+            let deny = argv.last().is_some_and(|e| e.contains("hook-probe-x"));
             return (
                 0,
                 if deny {
@@ -131,7 +132,7 @@ fn the_tick_table_names_each_pass_at_most_once() {
     );
 }
 
-// danger: false-green: a pass by hand puts a release live, and the unit's journal, which the public release reads as the record
+// danger: release: a pass by hand puts a release live, and the unit's journal, which the public release reads as the record
 // of what was live, still names the one before.
 #[test]
 fn only_the_followers_own_unit_runs_the_pass_that_deploys() {
@@ -150,6 +151,15 @@ fn only_the_followers_own_unit_runs_the_pass_that_deploys() {
         assert_eq!(s.scratch.exists(), runs, "{unit:?}: {said}");
         assert_eq!((rc == 2, said.contains(&format!("systemctl --user start {own}"))), (!runs, !runs), "{unit:?}: {said}");
     }
+}
+
+#[test]
+fn the_followers_call_for_the_probe_cases_is_answered_as_it_is_made() {
+    let argv = fleetd_release::release_follower::probe_cases_argv("fleetd");
+    assert_eq!(argv[1..3], ["tick".to_owned(), "release".to_owned()]);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(super::release(&argv[3..], &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8_lossy(&out).trim(), fleetd_release::release_follower::probe_cases_json());
 }
 
 #[test]
@@ -569,4 +579,8 @@ fn a_day_of_test_growth_is_a_reading_list_and_a_day_under_zero_none() {
     let files: Vec<String> = super::testsize_reading(&day(100)).into_iter().map(|f| f.0).collect();
     assert_eq!(files, ["b/t.rs", "a/t.rs"]);
     assert!(super::testsize_reading(&day(-40000)).is_empty());
+    let log = "@a1 land one\n\n9\t1\trust/crates/a/src/x.rs\n5\t0\tdocs/y.md\n-\t-\tdocs/z.png\n@b2 land two\n\n3\t4\trust/crates/a/tests/x.rs\n900\t0\trust/vendor/v.rs\n@c3 land three\n\n2\t0\trust/crates/a/src/x.rs\n";
+    let said = super::testsize_folder(log).unwrap();
+    assert!(said.contains("rust/crates/a, +9 lines net") && said.ends_with("\n  +8 lines  a1 land one\n  +2 lines  c3 land three"), "{said}");
+    assert_eq!(super::testsize_folder("@a1 land one\n\n1\t4\ta/x.rs\n"), None, "a day that shrank names nobody");
 }

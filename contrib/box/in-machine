@@ -1,0 +1,22 @@
+#!/bin/bash
+# Run CMD with a docker of its own, inside fab's small virtual machine:
+#   fab test --require probe=own-kernel --require docker=socket --cores 4 --memory-gb 12 -- own-kernel -r -- contrib/box/in-machine CMD...
+# This docker lives in the machine and ends with it. It is not the node's. Its programs are the node's: docker=socket
+# places the job on a node that has them.
+set -eu
+d=$(mktemp -d /tmp/box-docker.XXXXXX)
+# The machine's files belong to the job's user, and docker needs root's own: a file system in memory.
+mnt() { setpriv --nnp mount -t tmpfs -o "mode=$1" box "$2"; }
+mnt 711 "$d"
+names=$(cat /etc/resolv.conf)
+mnt 755 /run
+rm -f /etc/resolv.conf; printf '%s\n' "$names" >/etc/resolv.conf
+export DOCKER_HOST=unix://$d/sock
+dockerd --data-root "$d/data" --exec-root "$d/exec" --pidfile "$d/pid" -H "$DOCKER_HOST" \
+  --storage-driver overlay2 --feature containerd-snapshotter=false --iptables=false --ip6tables=false --bridge=none >"$d/log" 2>&1 &
+for _ in $(seq 60); do docker version >/dev/null 2>&1 && break; sleep 0.5; done
+docker version --format 'docker {{.Server.Version}}' || { tail -40 "$d/log"; exit 1; }
+rc=0; "$@" || rc=$?
+docker ps -aq | xargs -r docker rm -f >/dev/null
+kill "$(cat "$d/pid")"; wait || true
+exit $rc

@@ -499,7 +499,12 @@ impl Watch {
     fn ask_keeper(&self, seat: &str) -> (bool, String) {
         match self.duty.keeper() {
             Some(keeper) => keeper(seat),
-            None => (true, format!("no beacon keeper is bound; by hand: fleet seat type {seat} --text 'arm your inbox beacon now: fleet chat wait --seat {seat} --replace --follow'")),
+            None => {
+                let record = self.duty.seat_register().get_map(seat).ok().flatten();
+                let arm = crate::wake::waiters::seat_arm(self.duty.fleet_global(), record.as_ref(), seat);
+                let said = if arm.by_hook { "fleet chat read".to_owned() } else { format!("arm your inbox beacon now: {}", arm.call) };
+                (true, format!("no beacon keeper is bound; by hand: fleet seat type {seat} --text '{said}'"))
+            }
         }
     }
 
@@ -628,7 +633,7 @@ fn ask_over(asks: &Map<String, Value>, book: &Map<String, Value>, gone: &BTreeMa
     }
     let mut said = Vec::with_capacity(signs.len());
     for key in &signs {
-        said.push(format!("{key} since {}", hm(*gone.get(key)?)));
+        said.push(format!("{key} since {}", fleetd_infra::time::clock_hm(*gone.get(key)?)));
     }
     Some(format!("bones: every sign this ask names is gone ({})", said.join(", ")))
 }
@@ -647,12 +652,6 @@ fn named_in(text: &str) -> Vec<String> {
             }
         })
         .collect()
-}
-
-/// `HH:MMZ` UTC of an epoch second, as the ack's why says since when a sign went.
-fn hm(epoch: f64) -> String {
-    fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0)
-        .map_or_else(|| "?".into(), |t| format!("{}Z", &t.format_utc_seconds()[11..16]))
 }
 
 impl Pass for Watch {

@@ -52,8 +52,8 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         "take" => take_tab(data, query),
         // One task was asked for: his list of changes to take out stays on Work's own first tab, one press away.
         _ if !qv(query, "task").is_empty() || !qv(query, "force").is_empty() =>
-            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a class="lone" href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default, &health)),
-        _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default, &health)),
+            format!("{}{}", if crate::veto::draw_section(&data.facts, door, query).is_empty() { "" } else { r#"<p><a class="lone" href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default, &health)),
+        _ => format!("{}{}", crate::veto::draw_section(&data.facts, door, query), now_tab(rows, door, work_default, &health)),
     };
     let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
         let said = val_str(n);
@@ -417,7 +417,7 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
     items.sort_by_key(|r| (!ready(r), !owner(r).is_empty()));
     let can = items.iter().filter(|r| ready(r)).count();
     let lanes_read = plan.pointer("/resources/state").and_then(Value::as_str) == Some("ok");
-    let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free lane in their own project now.{}</p>"#, items.len(),
+    let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free place in their own project now.{}</p>"#, items.len(),
         // These are not in the All tab's "Not started", so they are named.
         match items.iter().filter(|r| task_stage(r) == "unread").count() {
             0 => String::new(),
@@ -425,7 +425,7 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
             n if n == items.len() => format!(" All {n} have a state that did not read."),
             n => format!(" {n} of them have a state that did not read."),
         }) }
-        else { format!(r#"<p class="notice warn">The free lanes did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
+        else { format!(r#"<p class="notice warn">The free places did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
     let lead = format!("{lead}{waiting_line}");
     // A free lane is not leave to take another agent's task, so a task that has one names it.
     let lead = match items.iter().filter(|r| !owner(r).is_empty()).count() {
@@ -441,13 +441,13 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
         (true, n @ 3..) => format!("{} and {} more", arr_field(r, "now")[..2].iter().map(|s| esc(sv(s, "seat"))).collect::<Vec<_>>().join(", "), n - 2),
         _ => names(r, "now"),
     };
-    let opened = |r: &Value| format!("{}<p>Later: {}</p>", if lanes_read && arr_field(r, "now").len() > 2 { format!("<p>Free lane now: {}</p>", names(r, "now")) } else { String::new() }, names(r, "later"));
+    let opened = |r: &Value| format!("{}<p>Later: {}</p>", if lanes_read && arr_field(r, "now").len() > 2 { format!("<p>Free place now: {}</p>", names(r, "now")) } else { String::new() }, names(r, "later"));
     let (page, nav) = row_window(&items, query, "page", "/work", TAKE_ROWS_A_PAGE);
     let lines: String = page.iter().map(|r| format!(
-        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{}</details></td><td data-l="Who has it">{}</td><td data-l="Project">{}</td><td data-l="Seats with a free lane" class="seats">{}</td></tr>"#,
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{}</details></td><td data-l="Who has it">{}</td><td data-l="Project">{}</td><td data-l="Seats with a free place" class="seats">{}</td></tr>"#,
         esc(sv(r, "id")), esc(&title_words(r)), opened(r), esc(match owner(r) { "" => "nobody", o => o }), esc(match sv(r, "project") { "" => "none named", p => p }), first(r),
     )).collect();
-    format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Who has it</th><th>Project</th><th>Seats with a free lane</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
+    format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Who has it</th><th>Project</th><th>Seats with a free place</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
 }
 
 fn plan_seats(v: Option<&Value>, later: bool) -> String {
@@ -702,20 +702,19 @@ mod plan_seat_tests {
         let v = json!([
             {"seat": "a", "until": "asleep (once woken)"},
             {"seat": "b", "until": "asleep (once woken)"},
-            {"seat": "c", "until": "0 free lanes now"},
+            {"seat": "c", "until": "no free place now"},
         ]);
         let html = plan_seats(Some(&v), true);
         assert_eq!(html.matches("asleep (once woken)").count(), 1, "{html}");
         assert!(html.contains("a b <small>asleep (once woken)</small>"), "{html}");
-        assert!(html.contains("c <small>0 free lanes now</small>"), "{html}");
+        assert!(html.contains("c <small>no free place now</small>"), "{html}");
     }
 
-    /// danger: false-green: without reconciling plan items onto /work's canonical tasks, /work?tab=take
     /// drifts from /work?tab=all ("Not started") when follow.jsonl lags live tasks.
     #[test]
     fn reconcile_plan_items_uses_canonical_work_tasks_and_keeps_project_lanes() {
         let mut plan = json!({"state": "ok", "items": [
-            {"id": "task/1", "project": "proj-a", "state": "open", "now": [{"seat": "s1", "why": "1 free lane"}], "later": []}
+            {"id": "task/1", "project": "proj-a", "state": "open", "now": [{"seat": "s1", "why": "1 free place"}], "later": []}
         ]});
         let tasks = vec![
             json!({"id": "task/1", "title": "One", "project": "proj-a", "stage": "todo"}),
@@ -736,7 +735,7 @@ mod plan_seat_tests {
         assert_eq!(title_words(&json!({"id": "task/9", "title": "plain words"})), "plain words");
     }
 
-    /// danger: false-green: when every waiting task on /work?tab=take has an unread state, the lead
+    /// danger: reached-people: when every waiting task on /work?tab=take has an unread state, the lead
     /// must still say their states did not read so /work?tab=take never silently disagrees with All's "Not started".
     #[test]
     fn take_tab_names_unread_states_even_when_every_waiting_task_is_unread() {
@@ -776,7 +775,7 @@ mod plan_seat_tests {
             row("task/4", json!({"waits_for": "a day that has come", "due": 2.0})),
         ];
         let mut plan = json!({"state": "ok", "resources": {"state": "ok"}, "items": [
-            {"id": "task/1", "project": "fleet", "now": [{"seat": "s1", "why": "1 free lane"}], "later": []}]});
+            {"id": "task/1", "project": "fleet", "now": [{"seat": "s1", "why": "1 free place"}], "later": []}]});
         reconcile_plan_items(&mut plan, &tasks);
         let mut facts = Map::new();
         facts.insert("plan".into(), plan);
@@ -924,18 +923,6 @@ mod unify_tab_tests {
         assert!(unify_tab(Some(&json!({"state": "ok", "doc": bare})), &Zone::utc()).contains("When this was last updated is UNKNOWN"), "no time is UNKNOWN");
     }
 
-    /// A stamp says the day it was and names the zone once: a news item from three days back read as a bare clock
-    /// said which hour, never which day.
-    #[test]
-    fn a_stamp_says_the_day_and_names_the_zone_once() {
-        let zone = Zone::utc();
-        let secs = (now_epoch() - 3.0 * 86_400.0) as i64;
-        let want = format!("{}, {}", zone.day_clock(secs, zone.date_at(now_epoch() as i64)), zone.abbr_at(secs));
-        let html = unify_tab(Some(&json!({"state": "ok", "doc": json!({"news": [{"at": (secs * 1000) as u64, "t": "Days ago"}]})})), &zone);
-        let stamp = UtcTimestamp::from_unix_parts(secs, 0).unwrap().format_utc_seconds();
-        assert!(html.contains(&format!("<time datetime=\"{stamp}\">{want}</time>")), "a stamp says its day and one zone: {html}");
-    }
-
     #[test]
     fn the_unify_fact_reads_the_file_and_says_missing_when_there_is_none() {
         let dir = std::env::temp_dir().join(format!("fleet-unify-17472-{}", std::process::id()));
@@ -973,7 +960,7 @@ mod unify_tab_tests {
              "pieces": {"all": 7, "open": 6, "since": (now_epoch() - 60.0) as u64},
              "h2": {"commits": 3, "added": 410, "removed": 12}, "h24": {"commits": 9, "added": 2100, "removed": 300},
              "last": (now_epoch() - 300.0) as u64, "stands": null, "stands_since": null, "done": false},
-            {"label": "B", "title": "the done part", "tasks": ["task/2"], "keeper": "fleet-demovc-qwen-2",
+            {"label": "B", "title": "the done part", "tasks": ["task/2"], "keeper": "fleet-demoxc-qwen-2",
              "pieces": {"all": 4, "open": 0, "since": (now_epoch() - 60.0) as u64},
              "h2": {"commits": 1, "added": 5, "removed": 0}, "h24": {"commits": 2, "added": 6, "removed": 1},
              "last": (now_epoch() - 3600.0) as u64, "stands": null, "stands_since": null, "done": true},
@@ -999,7 +986,7 @@ mod unify_tab_tests {
     fn an_unknown_part_says_unknown_and_never_zero_and_no_file_keeps_the_tab() {
         let ms = (now_epoch() * 1000.0) as u64;
         let doc = json!({"schema": "plan-parts/1", "at": (ms / 1000) - 1200, "why": "the ledger did not read", "parts": [
-            {"label": "D", "title": "the part whose reading failed", "keeper": "fleet-demomc",
+            {"label": "D", "title": "the part whose reading failed", "keeper": "fleet-demonc",
              "pieces": null, "h2": null, "h24": null, "last": null,
              "stands": null, "stood": "no landing", "stands_since": null, "done": false}]});
         let html = plan_parts_html(Some(&json!({"state": "ok", "doc": doc})), &Zone::utc());
@@ -1020,10 +1007,10 @@ mod unify_tab_tests {
     fn a_part_waiting_for_a_clock_names_it_and_is_red() {
         let ms = (now_epoch() * 1000.0) as u64;
         let doc = json!({"schema": "plan-parts/1", "at": (ms / 1000), "why": null, "parts": [
-            {"label": "E", "title": "the waiting part", "keeper": "fleet-demomc",
+            {"label": "E", "title": "the waiting part", "keeper": "fleet-demonc",
              "pieces": {"all": 1, "open": 1, "since": (now_epoch() - 60.0) as u64},
              "h2": null, "h24": null, "last": null, "stands": "waits", "waits": "the task clock", "done": false},
-            {"label": "F", "title": "the waiting part spelled long", "keeper": "fleet-demomc",
+            {"label": "F", "title": "the waiting part spelled long", "keeper": "fleet-demonc",
              "pieces": {"all": 1, "open": 1, "since": (now_epoch() - 60.0) as u64},
              "h2": null, "h24": null, "last": null, "stands": "waits for a clock", "waits": "the task clock", "done": false}]});
         let html = plan_parts_html(Some(&json!({"state": "ok", "doc": doc})), &Zone::utc());

@@ -1064,7 +1064,6 @@ mod tests {
         assert_eq!(said(&run("/srv/one/fabd", "b6d6cd1fb7e8", 53, ""), &green), None, "nothing but what green says too is no words");
     }
 
-    /// danger: false-green: blanking must collapse run-specific volatile tokens (temp paths, hex addresses, UUIDs, hex SHAs, pid/port/host:port, durations, timestamps, panic thread IDs) while keeping bare numbers and distinct failure words apart
     #[test]
     fn blank_failure_line_collapses_numbers_shas_and_temp_paths_without_blurring_distinct_causes() {
         let a = blank_failure_line("sh: 0: cannot open /tmp/fabd-1000/t-0550fc7868/tmp.hYBZ9RKWnv/t/scripts/build-fleetc.sh at 30c1e797c3 (job_e4311ddc3f8a8cb28c01b5cc)");

@@ -8,6 +8,7 @@ pub(crate) mod checks;
 pub mod graph;
 pub mod land;
 pub(crate) mod picture;
+pub mod private_lists;
 pub mod project;
 pub mod public_copy;
 pub mod scrub;
@@ -190,7 +191,7 @@ impl ExportManifest {
     }
 
     pub fn estate_allowed_set(&self) -> BTreeSet<String> {
-        self.estate_names_allowed.iter().map(|e| e.name.trim().to_ascii_lowercase()).collect()
+        self.estate_names_allowed.iter().map(|e| e.name.trim().to_lowercase()).collect()
     }
 }
 

@@ -68,17 +68,17 @@ fn unit_identity_tell_reaches_the_integrators_dm_or_the_alerts_room() {
     let global = mk("dm");
     std::fs::write(
         global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
     super::unit_identity_tell(&global, "unit x.service posts with no bound key", "unit-identity-check/x.service/1")
         .expect("the tell posts");
     let store = fleetd_chat::store::resolve_chat_store(&global, None);
-    let room = fleetd_chat::store::dm_room("fleet-demomc");
+    let room = fleetd_chat::store::dm_room("fleet-demonc");
     let dm = fleetd_chat::read::read_room_all(&store, &room).unwrap_or_default();
     assert_eq!(dm.len(), 1, "one row in the integrator's DM lane: {dm:?}");
     let text = dm[0].text.as_deref().unwrap_or_default();
-    assert!(text.starts_with("@fleet-demomc "), "DM machine row must be addressed to the seat: {text:?}");
+    assert!(text.starts_with("@fleet-demonc "), "DM machine row must be addressed to the seat: {text:?}");
     assert!(text.contains("x.service posts with no bound key"), "{text:?}");
     let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
     assert!(alerts.is_empty(), "no row may leak into alerts while an integrator is named: {alerts:?}");
@@ -112,7 +112,7 @@ fn unit_identity_check_names_planted_unit_once_without_repo_or_python() {
     // Deliberately NO release.follow.repo in settings.json: the release binary must not need a git checkout or python3.
     std::fs::write(
         global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
 
@@ -178,7 +178,7 @@ fn unit_identity_check_names_planted_unit_once_without_repo_or_python() {
     };
 
     let store = fleetd_chat::store::resolve_chat_store(&global, None);
-    let dm = fleetd_chat::store::dm_room("fleet-demomc");
+    let dm = fleetd_chat::store::dm_room("fleet-demonc");
 
     // Pass 1: names both planted-nightly.service and planted-gate@seat1.service together in ONE row, never auto-enrols.
     let (out1, err1) = run_pass(1_798_156_800.0);
@@ -271,7 +271,7 @@ fn unit_identity_check_names_planted_unit_once_without_repo_or_python() {
     std::fs::write(fail_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat"), "not-a-dir").unwrap();
     std::fs::write(
         fail_global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
     let two_rows: Vec<crate::unit_identity::DailyRow> = [("fail-a.service", "fp-a"), ("fail-b.service", "fp-b")]
@@ -307,7 +307,7 @@ fn unit_identity_check_names_planted_unit_once_without_repo_or_python() {
     std::fs::create_dir_all(cap_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
     std::fs::write(
         cap_global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
     let many_rows: Vec<crate::unit_identity::DailyRow> = (0..43)
@@ -372,7 +372,7 @@ fn unit_identity_multi_exec_start_batch_units_do_not_repost_daily() {
     std::fs::create_dir_all(&unit_dir).unwrap();
     std::fs::write(
         global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
     let script_a = tmp.join("a.sh");
@@ -395,7 +395,7 @@ fn unit_identity_multi_exec_start_batch_units_do_not_repost_daily() {
     };
 
     let store = fleetd_chat::store::resolve_chat_store(&global, None);
-    let dm = fleetd_chat::store::dm_room("fleet-demomc");
+    let dm = fleetd_chat::store::dm_room("fleet-demonc");
 
     let all_refused = |units: &[&str]| -> Result<std::collections::BTreeMap<String, u64>, String> {
         Ok(units.iter().map(|u| ((*u).to_owned(), 1u64)).collect())
@@ -438,7 +438,7 @@ fn unit_identity_note_with_zero_refused_stays_silent_and_rings_when_refused() {
     std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
     std::fs::write(
         global.join("settings.json"),
-        serde_json::json!({"seats.integrator_seat": "fleet-demomc"}).to_string(),
+        serde_json::json!({"seats.integrator_seat": "fleet-demonc"}).to_string(),
     )
     .unwrap();
     let rows = vec![crate::unit_identity::DailyRow {
@@ -449,7 +449,7 @@ fn unit_identity_note_with_zero_refused_stays_silent_and_rings_when_refused() {
         enrol: "fleet unit enrol landed-a-card.service --name landed-a-card.service --apply".into(),
     }];
     let store = fleetd_chat::store::resolve_chat_store(&global, None);
-    let dm = fleetd_chat::store::dm_room("fleet-demomc");
+    let dm = fleetd_chat::store::dm_room("fleet-demonc");
 
     // Day 1: 0 refused calls -> stay silent (no DM), record in unit-identity-named.json.
     let (mut out1, mut err1) = (Vec::new(), Vec::new());

@@ -241,9 +241,7 @@ pub struct PageCache {
     pub(crate) census: Kept<crate::estate_readers::Census>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
+use fleetd_infra::heap::locked as lock;
 
 fn key_matches(key: &str, wanted: &BTreeSet<&str>) -> bool {
     wanted.iter().any(|k| key == *k || key.strip_prefix(*k).is_some_and(|r| r.starts_with(':')))
@@ -1076,6 +1074,7 @@ struct MetricsState {
     walks: VecDeque<(f64, String)>,
     overweight: BTreeMap<String, BTreeMap<String, OverBudgetEntry>>,
     reads: BTreeMap<String, PageReads>,
+    opens: BTreeMap<String, f64>,
 }
 
 /// Windowed warm samples for one page, separating cold, start-grace warmup, and expired draws.
@@ -1104,12 +1103,11 @@ impl PageMetrics {
                 all_timings: VecDeque::new(), cold_ms: BTreeMap::new(),
                 samples: BTreeMap::new(), walks: VecDeque::new(), overweight: BTreeMap::new(),
                 reads: BTreeMap::new(),
+                opens: BTreeMap::new(),
             }),
             listener_refusals: AtomicU64::new(0),
         }
     }
-
-    pub fn started_at_s(&self) -> f64 { lock(&self.state).started_at_s }
 
     pub fn note_page_wall(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool, cold_fill: bool) {
         self.note_page_wall_at(key, spent_ms, queued_ms, gauge, now_unix_s(), cold_fill);
@@ -1129,6 +1127,16 @@ impl PageMetrics {
             st.cold_ms.insert(key.to_owned(), round1(spent_ms));
             st.samples.entry(key.to_owned()).or_default();
         }
+    }
+
+    /// Seconds since a person last opened this page, `None` where it was never opened.
+    pub fn page_open_age_s(&self, key: &str) -> Option<f64> {
+        lock(&self.state).opens.get(key).copied().map(|at| (now_unix_s() - at).max(0.0))
+    }
+
+    /// Note one person's own open of `page` at `at_s`, the one place that says someone is standing at it.
+    pub fn note_page_open(&self, key: &str, at_s: f64) {
+        lock(&self.state).opens.insert(key.to_owned(), at_s);
     }
 
     pub fn note_page_read(&self, key: &str, read: Option<u64>) {
@@ -1862,7 +1870,7 @@ mod held_bytes_tests {
     #[test]
     fn cold_fill_draws_are_counted_apart_from_warm_samples() {
         let metrics = PageMetrics::new(64);
-        let started = metrics.started_at_s();
+        let started = fleetd_infra::time::now_epoch();
         let settings = ConsoleSettings { page_start_grace_s: 0.0, page_window_s: 1800.0, ..Default::default() };
         // First-ever draw -> cold_ms; then warm draws 26,26,26,330; then one cold-fill draw at 700.
         metrics.note_page_wall_at("whispers", 5000.0, Some(0.0), false, started, true);

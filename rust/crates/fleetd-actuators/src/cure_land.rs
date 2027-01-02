@@ -156,8 +156,8 @@ pub(crate) fn may_take(home: &FireHome, setting: &Setting, logs: &[PathBuf]) -> 
     }
 }
 
-/// How a patch that was taken came in: its lane, its commit of main, and the row for who reads it.
-pub(crate) type Came = (String, String, Option<(String, String)>);
+/// How a patch that was taken came in: its lane and its commit of main.
+pub(crate) type Came = (String, String);
 
 /// The patch that this seat took: proven again on main as it stands, and handed in as that seat's own landing. in_the_way: what
 /// has come up since it was offered, asked before the proof and again before the door. Err is why it is not in.
@@ -169,7 +169,7 @@ pub(crate) fn taken(case: &Case<'_>, by: &str, sha: &str, in_the_way: &dyn Fn() 
     if events.iter().any(|e| e.kind == "entering") {
         // A restart cut it between the door and its answer: the engine's log says whether it is in, and nothing is handed in twice.
         let there = logs.iter().filter_map(|path| told(path, None).ok().flatten()).find_map(|log| landing(&lane, &log.rows).map(|l| l.place.commit.as_str().to_owned())); // fail-open-allow: one that does not read shows no landing, and he is told to look
-        return there.map(|main| (lane.clone(), main, None)).ok_or_else(|| format!("it was handed in as {lane} and its answer was lost: look at main before you hand it in"));
+        return there.map(|main| (lane.clone(), main)).ok_or_else(|| format!("it was handed in as {lane} and its answer was lost: look at main before you hand it in"));
     }
     let clear = || may_take(home, setting, logs).and_then(|()| in_the_way().map_or(Ok(()), Err));
     clear()?;
@@ -179,7 +179,6 @@ pub(crate) fn taken(case: &Case<'_>, by: &str, sha: &str, in_the_way: &dyn Fn() 
     if fleetd_infra::crypto::sha256_hex(&patch) != sha {
         return Err("the patch there now is not the one you were shown".into());
     }
-    let patch = String::from_utf8_lossy(&patch).into_owned();
     let main = main_now(logs).ok_or("main as it stands does not read")?;
     let head = main.1.clone();
     let on_tip = patched(&repo, &red.tip, &file, &files).and_then(|tree| made(&repo, &tree, &red.tip))?;
@@ -199,15 +198,8 @@ pub(crate) fn taken(case: &Case<'_>, by: &str, sha: &str, in_the_way: &dyn Fn() 
     clear()?;
     let project = project(case)?.name;
     let ask = EnterAsk { project: &project, from: &repo, commit: &commit, branch: &lane, by, wait: DOOR };
-    let (main, reader) = hand_in(home, id, fab, &entered_row(Class::Taken, &lane, &commit, id), &ask)?;
-    let reader = reader.map(|seat| {
-        let text = format!(
-            "[ACT] @{seat} read this now: {main} landed as {lane}: a patch of the local model for a red of main, taken by @{by} with one word and proven on {on} ({}). The red: {}. The patch is its commit {commit}. Right: fleet land unread clean {commit}. Wrong: fleet land unread fix {commit} COMMIT WHY, or fleet land undo {lane} WHY; either stops this way in.\n\u{60}\u{60}\u{60}diff\n{}\u{60}\u{60}\u{60}",
-            run_name(&ran.job), red.ids.join(", "), cap(&patch, 4000)
-        );
-        (seat, text)
-    });
-    Ok((lane, main, reader))
+    let (main, _) = hand_in(home, id, fab, &entered_row(Class::Taken, &lane, &commit, id), &ask)?;
+    Ok((lane, main))
 }
 
 pub(crate) fn cured_without(case: &Case<'_>) -> Option<String> {

@@ -130,7 +130,7 @@ fn a_running_seats_changed_home_is_left_and_the_seat_told_once_with_the_command(
     assert_eq!(refused[0], refused[1], "one key, whatever release is live");
 }
 
-// danger: stuck: a home held by a watch of its seat that never ends would stay old for ever with nobody told; moved under
+// danger: reached-people: a home held by a watch of its seat that never ends would stay old for ever with nobody told; moved under
 // that seat's build instead, it would lose the build's files; and not looked at again, it would stay old once the build ended.
 #[test]
 fn a_running_seats_home_its_own_process_holds_is_left_and_the_seat_told_once_which_one() {
@@ -185,7 +185,6 @@ fn a_home_another_running_seat_lives_in_is_left_alone_until_that_seat_ends() {
     assert_eq!((rc, git(&home, &["rev-parse", "HEAD"])), (0, git(&env.root.join("trunk"), &["rev-parse", "main"])), "{said}");
 }
 
-// danger: stuck: an always-on seat never starts anew, so a start's refresh never runs and its changed files sit for ever
 // with nobody told; said at every look it would fill its inbox, and said to a seat whose home holds nothing it would be noise.
 #[test]
 fn a_home_that_waits_over_a_day_is_told_once_a_day_with_what_it_holds() {
@@ -220,10 +219,10 @@ fn a_home_that_waits_over_a_day_is_told_once_a_day_with_what_it_holds() {
     assert_eq!(git(&home, &["rev-parse", "HEAD"]), was, "nothing moved under it");
 }
 
-// danger: stuck: the daily telling read every registered home at every look of the seat waker, four or more git
-// calls each, though a seat hears its telling at most once a day; on the hub the look ran 13 s longer than on an
-// idle node. Cured by the record of the last look, by two homes a look, and by leaving a seat that does not run
-// alone.
+// danger: reached-people: the daily telling read every registered home at every look of the seat waker, four or
+// more git calls each, though a seat hears its telling at most once a day; on the hub the look ran 13 s longer
+// than on an idle node. Cured by the record of the last look, by two homes a look, and by leaving a seat that does
+// not run alone.
 #[test]
 fn the_daily_telling_judges_two_homes_a_look_and_nothing_between_two_tellings() {
     const SEATS: usize = 5;
@@ -322,7 +321,7 @@ fn the_daily_telling_judges_two_homes_a_look_and_nothing_between_two_tellings() 
     let _ = fs::remove_dir_all(&root);
 }
 
-// danger: stuck: dead seats with worktrees starve live seats in desk_waits_at forever while waking /proc and settings every 30 s.
+// danger: reached-people: dead seats with worktrees starve live seats in desk_waits_at forever while waking /proc and settings every 30 s.
 #[test]
 fn dead_seats_do_not_starve_live_seats_in_desk_waits_and_judged_survives_release() {
     let root = std::env::temp_dir().join(format!("t14093-desk-starve-{}", std::process::id()));
@@ -410,7 +409,7 @@ fn dead_seats_do_not_starve_live_seats_in_desk_waits_and_judged_survives_release
     let _ = fs::remove_dir_all(&root);
 }
 
-/// danger: stuck: archived and desired_down seats stay unjudged forever in desk_waits_at, forcing a full /proc census walk on every 30s seat-wake tick (~1 GB/h, ~598ms/call)
+/// danger: reached-people: archived and desired_down seats stay unjudged forever in desk_waits_at, forcing a full /proc census walk on every 30s seat-wake tick (~1 GB/h, ~598ms/call)
 #[test]
 fn desk_waits_skips_archived_and_desired_down_seats_without_walking_census() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -664,7 +663,7 @@ fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
     for line in &all { eprintln!("{line}"); }
 }
 
-// danger: stuck: a running seat's home was judged once per release, so between two releases a clean one fell hundreds of
+// danger: release: a running seat's home was judged once per release, so between two releases a clean one fell hundreds of
 // commits behind while the seat went on working from it, and nothing looked again.
 #[test]
 fn a_running_seats_clean_home_past_the_limit_moves_between_two_releases() {

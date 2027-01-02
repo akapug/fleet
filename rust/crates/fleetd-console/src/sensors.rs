@@ -69,11 +69,7 @@ fn read_opt(path: &Path, max_bytes: u64, tail: bool) -> Result<OptBytes, String>
 }
 
 fn read_json_opt(path: &Path, max_bytes: usize) -> Result<Option<(Value, u64)>, String> {
-    match read_json_document(path, max_bytes) {
-        Ok(doc) => Ok(Some(doc)),
-        Err(ReadError::NotFound) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+    read_json_document(path, max_bytes).map(Some).or_else(|e| match e { ReadError::NotFound => Ok(None), e => Err(e.to_string()) })
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -591,7 +587,7 @@ fn own_posts(root: &Path, global: &Path, entry: &SeatEntry, scope: &Scope) -> Ve
     }
     let mut posts: Vec<(f64, Value)> = Vec::new();
     for room in rooms.into_iter().take(POST_ROOMS).filter(|room| scope.row_open(room, &entry.seat)) {
-        for row in crate::voice_lookups::recent_rows(&store, room, POST_ROWS) {
+        for row in crate::voice::room_watch::recent_rows(&store, room, POST_ROWS) {
             if row.get("from").and_then(Value::as_str) != Some(entry.seat.as_str()) { continue; }
             let Some(said) = row.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) else { continue };
             let at = row.get("ts").and_then(Value::as_str).and_then(fleetd_infra::time::parse_ts_epoch);
@@ -1248,7 +1244,6 @@ mod asked_speaker_tests {
         assert_eq!(seen, [("a program's line", Some("peer"), None, false), ("and the other one", Some("human"), None, false), ("Looking.", None, None, true), ("look at this", Some("human"), Some(1), false)]);
     }
 
-    /// danger: stuck: enrich_said reads 2 MiB per seat upfront, thrashing the 64 MiB console FILE_CACHE across 40+ seats on every /seats build
     #[test]
     fn enrich_said_uses_progressive_tail_instead_of_reading_2mib_upfront() {
         let root = std::env::temp_dir().join(format!("fleet-console-said-prog-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
@@ -1310,7 +1305,6 @@ mod asked_speaker_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: enrich_said pins 64K+256K raw tails (including raw .jsonl.zst bytes of asleep seats) into FILE_CACHE and reparses every unchanged seat on every /seats build
     #[cfg(target_os = "linux")]
     #[test]
     fn enrich_said_caches_settled_results_without_pinning_file_cache_and_invalidates_on_append() {

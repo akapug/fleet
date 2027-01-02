@@ -1,0 +1,20 @@
+#!/bin/bash
+# Orca runs the agents in place of tmux (BOX_WINDOWS=orca), and a person drops in with a browser. For a box with 1 GB to spare
+set -euo pipefail
+check() { orca-ide --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "tools/orca is written for x86_64, this is $(uname -m)" >&2; exit 1; }
+v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/stablyai/orca/releases/latest); v=${v##*/}
+from=https://github.com/stablyai/orca/releases/download/$v
+d=$(mktemp -d /tmp/box-tool.XXXXXX); cd "$d"
+get() { curl --proto '=https' --tlsv1.2 -fsSLO "$from/$1"; }
+get orca-server-linux-x64.tar.gz; get orca-server-sha256sums.txt
+grep ' [*]\?orca-server-linux-x64.tar.gz$' orca-server-sha256sums.txt | sha256sum -c -
+mkdir -p /opt/orca && tar xzf orca-server-linux-x64.tar.gz -C /opt/orca --strip-components 1
+# The page a browser gets comes only with the desktop program; of that one nothing else is kept.
+get orca-linux.AppImage; get latest-linux.yml
+[ "$(node -p 'require("crypto").createHash("sha512").update(require("fs").readFileSync("orca-linux.AppImage")).digest("base64")')" = "$(sed -n 's/^sha512: //p' latest-linux.yml)" ] || { echo "orca-linux.AppImage is not the file its maker names" >&2; exit 1; }
+chmod +x orca-linux.AppImage; ./orca-linux.AppImage --appimage-extract 'resources/app.asar.unpacked/out/renderer/*' >/dev/null
+mv squashfs-root/resources/app.asar.unpacked/out/renderer /opt/orca/out/renderer
+ln -sf /opt/orca/bin/orca-ide /usr/local/bin/orca-ide
+check

@@ -2,6 +2,7 @@ package fabclient
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -26,8 +27,6 @@ const (
 	gcUsage          = "usage: fab gc HOST [DAYS] [--client-root DIR] [--own-connection]\n" +
 		"a node's old refs, logs, results and idle targets; FAB_GC_DRY=1 says what it would do\n" +
 		"--own-connection uses a private gateway connection, never a shared master; it does not make GC dry"
-	killUsage      = "usage: fab kill [HOST] JOB_ID [--project P] [--key K] [--client-root DIR]"
-	artifactsUsage = "usage: fab artifacts [HOST] JOB_ID [--project P] [--client-root DIR]"
 )
 
 func validDMSeat(seat string) bool {
@@ -511,113 +510,23 @@ func cmdGC(args []string) int {
 	return 1
 }
 
-func cmdOldJobForm(verb, usage string, args []string) int {
-	if wantsHelpArg(args) {
-		fmt.Println(usage)
-		return 0
-	}
-	argv := append([]string(nil), args...)
-	var flags []string
-	for _, name := range []string{"--client-root", "--project", "--key", "--generation"} {
-		val, found, rest, err := takeFlag(argv, name)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
-			return 1
-		}
-		argv = rest
-		if found {
-			flags = append(flags, name, val)
-		}
-	}
-	_, argv = hasFlag(argv, "--json")
-	for _, w := range argv {
-		if strings.HasPrefix(w, "-") {
-			fmt.Fprintf(os.Stderr, "fab: unknown flag %q\n", w)
-			return 1
-		}
-	}
-	if len(argv) == 0 {
-		fmt.Fprintf(os.Stderr, "fab %s: name a job\n", verb)
+func printJSON(v any) int {
+	out, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fab: %v\n", err)
 		return 1
 	}
-	if len(argv) == 2 {
-		argv = argv[1:]
-	} else if len(argv) > 2 {
-		fmt.Fprintf(os.Stderr, "fab %s: unknown argument(s): %s\n", verb, strings.Join(argv, " "))
-		return 1
+	fmt.Println(string(out))
+	return 0
+}
+
+// dayClockZ prints an epoch second with its day, for a moment that may lie on another one.
+func dayClockZ(at int64) string { return time.Unix(at, 0).UTC().Format(time.RFC3339) }
+
+// dash prints a string field, "-" when absent or empty.
+func dash(v any) string {
+	if s := fabd.Str(v); s != "" {
+		return s
 	}
-	line := append(append([]string{verb}, argv...), flags...)
-	return cmdJob(line)
-}
-
-func cmdKill(args []string) int {
-	return cmdOldJobForm("cancel", killUsage, args)
-}
-
-func cmdArtifacts(args []string) int {
-	return cmdOldJobForm("artifacts", artifactsUsage, args)
-}
-
-const nodesRow = "%-12s %-4s %-7s %-6s %-7s %-7s %-12s %-7s %-5s %-24s %s\n"
-
-func renderNodes(nodes []any) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, nodesRow, "NODE", "UP", "THREADS", "LOAD", "MEM-GB", "DISK-GB", "HOT-ON", "TMP-GB", "JOBS", "HOLD", "ROLES")
-	for _, raw := range nodes {
-		row, _ := raw.(map[string]any)
-		nodeName := fabd.HoldNodeName(row)
-		if nodeName == "" {
-			nodeName = fabd.Str(row["name"])
-		}
-		if nodeName == "" {
-			nodeName = fabd.PyStr(row["node"])
-		}
-		late := fabd.Str(row["probe_state"]) == "LATE"
-		up := fabd.Truthy(row["up"])
-		upWord := "NO"
-		if late {
-			upWord = "LATE"
-		} else if up {
-			upWord = "yes"
-		}
-		last := fabd.Str(row["reason"])
-		switch {
-		case late:
-			last = fabd.PyStr(row["probe_pending_reason"])
-			if stale, ok := row["stale_s"]; ok {
-				last += fmt.Sprintf("; last observation age=%ds", fabd.NumInt(stale))
-			}
-		case up:
-			last = strings.Join(pyStrSlice(row["roles"]), ",")
-		}
-		threads := fabd.OrDash(row, "threads")
-		if threads == "-" {
-			threads = fabd.OrDash(row, "total_cores")
-		}
-		fmt.Fprintf(&b, nodesRow, nodeName, upWord, threads, fabd.OrDash(row, "load"),
-			fabd.MemoryGBWord(row), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
-			fabd.OrDash(row, "jobs"), fabd.HoldWord(row), last)
-		if fabd.Truthy(row["probe_pending"]) && !late {
-			fmt.Fprintf(&b, "  %s %s\n", nodeName, fabd.PyStr(row["probe_pending_reason"]))
-		}
-		if browsers, ok := row["browsers"]; up && ok && browsers != nil {
-			said := strings.Join(pyStrSlice(browsers), " ")
-			if said == "" {
-				said = "none"
-			}
-			fmt.Fprintf(&b, "  %s browsers: %s\n", nodeName, said)
-		}
-		if said := fabd.NoLayerLine(row); up && said != "" {
-			fmt.Fprintf(&b, "  %s %s\n", nodeName, said)
-		}
-		if volumes, ok := row["volumes"].([]any); up && ok && len(volumes) > 0 {
-			words := make([]string, 0, len(volumes))
-			for _, v := range volumes {
-				volume, _ := v.(map[string]any)
-				words = append(words, fabd.VolumeWord(volume))
-			}
-			fmt.Fprintf(&b, "  %s volumes: %s\n", nodeName, strings.Join(words, "; "))
-		}
-	}
-	return b.String()
+	return "-"
 }

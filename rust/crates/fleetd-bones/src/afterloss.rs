@@ -18,9 +18,7 @@ pub const TICK: &str = "timer:kernel:tick:after-only-loss";
 pub const MEMO: &str = "after-only-loss.json";
 const MEMO_MAX: u64 = 4 << 20;
 
-fn safe_duration_secs(secs: f64) -> Duration {
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+use fleetd_infra::time::safe_duration_secs;
 /// This front's `hook.stats` counters that are an answered call whose record was never written.
 pub const LOST: [&str; 4] = ["settle_evicted", "after_failed", "after_only_invalid", "after_only_failed"];
 

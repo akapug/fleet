@@ -277,6 +277,25 @@ func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 	}
 }
 
+func TestAToolOnlyTheNodeHasIsSent(t *testing.T) {
+	repo := byNameRepo(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if got := unrunnable(repo, "HEAD", []string{"cargo", "test"}); got != "" {
+		t.Errorf("cargo: %q", got)
+	}
+	if got := unrunnable(repo, "HEAD", []string{"suite"}); got == "" {
+		t.Error("a word that is no tool is still refused")
+	}
+}
+
 func TestCommitBeforeSeparatorSendsNoJob(t *testing.T) {
 	repo := makeGitRepo(t)
 	c := &canned{t: t, jobID: "job_head", project: "proj_env"}

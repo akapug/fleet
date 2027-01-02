@@ -228,42 +228,31 @@ pub(super) fn shell_is_readonly(global_dir: &Path, settings: &BTreeMap<String, V
 /// mark the turn mutated before execution so an interrupted tool (no PostToolUse/PostToolUseFailure) still triggers
 /// the turn-end `Stop` sweep. Fast-paths out with no command parsing when the turn is untracked or already mutated.
 pub fn note_tool_start(global_dir: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) {
-    let Some(sd) = payload_sd(global_dir, payload) else { return };
-    if !turn_clean(&sd) {
-        return;
-    }
-    let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    if PASSIVE_TOOLS.contains(&tool) || crate::hosted::EDIT_TOOLS.contains(&tool) {
-        return;
-    }
-    if (tool == "Bash" || tool == "Monitor") && shell_is_readonly(global_dir, settings, payload) {
-        return;
-    }
-    note_turn_mutated(&sd);
+    note_tool(global_dir, settings, payload, true);
 }
 
 /// PostToolUseFailure hook for turn-mutation tracking: a failed non-passive, non-readonly call (e.g. a shell command
 /// that wrote a file and exited non-zero, or a partially-applied edit) marks the turn mutated so `Stop` sweeps it.
 pub fn note_tool_failure(global_dir: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) {
+    note_tool(global_dir, settings, payload, false);
+}
+
+/// The one body behind [`note_tool_start`] (`skip_edit_tools`: `true`, an edit tool's own PreToolUse is left out, its
+/// PostToolUse/PostToolUseFailure observation covers it) and [`note_tool_failure`] (`false`, a failed call that wrote
+/// a file marks the turn).
+fn note_tool(global_dir: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, skip_edit_tools: bool) {
     let Some(sd) = payload_sd(global_dir, payload) else { return };
     if !turn_clean(&sd) {
         return;
     }
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    if PASSIVE_TOOLS.contains(&tool) {
+    if PASSIVE_TOOLS.contains(&tool) || (skip_edit_tools && crate::hosted::EDIT_TOOLS.contains(&tool)) {
         return;
     }
     if (tool == "Bash" || tool == "Monitor") && shell_is_readonly(global_dir, settings, payload) {
         return;
     }
     note_turn_mutated(&sd);
-}
-
-/// The PostToolUse observation: an edit tool's call records (session, path) into the worker's pending set. Called
-/// from the chain's PostToolUse arm on an Allow verdict — the settlement path has no caller environment, and the
-/// check must run under the seat's, so the snapshot is taken here where `environ` is in hand.
-pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, payload: &Map<String, Value>) {
-    observe_with(global_dir, front_root, settings, environ, payload, EditCheckOverrides::default());
 }
 
 pub fn observe_with(

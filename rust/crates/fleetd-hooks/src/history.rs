@@ -10,7 +10,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::fs::{open_no_follow, LockGuard};
@@ -63,9 +63,7 @@ fn prune_callers(callers: &mut BTreeMap<String, Caller>) {
     }
 }
 
-fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use fleetd_infra::heap::locked as hold;
 
 fn text<'a>(payload: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
@@ -686,6 +684,36 @@ pub fn case_window(ledger: &Path, window_s: f64, min_starts: usize, now_s: f64) 
     })
 }
 
+pub(super) fn run_beat(
+    ctx: &mut fleetd_bones::clock::Ctx,
+    file: &Path,
+    window_s: f64,
+    min: usize,
+    every: std::time::Duration,
+    last_sig: &mut Option<(u64, u64, u64)>,
+    case_window: fn(&Path, f64, usize, f64) -> Result<fleetd_bones::clock::CaseWindow, String>,
+) -> fleetd_bones::clock::Outcome {
+    ctx.wake_in(every);
+    let now_s = ctx
+        .now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    match case_window(file, window_s, min, now_s) {
+        Ok(w) => {
+            let sig = (w.seen, w.acted, w.unacted);
+            let changed = last_sig.replace(sig).is_some_and(|prev| prev != sig);
+            ctx.cases_window(w);
+            if changed {
+                fleetd_bones::clock::Outcome::Changed
+            } else {
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        Err(why) => fleetd_bones::clock::Outcome::Failed(why),
+    }
+}
+
 /// Resident beat pass for [`BEAT_JOB`], reporting `.state/start-history.jsonl` into `Ctx::cases_window`.
 pub struct BeatPass {
     ledger: PathBuf,
@@ -715,25 +743,7 @@ impl BeatPass {
 
 impl fleetd_bones::clock::Body for BeatPass {
     fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
-        ctx.wake_in(self.every);
-        let now_s = ctx
-            .now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        match case_window(&self.ledger, self.window_s, self.min_starts, now_s) {
-            Ok(w) => {
-                let sig = (w.seen, w.acted, w.unacted);
-                let changed = self.last_sig.replace(sig).is_some_and(|prev| prev != sig);
-                ctx.cases_window(w);
-                if changed {
-                    fleetd_bones::clock::Outcome::Changed
-                } else {
-                    fleetd_bones::clock::Outcome::Unchanged
-                }
-            }
-            Err(why) => fleetd_bones::clock::Outcome::Failed(why),
-        }
+        run_beat(ctx, &self.ledger, self.window_s, self.min_starts, self.every, &mut self.last_sig, case_window)
     }
 }
 

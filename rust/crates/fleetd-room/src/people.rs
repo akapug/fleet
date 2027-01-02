@@ -1,4 +1,4 @@
-//! One current, authenticated grant per person and scope. Channel rules still belong to [`crate::decide`].
+//! One current, authenticated grant per person and scope. Channel rules still belong to [`crate::CallContext::decide`].
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Person {
@@ -118,12 +118,12 @@ pub fn plan_allows(person: &Person, serves_others: bool) -> bool {
     serves_others || may(person, Right { to: To::RunAgent, of: Of::Computer })
 }
 
-/// May this caller call an agent, by the value of [`crate::WHO_MAY_CALL`]? The one answer: [`crate::decide`] lets a call
+/// May this caller call an agent, by the value of [`crate::WHO_MAY_CALL`]? The one answer: [`crate::CallContext::decide`] lets a call
 /// through by it, and whoever says beforehand who may (a page, a sign-in) asks the same. `admin`: by the home's own books.
 pub fn may_call(rule: &str, role: crate::Role, admin: bool, id: &str) -> bool {
     use crate::Role as R;
     match rule {
-        _ if role == R::Service => false,
+        _ if matches!(role, R::Service | R::Viewer) => false,
         "everyone" => true,
         "owner" => role == R::Owner,
         "members" => matches!(role, R::Owner | R::Member | R::Fleet),

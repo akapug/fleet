@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,8 +150,17 @@ enum Asked {
     Answered { out: String, err: String, exit: i32 },
     /// Nothing was evaluated: fleetc makes the whole call.
     Unsent,
-    /// Sent, and no usable answer: the code fleetc counts and judges it by.
-    Lost(String),
+    /// Sent, and no usable answer: the code fleetc counts and judges it by, and — when the loss was on the wire —
+    /// the one word saying how it ended (hand_over's FLEETC_HOOK_LOST).
+    Lost { code: String, word: Option<&'static str> },
+}
+
+fn loss_word(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out",
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => "closed",
+        _ => "unreadable",
+    }
 }
 
 fn left(until: Instant) -> std::io::Result<Duration> {
@@ -237,15 +247,17 @@ fn ask(line: &Line, payload: &[u8], began: Instant, killed: &AtomicBool) -> Aske
     };
     let greeted = hello();
     if killed.load(Ordering::Relaxed) {
-        return Asked::Lost("killed".to_owned());
+        return Asked::Lost { code: "killed".to_owned(), word: None };
     }
     let Ok(Some(mut stream)) = greeted else { return Asked::Unsent };
     let until = began + line.timeout;
     // From the first byte of the request the front may have evaluated it.
-    let Ok(answer) = send(&mut stream, &body, until).and_then(|()| receive(&mut stream, until)) else {
-        let code = if killed.load(Ordering::Relaxed) { "killed" } else { "call_failed" };
-        return Asked::Lost(code.to_owned());
-    };
+    let answer = send(&mut stream, &body, until).and_then(|()| receive(&mut stream, until));
+    if let Err(e) = answer {
+        let (code, word) = if killed.load(Ordering::Relaxed) { ("killed", None) } else { ("call_failed", Some(loss_word(&e))) };
+        return Asked::Lost { code: code.to_owned(), word };
+    }
+    let answer = answer.expect("checked above");
     let text = |key: &str| answer.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     match answer.get("ok").and_then(Value::as_bool) {
         Some(true) => {
@@ -259,21 +271,29 @@ fn ask(line: &Line, payload: &[u8], began: Instant, killed: &AtomicBool) -> Aske
             if shed || code == "work_saturated" || code == "unsupported_field" {
                 Asked::Unsent
             } else if code.is_empty() {
-                Asked::Lost("call_failed".to_owned())
+                Asked::Lost { code: "call_failed".to_owned(), word: None }
             } else {
-                Asked::Lost(code)
+                Asked::Lost { code, word: None }
             }
         }
-        None => Asked::Lost("call_failed".to_owned()),
+        None => Asked::Lost { code: "call_failed".to_owned(), word: None },
     }
 }
 
 /// fleetc makes the call, on the payload read here; its exit is the hook's.
-fn hand_over(fleetc: &str, args: &[String], lost: Option<&str>, payload: &[u8], began: Instant) -> i32 {
+fn hand_over(fleetc: &str, args: &[String], lost: Option<&str>, word: Option<&str>, payload: &[u8], began: Instant) -> i32 {
     let mut command = Command::new(fleetc);
     command.args(args).stdin(Stdio::piped());
     if let Some(code) = lost {
         command.args(["--lost", code]);
+        command.env("FLEETC_HOOK_WAITED_MS", began.elapsed().as_millis().to_string());
+        match word {
+            Some(word) => { command.env("FLEETC_HOOK_LOST", word); }
+            None => { command.env_remove("FLEETC_HOOK_LOST"); }
+        }
+    } else {
+        command.env_remove("FLEETC_HOOK_WAITED_MS");
+        command.env_remove("FLEETC_HOOK_LOST");
     }
     // The row's timeout has run since this call began, so what fleetc may wait for a stopped server is that much less.
     if let Some(room) = std::env::var(STOP_WAIT).ok().and_then(|ms| ms.parse::<u128>().ok()) {
@@ -295,6 +315,45 @@ fn hand_over(fleetc: &str, args: &[String], lost: Option<&str>, payload: &[u8], 
     }
 }
 
+/// A turn that began meanwhile (only a prompt's line names its source) would be shown as done by a late Stop, so none goes then.
+const TELL_ORCA: &str = r#"sleep 1; tail -c "+$3" "$2" 2>/dev/null | grep -q '"promptSource"' || printf %s "$1" | /bin/sh "$0""#;
+
+/// Claude Code asks no Stop hook on a turn that a tool call's answer ended, and Orca would show that agent at work for up
+/// to half an hour. So its own hook hears the Stop here: later than the tool call's own event, which would cancel it.
+/// `asked`: fleetc had the answer and runs this program for it, and names the agent's process.
+fn tell_orca(payload: &[u8], answer: &str, asked: bool) {
+    let ends = serde_json::from_str::<Value>(answer).is_ok_and(|a| a.get("continue") == Some(&Value::Bool(false)));
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    if !ends || !(set("ORCA_PANE_KEY") || set("ORCA_AGENT_PANE")) {
+        return;
+    }
+    let (Some(home), Ok(call)) = (std::env::var_os("HOME"), serde_json::from_slice::<Value>(payload)) else { return };
+    let script = Path::new(&home).join(".orca/agent-hooks/claude-hook.sh");
+    if call.get("hook_event_name").and_then(Value::as_str) != Some("PostToolUse") || !script.is_file() {
+        return;
+    }
+    let stop = json!({"session_id": call["session_id"], "transcript_path": call["transcript_path"], "cwd": call["cwd"],
+        "hook_event_name": "Stop", "stop_hook_active": false});
+    let transcript = call.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    let size = std::fs::metadata(transcript).map_or(0, |m| m.len()); // fail-open-allow: an unread transcript is read from its start
+    let agent = std::env::var("ORCA_HOOK_AGENT_PID").ok().filter(|_| asked).unwrap_or_else(|| std::os::unix::process::parent_id().to_string());
+    let started = Command::new("/bin/sh")
+        .args(["-c", TELL_ORCA])
+        .arg(script)
+        .arg(stop.to_string())
+        .arg(transcript)
+        .arg((size + 1).to_string())
+        .env("ORCA_HOOK_AGENT_PID", agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    if let Err(e) = started {
+        eprintln!("fleetc-hook: Orca was not told that the turn ended: {e}");
+    }
+}
+
 fn main() {
     let began = Instant::now();
     let args = fleetd_infra::argv::process_args();
@@ -308,6 +367,9 @@ fn main() {
         eprintln!("fleetc-hook: stdin: {e}");
         std::process::exit(2);
     }
+    if fleetc == "--turn-ended" {
+        return tell_orca(&payload, r#"{"continue":false}"#, true);
+    }
     // The signal the harness stops a hook with ends the wait it interrupts, and fleetc writes the call's row.
     let killed = fleetd_infra::signals::stop_ends_waits();
     let asked = line(fleetc, rest).map_or(Asked::Unsent, |line| ask(&line, &payload, began, killed));
@@ -316,10 +378,11 @@ fn main() {
             print!("{out}");
             eprint!("{err}");
             let _ = std::io::stdout().flush();
+            tell_orca(&payload, &out, false);
             exit
         }
-        Asked::Unsent => hand_over(fleetc, rest, None, &payload, began),
-        Asked::Lost(code) => hand_over(fleetc, rest, Some(&code), &payload, began),
+        Asked::Unsent => hand_over(fleetc, rest, None, None, &payload, began),
+        Asked::Lost { code, word } => hand_over(fleetc, rest, Some(&code), word, &payload, began),
     };
     std::process::exit(exit);
 }

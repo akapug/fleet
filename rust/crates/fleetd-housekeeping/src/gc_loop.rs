@@ -1156,6 +1156,13 @@ const PASS_EVERY_S: i64 = 3600;
                         }
                         out.extra.insert("landed".into(), self.landed_doc(std::mem::take(&mut got.landed), got.landed_unread, now));
                         out.extra.insert("pushed".into(), json!(got.pushed));
+                        if let Some(mode) = got.dirty_rescue_mode {
+                            out.extra.insert("dirty_rescue".into(), json!({
+                                "mode": mode,
+                                "candidates": got.dirty_rescue_candidates,
+                                "rescued": got.dirty_rescue_rescued,
+                            }));
+                        }
                         if let Some(max_def) = got.status_deferred_max_passes {
                             out.extra.insert("status_deferred_max_passes".into(), json!(max_def));
                         }
@@ -1271,10 +1278,6 @@ const PASS_EVERY_S: i64 = 3600;
         let ran = at("ran_at").filter(|ran| now - ran < MAX_SKIP_S)?;
         let said = fleetd_infra::time::UtcTimestamp::from_unix_parts(ran as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
         Some(format!("inputs unchanged since {said}"))
-    }
-
-    pub fn run_pass(&self, steps: &[String], apply: bool, post: bool, idle_days: Option<f64>, reap: &crate::gc_trash::Opts) -> Vec<StepOutcome> {
-        self.run_pass_with(steps, apply, post, true, idle_days, reap)
     }
 
     /// Run one pass; `explicit = false` honors scheduled-pass auto-apply guards (`gcloop.retention_auto_apply`,
@@ -1394,7 +1397,7 @@ const PASS_EVERY_S: i64 = 3600;
                     };
                     if let Some(Value::Object(rec)) = sm.get_mut(step.as_str()) {
                         rec.insert("last_ok".into(), last_ok);
-                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending", "devin_stores", "config_read"] {
+                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "dirty_rescue", "slices", "ending", "devin_stores", "config_read"] {
                             if let Some(value) = got.extra.get(key) {
                                 rec.insert(key.into(), value.clone());
                             }
@@ -1428,6 +1431,7 @@ const PASS_EVERY_S: i64 = 3600;
                 self.announce_failing(&settings, &state, done_at);
                 self.tell_owners(&settings, &state);
                 self.tell_setters(&settings, &state);
+                self.tell_unlanded(&settings, &mut state);
                 if let Some(cpu_rec) = self.announce_cpu_budget(&settings, &outcomes) {
                     state.insert("last_cpu_alarm".into(), cpu_rec);
                 }
@@ -1638,6 +1642,73 @@ const PASS_EVERY_S: i64 = 3600;
             // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
             |r, text| post(r, text),
         );
+
+        let rescued_rows: Vec<Value> = rec
+            .get("dirty_rescue")
+            .and_then(|d| d.get("rescued"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !rescued_rows.is_empty() {
+            let rescued_by_pin: BTreeMap<String, &Value> = rescued_rows
+                .iter()
+                .filter_map(|r| {
+                    let pin = word(r, "pin");
+                    (!pin.is_empty()).then_some((pin, r))
+                })
+                .collect();
+            let rescued_items: Vec<(String, fleetd_bones::say::Still)> = rescued_by_pin
+                .keys()
+                .map(|p| (p.clone(), fleetd_bones::say::Still::once(now)))
+                .collect();
+            let _ = say.say_group(
+                "gc.rescued",
+                rescued_items,
+                room,
+                |_, due| {
+                    let parts: Vec<String> = due
+                        .iter()
+                        .filter_map(|d| {
+                            let r = rescued_by_pin.get(&d.about)?;
+                            let (seat, branch, pin, restore) =
+                                (word(r, "seat"), word(r, "branch"), word(r, "pin"), word(r, "restore"));
+                            let who = if seat.is_empty() { "no seat on record".to_owned() } else { format!("@{seat}") };
+                            let label = if branch.is_empty() { word(r, "path") } else { branch };
+                            let how = if restore.is_empty() { pin } else { restore };
+                            Some(format!("{who}: {label} -> {how}"))
+                        })
+                        .collect();
+                    (!parts.is_empty()).then(|| format!(
+                        "[FYI] {} landed dirty room(s) rescued to local pins before trash (never pushed): {}",
+                        parts.len(),
+                        parts.join("; ")
+                    ))
+                },
+                // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
+                |r, text| post(r, text),
+            );
+        }
+    }
+
+    fn tell_unlanded(&self, settings: &Settings, state: &mut Map<String, Value>) {
+        let Some(post) = self.post.as_ref() else { return };
+        let repos = match crate::gc_work::repos(settings, &self.global, &self.fab_global) {
+            Ok(repos) => repos.roots,
+            Err(_) => return,
+        };
+        if repos.is_empty() {
+            return;
+        }
+        let now = crate::unix_now_f64();
+        let last = state.get("unlanded_ask_at").and_then(valid_stamp).unwrap_or(0.0);
+        if now - last < 3600.0 {
+            return;
+        }
+        state.insert("unlanded_ask_at".into(), json!(now));
+        let got = crate::gc_lanes::pass(&repos, &self.global, now, &self.say_book(), &|room, text| post(room, text));
+        for (at, why) in &got.unread {
+            eprintln!("work-gc: the finished lanes of {at} were not read: {why}");
+        }
     }
 
     fn tell_setters(&self, _settings: &Settings, state: &Map<String, Value>) {
@@ -1724,6 +1795,17 @@ fn evict_proven(proven: &ProvenLedgers, path: &Path) {
     proven.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
 }
 
+/// What a failed verify does to the proven entry.
+fn distrust_seal(proven: &ProvenLedgers, path: &Path) {
+    if matches!(path.try_exists(), Ok(false)) {
+        evict_proven(proven, path);
+        return;
+    }
+    if let Some(entry) = proven.lock().unwrap_or_else(|e| e.into_inner()).get_mut(path) {
+        entry.full_verified_at = 0.0;
+    }
+}
+
 fn store_proven(proven: &ProvenLedgers, path: &Path, entry: ProvenLedger) {
     let mut guard = proven.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.contains_key(path) && guard.len() >= PROVEN_CACHE_MAX {
@@ -1734,10 +1816,7 @@ fn store_proven(proven: &ProvenLedgers, path: &Path, entry: ProvenLedger) {
     guard.insert(path.to_path_buf(), entry);
 }
 
-/// Verify one chained ledger, resuming from its in-memory proven `(dev, ino, offset, seal)` when inside
-/// `full_verify_s` and `!force_full`, or rehashing cold from byte 0 (`fleetd_tasks::chain::verify`) when due,
-/// forced, or whenever `chain::extend` cannot extend the prefix cleanly. Under `<path>.lock` when `lock_wait` asks
-/// for the writers' lock. A ledger not written yet verifies empty.
+/// Verify one chained ledger, resuming from its in-memory proven `(dev, ino, offset, seal)` when inside `full_verify_s` and `!force_full`, or rehashing cold from byte 0 (`fleetd_tasks::chain::verify`) when due, forced, or whenever `chain::extend` cannot extend the prefix cleanly.
 fn verify_ledger(
     path: &Path,
     lock_wait: Option<Duration>,
@@ -1761,7 +1840,7 @@ fn verify_ledger(
             return Ok(VerifyMode::Cold);
         }
         Err(e) => {
-            evict_proven(proven, path);
+            distrust_seal(proven, path);
             return Err(crate::py_os_error(&e, Some(&path.to_string_lossy())));
         }
     };
@@ -1778,7 +1857,7 @@ fn verify_ledger(
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        evict_proven(proven, path);
+                        distrust_seal(proven, path);
                         return Err(e);
                     }
                 }
@@ -1793,7 +1872,7 @@ fn verify_ledger(
             Ok(VerifyMode::Cold)
         }
         Err(e) => {
-            evict_proven(proven, path);
+            distrust_seal(proven, path);
             Err(e)
         }
     }
@@ -2576,7 +2655,7 @@ mod tests {
         std::fs::write(&alarm_path, "{corrupt-alarm").unwrap();
 
         let home = GcHome::under(&global, &chat_dir, &state_root);
-        let outcomes = home.run_pass(&["work-reap".into()], true, false, None, &crate::gc_trash::Opts::default());
+        let outcomes = home.run_pass_with(&["work-reap".into()], true, false, true, None, &crate::gc_trash::Opts::default());
 
         let paged_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let paged_ref = std::sync::Arc::clone(&paged_calls);
@@ -2647,5 +2726,53 @@ mod tests {
         assert!(state["steps"]["work-gc"].get("told").is_none(), "bespoke told mark must be deleted from gcloop state");
         assert!(home.say_book().episode("gc.pushed", "lane/normal").is_some_and(|e| e.sent == 1));
         assert!(home.say_book().episode("gc.orphan", "lane/orphan").is_some_and(|e| e.sent == 1));
+    }
+
+    #[test]
+    fn tell_owners_announces_rescued_dirty_rooms_once() {
+        let tmp = TmpHome::new("tell-owners-rescued");
+        let global = tmp.0.join(".fleet/_global");
+        let state_root = global.join("fleetd-front");
+        let chat_dir = state_root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{}"#).unwrap();
+
+        let posted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let posted_ref = Arc::clone(&posted);
+        let mut home = GcHome::under(&global, &chat_dir, &state_root);
+        home.post = Some(Arc::new(move |room, text| {
+            posted_ref.lock().unwrap().push((room.to_owned(), text.to_owned()));
+            Ok(())
+        }));
+        let settings = Settings::load(&global);
+        let pin = "refs/rescue/dirty/my-lane/0123456789abcdef0123456789abcdef01234567";
+        let state = serde_json::json!({
+            "steps": {
+                "work-gc": {
+                    "dirty_rescue": {
+                        "mode": "on",
+                        "candidates": [],
+                        "rescued": [{
+                            "path": "/tmp/repo-wt/my-lane",
+                            "branch": "lane/my-lane",
+                            "seat": "seat-builder",
+                            "pin": pin,
+                            "commit": "0123456789abcdef0123456789abcdef01234567",
+                            "restore": format!("git -C /tmp/repo show {pin}")
+                        }]
+                    }
+                }
+            }
+        }).as_object().unwrap().clone();
+
+        home.tell_owners(&settings, &state);
+        home.tell_owners(&settings, &state);
+
+        let msgs = posted.lock().unwrap();
+        assert_eq!(msgs.len(), 1, "rescued dirty room must be announced exactly once: {msgs:?}");
+        assert!(msgs[0].1.contains("@seat-builder"));
+        assert!(msgs[0].1.contains(pin));
+        assert!(msgs[0].1.contains("never pushed"));
+        assert!(home.say_book().episode("gc.rescued", pin).is_some_and(|e| e.sent == 1));
     }
 }

@@ -20,6 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fleetd_infra::fs::plain_file_name as valid_log_name;
 use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::{json, Value};
 
@@ -248,10 +249,6 @@ impl Answers {
         PROXY_LOG_NAME.to_owned()
     }
 
-    fn valid_log_name(name: &str) -> bool {
-        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-    }
-
     pub fn log_path(&self, seat: &str) -> PathBuf {
         self.seats_dir.join(seat).join(self.log_name())
     }
@@ -294,7 +291,7 @@ impl Answers {
             return;
         }
         let log = self.log_name();
-        let cursor = if Self::valid_log_name(&log) {
+        let cursor = if valid_log_name(&log) {
             match std::fs::symlink_metadata(dir.join(log)) {
                 Ok(st) if st.file_type().is_file() => Cursor { ino: Some(st.ino()), offset: st.len(), partial: Vec::new() },
                 _ => Cursor::default(),
@@ -397,7 +394,7 @@ impl Answers {
 
     /// Feed the seat's new whole lines to its judge. -> whether bytes remain past this read's bound.
     fn drain(&mut self, seat: &str, now: f64, host: &mut dyn Host) -> bool {
-        if !fleetd_infra::seat_name::valid_registered_name(seat) || !Self::valid_log_name(&self.log_name()) {
+        if !fleetd_infra::seat_name::valid_registered_name(seat) || !valid_log_name(&self.log_name()) {
             return false;
         }
         let Some(mut cursor) = self.cursors.get(seat).cloned() else { return false };
@@ -640,7 +637,7 @@ mod tests {
         }
     }
 
-    // danger: stuck: with the watch budget spent no descriptor wakes the poll, and a dead upstream is never restarted.
+    // danger: money: with the watch budget spent no descriptor wakes the poll, and a dead upstream is never restarted.
     #[test]
     fn a_follower_that_looks_by_time_still_reads_its_logs() {
         let tmp = TempDir::new("by-time");

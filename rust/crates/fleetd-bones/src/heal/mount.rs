@@ -1,6 +1,10 @@
+//! The presence reader resolves the measured checkout, which only duty 4 names: `timer:kernel:deferred:heal`
+//! (heal/sources.rs) mounts it on the clock's first pass once `bind_measured` lands, and the projection reads presence
+//! through its fold's state. The store door is the caller's (`Door`); with none bound a rule's proposal asks the lead
+//! to read it.
 
 use super::sources::{self, Look};
-use super::{bar_owner, bar_window, describe, g, head, hm, judge, over_bar, BarOwner, Fold, HealNow, HealSettings, Row, BAR, HOUR, PREFIX, UNMEASURED_FILE};
+use super::{describe, head, judge, Fold, HealNow, HealSettings, Row, HOUR, PREFIX, UNMEASURED_FILE};
 use crate::bnw::Tell;
 use crate::clock::{add_system_time, hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{secs, Answer, Breach, Obligation, State};
@@ -35,9 +39,7 @@ const TAILS: [&str; 2] = [
 const MAX_POSTED: usize = 256;
 const RECORD_MAX_BYTES: u64 = 4 << 20;
 
-fn safe_duration_secs(secs: f64) -> Duration {
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+use fleetd_infra::time::safe_duration_secs;
 
 fn tails() -> Vec<Input> {
     TAILS.iter()
@@ -155,7 +157,7 @@ impl Heal {
                 continue;
             }
             let prop = proposal(&row, entries.as_ref(), &self.door);
-            let text = format!("{}. {prop}.{}", describe(&row), pointers(&row));
+            let text = format!("{}. {prop}.", describe(&row));
             // The query line is the evidence AND the act: when the evidence alone fills the 300-char why, the act is kept.
             let why = if text.chars().count() <= 300 { text.clone() } else { head(&prop, 300) };
             let (fold, s, item) = (Arc::clone(&self.fold), Arc::clone(&self.now), row.item.clone());
@@ -201,85 +203,12 @@ impl Heal {
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
-
-    fn bar_key(&self, now: f64) -> Option<String> {
-        let (rows, _) = over_bar(&hold(&self.fold), now, &self.s());
-        let start = bar_window(now, self.s().drift_bar_window_days).0 as i64;
-        let key = rows.iter().map(|r| format!("{}@{start}", r.item)).collect::<Vec<_>>().join("|");
-        (!key.is_empty()).then(|| format!("{key}|g{}", self.generation()))
-    }
-
-    fn bar_fire(&self, at: std::time::SystemTime) -> Result<(), String> {
-        let now = secs(at);
-        let presence = hold(&self.fold).presence.clone();
-        let (rows, end) = over_bar(&hold(&self.fold), now, &self.s());
-        let start = bar_window(now, self.s().drift_bar_window_days).0 as i64;
-        let mut failed = Vec::new();
-        for row in rows {
-            let oid = format!("{BAR}{}@{start}", row.item);
-            if self.opener.held(&oid).is_some() {
-                continue;
-            }
-            let (owner, why_owner) = match bar_owner(&row.item, presence.as_deref()) {
-                BarOwner::Pending => continue, // its file is not read at the running commit yet: page the right seat next pass
-                BarOwner::Seat { seat, why } => (Some(seat), why),
-                BarOwner::None => (None, None),
-            };
-            let seat = owner.or_else(|| self.lead_seat());
-            let owner_said = match &seat {
-                Some(s) => format!("@{s}"),
-                None => "unowned".into(),
-            };
-            let why_said = why_owner.map_or(String::new(), |w| format!(" ({w})"));
-            let text = format!(
-                "{} red on drift {} times in the {}d window to {} (heal.drift_bar.fires {}); owner {}{}. A drift red is a test \
-                 that went red and was fixed by editing only tests or manifests, so the fix changed no product code: fix the \
-                 stem or the test, or say why it stays. fleet q heal",
-                row.item,
-                row.drift,
-                g(self.s().drift_bar_window_days),
-                hm(Some(end)),
-                self.s().drift_bar_fires,
-                owner_said,
-                why_said
-            );
-            let (fold, item) = (Arc::clone(&self.fold), row.item.clone());
-            let ob = Obligation {
-                id: oid.clone(),
-                owner: seat.clone().unwrap_or_else(|| "unowned".into()),
-                deadline: at,
-                remedy: "drift-bar-page".into(),
-                args: json!({"seat": seat, "item": row.item, "drift": row.drift, "window_end": end, "text": text}),
-                why: head(&text, 300),
-                keep_breached: false,
-                revisable: None,
-                inputs: Vec::new(),
-                discharge: Box::new(move |at| {
-                    if secs(at) >= end {
-                        return Ok(Some(format!("the drift-bar window closed at {}", hm(Some(end)))));
-                    }
-                    let presence = hold(&fold).presence.clone();
-                    let Some(presence) = &presence else { return Ok(None) };
-                    match presence.look(&item, None) {
-                        Look::Pending => Ok(None),
-                        Look::Gone(why) => Ok(Some(format!("{item} earned out: it is gone from the code that runs ({why})"))),
-                        _ => Ok(None),
-                    }
-                }),
-            };
-            if let Err(e) = self.opener.obligate(ob) {
-                failed.push(format!("{oid}: {e}"));
-            }
-        }
-        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
-    }
 }
 
 #[derive(Clone, Copy)]
 enum Which {
     Record,
     Unearned,
-    Bar,
 }
 
 struct Sub {
@@ -294,7 +223,6 @@ impl Body for Sub {
         let key = match self.which {
             Which::Record => self.heal.record_key(now),
             Which::Unearned => self.heal.unearned_key(now),
-            Which::Bar => self.heal.bar_key(now),
         };
         if key.is_none() || key == self.key {
             self.key = key;
@@ -304,14 +232,13 @@ impl Body for Sub {
         let fired = match self.which {
             Which::Record => self.heal.record_fire(now),
             Which::Unearned => self.heal.unearned_fire(ctx.now),
-            Which::Bar => self.heal.bar_fire(ctx.now),
         };
         fired.map_or_else(Outcome::Failed, |()| Outcome::Unchanged)
     }
 }
 
-/// Mount self-healing's three subscriptions and two remedies on `bones` (nothing while `heal.enabled` is off): `tell`
-/// carries the posts and pages, `lead` names the seat when `heal.lead_seat` is empty, `door` is the store proposals read.
+/// Mount self-healing's two subscriptions and one remedy on `bones` (nothing while `heal.enabled` is off): `tell`
+/// carries the posts, `lead` names the seat when `heal.lead_seat` is empty, `door` is the store proposals read.
 pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), String> {
     let Some(fold) = bones.healing().cloned() else { return Ok(()) };
     let (live, start) = (bones.live(), bones.settings().clone());
@@ -319,15 +246,6 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
     let record = bones.state_root().join(".state").join(UNMEASURED_FILE);
     let posted = Mutex::default();
     let heal = Arc::new(Heal { fold, now, lead, duties: bones.duties(), tell, door, opener: bones.opener(), posted, record });
-    let h = Arc::clone(&heal);
-    bones.remedy("drift-bar-page", true, Box::new(move |b: &Breach| {
-        let seat = b.args["seat"].as_str().map(str::to_owned);
-        let text = format!("[ACT] @{} bones drift bar: {}. Obligation {}", said(&seat), b.args["text"].as_str().unwrap_or(""), b.id);
-        match h.deliver(seat.as_deref(), &text, &format!("bones/{}", b.id)) {
-            Ok(()) => Answer::Done(format!("acted (paged {})", said(&seat))),
-            Err(why) => Answer::Retry { why: format!("UNKNOWN (page undelivered: {why})"), after: safe_duration_secs(h.s().page_retry_s) },
-        }
-    }))?;
     let h = Arc::clone(&heal);
     bones.remedy("heal-post", true, Box::new(move |b: &Breach| {
         let args = || (b.args["seat"].as_str().map(str::to_owned), b.args["text"].as_str().unwrap_or("").to_owned());
@@ -343,7 +261,6 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
     let subs = [
         ("unmeasured-record", Which::Record, "the not-measurable backlog, kept on disk as .state/heal-unmeasured.json"),
         ("unearned", Which::Unearned, "each unearned item opens unearned-check/<item> on the lead seat"),
-        ("drift-bar", Which::Bar, "a test past heal.drift_bar.fires in one window opens drift-bar/<test>@<window>"),
     ];
     for (name, which, doc) in subs {
         let body = Box::new(Sub { heal: Arc::clone(&heal), which, key: None });
@@ -352,17 +269,6 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
     let presence = sources::Presence::new();
     sources::mount_deferred(bones, presence, &heal.fold, &heal.now)?;
     Ok(())
-}
-
-fn pointers(row: &Row) -> String {
-    if row.kind != "check" {
-        return String::new();
-    }
-    let path = match row.item.split_once(':') {
-        Some((path, _)) => path.to_string(),
-        None => format!("{}.py", row.item.replace('.', "/")),
-    };
-    format!(" Who touched it: cv touched {path}.")
 }
 
 fn id_of(e: &Value) -> String {
@@ -385,10 +291,10 @@ fn proposal(row: &Row, entries: Option<&Entries>, door: &Door) -> String {
     if row.item == "pinned-lane" {
         return pinned_plan(row, entries, door);
     }
-    match row.kind {
-        "rule" => rule_plan(row, entries, door),
-        "refusal" => "ask: does this refusal protect anything outside the refused turn? narrow or remove it in a lane (guards are code)".into(),
-        _ => "ask the agents of the lanes that made and fixed it why it went red and the fix changed no product code, and fix the stem (the check or the manifest it reads); a check is never removed from here".into(),
+    if row.kind == "rule" {
+        rule_plan(row, entries, door)
+    } else {
+        "ask: does this refusal protect anything outside the refused turn? narrow or remove it in a lane (guards are code)".into()
     }
 }
 
@@ -487,8 +393,7 @@ mod tests {
         let fold: Fold = Arc::new(Mutex::new(super::super::HealState::default()));
         let mut s = HealSettings::from_values(&Map::new());
         s.max_open = 10;
-        s.check_drift_fires = 1;
-        s.check_real_max = 0;
+        s.rule_min_fires = 1;
         let heal = Heal {
             fold: Arc::clone(&fold),
             now: Arc::new(move || s.clone()),
@@ -500,11 +405,11 @@ mod tests {
             posted: Mutex::default(),
             record: root.join(".state").join(UNMEASURED_FILE),
         };
-        // Simulate 300 stale discharged entries already sitting in `posted`, then fire one new check.
+        // Simulate 300 stale discharged entries already sitting in `posted`, then fire one new rule.
         {
             let mut p = hold(&heal.posted);
             for i in 0..300 {
-                p.insert(format!("{PREFIX}old-check-{i}"), (Some("lead-a".into()), format!("old text {i}")));
+                p.insert(format!("{PREFIX}old-rule-{i}"), (Some("lead-a".into()), format!("old text {i}")));
             }
         }
         let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -512,10 +417,10 @@ mod tests {
         {
             let mut st = hold(&fold);
             st.apply(
-                "check.fixed",
+                "rule.label",
                 ts - 60.0,
                 "k-fresh",
-                &json!({"item": "fresh.check", "verdict": "DRIFT", "fires": 3}),
+                &json!({"rule": "store:fresh", "force": "whisper", "label": "ignored", "how": "MEASURED"}),
                 7.0,
             );
         }
@@ -547,8 +452,7 @@ mod hardening_w2_tests {
             let fold: Fold = Arc::new(Mutex::new(super::super::HealState::default()));
             let mut s = HealSettings::from_values(&Map::new());
             s.answer_hours = bad_hours;
-            s.check_drift_fires = 1;
-            s.check_real_max = 0;
+            s.rule_min_fires = 1;
             let heal = Heal {
                 fold: Arc::clone(&fold),
                 now: Arc::new(move || s.clone()),
@@ -563,10 +467,10 @@ mod hardening_w2_tests {
             let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
             let ts = secs(now);
             hold(&fold).apply(
-                "check.fixed",
+                "rule.label",
                 ts - 60.0,
                 "k-fresh",
-                &json!({"item": "fresh.check", "verdict": "DRIFT", "fires": 3}),
+                &json!({"rule": "store:fresh", "force": "whisper", "label": "ignored", "how": "MEASURED"}),
                 7.0,
             );
             let res = heal.unearned_fire(now);

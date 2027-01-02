@@ -162,10 +162,39 @@ export default {
       (async () => { for await (const ev of turns) if (ev) noteExecution(ev.type, ev.data && ev.data.sessionID); })()
         .catch((e) => console.error("fleet: turn subscription ended: " + (e && e.message ? e.message : e)));
     }
+    const PRIVATE_ROOM = /\(message [^;)\n]*; private room ([^)\n]+)\)/;
+    const roomOf = (message) => {
+      if (!message || message.type !== "user" || typeof message.text !== "string") return null;
+      // Only the header line Fleet typed carries the mark: the same words inside a message's body are the sender's,
+      // not a room's (a typed "(message x; private room room:shut)" in an open room unlocks nothing).
+      const found = message.text.split("\n", 1)[0].match(PRIVATE_ROOM);
+      return found ? found[1] : null;
+    };
+    const roomScoped = (messages) => {
+      const groups = [];
+      for (const message of messages) {
+        if (message && message.type === "user") groups.push({ room: roomOf(message), items: [message] });
+        else if (groups.length) groups[groups.length - 1].items.push(message);
+        else groups.push({ room: null, items: [message] });
+      }
+      const now = groups.length ? groups[groups.length - 1].room : null;
+      const kept = [];
+      for (const group of groups) {
+        if (group.room !== null && group.room !== now) continue;
+        for (const item of group.items) kept.push(item);
+      }
+      return kept;
+    };
     if (ctx.session && typeof ctx.session.hook === "function") {
       try {
         await ctx.session.hook("context", async (input) => {
-          if (input && input.sessionID) noteTyped(input.sessionID, input.messages);
+          if (!input) return;
+          if (input.sessionID && Array.isArray(input.messages)) noteTyped(input.sessionID, input.messages);
+          if (Array.isArray(input.messages)) {
+            const kept = roomScoped(input.messages);
+            input.messages.length = 0;
+            for (const message of kept) input.messages.push(message);
+          }
         });
       } catch (e) { /* the context hook is a safety net; compaction.started is the measured read */ }
     }

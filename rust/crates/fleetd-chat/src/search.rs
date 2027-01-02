@@ -290,13 +290,18 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     let targets: &[(String, PathBuf)] = match pinned_rooms {
         Some(rooms) => rooms,
         None => {
-            fallback_rooms = search_rooms(store, room).into_iter().map(|name| { let path = store.room_path(&name); (name, path) }).collect();
+            fallback_rooms = search_rooms(store, room).into_iter().map(|name| {
+                let path = crate::shared_rooms::effective_room_path(store, settings, &name);
+                (name, path)
+            }).collect();
             &fallback_rooms
         }
     };
     // A room named but with no log is a wrong name, not a search that found nothing.
+    // Match NotFound on symlink_metadata alone so a dangling symlink or unreadable directory still
+    // reaches open_regular / read_checked_room_live and reports its fault instead of claiming absent.
     if let Some(named) = room.filter(|r| !r.is_empty() && !slug(r).starts_with(DM_PREFIX)) {
-        if targets.iter().all(|(_, path)| !path.exists()) {
+        if targets.iter().all(|(_, path)| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)) {
             return (Vec::new(), vec![format!("fleet chat search: no live room {} has a log, so nothing was searched (`fleet chat rooms` lists them)", py_repr(&Value::String(named.to_string())))], 2);
         }
     }
@@ -373,15 +378,8 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     (lines, notes, 0)
 }
 
-/// The newest rows of the live rooms, at most `most`, oldest first, that hold every one of `words` wherever they stand in it.
-/// Private messages are not read, and a person's words are his own: they are read out to the owner. A room that is not reached before `deadline` is left out.
-pub fn newest_rows_holding(store: &ChatStore, settings: &Settings, words: &[&str], since_secs: i64, most: usize, deadline: Instant) -> Vec<String> {
-    let found = newest_holding(store, settings, &SearchWords::literal(words), Some(since_secs), most, deadline, &crate::viewer::Eyes::default()).0;
-    found.iter().map(|(_, room, row)| search_line(room, row, true, settings, true)).collect()
-}
-
-/// The rows of [`newest_rows_holding`], each with its time and room, of all time without `since_secs`; and whether
-/// `deadline` left something unread. Only what `by` may be shown is opened.
+/// The newest rows of the live rooms, at most `most`, that hold every one of `words` wherever they stand in it, each with its time and
+/// room, of all time without `since_secs`; and whether `deadline` left something unread. Only what `by` may be shown is opened.
 pub fn newest_holding(store: &ChatStore, settings: &Settings, words: &SearchWords, since_secs: Option<i64>, most: usize, deadline: Instant, by: &crate::viewer::Eyes) -> (Vec<(i64, String, Row)>, bool) {
     let cutoff = since_secs.map(|s| now_epoch() - s);
     let line_cap = store.scan_cap_bytes.max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
@@ -438,5 +436,44 @@ mod failopen_hardening_tests {
         let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, None, false, false, None, None, false);
         assert_eq!(code, 0);
         assert!(notes.iter().any(|n| n.contains("devnull (unreadable)")), "search_answer must report non-regular /dev/null as unreadable fault, got notes={notes:?}");
+    }
+
+    #[test]
+    fn search_answer_named_dangling_symlink_reports_unreadable_not_missing_room() {
+        let scratch = Scratch::new("dangling");
+        let store = scratch.store();
+        let settings = store.settings();
+        let target = scratch.0.join("does-not-exist.jsonl");
+        let link = store.room_path("broken");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let pinned = [("broken".to_string(), link)];
+        let (_lines, notes, code) = search_answer(&store, &settings, "needle", Some("broken"), Some(pinned.as_slice()), None, None, None, false, false, None, None, false);
+        assert_eq!(code, 0, "dangling symlink room must report unreadable fault rather than refusing as absent, got notes={notes:?}");
+        assert!(notes.iter().any(|n| n.contains("broken (unreadable)")), "expected unreadable fault for dangling symlink, got notes={notes:?}");
+    }
+
+    #[test]
+    fn search_answer_named_shared_room_without_pinned_rooms_finds_rows() {
+        let scratch = Scratch::new("shared-unpinned");
+        fs::write(scratch.0.join("global/settings.json"), r#"{"chat.shared_rooms":["alpha=acme"]}"#).unwrap();
+        let store = scratch.store();
+        let settings = store.settings();
+        let shared_path = crate::shared_rooms::effective_room_path(&store, &settings, "alpha");
+        fs::create_dir_all(shared_path.parent().unwrap()).unwrap();
+        let row = serde_json::json!({
+            "id": "m1",
+            "ts": "2026-12-28T18:00:00Z",
+            "from": "seat-a",
+            "room": "alpha",
+            "text": "hello shared-needle world"
+        });
+        fs::write(&shared_path, format!("{row}\n")).unwrap();
+        let (lines, notes, code) = search_answer(&store, &settings, "shared-needle", Some("alpha"), None, None, None, None, false, false, None, None, false);
+        assert_eq!(code, 0, "shared room without pinned_rooms must search shared log, got notes={notes:?}");
+        assert!(lines.iter().any(|l| l.contains("shared-needle")), "expected hit from shared room, got lines={lines:?} notes={notes:?}");
+
+        let (_lines, absent_notes, absent_code) = search_answer(&store, &settings, "needle", Some("zzznotaroom"), None, None, None, None, false, false, None, None, false);
+        assert_eq!(absent_code, 2, "truly absent room must still refuse with rc=2, got notes={absent_notes:?}");
+        assert!(absent_notes.iter().any(|n| n.contains("no live room 'zzznotaroom' has a log")), "got notes={absent_notes:?}");
     }
 }

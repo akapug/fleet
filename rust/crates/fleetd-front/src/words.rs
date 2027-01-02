@@ -61,8 +61,6 @@ impl Verbs {
 
     pub fn all(&self) -> impl Iterator<Item = &str> { self.owner.keys().map(String::as_str) }
 
-    pub fn len(&self) -> usize { self.owner.len() }
-    pub fn is_empty(&self) -> bool { self.owner.is_empty() }
 }
 
 pub fn begins(words: &[String], verb: &str) -> bool {
@@ -82,7 +80,7 @@ mod tests {
     fn the_ledger_reads_and_a_duty_map_wins_its_rows() {
         let verbs = Verbs::ledger();
         // A floor, for a ledger file or a section of it that is no longer read. A new verb needs no change here.
-        assert!(verbs.len() >= 423, "only {} verbs read", verbs.len());
+        assert!(verbs.owner.len() >= 423, "only {} verbs read", verbs.owner.len());
         assert_eq!(verbs.get("upgrades"), Some(13));
         assert_eq!(verbs.get("expert"), Some(2), "duty 2's map holds the expert library's verb");
         assert_eq!(verbs.get("team set"), Some(2), "duty 2's map holds the one team writer's seat verb");

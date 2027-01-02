@@ -5,7 +5,7 @@ use super::*;
 /// Only a slot the node's own reader finds leased by that job answers for it: a slot missing from the idle ones for
 /// any other reason once passed as leased, and the next job was charged 4 GiB for 54. The real reader over
 /// hand-made trees, to the charge placement makes; slot 1 is always idle at 51 GiB.
-// danger: stuck: jobs charged less than they write fill a node's disk, and every job on it fails or waits.
+// danger: reached-people: jobs charged less than they write fill a node's disk, and every job on it fails or waits.
 #[test]
 fn only_a_slot_its_node_names_a_live_holder_of_answers_for_a_job_not_read_yet() {
     let gib = 1u64 << 30;

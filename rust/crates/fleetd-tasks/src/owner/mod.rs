@@ -33,7 +33,7 @@ pub trait OwnerNotifier: Send + Sync {
 pub(crate) const INBOX_POINTER: &str = "these are the owner's to answer; your own open ones, his rulings on them and everything else waiting for you are in one list: fleet chat read --dm";
 pub(crate) const OWNER: &str = "owner";
 
-pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" --tried \"<what was tried without him, by which means, and what the search in our own history found>\"] [--kind owner-input|usage-reset] [--source S] [--due WHEN] [--asked-before \"<why his earlier words do not answer it>\"] | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.\n  --due WHEN is the day it is owed (NNs/NNm/NNh/NNd from now, or an ISO-8601 UTC time): the owner's page shows and sorts by it.\n  `add` prints what the owner's record holds near the ask and files the ask all the same; --asked-before records one line on why that does not answer it.\n  --tried is asked once, where the card reaches past his page into his hands or a yes on how we work: what the team tried by itself, by which means, and what the search in our own history found (the command and what it found).";
+pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" --tried \"<what was tried without him, by which means, and what the search in our own history found>\"] [--kind owner-input|usage-reset] [--source S] [--due WHEN] [--asked-before \"<why his earlier words do not answer it>\"] | try <the same words as add> | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.\n  --due WHEN is the day it is owed (NNs/NNm/NNh/NNd from now, or an ISO-8601 UTC time): the owner's page shows and sorts by it.\n  `add` prints what the owner's record holds near the ask and files the ask all the same; --asked-before records one line on why that does not answer it.\n  `try` has a newcomer (our own model) read the card as `add` does, prints what it says back, and files nothing.\n  --tried is asked once, where the card reaches past his page into his hands or a yes on how we work: what the team tried by itself, by which means, and what the search in our own history found (the command and what it found).";
 pub(crate) const DECIDE_USAGE: &str = "usage: fleet decide file <title...> [--where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" --tried \"<what was tried without him, by which means, and what the search in our own history found>\"] [--asker SEAT] [--ref R]... [--source S] [--asked-before \"<what is different this time>\"] [--for PROJECT [--right everyday|kept]]\n  --for names the project whose people a card is for; without it the card is the owner's alone. --right names what its answer needs: everyday, or kept for the owner; unnamed, a card about money, a sign-in, the public or a deletion is kept, and one that grants a setting always is.\n  A card enters the owner's page only with what to do, where, how long, and what happens if he does nothing; one missing is refused with the four shown filled in.\n  --tried is asked once, where the card reaches past his page into his hands or a yes on how we work: what the team tried by itself, by which means, and what the search in our own history found (the command and what it found).\n       fleet decide list [--open] [--json]\n       fleet decide show <id> [--json]\n       fleet decide verdict <id> <choice> [--comment TEXT...]\n       fleet decide deliver <id>\n       fleet decide comment <id> <text...>\n       fleet decide revise <id> [--rev N] [--where W] [--takes T] [--if-not N] [--tried T] [<new title...>]\n       fleet decide withdraw <id>... --because TEXT\n       fleet decide answer <id> <choice> [--comment TEXT...]\n       fleet decide board-sync\n  `withdraw` is the ASKER taking its own OPEN card back: it leaves the owner's page and the count, and its history stays in the ledger\n  with who, when and why (`show` prints it). No push and no DM. An answered card is refused, and so is a card carrying a goal's criteria.\n  Everything after --because is the reason. Each id is reported; exit 1 if any was refused.\n  `revise` is the ASKER's answer to a comment: the new body on stdin, in `file`'s grammar, replaces the card's body IN PLACE as the next\n  rev; only an open card, only its asker; `--rev` names the rev you read and refuses if the card has moved. What you do not name stays.\n  `answer` is the SEAT a card the OWNER filed names (`to`): its choice and comment are recorded on the card, its answer DMs him, and a\n  card a seat filed is never answered here (that one is his to rule on). Only that seat answers, and an answer stands.\n  `file` reads the CARD BODY on stdin (quoted heredoc): a phone-readable context paragraph, then option lines\n  `* <label> :: <one-line consequence>` (`*!` marks the recommended one; no option lines = an approve/reject card).\n  An option's TRAILING ` :: authorize settings set <key> <json>`, ` :: authorize settings add <key> <word>`,\n  ` :: authorize settings remove <key> <word>`, or ` :: authorize settings revert <key>` is a TYPED GRANT\n  (fleet/139): his press on that option writes the setting itself, as him, and then records the ruling, so no agent\n  writes after it (`revert` puts back the value that stood before; `add`/`remove` change one word of the live list and\n  leave the others, and the ruling names only words he ruled on); a refused write says why and leaves the card open:\n    *! Admit devinkimi :: lists it on the paid gate :: authorize settings set seat.paid_families_allowed [\"demomb\",\"devinkimi\"]\n    *! Allow push :: allows pushes to OWNER/REPO and later updates go out by themselves :: authorize settings add judge.outward_allowed OWNER/REPO\n    * Allow push once :: allows pushes to OWNER/REPO only until 2026-12-30T13:00:00Z :: authorize settings add judge.outward_allowed push:OWNER/REPO@2026-12-30T13:00:00Z\n  The owner answers on the WEB queue, files, edits, withdraws and dismisses there too, and gets one phone push per batch of cards\n  waiting on him; the CLI is never the owner's door, so `verdict` here always refuses.";
 
 const ASKS_FLAGS: FlagSpec = FlagSpec {
@@ -49,7 +49,7 @@ const DECIDE_FLAGS: FlagSpec = FlagSpec {
 
 fn asks_text_at(sub: &str) -> Option<usize> {
     match sub {
-        "add" => Some(0),
+        "add" | "try" => Some(0),
         "done" => Some(1),
         _ => None,
     }
@@ -240,7 +240,7 @@ pub(crate) fn writes(request: &serde_json::Map<String, Value>) -> bool {
     let word = request.get("args").and_then(|args| args.get(0)).and_then(Value::as_str);
     !matches!((request.get("verb").and_then(Value::as_str).unwrap_or(""), word),
         ("fleet decide" | "fab goal" | "fab dispatch", Some("list" | "show")) | ("fab dispatch", Some("triage" | "weekly" | "melds"))
-            | ("fleet asks", Some("list")) | ("fab goal", Some("history")) | ("fleet away", Some("status"))
+            | ("fleet asks", Some("list" | "try")) | ("fab goal", Some("history")) | ("fleet away", Some("status"))
             | ("fleet whoami", None) | ("fab projections", _))
 }
 
@@ -297,13 +297,7 @@ pub fn run(
     };
     let mut say = Say::default();
     if argv::asks_help(&args) {
-        say.out(
-            if verb == "fleet away" && args.first().is_some_and(|a| a == "census") {
-                posture::CENSUS_MOVED
-            } else {
-                usage
-            },
-        );
+        say.out(usage);
         if verb == "fab goal" {
             say.out(crate::goalcriteria::USAGE);
         }

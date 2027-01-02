@@ -1,6 +1,6 @@
 //! A room of another home comes over, in numbered parts, and can be written out again. The file is that home's dump,
 //! `{channels, messages, reactions, pins, read_marks, inbox_pending, ...}`: ids, authors, times, words, order
-//! (created_at, then id), who reacted, what was edited or deleted and how far each had read stay as they were.
+//! (see `order`), who reacted, what was edited or deleted and how far each had read stay as they were.
 //!
 //! [`split`] makes the parts. Each is one [`Op::Move`] and may come twice. From the first to the last the project takes
 //! no other writing and shows nothing of the move, and every open line stands before its first row; the last one opens its
@@ -56,6 +56,43 @@ pub enum Move {
     },
 }
 
+impl Waiting {
+    pub(super) fn bind(&self, agent: &Agent, now: u64) -> Work {
+        Work {
+            n: self.n,
+            message: self.message.clone(),
+            room_id: self.room_id.clone(),
+            agent_id: self.agent_id.clone(),
+            fleet_id: agent.fleet_id.clone(),
+            accepted: false,
+            at: now,
+            steps: 0,
+            back: self.asker.iter().cloned().collect(),
+        }
+    }
+}
+
+/// Late work belongs on the original question, not on a project-wide setup row.
+/// Project it only for the Fleet that actually owes it, after covering older history.
+pub(super) fn show_bound(project: &Project, caller: &Caller, row: &mut Entry) {
+    if row.said.kind != Kind::Message
+        || caller.visit.as_ref().is_some_and(|v| row.n <= v.after)
+    {
+        return;
+    }
+    let Some(kept) = &row.kept.carried else { return };
+    for pending in kept["inbox_pending"].as_array().into_iter().flatten() {
+        let Some(agent) = pending["agent_id"].as_str() else { continue };
+        let id = work_id(&row.id, agent);
+        let Some(work) = project.work.get(&id) else { continue };
+        if work.n == row.n && work.fleet_id == caller.id && work.agent_id == agent
+            && !row.adds.work.iter().any(|w| matches!(w, WorkItem::Queued { id: old, .. } if old == &id))
+        {
+            row.adds.work.push(WorkItem::Queued { id, agent_id: agent.to_owned() });
+        }
+    }
+}
+
 /// A move that stands open, as the project holds it.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Moving {
@@ -68,9 +105,11 @@ pub struct Moving {
     pub spans: Vec<(u64, u64)>,
     pub rooms: Vec<Room>,
     pub work: BTreeMap<String, Work>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, Waiting>,
     /// Room to person to the number read up to.
     pub reads: BTreeMap<String, BTreeMap<String, u64>>,
-    /// Time and id of the last message taken.
+    /// Ordering time (not necessarily creation time) and id of the last message taken.
     pub last: (u64, String),
     pub counts: BTreeMap<String, u64>,
     /// The tie of the last message taken.
@@ -151,10 +190,14 @@ fn texts(v: &Value) -> Vec<String> {
         .and_then(|t| serde_json::from_str(t).ok())
         .unwrap_or_default()
 }
-/// Time, then `tie`, then id. A row made here says its number as its `tie`: ids do not keep the order of one millisecond.
+/// Clock backsteps carry the previous high water separately from the real creation time.
+/// Local rows use their number as `tie`: ids do not keep the order of one millisecond.
 fn order(m: &Value) -> (u64, u64, &str) {
     (
-        m["created_at"].as_u64().unwrap_or(0),
+        m["order_at"]
+            .as_u64()
+            .or_else(|| m["created_at"].as_u64())
+            .unwrap_or(0),
         m["tie"].as_u64().unwrap_or(0),
         m["id"].as_str().unwrap_or(""),
     )
@@ -551,12 +594,16 @@ impl Rules<'_> {
                 return bad("a message without created_at");
             };
             check(id.len() <= WORD_MAX, "a message id is at most 200 bytes")?;
-            let tie = order(m).1;
+            let (order_at, tie, _) = order(m);
             check(
-                (at, tie, &id) > (moving.last.0, moving.last_tie, &moving.last.1),
-                "messages stand in the order of created_at, tie, then id, each once",
+                m.get("order_at").is_none() || order_at > at,
+                "order_at must follow created_at on a clock backstep",
             )?;
-            (moving.last, moving.last_tie) = ((at, id.clone()), tie);
+            check(
+                (order_at, tie, &id) > (moving.last.0, moving.last_tie, &moving.last.1),
+                "messages stand in the order of order_at or created_at, tie, then id, each once",
+            )?;
+            (moving.last, moving.last_tie) = ((order_at, id.clone()), tie);
             let author = word(m, "author_id", "a message").map_err(wrong)?;
             check(
                 !author.chars().any(breaks_a_line),
@@ -690,36 +737,44 @@ impl Rules<'_> {
 
             for owed in of("inbox_pending") {
                 let agent_id = word(owed, "agent_id", "an owed row").map_err(wrong)?;
-                let may = m["deleted_at"].is_null() && is_in(room, &agent_id);
-                let Some(agent) = agents.iter().find(|a| a.id == agent_id).filter(|_| may) else {
-                    *moving
-                        .counts
-                        .entry("owed_without_agent".into())
-                        .or_default() += 1;
+                let agent = agents.iter().find(|a| a.id == agent_id);
+                // Existing agents keep the original import rule. Never defer a malformed
+                // destination: it might name a real agent in a future roster.
+                let valid_destination = owed["channel_id"] == room_id
+                    && !blank(&agent_id) && agent_id.len() <= ID_MAX
+                    && !agent_id.chars().any(breaks_a_line);
+                if !m["deleted_at"].is_null() || !is_in(room, &agent_id)
+                    || (agent.is_none() && !valid_destination)
+                {
+                    *moving.counts.entry("owed_without_agent".into()).or_default() += 1;
                     continue;
-                };
-                let work_id = format!("w-{id}-{agent_id}");
-                row.adds.work.push(WorkItem::Queued {
-                    id: work_id.clone(),
-                    agent_id: agent_id.clone(),
-                });
-                let work = Work {
-                    n,
-                    message: id.clone(),
-                    room_id: room_id.clone(),
-                    agent_id,
-                    fleet_id: agent.fleet_id.clone(),
-                    accepted: false,
-                    // It waits here from now on.
-                    at: self.ask.now,
-                    steps: 0,
-                    back: vec![],
-                };
+                }
+                let key = work_id(&id, &agent_id);
                 check(
-                    moving.work.insert(work_id, work).is_none(),
+                    !moving.work.contains_key(&key) && !moving.waiting.contains_key(&key),
                     "the same work is owed twice",
                 )?;
-                *moving.counts.entry("owed".into()).or_default() += 1;
+                // A direct ask carries one bit, not a route. Both ends must still be the
+                // parties to this question, under the move's translated names.
+                let direct = owed["return_to_author"] == true && valid_destination
+                    && m["author_sort"] == "agent" && author != agent_id
+                    && !blank(&author) && author.len() <= ID_MAX && is_in(room, &author)
+                    && row.said.mentions.as_ref().is_some_and(|ids| ids.contains(&agent_id));
+                let question = Waiting {
+                    n, message: id.clone(), room_id: room_id.clone(), agent_id,
+                    asker: direct.then(|| author.clone()),
+                };
+                if let Some(agent) = agent {
+                    row.adds.work.push(WorkItem::Queued {
+                        id: key.clone(),
+                        agent_id: question.agent_id.clone(),
+                    });
+                    moving.work.insert(key, question.bind(agent, self.ask.now));
+                    *moving.counts.entry("owed".into()).or_default() += 1;
+                } else {
+                    moving.waiting.insert(key, question);
+                    *moving.counts.entry("owed_waiting".into()).or_default() += 1;
+                }
             }
 
             for read in marks.iter().filter(|r| {
@@ -800,6 +855,7 @@ impl Rules<'_> {
             .filter(|(_, w)| stands(w))
             .map(|(id, w)| (id.clone(), Some(w.clone())))
             .collect();
+        entry.kept.change.waiting = moving.waiting.into_iter().map(|(id, w)| (id, Some(w))).collect();
         entry.kept.change.moving_over = true;
         entry.kept.change.talked = true;
         moved.reads = moving
@@ -970,7 +1026,7 @@ pub(super) fn look(entry: &Entry) -> Option<Look> {
 /// The file as `handleAdminImport` takes it with `"authoritative": true`, from all rows of the project in their order,
 /// their looks, and how far each has read (room, person, number).
 ///
-/// Named differences to the file that came in: messages stand by created_at, tie, then id. A message made here says its
+/// Named differences to the file that came in: messages stand by `order`. A message made here says its
 /// `tie`, `author_name` and `author_sort`. The project's rules stand in
 /// `house_rules`. An answered or ended card and a closed vote are a message of words under the id of the row that asked;
 /// closed is what had ended by the newest row. What was made here and has no place there is counted under
@@ -985,6 +1041,7 @@ pub(super) fn look(entry: &Entry) -> Option<Look> {
 /// then holds the messages of those rows alone, and every other table whole. Card and vote rows are messages here, so
 /// they count among a window's. It gives `rows` that are the window's
 /// messages, the thread answers under them, every row that is no message, and the rows `reads` names.
+/// Include earlier messages (at least the prior high water and last tie) to carry ordering across the cut.
 pub fn back(
     project: &Project,
     rows: &[Entry],
@@ -1059,6 +1116,7 @@ pub fn back(
         }
     }
     let mut taken = vec![];
+    let mut high = (0_u64, 0_u64);
     for row in rows {
         if row.said.kind == Kind::Carried {
             for (field, value) in row
@@ -1091,10 +1149,31 @@ pub fn back(
                 continue;
             }
         };
+        let carried = row.kept.carried.as_ref();
+        // Count only messages that go out, but before filtering the window. Imported
+        // keys are already ordered; their ties may exceed our new row numbers.
+        let changed_here = deleted_at.contains_key(&row.id) || touched.contains(row.id.as_str());
+        let removed = changed_here
+            && !threads.contains_key(row.id.as_str())
+            && looks.get(&row.n).is_some_and(|look| look.deleted_by.is_some());
+        if !removed {
+            high = if let Some(original) = carried {
+                (
+                    original["order_at"].as_u64().unwrap_or(row.at),
+                    original["tie"].as_u64().unwrap_or(0),
+                )
+            } else if row.at > high.0 {
+                (row.at, row.n)
+            } else if let Some(next) = high.1.checked_add(1) {
+                (high.0, row.n.max(next))
+            } else {
+                // An imported tie exhausted this millisecond.
+                (high.0.saturating_add(1), row.n)
+            };
+        }
         if !(window.0..=window.1).contains(&row.n) {
             continue;
         }
-        let carried = row.kept.carried.as_ref();
         let mut m = serde_json::Map::new();
         for (field, value) in carried.and_then(Value::as_object).into_iter().flatten() {
             if !BY_MESSAGE.iter().any(|(t, _)| t == field) {
@@ -1121,8 +1200,7 @@ pub fn back(
             m.insert("reply_kind".into(), json!("inline"));
         }
         let look = looks.get(&row.n).cloned().unwrap_or_default();
-        let changed_here = deleted_at.contains_key(&row.id) || touched.contains(row.id.as_str());
-        if look.deleted_by.is_some() && changed_here && !threads.contains_key(row.id.as_str()) {
+        if removed {
             let at = deleted_at.get(&row.id).copied();
             let at = at.or_else(|| m.get("deleted_at").and_then(Value::as_u64));
             taken.push(json!({ "id": row.id, "deleted_at": at.unwrap_or(row.at) }));
@@ -1148,7 +1226,10 @@ pub fn back(
             m.insert(field.into(), value);
         }
         if carried.is_none() {
-            m.insert("tie".into(), json!(row.n));
+            m.insert("tie".into(), json!(high.1));
+            if high.0 > row.at {
+                m.insert("order_at".into(), json!(high.0));
+            }
         }
         // A row made here says who spoke in full: the caller may give its author another id.
         let name = &row.actor.name;
@@ -1224,22 +1305,33 @@ pub fn back(
             .values()
             .filter(|w| w.message == row.id || Some(&w.message) == answer)
             .collect();
+        // Carry only the nearest return that tell_back would pop, and only if it
+        // is the author of this question. Earlier callers do not travel with it.
+        let direct = |work: &Work| work.n == row.n && work.back.last() == Some(&row.actor.id);
+        let mut pending = |mut owed: Value, returns: bool| {
+            // Old pending rows also carry delivery metadata. Never replay a stale bit.
+            if returns {
+                owed["return_to_author"] = json!(true);
+            } else if let Some(fields) = owed.as_object_mut() {
+                fields.remove("return_to_author");
+            }
+            tables.entry("inbox_pending".into()).or_default().push(owed);
+        };
         let mut listed = BTreeSet::new();
         for owed in old("inbox_pending") {
             let agent = owed["agent_id"].as_str().unwrap_or("").to_owned();
-            let was_work = row
-                .adds
-                .work
-                .iter()
-                .any(|w| matches!(w, WorkItem::Queued { agent_id, .. } if *agent_id == agent));
-            if !was_work || open.iter().any(|w| w.agent_id == agent) {
+            let waiting = project.waiting.get(&work_id(&row.id, &agent))
+                .filter(|w| w.n == row.n && w.agent_id == agent);
+            let returns = waiting.map(|w| w.asker.as_ref() == Some(&row.actor.id))
+                .or_else(|| open.iter().find(|w| w.agent_id == agent).map(|w| direct(w)));
+            if let Some(returns) = returns {
                 listed.insert(agent);
-                tables.entry("inbox_pending".into()).or_default().push(owed);
+                pending(owed, returns);
             }
         }
         for work in open.iter().filter(|w| !listed.contains(&w.agent_id)) {
             let owed = json!({ "message_id": row.id, "agent_id": work.agent_id, "channel_id": room, "created_at": row.at, "last_sent_at": row.at, "redelivered": 0, "offline_project": null });
-            tables.entry("inbox_pending".into()).or_default().push(owed);
+            pending(owed, direct(work));
         }
         for table in [
             "chain_cap_wakes",

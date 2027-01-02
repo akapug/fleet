@@ -40,6 +40,11 @@ const LOG_TAIL_BYTES: u64 = 256 * 1024;
 const LOG_PIECE_BYTES: usize = 128 * 1024;
 const LOG_PIECE_BUDGET: Duration = Duration::from_millis(40);
 const LOG_BUDGET: Duration = Duration::from_millis(250);
+// The files the command names (`> FILE`, a grep's target), read when the output shows red but names no job and no runner.
+// Each is read head and tail, as a job's log is; at most MAX_LOG_FILES of one call's, under LOG_BUDGET all together.
+const FILE_HEAD_BYTES: u64 = 8 * 1024;
+const FILE_TAIL_BYTES: u64 = 8 * 1024;
+const MAX_LOG_FILES: usize = 4;
 // Asking fab whose the jobs of a log that was read are, all of a call's together.
 const OWNER_BUDGET: Duration = Duration::from_secs(1);
 // One `bash -n` over a call's text; an answer past it says nothing.
@@ -409,6 +414,82 @@ fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<(String, SystemTime)> {
     }
 }
 
+/// The job fab's own line names, in a file the command named: its submit line, or its closing line when the command failed. No
+/// other line's: a log can print the jobs of others.
+fn fab_job_in(line: &str) -> Option<&str> {
+    failed_job(line).or_else(|| job_ids(line.strip_prefix("fab: job ")?).next())
+}
+
+/// Read head and tail of one regular file `path`, bounded by `by`, and return its plain text. A file that cannot be read, or
+/// that is not regular, is None. The head holds fab's submit line near its start; the tail holds the runners' failure sections.
+fn read_file(path: &Path, by: Instant) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    // fail-open-allow: the note is advice; a file that cannot be read is the same as no file.
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut text = Vec::new();
+    let start = len.saturating_sub(FILE_TAIL_BYTES);
+    if start > 0 {
+        file.by_ref().take(FILE_HEAD_BYTES.min(start)).read_to_end(&mut text).ok()?;
+        text.push(b'\n');
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut piece = vec![0; LOG_PIECE_BYTES.min(FILE_TAIL_BYTES as usize)];
+    let mut rest = file.take(FILE_TAIL_BYTES);
+    loop {
+        if instant_now() > by {
+            return None;
+        }
+        match rest.read(&mut piece).ok()? {
+            0 => return Some(red::plain(&String::from_utf8_lossy(&text))),
+            n => text.extend_from_slice(&piece[..n]),
+        }
+    }
+}
+
+/// The regular files the command names: what it wrote (`> FILE`) and, when it runs no test itself (`reads`), what it read
+/// (a grep's file arguments). `shell::read` follows a `cd DIR &&` before the call. At most [`MAX_LOG_FILES`]; a grep's
+/// pattern or the `1` of `2>&1` is no file and takes no place.
+fn named_files(command: &str, cwd: Option<&str>, reads: bool) -> Vec<PathBuf> {
+    let read = shell::read(command, cwd, &Default::default(), MAX_SHELL_DEPTH);
+    if read.unread.is_some() {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for c in &read.commands {
+        let base = Path::new(c.cwd.as_deref().or(cwd).unwrap_or("/"));
+        // An appended file begins with an older run, whose job is not this one's.
+        let written = c.redirects.iter().filter(|(op, _)| matches!(op.as_str(), ">" | ">|" | ">&" | "&>") || reads && op == ">>").map(|(_, target)| target);
+        let reader = reads && matches!(c.program(), "grep" | "egrep" | "fgrep" | "rg" | "tail" | "head" | "cat" | "sed" | "awk");
+        for word in written.chain(c.args().iter().filter(|_| reader)) {
+            let path = base.join(&word.text);
+            if out.len() < MAX_LOG_FILES && !word.dynamic && path.is_file() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The jobs that fab's own lines name in the files the command named, under `by`: asked only when the output shows a red and
+/// neither it nor the command names a job.
+fn jobs_in_named_files(command: &str, cwd: Option<&str>, reads: bool, by: Instant) -> Vec<String> {
+    let mut jobs: Vec<String> = Vec::new();
+    for text in named_files(command, cwd, reads).iter().map_while(|path| (instant_now() < by).then(|| read_file(path, by))).flatten() {
+        // A job whose closing line in the same file says it passed is no red's.
+        let green: Vec<&str> = text.lines().filter_map(|l| job_ids(l.trim().strip_prefix("fab: exit=0 ")?).next()).collect();
+        for job in text.lines().filter_map(|l| fab_job_in(l.trim())) {
+            if jobs.len() < MAX_JOBS && !green.contains(&job) && !jobs.iter().any(|j| j == job) {
+                jobs.push(job.to_owned());
+            }
+        }
+    }
+    jobs
+}
+
 /// `trap_root`: the hook chain's state root, whose hub-cost trap wrapper hides the seat's command (crate::hubcost).
 fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Path) -> Option<Run<'a>> {
     if payload.get("tool_name")? != "Bash" {
@@ -469,9 +550,22 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
         Some(_) if !names_a_job(command) => texts.iter().flat_map(|t| window(t)).filter_map(failed_job).collect(),
         _ => Vec::new(),
     };
-    let (runner, own_exit) = found.or_else(|| (!own.is_empty()).then_some((Runner::JobLog, false)))?;
-    // A command that runs no runner and names a job reads it, whatever lines of fab its output repeats.
-    let ran = !matches!(runner, Runner::JobLog) || !names_a_job(command);
+    let sign = |l: &str| l.contains("panicked at ") || l.ends_with(" ... FAILED") || l.starts_with("fab: job ") && l.contains(": FAILED");
+    let shows_red = texts.iter().flat_map(|t| window(t)).any(sign);
+    let reads = || ["fab log ", "fab tail ", "fab job log ", "fab job wait ", "results/job_"].iter().any(|w| command.contains(w));
+    // The run's own text went into a file (`fab test ... > f.log 2>&1`), and a grep over it shows the red without fab's line:
+    // the file holds that line. A command that runs the tests itself is asked only for the files it wrote; one that only
+    // reads stays a read (ran=false), so only the job's own seat, or a caller who stands in its project, is told.
+    let named = if own.is_empty() && closed.is_empty() && !names_a_job(command) && shows_red {
+        let cwd = payload.get("cwd").and_then(Value::as_str);
+        jobs_in_named_files(command, cwd, found.is_none(), instant_now() + LOG_BUDGET)
+    } else {
+        Vec::new()
+    };
+    let (runner, own_exit) = found.or_else(|| (!own.is_empty() || !named.is_empty()).then_some((Runner::JobLog, false)))?;
+    // A command that runs no runner and names a job reads it, whatever lines of fab its output repeats. A job taken from a
+    // file the command named is a read too: the command ran no runner of its own.
+    let ran = !matches!(runner, Runner::JobLog) || !names_a_job(command) && named.is_empty();
     // The runner's own exit decides when the command returns it; a success is never overridden.
     if own_exit && exit == 0 {
         return None;
@@ -479,15 +573,12 @@ fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Pat
     // A hidden exit counts as failed only on the runner's own failure summary, never on a name line alone.
     let proved = own_exit && exit > 0 || !closed.is_empty() || texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line));
     let mut jobs: Vec<String> = Vec::new();
-    for job in own.into_iter().chain(closed).chain(job_ids(command)) {
+    for job in own.into_iter().chain(closed).chain(job_ids(command)).chain(named.iter().map(String::as_str)) {
         if jobs.len() < MAX_JOBS && !jobs.iter().any(|j| j == job) {
             jobs.push(job.to_owned());
         }
     }
-    // Unproved, a job's log is worth reading only for a sign of red, or for a command that reads the job itself.
-    let reads = || ["fab log ", "fab tail ", "fab job log ", "fab job wait ", "results/job_"].iter().any(|w| command.contains(w));
-    let sign = |l: &str| l.contains("panicked at ") || l.ends_with(" ... FAILED") || l.starts_with("fab: job ") && l.contains(": FAILED");
-    (proved || !jobs.is_empty() && (reads() || texts.iter().flat_map(|t| window(t)).any(sign))).then_some(Run {
+    (proved || !jobs.is_empty() && (reads() || shows_red)).then_some(Run {
         texts,
         proved,
         jobs,

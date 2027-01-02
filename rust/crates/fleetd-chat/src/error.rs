@@ -30,15 +30,6 @@ pub enum ChatError {
     NewerFiles(String),
 }
 
-impl ChatError {
-    pub fn exit_code(&self) -> i32 {
-        match self {
-            Self::Io(_) | Self::UnknownStorage(_) | Self::BadKey(_) | Self::RedirectLoop(_) | Self::RedirectDepth(_) | Self::FlushFault(_) => RC_UNKNOWN,
-            _ => RC_FINDING,
-        }
-    }
-}
-
 impl fmt::Display for ChatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (label, msg) = match self {

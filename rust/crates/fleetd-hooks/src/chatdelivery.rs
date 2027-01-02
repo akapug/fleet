@@ -46,6 +46,7 @@ pub struct BoundaryAsk<'a> {
     pub resting: bool,
     /// Pre-pass room-log stamps from [`heads_snapshot`] for quiet proof verification.
     pub stamps: Option<&'a RoomStamps>,
+    pub owner_opened: bool,
 }
 
 /// What the pass did.
@@ -79,6 +80,7 @@ pub trait ChatBoundary: Send + Sync {
     fn pass(&self, ask: &BoundaryAsk<'_>) -> BoundaryPass;
     /// Run the moves a pass staged, once the answer they belong to is final.
     fn spend(&self, moves: &[Value]) -> Result<(), String>;
+    fn notify_idle(&self, _seat: &str) {}
 }
 
 /// The seam as the engine holds it.
@@ -112,6 +114,7 @@ pub struct Boundary<'a> {
     pub helper_agent: Option<&'a str>,
     pub helper_to: Option<&'a str>,
     pub tasks: Option<&'a Arc<fleetd_tasks::Tasks>>,
+    pub owner_opened: bool,
 }
 
 /// `publish.entry_path`: `<global>/.state/rulehost/chat-delivery/<sha256(harness)[:32]>.json`.
@@ -148,6 +151,7 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
                 helper_to: call.helper_to,
                 resting,
                 stamps: before.as_ref().map(|(_, s)| s.as_ref()),
+                owner_opened: call.owner_opened,
             });
             // A resting seat's boundary touches no seen file (`chat_delivery.ts` `restingQuiet`).
             let mut effects = Vec::new();
@@ -1180,6 +1184,17 @@ fn hands_in(command: &str, cwd: Option<&str>) -> bool {
         })
 }
 
+fn runs_fleet(command: &str, cwd: Option<&str>) -> bool {
+    crate::shellread::read_with_config(&command.replace("\\\n", ""), cwd, &BTreeMap::new(), crate::shellread::ShellReadConfig::default())
+        .is_ok_and(|read| {
+            read.commands.iter().any(|c| {
+                FLEET_PROGRAMS.contains(&c.program())
+                    && c.args().first().is_none_or(|w| w.text != "chat")
+                    && !crate::outside_turn::listed(c.program(), &c.args().iter().map(|w| w.text.clone()).collect::<Vec<_>>())
+            })
+        })
+}
+
 pub fn helper_call(payload: &Map<String, Value>, approved: bool) -> Option<String> {
     if !(approved || payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions")) {
         return None;
@@ -1193,6 +1208,7 @@ pub fn helper_call(payload: &Map<String, Value>, approved: bool) -> Option<Strin
     let cwd = payload.get("cwd").and_then(Value::as_str);
     if !(runs_chat_inner(command, cwd, true, |v| matches!(v, "dm" | "post" | "reply"))
         || hands_in(command, cwd)
+        || runs_fleet(command, cwd)
         || runs_opaque(command, cwd))
     {
         return None;
@@ -1254,15 +1270,23 @@ pub fn claims_the_seats_run(payload: &Map<String, Value>) -> Option<String> {
 }
 
 pub fn claims_a_helpers_run(payload: &Map<String, Value>) -> Option<String> {
-    if by_a_delegate(payload) {
-        return None;
-    }
     let command = payload_command(payload).filter(|c| {
         c.contains(delivery::HELPER_CALL) || c.contains(delivery::HELPER_AGENT_ENV)
     })?;
-    runs_chat_inner(command, payload.get("cwd").and_then(Value::as_str), true, |_| true).then(|| {
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    let fleet = runs_fleet(command, cwd);
+    if by_a_delegate(payload) {
+        return fleet.then(|| {
+            format!(
+                "[fleet] BLOCKED: {}/{} marks a helper's call, and the hook puts this call's own on; one written here would name another helper's. Run the same command without it.",
+                delivery::HELPER_CALL,
+                delivery::HELPER_AGENT_ENV
+            )
+        });
+    }
+    (runs_chat_inner(command, cwd, true, |_| true) || fleet).then(|| {
         format!(
-            "[fleet chat] BLOCKED: {}/{} marks a helper's call, and this is the seat's own run. Run the same `fleet chat` command without it.",
+            "[fleet chat] BLOCKED: {}/{} marks a helper's call, and this is the seat's own run. Run the same command without it.",
             delivery::HELPER_CALL,
             delivery::HELPER_AGENT_ENV
         )

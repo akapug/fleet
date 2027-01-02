@@ -301,7 +301,7 @@ pub(crate) struct Row {
     pub(crate) corrects: bool,
     /// A DM he typed in the console (fleetd_infra::ownerwords::private): the seat that has it may quote it, no other is shown it.
     private: bool,
-    /// He typed it in his console (`speaker_by`), which is no pane.
+    /// He typed it in his console, or signed in at a joined home (`speaker_by`), which is no pane.
     console: bool,
     /// A trusted source gives the words to a person (`fleetd_infra::ownerwords::attributed`); without one they are no order.
     proven: bool,
@@ -741,7 +741,7 @@ impl Index {
             heard,
             corrects,
             private,
-            console: row.get("speaker_by").and_then(Value::as_str) == Some("console"),
+            console: matches!(row.get("speaker_by").and_then(Value::as_str), Some("console" | "linked")),
             proven,
         });
         true
@@ -1030,28 +1030,6 @@ pub(crate) fn recorded(record: &std::path::Path, settings: &BTreeMap<String, Val
             Some((kind, _)) if kind != ErrorKind::NotFound => Err(()),
             _ => Ok(idx.torn.as_deref() == Some(id) || idx.ids.get(id).is_some_and(|n| idx.every[*n].stands == Stands::Record)),
         }
-    })
-}
-
-/// Whether he has a proven word in the record from `since` on, typed in `session` or sent to `seat` from his console, a
-/// withdrawn one too: he was here. None when the record does not read; one that is not there holds no word.
-pub(crate) fn spoke_since(record: &std::path::Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>, since: f64) -> Option<bool> {
-    with_index(record.to_path_buf(), |idx| {
-        idx.refresh(settings);
-        if idx.unread.as_ref().is_some_and(|(kind, _)| *kind != ErrorKind::NotFound) {
-            return None;
-        }
-        let here = |r: &Row| r.session() == session || seat.is_some_and(|s| r.to.as_deref() == Some(s));
-        Some(idx.every_recorded().any(|r| r.proven && r.epoch.is_some_and(|at| at >= since) && here(r)))
-    })
-}
-
-/// When he last typed anything to anybody; None where the record holds no word of his or does not read. The held index
-/// reads only what was appended, so a prompt pays a stat.
-pub(crate) fn newest_word(record: &std::path::Path, settings: &BTreeMap<String, Value>) -> Option<f64> {
-    with_index(record.to_path_buf(), |idx| {
-        idx.refresh(settings);
-        idx.every.iter().rev().find(|r| r.stands == Stands::Record && r.proven && r.heard && !r.tagged).and_then(|r| r.epoch)
     })
 }
 
@@ -1796,26 +1774,18 @@ pub(crate) fn open_directives_verbatim(
 }
 
 /// The ids of his own directives that stand open for this seat: orders of several parts first, then newest first.
-pub(crate) fn shown_directives(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, now: f64, seat: Option<&str>, session: &str) -> Vec<String> {
+pub(crate) fn shown_directives(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, now: f64, seat: Option<&str>, session: &str) -> Vec<(String, String)> {
     let max = s_int(settings, K_DIR_SHOWN, 10).max(0) as usize;
-    let whole = orders_in_parts(global_dir);
+    let mut whole = super::directive_results::open_order_parts(global_dir);
     let mut ids: Vec<String> = open_directives_verbatim(global_dir, settings, now, seat, Some(session), usize::MAX >> 1)
         .into_iter().map(|d| d.1).filter(|id| !id.starts_with("rel-")).collect();
-    ids.sort_by_key(|id| !whole.iter().any(|w| id.starts_with(w.as_str()) || w.starts_with(id.as_str())));
+    // Abbreviations can affect order as before, but only an exact record gets its task list.
+    ids.sort_by_key(|id| !whole.keys().any(|w| id.starts_with(w.as_str()) || w.starts_with(id.as_str())));
     ids.truncate(max);
-    ids
-}
-
-/// The records of his orders of several parts of which one is still open, from the file of his asks (the housekeeping
-/// step `his-asks` keeps it): such an order stays open until its last part has ended, so newer words never push it out.
-fn orders_in_parts(global_dir: &std::path::Path) -> Vec<String> {
-    // fail-open-allow: without that file the newest open words are named, as they were before it was asked.
-    let text = fleetd_infra::fs::read_regular(&global_dir.join(".state/his-asks.jsonl")).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|r| r["parts"].as_array().is_some_and(|p| !p.is_empty()) && !matches!(r["state"].as_str(), Some("works" | "built" | "dropped" | "answered")))
-        .flat_map(|r| r["records"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| id.len() >= 8).map(str::to_owned).collect::<Vec<_>>())
-        .collect()
+    ids.into_iter().map(|id| {
+        let parts = whole.remove(&id).unwrap_or_default();
+        (id, parts)
+    }).collect()
 }
 
 fn directives_text(ctx: &LiveFactContext, rec_path: PathBuf, seat: Option<&str>) -> Value {
@@ -1831,7 +1801,7 @@ fn directives_text(ctx: &LiveFactContext, rec_path: PathBuf, seat: Option<&str>)
     let quote_chars = DIR_QUOTE_CHARS;
     let broad: Vec<String> = DIR_BROAD_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let head = format!(
-        "{DIR_TAG} Open directives, his words, newest first; a passive headline names a [slug] only when its state changed since the last headline, else . stands. Close with evidence: fleet store get hook:owner-directives."
+        "{DIR_TAG} Open directives, his words, newest first. Close with evidence: fleet store get hook:owner-directives."
     );
     let mut lines = vec![head];
     let mut used = lines[0].chars().count();

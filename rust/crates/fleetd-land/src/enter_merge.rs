@@ -20,7 +20,7 @@
 //! `Repo` comes from the project's settings. An answer that Git did not give is `Unknown`: never clean, never a conflict.
 
 use crate::enter::{history, squash};
-use crate::kinds::{Fault, Oid, Place};
+use crate::kinds::{held, Fault, Oid, Place};
 use crate::seams::Road;
 use fleetd_infra::child;
 use serde::{Deserialize, Serialize};
@@ -478,10 +478,6 @@ impl Drop for Turn<'_> {
         // A push may wait for it to come ([Merger::settled]).
         self.0.wake();
     }
-}
-
-fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The open merge process and the `.gitattributes` it was started with.
@@ -1787,8 +1783,12 @@ impl Merger {
 
     /// Raw diff entries `[src_mode, dst_mode, src_oid, dst_oid]` per path for `place.parent..place.commit`.
     pub(crate) fn raw_diff(&self, place: &Place) -> Said<RawDiff> {
+        self.raw_diff_trees(&self.tree(&place.parent)?, &self.tree(&place.commit)?)
+    }
+
+    pub(crate) fn raw_diff_trees(&self, a: &Oid, b: &Oid) -> Said<RawDiff> {
         let out = self.run(
-            self.command(&["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "--no-commit-id", "-z", place.parent.as_str(), place.commit.as_str()]),
+            self.command(&["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "--no-commit-id", "-z", a.as_str(), b.as_str()]),
             None,
         )?;
         let mut parts = out.split(|&b| b == 0);
@@ -1846,6 +1846,11 @@ impl Merger {
         oid(&self.known(&format!("{of}^{{tree}}"))?.ok_or_else(|| format!("{of} is not in the store"))?.0)
     }
 
+    pub(crate) fn parents(&self, of: &Oid) -> Said<Vec<Oid>> {
+        let line = self.git(&["rev-list", "--parents", "--max-count=1", of.as_str()])?;
+        line.split_whitespace().skip(1).map(oid).collect()
+    }
+
     /// Two commits, `a`'s tree and `b`'s tree each over `base`: what a merge over a named base asks of
     /// merge-tree (`--merge-base`, Git 2.40), for every git that reads two names a line. The one merge
     /// base of these two is `base`, so they merge as `base -- a b` does.
@@ -1876,6 +1881,29 @@ impl Merger {
             }
             text.truncate(size);
             Ok(text)
+        })
+    }
+
+    /// Returns `Some(size)` if the blob holds a NUL byte (`0x00`), or `None` if it has none.
+    /// Streams chunks from the open `cat-file --batch-command` process without buffering the whole blob.
+    pub(crate) fn blob_binary_size(&self, oid: &str) -> Said<Option<usize>> {
+        if oid.contains('\n') {
+            let raw = self.run(self.command(&["cat-file", "blob", oid]), None)?;
+            return Ok(raw.contains(&0).then_some(raw.len()));
+        }
+        self.look(|look| {
+            look.objects.ask(&format!("contents {oid}\n"))?;
+            let line = String::from_utf8_lossy(&look.objects.next()?).into_owned();
+            let size: usize = line.rsplit_once(' ').and_then(|(_, n)| n.parse().ok()).ok_or_else(|| format!("cat-file said {line:?} of {oid}"))?;
+            let (mut seen, mut has_nul) = (0usize, false);
+            while seen <= size {
+                let chunk = look.objects.next()?;
+                if !has_nul && chunk.contains(&0) {
+                    has_nul = true;
+                }
+                seen = seen.saturating_add(chunk.len()).saturating_add(1);
+            }
+            Ok(has_nul.then_some(size))
         })
     }
 
@@ -2831,7 +2859,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&at.dir);
     }
 
-    /// danger: stuck: holding Mutex<Line> across remote ls-remote or polling ls-remote on every moved main stalls the push pipeline
     #[test]
     fn end_of_reuses_known_main_preserves_swap_head_drops_lock_on_remote_poll_and_handles_rewind() {
         let at = Stage::new("head");

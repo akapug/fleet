@@ -1186,13 +1186,6 @@ impl Loops {
     }
 }
 
-impl Loops {
-    /// The loop ratings fold the tails keep, when mounted.
-    pub fn fold(&self) -> Option<crate::tails::Fold> {
-        self.fold.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

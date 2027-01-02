@@ -36,8 +36,6 @@ use std::sync::Arc;
 
 /// The record this pass keeps under `<fleet global>/.state/`.
 pub const RECORD: &str = "orca-roll.json";
-/// The `fleet q` projection reading this pass's record.
-pub const PROJECTION: &str = crate::relaunchwatch::ORCA_ROLL_PROJECTION;
 /// The clock mount (ledger/duty5.jsonl).
 pub const TICK: &str = "timer:kernel:tick:orca-roll";
 /// The event every ask, refusal, move, stuck seat and retire row is filed as.

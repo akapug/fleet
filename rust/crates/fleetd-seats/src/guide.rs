@@ -364,7 +364,7 @@ fn page_one_slot(settings: &Map<String, Value>, global: &Path) -> String {
     let word = settings.get(CONSTITUTION_PATH_KEY).and_then(Value::as_str).unwrap_or("").trim();
     if word.is_empty() { return String::new(); }
     let user_home = global.parent().and_then(Path::parent).unwrap_or(global);
-    let path = crate::home::expand_tilde(&word.replace("{global}", &global.to_string_lossy()), user_home);
+    let path = fleetd_infra::fs::configwrite::expand_path(&word.replace("{global}", &global.to_string_lossy()), Some(user_home));
     constitution_page_one(&path, CONSTITUTION_CHARS_DEFAULT).unwrap_or_default()
 }
 
@@ -867,7 +867,7 @@ impl Reads {
             if let Some((_, dir)) = own { return Some(Path::new(&dir).join(rest)); }
         }
         let home = crate::foldcarry::launch_home(line).unwrap_or_else(|| self.user_home.clone());
-        let path = crate::home::expand_tilde(word, &home);
+        let path = fleetd_infra::fs::configwrite::expand_path(word, Some(&home));
         path.is_absolute().then_some(path)
     }
 
@@ -977,7 +977,6 @@ mod pinned_rules_cache_tests {
     }
 
     #[cfg(target_os = "linux")]
-    // danger: stuck: guide::pinned_rules_slot walks all 2800+ store markdown files via FILE_CACHE on every /seats build and 25+ times per seat-harness dots remedy pass, thrashing the 16k FILE_CACHE and reading 10+ MB per call.
     #[test]
     fn pinned_rules_slot_caches_settled_files_without_polluting_filecache() {
         let dir = std::env::temp_dir().join(format!("fleet-guide-pinned-{}", std::process::id()));

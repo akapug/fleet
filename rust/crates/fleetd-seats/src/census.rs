@@ -2185,13 +2185,6 @@ fn shared(rows: &mut [Row]) {
     }
 }
 
-pub fn hook_session(state_dir: &std::path::Path, pid: i32, starttime: u64) -> Option<String> {
-    let config = crate::sessions::SessionConfig::default();
-    match crate::sessions::hook_session(state_dir, u32::try_from(pid).ok()?, &starttime.to_string(), &config) {
-        crate::sessions::SessionLookup::Found(info) => Some(info.session_id),
-        _ => None,
-    }
-}
 
 /// The real `/proc` reader. Every method maps a failed read to `Err`, so the walk marks its source
 /// unreadable rather than folding a failure into an absence.

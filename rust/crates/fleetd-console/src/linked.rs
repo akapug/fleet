@@ -2,7 +2,7 @@
 //! project compare on both pages. Whoever then signs in is kept by [people].
 
 use crate::decisions::DecisionStore;
-use crate::guards_page::{key_value, presses, press_key, read_looks, seen, Put, JOIN_KEY, ROUTE};
+use crate::guards_page::{key_value, presses, press_key, question, read_looks, seen, Put, JOIN_KEY, ROUTE};
 use crate::owner_writes::{e400, e503, WriteRes};
 use crate::pages_b2::qenc;
 use crate::render::esc;
@@ -87,12 +87,12 @@ pub(crate) fn section(rows: Option<&Value>, end: Option<f64>, press: bool) -> St
     }
     let rows = rows.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     if rows.is_empty() || !press { return String::new(); }
-    let mut out = format!(r#"{title}<p class="sub">With Yes, a member of the project opens this console’s address and signs in with the account they have on that site. This computer learns their name and their role in this project, and asks again every minute, so whoever leaves the project there is out here too. They see no page of yours, no setting and no key, and nothing they press counts as yours. It takes two yeses: yours here, and an owner or admin of the project opens the link you then get.</p><div class="gds">"#);
+    let mut out = format!(r#"{title}<details class="gd-run"><summary>What a member of a project can do from its own site</summary><p class="sub">With Yes, a member of the project opens this console’s address and signs in with the account they have on that site. This computer learns their name and their role in this project, and asks again every minute, so whoever leaves the project there is out here too. They see no page of yours, no setting and no key, and nothing they press counts as yours. It takes two yeses: yours here, and an owner or admin of the project opens the link you then get.</p></details><div class="gds">"#);
     for row in rows {
         let (id, state, joined) = (row["id"].as_str().unwrap_or(""), row["state"].as_str().unwrap_or(""), row["joined"] == true);
         let (project, url, there) = Join::apart(id).unwrap_or((id, "", ""));
         let (name, home) = (row["name"].as_str().unwrap_or(project), url.split_once("://").map_or(url, |(_, host)| host));
-        let _ = write!(out, r#"<article class="gd" data-sign-in="{}" data-mode="{state}"><h3>{} on {}</h3><p class="gd-eg">Its id there is {}.{}</p>"#, esc(id), esc(name), esc(home), esc(there),
+        let _ = write!(out, r#"<article {} class="gd" data-sign-in="{}" data-mode="{state}"><h3>{} on {}</h3><p class="gd-eg">Its id there is {}.{}</p>"#, question(&format!("{ID}{id}"), &format!("People of {name} on {home} may sign in here"), project), esc(id), esc(name), esc(home), esc(there),
             if joined { "" } else { " Nobody signs in by it: no line here opens it any more. No takes the word out." });
         if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
         let (key, words) = (format!("{ID}{id}"), words());

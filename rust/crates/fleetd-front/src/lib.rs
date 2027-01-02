@@ -16,7 +16,6 @@ mod alone;
 mod testwait;
 pub mod auth;
 mod break_glass;
-pub mod brief;
 mod chatkeep;
 mod chatseam;
 mod landdoor;
@@ -57,7 +56,6 @@ pub mod pager;
 pub mod phase;
 pub mod precompute;
 pub mod proc;
-pub mod project_net;
 pub mod project_setup;
 mod projects;
 mod piusage;
@@ -720,12 +718,6 @@ fn compose(global: &Path, state_root: &Path, chat_dir: &Path, held: bool, kernel
     compose_with_hub_and_opening(global, state_root, chat_dir, held, kernel, estate_home, None, None, None).map(|(duties, _)| duties)
 }
 
-/// The one shared-room home for this chat folder: reads `chat.shared_rooms` live, never blocks start.
-fn shared_home(chat_dir: &Path, state_root: &Path, global: &Path) -> Option<Arc<dyn fleetd_chat::fleets::SharedHome>> {
-    let store = fleetd_chat::ChatStore::new(chat_dir, state_root).with_settings_root(global);
-    Some(fleetd_chat::SharedRooms::for_store(&store))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn compose_with_hub_and_opening(
     global: &Path,
@@ -1014,6 +1006,9 @@ fn compose_with_hub_and_opening(
     let row_tasks = Arc::downgrade(&tasks);
     // The rooms other homes keep and a line of ours joined: the lines fill it (roomlines), his Chat page reads it.
     let joined = fleetd_line::Joined::new(global);
+    // The command and the HTTP door share one keeper, including its follower observations.
+    let room_store = fleetd_chat::ChatStore::new(chat_dir, state_root).with_settings_root(global);
+    let home = fleetd_chat::SharedRooms::for_store(&room_store);
     let chat = Arc::new(
         fleetd_chat::ChatDuty::new(chat_dir, state_root)
             .with_settings_root(global)
@@ -1031,11 +1026,8 @@ fn compose_with_hub_and_opening(
                     rc: out.rc,
                 }
             }))
-            .with_joins({
-                let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
-                Arc::new(move |call, words| projects::room::serve(&state_root, &global, call, words))
-            })
-            .with_shared(shared_home(chat_dir, state_root, global).map(|home| Arc::new(fleetd_chat::fleets::Shared::new(home, state_root).with_joined(joined.clone())))),
+            .with_joins(Arc::new(move |call, words| projects::room::serve(&room_store, call, words)))
+            .with_shared(Some(Arc::new(fleetd_chat::fleets::Shared::new(home, state_root).with_joined(joined.clone())))),
     );
     // Tasks already holds seat readers. A weak edge avoids keeping the resident alive through its own review view.
     let (review_tasks, repo_tasks) = (Arc::downgrade(&tasks), Arc::downgrade(&tasks));
@@ -1045,6 +1037,7 @@ fn compose_with_hub_and_opening(
         repo_tasks.upgrade().ok_or("the task resident is gone")?.project_holds_commit(project, sha)
     }));
     chat.bind_expert_chat(&seats);
+    chat.bind_wait_door(&seats);
     chat.bind_written();
     let waiting = Arc::downgrade(&chat);
     seats.bind_waiting_asks(Arc::new(move |seat: &str| {
@@ -1114,7 +1107,7 @@ fn compose_with_hub_and_opening(
         live_node: Some(Arc::new(move |names: &[String]| {
             names.iter().map(|seat| (seat.clone(), guest_nodes.guest_node(seat))).collect()
         })),
-        live: Some(Arc::new(move |names: &[String]| verdicts.verdicts(names))),
+        live: Some(Arc::new(move |names: &[String]| verdicts.verdicts_by_reason(names))),
         // Each board hands the fold its filter, so only the rows it reads are copied (the held, owned or ranked rows).
         tasks: Some(Arc::new(move |select: &fleetd_tasks::Select<'_>| fold.select(|pick| select(pick)))),
         dispatch: Some(Arc::new(move || dispatch_tasks.with_dispatch_rows(|rows| {
@@ -1362,7 +1355,6 @@ fn compose_with_hub_and_opening(
         }) as fleetd_bones::flips::Resume
     };
     let flips_handle = flips(&bones, global, &moves, Some(resume_forward))?;
-    rollout(&bones, &moves)?;
     bones
         .mount(sharedff::PASS, fleetd_bones::clock::Mount {
             inputs: Vec::new(),
@@ -1411,6 +1403,7 @@ fn compose_with_hub_and_opening(
         Some(chatseam::seam(Arc::clone(&chat))),
         Some(session_start),
         planner.facts(),
+        None,
     )
     .map_err(|e| format!("duty 6: {e}"))?
     .at_state_root(state_root)
@@ -1777,9 +1770,34 @@ fn seed_task_text(row: &fleetd_tasks::record::Row) -> String {
 
 /// What a build reads of a row beside its text: its names, where it stands, who worked on it (once for each comment) and since when.
 fn seed_task_value(row: &fleetd_tasks::record::Row) -> serde_json::Value {
-    let by: Vec<&serde_json::Value> = row.get("owner").into_iter()
-        .chain(row.get("comments").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|c| c.get("by"))).collect();
-    serde_json::json!({"id": row.get("id"), "title": row.get("title"), "status": row.get("state"), "next": row.get("next"), "by": by, "since": row.get("created")})
+    let all = || row.get("comments").and_then(serde_json::Value::as_array).into_iter().flatten();
+    let by: Vec<&serde_json::Value> = row.get("owner").into_iter().chain(all().filter_map(|c| c.get("by"))).collect();
+    let comments: Vec<serde_json::Value> = all().filter_map(|c| {
+        let text = c.get("text").or_else(|| c.get("body")).and_then(serde_json::Value::as_str)?;
+        Some(serde_json::json!({"at": c.get("at"), "by": c.get("from").or_else(|| c.get("by")).or_else(|| c.get("author")), "text": text}))
+    }).collect();
+    serde_json::json!({"id": row.get("id"), "title": row.get("title"), "status": row.get("state").or_else(|| row.get("status")), "next": row.get("next"), "by": by, "since": row.get("created"), "comments": comments})
+}
+
+fn seed_task(row: &fleetd_tasks::record::Row) -> fleetd_seats::experts::SeedTask {
+    fleetd_seats::experts::SeedTask { value: seed_task_value(row), text: seed_task_text(row) }
+}
+
+fn rows_that_say(tasks: &fleetd_tasks::Tasks, words: &[String]) -> Result<Vec<fleetd_seats::experts::SeedTask>, String> {
+    let found = tasks.rows_where(|row| {
+        let title = row.get("title").and_then(serde_json::Value::as_str).unwrap_or_default();
+        words.iter().any(|w| fleetd_seats::experts::word_count(title, w) > 0)
+    })?;
+    let ids: Vec<String> = found.iter().filter_map(|row| row.get("id").and_then(serde_json::Value::as_str).map(str::to_owned)).collect();
+    let full = tasks.full_rows(&ids)?;
+    Ok(found.into_iter().filter_map(|row| {
+        let serde_json::Value::Object(mut row) = row else { return None };
+        let whole = row.get("id").and_then(serde_json::Value::as_str).and_then(|id| full.get(id)).and_then(serde_json::Value::as_object);
+        for (key, value) in whole.into_iter().flatten() {
+            if key == "comments" || !row.contains_key(key) { row.insert(key.clone(), value.clone()); }
+        }
+        Some(seed_task(&row))
+    }).collect())
 }
 
 /// The seat's open rows, duty 8's [`fleetd_tasks::Tasks::open_rows_of`].
@@ -1788,9 +1806,16 @@ fn seed_open_rows_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_
 }
 
 fn seed_task_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats::experts::SeedTaskReader {
-    Arc::new(move |ids: &[String]| {
+    Arc::new(move |ask: fleetd_seats::experts::TaskAsk<'_>| {
         let Some(tasks) = tasks.upgrade() else {
-            return ids.iter().map(|id| Err(format!("task {id}: the task fold is not composed yet, so nothing was read"))).collect();
+            return vec![Err("the task fold is not composed yet, so no row was read".to_owned())];
+        };
+        let ids = match ask {
+            fleetd_seats::experts::TaskAsk::Ids(ids) => ids,
+            fleetd_seats::experts::TaskAsk::Say(words) => return match rows_that_say(&tasks, words) {
+                Ok(rows) => rows.into_iter().map(Ok).collect(),
+                Err(why) => vec![Err(why)],
+            },
         };
         ids.iter().map(|token| {
             let Some(norm) = fleetd_tasks::record::row_id(token) else {
@@ -1802,10 +1827,7 @@ fn seed_task_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats
                 found = tasks.row(bare);
             }
             match found {
-                Ok(Some(row)) => Ok(fleetd_seats::experts::SeedTask {
-                    value: seed_task_value(&row),
-                    text: seed_task_text(&row),
-                }),
+                Ok(Some(row)) => Ok(seed_task(&row)),
                 Ok(None) => Err(format!("task {token}: task not found")),
                 Err(why) => Err(format!("task {token}: {why}")),
             }
@@ -2728,8 +2750,6 @@ fn stack_layer_sources(
     let (ids_root, ids_global) = (state_root.to_path_buf(), global.to_path_buf());
     let identities: std::sync::OnceLock<auth::Identities> = std::sync::OnceLock::new();
     let off_settings = fleet_setting.clone();
-    let engine_off_global = global.to_path_buf();
-    let engine_off_setting = fleet_setting.clone();
     let task_owner = overdue_task_owner(tasks, chat, seats);
     let on_roster = overdue_roster_seat(chat, seats);
     let meter = readiness::Meter::new(global, &repo, release.clone(), fleet_setting.clone(), promise)
@@ -2801,8 +2821,7 @@ fn stack_layer_sources(
         lanes: Some(layers::git_lanes(repo)),
         rooms: Some(layers::gc_rooms(global.to_path_buf())),
         default_off: Some(source(move |_, now| {
-            let mut c = off_settings.off_census(now, catalog_tree.as_deref())?;
-            c.engine = engine_off(&engine_off_global, &engine_off_setting, now);
+            let c = off_settings.off_census(now, catalog_tree.as_deref())?;
             Ok(DefaultOffCensus {
                 switches: c.switches,
                 judged: c.judged.to_string(),
@@ -2813,93 +2832,10 @@ fn stack_layer_sources(
                     .into_iter()
                     .map(|r| OverdueSwitch { product: r.product, key: r.key, why: r.why })
                     .collect(),
-                engine: c
-                    .engine
-                    .into_iter()
-                    .map(|r| layers::EngineOffSwitch { project: r.project, key: r.key, since: r.since, why: r.why, overdue: r.overdue })
-                    .collect(),
                 source: c.source,
                 tree: c.tree,
             })
         })),
-    }
-}
-
-pub fn engine_off(
-    global: &Path,
-    setting: &residentpasses::Setting,
-    now: f64,
-) -> Vec<fleetd_store::settings::off_census::EngineOff> {
-    let projects = setting.value(fleetd_land::project::PROJECTS);
-    let Some(words) = projects.as_array() else { return Vec::new() };
-    let names: Vec<String> = words
-        .iter()
-        .filter_map(|w| w.as_str()?.split_once('=').map(|(n, _)| n.trim().to_owned()))
-        .filter(|n| !n.is_empty())
-        .collect();
-    // `global` is already `<fleet_home>/_global` (listen::roots), and the project files live under its `land`
-    // folder (lands::FOLDER); desk::DIR is `_global/land` from the fleet home, so it would double the `_global`.
-    let land = global.join(fleetd_land::lands::FOLDER);
-    let store = global.join(".state").join("engine-off-dates.json");
-    let now_s = now as i64;
-    let docs: Vec<serde_json::Value> = names
-        .iter()
-        .filter_map(|name| {
-            let bytes = fleetd_infra::fs::read_regular(&land.join(format!("{name}.json"))).ok()?;
-            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-        })
-        .collect();
-    let shared = fleetd_infra::fs::read_regular(&land.join(fleetd_land::off::SHARED_OFF_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let doc_refs: Vec<&serde_json::Value> = docs.iter().collect();
-    // Read the keep from its one small file at each look: a restart mid-off keeps the first look that saw it off, as
-    // the readiness meter's dates do in switch-dates.json. A file that does not read starts the current offs at now.
-    let held = read_engine_off_keep(&store);
-    let mut next_held = std::collections::BTreeMap::new();
-    let mut out = Vec::new();
-    for sw in fleetd_land::off::off_switches_across(&doc_refs, shared.as_ref()) {
-        let first = held
-            .get(&sw.name)
-            .copied()
-            .or_else(|| {
-                held.iter()
-                    .filter(|(k, _)| k.split_once(' ').is_some_and(|(_, n)| n == sw.name))
-                    .map(|(_, &ts)| ts)
-                    .min()
-            })
-            .unwrap_or(now_s);
-        next_held.insert(sw.name.clone(), first);
-        out.push(fleetd_store::settings::off_census::EngineOff {
-            project: String::new(),
-            key: sw.name,
-            since: first,
-            why: sw.why,
-            overdue: false,
-        });
-    }
-    write_engine_off_keep(&store, &next_held);
-    fleetd_store::settings::off_census::judge_engine_off(out, now)
-}
-
-/// The engine's first-seen-off keep: each off number to the epoch seconds the first look saw it off, read from and
-/// written to `<global>/.state/engine-off-dates.json` beside the census's other dates (switch-dates.json), so a
-/// restart mid-off keeps the first look that saw it. A file that does not read is an empty keep, never a refusal.
-fn read_engine_off_keep(store: &Path) -> std::collections::BTreeMap<String, i64> {
-    let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(store, 1 << 20, false) else { return std::collections::BTreeMap::new() };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return std::collections::BTreeMap::new() };
-    let Some(serde_json::Value::Object(map)) = value.get("rows") else { return std::collections::BTreeMap::new() };
-    map.iter()
-        .filter_map(|(k, v)| v.as_i64().map(|at| (k.clone(), at)))
-        .collect()
-}
-
-/// Write the keep atomically, as `switch_arrivals::keep` writes its own file: a write that fails costs the next look
-/// the keep and nothing else.
-fn write_engine_off_keep(store: &Path, rows: &std::collections::BTreeMap<String, i64>) {
-    let Ok(bytes) = serde_json::to_vec(&serde_json::json!({ "rows": rows })) else { return };
-    if fleetd_infra::fs::create_private_dirs(store.parent().unwrap_or(store)).is_ok() {
-        let _ = fleetd_infra::fs::replace_unsynced(store, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
     }
 }
 
@@ -3440,7 +3376,7 @@ fn duty8_resident(
         let headless = names_setting.found(LANEFILL_HEADLESS_SEATS);
         Ok(records.into_iter().filter(|(seat, rec)| {
             let word = |k: &str| rec.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_lowercase();
-            words_seat_on(headless.clone(), seat)
+            fleetd_tasks::handoff::words_seat_on(headless.as_ref(), seat)
                 || register.guest_sessions(seat).is_some()
                 || (fleetd_seats::recipe::turn_source(&word("harness")) == fleetd_seats::recipe::TURN_DRIVER
                     && families.iter().any(|pat| fleetd_infra::glob::fnmatch_case(&word("family"), pat)))
@@ -3474,9 +3410,6 @@ fn duty8_resident(
         let row_rec = second_tasks.row_strict(row);
         let live_row = row_rec.as_ref().ok().and_then(|r| r.as_ref()).cloned();
         secondtry::wants_work(row, row_rec)?;
-        if !secondtry::by_turn(row) {
-            return Err("one try, by turns".to_owned());
-        }
         let planner = second_planner.get().ok_or("its budget did not read (duty 10's planner is not bound yet)")?;
         let held = planner.resident().held();
         let s = held.inputs.settings.as_ref().map_err(|why| format!("settings unread: {why}"))?;
@@ -3491,8 +3424,7 @@ fn duty8_resident(
         launch_second_try_on_login(&second_root, seat, row, now, start_bound_s(&second_setting), planner, &held, start).map(|_| card)
     });
     let asked_setting = setting.clone();
-    secondtry::mount(bones, global, Arc::new(move |seat: &str| words_seat_on(asked_setting.found(secondtry::SETTING), seat)), Arc::clone(&start_second))?;
-    let first_second = start_second;
+    secondtry::mount(bones, global, Arc::new(move |seat: &str| fleetd_tasks::handoff::words_seat_on(asked_setting.found(secondtry::SETTING).as_ref(), seat)), start_second)?;
     let launch: fleetd_tasks::resident::lanefill::Launch = Arc::new(move |seat: &str, row: &str, note: Option<&str>| {
         let planner = launch_planner.get().ok_or("its budget did not read (duty 10's planner is not bound yet)")?;
         let now = fleetd_infra::time::now_epoch();
@@ -3515,13 +3447,6 @@ fn duty8_resident(
                         fleetd_tasks::resident::lanefill::ROW_INELIGIBLE_NOT_STARTING,
                     ));
                 }
-                if let Some(hold) = fleetd_tasks::brief::no_cure_hold(Some(launch_root.as_path()), &rec) {
-                    return Err(format!(
-                        "{row} ends: {}{}",
-                        hold.why(),
-                        fleetd_tasks::resident::lanefill::ROW_INELIGIBLE_NOT_STARTING,
-                    ));
-                }
                 Some(serde_json::Value::Object(rec))
             }
             Ok(None) | Err(_) => None,
@@ -3534,7 +3459,7 @@ fn duty8_resident(
         let seat_family = fleetd_seats::keycheck::recorded_family(&launch_root, &launch_state_root, seat).ok().flatten();
         let brief_vals = fleetd_tasks::resident::values_arc(&launch_root);
         let tier_words = fleetd_tasks::brief::tier_brief_words(&brief_vals);
-        let grace_h = fleetd_tasks::brief::grace_hours(&brief_vals);
+        let grace_h = fleetd_tasks::brief::DEFAULT_GRACE_H;
         let brief_policy = fleetd_tasks::brief::policy_for_family(seat_family.as_deref(), &tier_words);
         let brief_check = live_row_rec.as_ref().and_then(|v| v.as_object()).and_then(|rec| {
             let is_task = rec.get("kind").and_then(serde_json::Value::as_str).is_none_or(|k| k.is_empty() || k == "task");
@@ -3629,32 +3554,6 @@ fn duty8_resident(
                 })
             },
         )?;
-        let twice = note.is_none() && reading.is_none() && target.is_none() && words_seat_on(launch_setting.found(secondtry::SETTING), seat);
-        if twice && live_row_rec.as_ref().and_then(serde_json::Value::as_object).is_some_and(secondtry::fits) {
-            secondtry::record(&launch_root, seat, row, now, secondtry::HURTS, &first_second(seat, row, now));
-        }
-        if let Some((check, _)) = &brief_check {
-            let proj = live_row_rec
-                .as_ref()
-                .and_then(|v| v.as_object())
-                .and_then(fleetd_tasks::verbs::tagged_project)
-                .unwrap_or("");
-            let row_landed = live_row_rec
-                .as_ref()
-                .and_then(|v| v.as_object())
-                .is_some_and(|rec| fleetd_tasks::finished::trunk_commit(rec).is_some());
-            let owes_brief = reading.is_none() && !row_landed;
-            let _ = fleetd_tasks::brief::record_code_start(
-                &launch_root,
-                now,
-                seat,
-                seat_family.as_deref().unwrap_or(""),
-                proj,
-                row,
-                check,
-                owes_brief,
-            );
-        }
         if let Err(why) = launch_tasks.begun_after(row, now) {
             eprintln!("lane-fill: {row} was started and its start stamp did not write: {why}");
         }
@@ -3674,7 +3573,8 @@ fn duty8_resident(
             let before = before.map(|rid| rid.to_string());
             let mut words = vec!["job", "list", "--limit", "200"];
             words.extend(before.iter().flat_map(|rid| ["--before", rid.as_str()]));
-            let raw = fleetd_gates::watch::fab_cli(repo, &words).ok_or("fab job list did not answer")?;
+            let name = fleetd_gates::watch::fab_cli_name(&worked_root);
+            let raw = fleetd_gates::watch::fab_cli(&name, repo, &words).ok_or("fab job list did not answer")?;
             serde_json::from_str(&raw).map_err(|e| format!("fab job list is no list of jobs: {e}"))
         })
     });
@@ -3822,7 +3722,7 @@ fn duty8_resident(
             checkout_of(record, seat)?, may_borrow, (fleetd_infra::time::now_epoch() * 1000.0) as u64)
     });
     let shortage = shortage::observer(Arc::clone(tasks), landtasks::tasks(global, state_root, Arc::clone(tasks)),
-        Arc::clone(&planner_cell), Arc::clone(&hold), Arc::clone(&active_helpers));
+        Arc::clone(&planner_cell), Arc::clone(&hold), Arc::clone(&active_helpers), row_hand(tasks, state_root, global));
     let fill = fleetd_tasks::resident::lanefill::Binds { owed: Some(owed), names, read, waker: Some(door_b_waker), tell: lane_fill_tell(global, chat_dir, state_root), lead, launch: Some(launch), alive: Some(alive), hold: Some(hold), worked: Some(worked), brought: Some(brought), helpers: Some(helpers), active_helpers: Some(active_helpers), lane_state: Some(lane_state), passed_over, freed: Some(rows_freed) };
     fleetd_tasks::resident::lanefill::mount_with_shortage(bones, global, fill, Some(shortage)).map_err(|e| format!("duty 8 lane-fill: {e}"))?;
     let retry_configured = Arc::clone(&owner_notifier);
@@ -3919,6 +3819,15 @@ fn duty8_resident(
         },
     )
     .map_err(|e| format!("duty 8 standdown-watch: {e}"))?;
+    fleetd_tasks::resident::offasks::mount(
+        bones,
+        fleetd_tasks::resident::offasks::Binds {
+            tasks: Arc::clone(tasks),
+            settings: Arc::clone(setting.duty()),
+            tell: landtell::bones(chat_dir, state_root),
+        },
+    )
+    .map_err(|e| format!("duty 8 off-asks: {e}"))?;
     let look_questions = {
         let bones = Arc::downgrade(&Arc::clone(bones));
         Some(Arc::new(move |name: &str| match bones.upgrade() {
@@ -3949,8 +3858,13 @@ fn duty8_resident(
             rows: rows_after,
             free: Arc::new(move |id: &str, rev: u64, now: f64, undone: Option<&str>| freeing.free_after(id, rev, now, undone)),
             end_block: Arc::new(move |id: &str, rev: u64, text: &str, now: f64| ending.end_block(id, rev, text, now)),
+            phone: {
+                let global = global.to_path_buf();
+                Arc::new(move |word: &str, id: &str| fleetd_actuators::notify_cli::owner_push(&global, word, "You asked to be told", "unnamed", "after-free", Some(id)))
+            },
             tell: landtell::bones(chat_dir, state_root),
             state_root: Some(state_root.to_path_buf()),
+            chat_dir: chat_dir.to_path_buf(),
         },
     )
     .map_err(|e| format!("duty 8 after-free: {e}"))?;
@@ -3974,7 +3888,8 @@ fn slot_budget_reader(planner: &Arc<fleetd_planner::Planner>) -> fleetd_tasks::S
 }
 
 /// The seats' and the planner's word of one seat, for the door's pick of a reader
-/// ([fleetd_gates::land::stand::hand_seat_reads]). Modes and settings are read at the first seat asked about, once for the pass.
+/// ([fleetd_gates::land::stand::hand_seat_reads]). Modes, settings and the API-credit read are
+/// taken at the first seat asked about, once for the pass.
 pub fn seat_reads(home: &Path) -> fleetd_gates::land::stand::SeatReader<'static> {
     let root = home.join("_global");
     let read = std::sync::OnceLock::new();
@@ -3983,13 +3898,22 @@ pub fn seat_reads(home: &Path) -> fleetd_gates::land::stand::SeatReader<'static>
         let held = record.and_then(serde_json::Value::as_object).is_some_and(|r| fleetd_seats::gather::engine_held(r, now).is_some());
         let answers_only = matches!(fleetd_seats::wake::read::rest_record(&root, seat),
             fleetd_seats::wake::Reader::Read(rec) if fleetd_seats::wake::rest::answers_only(&rec));
-        let modes = read.get_or_init(|| {
-            // fail-open-allow: modes or settings that do not read leave every meter unread, which only orders the pick
-            let modes = fleetd_planner::resident::modes_sample_for_tick(None, &root, now).ok()?.0;
-            Some((modes, fleetd_planner::settings::Settings::load(&root).ok()?))
+        let read_once = read.get_or_init(|| {
+            // fail-open-allow: settings that do not read leave every meter unread, which only orders the pick
+            let s = fleetd_planner::settings::Settings::load(&root).ok()?;
+            let credit = fleetd_planner::apicredit::Credit::load(&root, &s, now);
+            let modes = fleetd_planner::resident::modes_sample_for_tick(None, &root, now).ok().map(|(modes, _)| modes);
+            Some((modes, s, credit))
         });
         let project = record.and_then(|r| r.get("project")).and_then(serde_json::Value::as_str);
-        let mode = modes.as_ref().and_then(|(modes, s)| fleetd_planner::modes::seat_mode(modes, family, project, seat, s)).map(|(mode, _)| mode);
+        let mode = read_once.as_ref()
+            .and_then(|(modes, s, _)| modes.as_ref().and_then(|modes| fleetd_planner::modes::seat_mode(modes, family, project, seat, s)))
+            .map(|(mode, _)| mode);
+        let mode = if read_once.as_ref().is_some_and(|(_, _, credit)| fleetd_planner::capacity::ask_gate_of(credit, seat, Some(family)).is_some()) {
+            Some("WALLED".to_owned())
+        } else {
+            mode
+        };
         let elsewhere = fleetd_seats::duty::is_guest(&root, seat);
         fleetd_gates::land::stand::SeatNow { held, answers_only, mode, elsewhere }
     })
@@ -4124,7 +4048,7 @@ fn lane_fill_read(
 ) -> fleetd_tasks::resident::lanefill::Read {
     Arc::new(move |seat: &str, now: f64| {
         let ask_re = regex_lite::Regex::new(fleetd_tasks::resident::offer::ASK_PATTERN_DEFAULT).ok();
-        let headless = words_seat_on(lf_setting.found(LANEFILL_HEADLESS_SEATS), seat);
+        let headless = fleetd_tasks::handoff::words_seat_on(lf_setting.found(LANEFILL_HEADLESS_SEATS).as_ref(), seat);
         const LANEFILL_HEADLESS_PER_LOOK: u64 = 4;
         let per_look = if headless { LANEFILL_HEADLESS_PER_LOOK } else { 1 };
         /// Maximum queued rows named in one lane-fill message.
@@ -4146,20 +4070,6 @@ pub fn dry_fill(root: &Path) -> fleetd_tasks::resident::lanefill::Read {
     let planner = Arc::new(std::sync::OnceLock::from(Arc::new(fleetd_planner::Planner::new(root))));
     let setting = residentpasses::Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(root)));
     lane_fill_read(root.to_path_buf(), planner, Arc::new(fleetd_tasks::Tasks::open(root)), setting)
-}
-
-/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case).
-fn words_seat_on(value: Option<serde_json::Value>, seat: &str) -> bool {
-    let Some(words) = value.and_then(|v| v.as_array().cloned()) else { return false; };
-    let mut on = false;
-    for word in words.iter().filter_map(serde_json::Value::as_str) {
-        if let Some((name, flag)) = word.split_once('=') {
-            if name.trim().eq_ignore_ascii_case(seat.trim()) {
-                on = flag.trim().eq_ignore_ascii_case("on");
-            }
-        }
-    }
-    on
 }
 
 fn seat_rations(global: &Path, planner: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>>) -> fleetd_tasks::SeatRations {
@@ -4583,7 +4493,7 @@ fn lanefill_read_seat(
         owner_ask_re.cloned(),
     ).with_global(root);
     let tier_words = fleetd_tasks::brief::tier_brief_words(&lf_values);
-    let grace_h = fleetd_tasks::brief::grace_hours(&lf_values);
+    let grace_h = fleetd_tasks::brief::DEFAULT_GRACE_H;
     let seat_family = held
         .room
         .memos
@@ -5233,7 +5143,7 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
                 }
             };
             let stop = |seat: &str, _: &str| self.seats.wall_stop(seat);
-            let seams = fleetd_seats::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &page, hands: None };
+            let seams = fleetd_seats::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &page, hands: None, page: None };
             let global = self.global.clone();
             let ended = move |record: &serde_json::Map<String, serde_json::Value>| {
                 let session = record.get("session").and_then(serde_json::Value::as_str).unwrap_or("");
@@ -5256,12 +5166,19 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
     let meters_root = global.to_path_buf();
     let credit_root = global.to_path_buf();
     let setter = landtell::bones(chat_dir, state_root);
+    let harness_seats = Arc::clone(seats);
+    let harness = Arc::new(move |seat: &str| {
+        harness_seats.seat_record(seat).ok().flatten()
+            .and_then(|rec| rec.get("harness").and_then(serde_json::Value::as_str).map(str::to_owned))
+            .is_some_and(|h| h == fleetd_seats::recipe::VENDOR_CLI)
+    });
     let mut door = fleetd_seats::walldoor::Door::new(global).with_rows(rows, landtell::bones_room(chat_dir, state_root))
             .with_stood_down(stood_down_reader())
             .with_pool(Arc::new(move |account, since, now| fleetd_planner::pools::claude_wall_look(&pool_root, account, since, now)))
             .with_answered(Arc::new(move |seat, since, now| answers.wall_answer(seat, since, now)))
             .with_meters(Arc::new(move |now| fleetd_planner::reading::seat_meters(&meters_root, now)), Arc::new(move |to, text, key| { let _ = setter(to, text, key); }))
             .with_freezer(seats.door_freezer())
+            .with_harness(harness)
             .with_credit(Arc::new(move |now| fleetd_planner::apicredit::empty_seats(&credit_root, now)));
     if let Some(cover_s) = seats.timings.wall_cover_after_s {
         door = door.with_cover_after(cover_s);
@@ -5315,36 +5232,6 @@ fn flips(
     });
     fleetd_bones::flips::mount(bones, fleetd_bones::flips::Flips { flip, unread, resume })
         .map_err(|e| format!("duty 5 flips: {e}"))
-}
-
-/// Duty 5's route rollout count: `timer:kernel:tick:routes` reads `routes.json` at main's
-/// newest landed commit and the land `bones.pulse.routes_window_min` before it (one `git show` per commit, cached) and
-/// folds `routes.counted` into `fleet q rollout`. `lands` is duty 4's lands fold (`Land::lands.lands`), `show` a bounded
-/// `git show <sha>:routes.json` (falling back to `go/kept-client/routes.json`) in the measured checkout.
-fn rollout(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> Result<(), String> {
-    let k = std::sync::Arc::clone(keeper);
-    let lands: fleetd_bones::rollout::Lands = std::sync::Arc::new(move || {
-        let state = fleetd_bones::clock::hold(&k);
-        state.lands.lands.iter().map(|r| (r.at, r.new.clone())).collect()
-    });
-    let k2 = std::sync::Arc::clone(keeper);
-    let show: fleetd_bones::rollout::Show = std::sync::Arc::new(move |sha: &str| {
-        let timeout = std::time::Duration::from_secs(fleetd_bones::settings::READ_TIMEOUT_S);
-        let repo = fleetd_bones::clock::hold(&k2).where_.as_ref().map(|w| w.repo.clone())
-            .ok_or_else(|| "no measured checkout".to_owned())?;
-        for rel in ["routes.json", "go/kept-client/routes.json"] {
-            let spec = format!("{sha}:{rel}");
-            let ran = fleetd_gates::land::git::run(&repo, &["show", &spec], timeout, &[("GIT_CONFIG_GLOBAL", "/dev/null")]);
-            if ran.code == 0 {
-                return Ok(ran.out);
-            }
-            if ran.code < 0 {
-                return Err("TimeoutExpired".to_owned());
-            }
-        }
-        Err("CalledProcessError".to_owned())
-    });
-    fleetd_bones::rollout::mount(bones, lands, show).map_err(|e| format!("duty 5 release readiness: {e}"))
 }
 
 /// Duty 4's watches on duty 5's clock: what stands still in the landing systems, main's moves, and the land meter's pass
@@ -5926,15 +5813,14 @@ fn launch_helper_with_outside_mark(
     outside_mark: Option<&fleetd_infra::outside::Handed>,
     start: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
-    if let Some(mark) = outside_mark {
-        if let Err(why) = fleetd_infra::outside::inherit(root, seat, helper_id, std::slice::from_ref(mark), true) {
-            eprintln!("lane-fill: helper {helper_id} started on outside-asked {row} and its mark did not write: {why}");
-        }
+    let marks: &[fleetd_infra::outside::Handed] = match outside_mark { Some(mark) => std::slice::from_ref(mark), None => &[] };
+    if let Err(why) = fleetd_infra::outside::inherit(root, seat, helper_id, marks, true) {
+        eprintln!("lane-fill: helper {helper_id} started on {row} and its mark did not write: {why}");
     }
     let result = start();
-    if result.is_err() && outside_mark.is_some() {
+    if result.is_err() {
         if let Err(why) = fleetd_infra::outside::helper_over(root, seat, helper_id) {
-            eprintln!("lane-fill: helper {helper_id} failed to start on {row} and its outside mark stayed ({why})");
+            eprintln!("lane-fill: helper {helper_id} failed to start on {row} and its mark stayed ({why})");
         }
     }
     result
@@ -5965,7 +5851,7 @@ mod outside_helper_launch_tests {
         });
         assert!(res.is_err());
         assert_eq!(
-            fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None),
+            fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None, None),
             None,
             "failed helper launch must clear its works_for mark via helper_over so seat-a is not stuck refused"
         );
@@ -5994,12 +5880,12 @@ mod outside_helper_launch_tests {
         // Ending the first helper clears only the first helper's mark, leaving the active -b helper marked.
         fleetd_tasks::resident::lanefill::clear_ended_helper_outside_mark(&root, "seat-a", "task/9");
         assert!(
-            fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None).is_some(),
+            fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None, None).is_some(),
             "active -b helper must stay marked after first helper ends"
         );
         // Once the -b helper itself ends, seat-a is free.
         fleetd_infra::outside::helper_over(&root, "seat-a", &second_id).unwrap();
-        assert_eq!(fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None), None);
+        assert_eq!(fleetd_infra::outside::refused(&root, "seat-a", "task.close", &[], None, None), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

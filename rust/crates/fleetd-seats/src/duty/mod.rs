@@ -60,8 +60,8 @@ mod lifecycle;
 mod observations;
 mod pane_typing;
 mod presence;
-mod projectbox;
-pub(crate) use projectbox::allow_who;
+mod legacy_projects;
+pub(crate) use legacy_projects::allow_who;
 mod rehome;
 mod restart_copy;
 mod noderelaunch;
@@ -163,7 +163,7 @@ pub(crate) fn end_for_stop(duty: &SeatsDuty, seat: &str, record: &serde_json::Ma
     end_seat_pane(duty, seat, record, "stop", &|| Ok(()), true)
 }
 
-pub use teams::{leads, project_lead, team_of_record, wish_of_seat, wish_of_seat_after, LeadLookup};
+pub use teams::{leads, project_lead, team_of_record, wish_of_seat, LeadLookup};
 pub(crate) use teams::{role_told, wish_of_record};
 pub(crate) use teams::authored_teams;
 use teams::{team_read, Beyond};
@@ -386,6 +386,18 @@ pub struct WaitingAsk {
 /// The messages that wait for a seat's answer, from duty 9's record, which sits above this crate: a restart's first turn
 /// names them in `{waiting}`.
 pub type WaitingAsksFn = std::sync::Arc<dyn Fn(&str) -> Result<Vec<WaitingAsk>, String> + Send + Sync>;
+/// What came of a line of Fleet's own that the inbox wait of a seat was asked to bring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handed {
+    /// The wait showed it, or wrote it into the inbox of a turn that runs.
+    Shown,
+    /// No such wait lives, or it did not bring it: the line is typed.
+    NoWait,
+    /// The wait lives and another line is on its way through it: this one goes later.
+    Behind(String),
+}
+/// Gives `(seat, line)` to the wait Fleet's own hook holds for the seat, in duty 9, which sits above this crate.
+pub type WaitDoor = std::sync::Arc<dyn Fn(&str, &str) -> Handed + Send + Sync>;
 /// The cards the console's On You page shows as needing the owner now, or why they did not read. The front binds the page's own reader ([`waitingnote`] counts them).
 pub type WaitingRead = std::sync::Arc<dyn Fn() -> Result<Vec<WaitingCard>, String> + Send + Sync>;
 /// One waiting card: (the page's project of it, the seat that asked).
@@ -560,6 +572,8 @@ pub struct SeatsDuty {
     /// `?` and no rows are named.
     open_rows: OpenRowsCell,
     waiting_asks: std::sync::Arc<std::sync::OnceLock<WaitingAsksFn>>,
+    /// The road of Fleet's own lines to a seat that has an inbox ([`WaitDoor`]); unbound, each is typed.
+    wait_door: std::sync::Arc<std::sync::OnceLock<WaitDoor>>,
     /// The On You page's waiting cards ([`WaitingRead`]), bound by the front; unbound, no note is written.
     waiting: std::sync::Arc<std::sync::OnceLock<WaitingRead>>,
     /// A test's `systemctl` recorder for the pane CPU quota (production runs [`crate::panequota::systemctl`]).
@@ -663,6 +677,7 @@ impl SeatsDuty {
             expert_chat: std::sync::Arc::new(std::sync::OnceLock::new()),
             open_rows: std::sync::Arc::new(std::sync::OnceLock::new()),
             waiting_asks: Arc::default(),
+            wait_door: Arc::default(),
             waiting: std::sync::Arc::new(std::sync::OnceLock::new()),
             panequota_run: None,
             background_census: None,
@@ -753,6 +768,7 @@ impl SeatsDuty {
             expert_chat: Arc::clone(&self.expert_chat),
             open_rows: Arc::clone(&self.open_rows),
             waiting_asks: Arc::clone(&self.waiting_asks),
+            wait_door: Arc::clone(&self.wait_door),
             waiting: Arc::clone(&self.waiting),
             background_census: self.background_census.clone(),
             watches: Arc::clone(&self.watches),
@@ -924,6 +940,8 @@ impl SeatsDuty {
     }
     /// Bind the messages that wait for a seat's answer: first binding wins.
     pub fn bind_waiting_asks(&self, asks: WaitingAsksFn) { let _ = self.waiting_asks.set(asks); }
+    /// Bind the road of Fleet's own lines through a seat's inbox wait: first binding wins.
+    pub fn bind_wait_door(&self, door: WaitDoor) { let _ = self.wait_door.set(door); }
     /// Bind the On You page's waiting cards: first binding wins.
     pub fn bind_waiting(&self, read: WaitingRead) { let _ = self.waiting.set(read); }
 
@@ -1649,7 +1667,13 @@ impl Duty for SeatsDuty {
         if call.op == "identity.stats" { return self.identity_stats(); }
         if call.op == restorelaunch::OP { return restorelaunch::serve_op(self, call.request); }
         if call.op == crate::optional_programs::PROGRAMS_LIST_OP {
-            let map = settings::read_settings_cached(&self.global_dir).unwrap_or_default();
+            let mut map = settings::read_settings_cached(&self.global_dir).unwrap_or_default().as_ref().clone();
+            // An unset setting stands at its shipped default, as the console reads it (computer.use: none is off).
+            for key in crate::optional_programs::SETTINGS_KEYS {
+                if let Some(v) = settings::shipped_defaults().get(*key) {
+                    map.entry(*key).or_insert_with(|| v.clone());
+                }
+            }
             let programs = if call.request.get("fresh").and_then(Value::as_bool) == Some(true) {
                 crate::optional_programs::list(&self.global_dir, &map)
             } else {
@@ -2650,7 +2674,13 @@ mod relaunch_tests {
         }
         *host.reads.lock().unwrap() = [empty(), empty(), empty()].into();
         assert_eq!(env.duty.tell_go_on("me"), Ok(true));
-        assert_eq!(*host.sent.lock().unwrap(), [(crate::foldresume::CONTINUE_LINE.to_owned(), true)]);
+        let sent = host.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let (line, enter) = &sent[0];
+        assert!(*enter, "the line is submitted with its Enter");
+        assert!(line.starts_with(crate::foldresume::CONTINUE_LINE), "the continue line heads it: {line}");
+        // This seat runs vendor-cli, whose wait fleet's hook does not hold, so its own wait words stand behind the head.
+        assert!(line.contains("fleet chat wait"), "a seat the hook does not wait for keeps its wait words: {line}");
         // A hold arriving during the presence window stops the line, and next time stops even the first read.
         *host.freeze.lock().unwrap() = Some(env.duty.state_root.join("seats/me.json"));
         *host.reads.lock().unwrap() = [empty(), empty(), empty()].into();
@@ -3836,7 +3866,7 @@ mod relaunch_tests {
         assert!(text.contains("rest") && env.host.seen.lock().unwrap().starts.is_empty(), "{text}");
     }
 
-    // danger: stuck: a seat waits at a page nobody was told of, and its start said it runs
+    // danger: reached-people: a seat waits at a page nobody was told of, and its start said it runs
     #[test]
     fn a_start_whose_pane_waits_at_a_named_page_says_the_page_and_presses_nothing() {
         use crate::cliprompt::tests::{CLAUDE_TRUST_357, CLAUDE_TRUST_357_LINKED};
@@ -4030,7 +4060,7 @@ mod relaunch_tests {
         fn owned(&self, _: i32) -> std::io::Result<bool> { Ok(true) }
     }
 
-    // danger: stuck: a person reads Crashed for a seat they stopped and starts looking for a fault, or a waker starts it again.
+    // danger: reached-people: a person reads Crashed for a seat they stopped and starts looking for a fault, or a waker starts it again.
     /// A Mac has no /proc: a stop named its process tree unreadable, and the list then read the stopped seat Crashed.
     /// A seat that died with no stop still reads Crashed, and a table that will not list stays unknown.
     #[test]
@@ -4971,6 +5001,7 @@ mod relaunch_tests {
             let records = self.duty.state_root.join("seats");
             crate::relaunchqueue::not_back(&records, seat)
         }
+        fn resume(&self, _seat: &str) -> Result<bool, String> { Ok(false) }
     }
 
     /// One process of the fake /proc: its name and its parent.
@@ -5029,6 +5060,26 @@ mod relaunch_tests {
             }
             fs::create_dir(&work).unwrap();
         }
+    }
+
+    // danger: reached-people: fleet opens an agent again that a person closed, or a second copy of one a restart is bringing back.
+    #[test]
+    fn a_crash_is_resumed_only_where_its_own_window_still_stands() {
+        let env = Env::new("resume-window", "", true, true, json!({"seats.seat_wake": true, "seats.boot_resume_mode": "auto"}));
+        env.end_old_proc();
+        *env.census.lock().unwrap() = Census::default();
+        let starts = || env.host.seen.lock().unwrap().starts.len();
+        let why = env.duty.resume_as_seat_events("me").unwrap_err();
+        assert!(why.contains("its window is gone") && starts() == 0, "no window of its own is listed: {why}");
+        // The program ended, its window stands.
+        env.panes.lock().unwrap().push(PaneInfo { handle: "pane-1".into(), alive: false, leader: None, title: None });
+        let hold = env.root.join("_global/.state").join(crate::wake::live_set::HOLD_MARKER);
+        fs::write(&hold, "").unwrap();
+        let why = env.duty.resume_as_seat_events("me").unwrap_err();
+        assert!(why.contains("a hold on every automatic start") && starts() == 0, "{why}");
+        fs::remove_file(&hold).unwrap();
+        let got = env.duty.resume_as_seat_events("me");
+        assert!(got == Ok(true) && starts() == 1, "{got:?}, {} start(s)", starts());
     }
 
     // danger: reached-people: a stranger's only agent was killed; five minutes later every page called it at rest and offered no way to start it.
@@ -5132,12 +5183,12 @@ mod relaunch_tests {
         }
         // One restart, one beginning and one asker: the intent carries the typed queue's.
         let resident = crate::wake::relaunch::current_resident(&env.duty.proc_root);
-        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demohd-expert", "t", "h", "/exit", &Default::default(), false);
+        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demokd-expert", "t", "h", "/exit", &Default::default(), false);
         doc.insert(crate::relaunchqueue::TYPED_AT.into(), json!(now - 65.0));
         crate::relaunchqueue::write(&records, "me", &doc).unwrap();
         let intent = crate::wake::relaunch::write_intent(&records, "me", &[], "seat-wake", false, &resident).unwrap();
         crate::relaunchqueue::remove(&records, "me");
-        let first = format!("it is restarting since {}, asked by fleet-demohd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
+        let first = format!("it is restarting since {}, asked by fleet-demokd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
         let (rc, text) = env.seat(&["state", "me"]);
         assert!(rc == 0 && text.contains(&first), "{first}: {text}");
         // The start is made and took both away (8:12:49 to 8:12:58 PM: Unknown, "seen in chat 101 s ago"): until the new
@@ -5158,7 +5209,7 @@ mod relaunch_tests {
         ] {
             env.duty.register().update_map("me", |rec| {
                 rec.insert("started_at".into(), json!(now - ago));
-                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demohd-expert", "started": now - ago}));
+                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demokd-expert", "started": now - ago}));
                 if answers {
                     rec.insert("harness".into(), json!("claude-native"));
                     rec.insert("config_home".into(), json!(home.to_str().unwrap()));
@@ -5173,7 +5224,7 @@ mod relaunch_tests {
         }
     }
 
-    // danger: stuck: a person reads Restarting or Crashed for a seat they stopped on purpose, and a waker reads a
+    // danger: reached-people: a person reads Restarting or Crashed for a seat they stopped on purpose, and a waker reads a
     // restart still owed where none is.
     #[test]
     fn a_seat_stopped_on_purpose_with_a_typed_restart_queue_reads_the_stop() {
@@ -5509,7 +5560,6 @@ mod relaunch_tests {
         assert!(env.root.join("cfg/projects/-born-elsewhere").join(format!("{SID}.jsonl")).is_file(), "{text}");
     }
 
-    /// danger: stuck: an exit typed for a start that cannot happen leaves the agent down until a hand starts it.
     /// A start refusal known beforehand is said before anything is typed: the agent runs on, its ask stays queued.
     #[test]
     fn a_restart_whose_start_would_be_refused_types_nothing_and_stays_queued() {
@@ -5529,7 +5579,7 @@ mod relaunch_tests {
         }
     }
 
-    /// danger: stuck: an exit typed for a start its code-mode render refuses leaves the agent down until a hand fixes it.
+    /// danger: refusal: an exit typed for a start its code-mode render refuses leaves the agent down until a hand fixes it.
     #[test]
     fn a_restart_asks_the_code_mode_refusal_before_typing_exit() {
         let check_refused = |seed: &dyn Fn() -> Env| {
@@ -5575,7 +5625,7 @@ mod relaunch_tests {
         assert_eq!(fs::read_to_string(env.root.join("cfg/settings.json")).ok(), before, "dry-run must write nothing");
     }
 
-    /// danger: stuck: an exit typed for a start its guide refuses leaves the agent down until a hand starts it.
+    /// danger: refusal: an exit typed for a start its guide refuses leaves the agent down until a hand starts it.
     #[test]
     fn a_restart_asks_the_guide_refusal_first_and_goes_past_its_warning() {
         let seeded = || Env::claude("guide-first", &quiet_session());
@@ -5594,7 +5644,7 @@ mod relaunch_tests {
         assert!(rc == 0 && !plan.contains("would be refused"), "a warning refuses no restart: {plan}");
     }
 
-    /// danger: stuck: an exit typed into an agent whose folder its home never trusted leaves it at a page nobody presses.
+    /// danger: reached-people: an exit typed into an agent whose folder its home never trusted leaves it at a page nobody presses.
     #[test]
     fn a_restart_into_a_folder_its_home_never_trusted_types_nothing() {
         for words in [&["relaunch", "me"][..], &["relaunch", "me", "--now"][..]] {
@@ -5608,7 +5658,7 @@ mod relaunch_tests {
         }
     }
 
-    /// danger: stuck: a restart refused for another program's write that the start would have waited out.
+    /// danger: refusal: a restart refused for another program's write that the start would have waited out.
     /// The hook file changes under the ask's read while it is asked; the ask holds no lock, so only that read can fail.
     #[test]
     fn a_restart_asked_while_another_program_writes_the_hook_file_is_not_refused() {
@@ -5633,9 +5683,9 @@ mod relaunch_tests {
         assert_eq!(refused, None);
     }
 
-    /// danger: stuck: an exit typed for a start its folder trust refuses leaves the agent down until a hand starts it.
-    /// RED ON MAIN: the folder's row says no, which no seed overwrites. Asked and again right before the exit, nothing
-    /// is typed, and the refusal names the folder above it that the home does trust.
+    /// danger: refusal: an exit typed for a start its folder trust refuses leaves the agent down until a hand starts
+    /// it. RED ON MAIN: the folder's row says no, which no seed overwrites. Asked and again right before the exit,
+    /// nothing is typed, and the refusal names the folder above it that the home does trust.
     #[test]
     fn a_restart_its_folder_trust_would_refuse_types_nothing_and_names_a_folder_the_home_trusts() {
         let approve = |env: &Env, accepted: bool| {
@@ -5707,7 +5757,7 @@ mod relaunch_tests {
         assert_eq!(env.events(), Vec::<String>::new(), "declined pending move target must type nothing");
     }
 
-    /// danger: stuck: a refused restart must not spin every tick, spam relaunch.log or seat_tell, stall helper offers,
+    /// danger: refusal: a refused restart must not spin every tick, spam relaunch.log or seat_tell, stall helper offers,
     /// keep --now on its turn-end retry, or silently accept a stale other-folder transcript / corrupt settings.json before /exit.
     #[test]
     fn refused_restart_does_not_spin_or_keep_now_and_catches_stale_fallback_and_bad_hooks() {
@@ -6982,7 +7032,7 @@ mod relaunch_tests {
         assert!(env.events().last().is_some_and(|e| e.contains("re-arm your wait") && e.ends_with("enter=true")), "{:?}", env.events());
     }
 
-    // danger: stuck: an agent one Esc cut hears nothing and answers its goal check for hours, or a line for it is refused.
+    // danger: refusal: an agent one Esc cut hears nothing and answers its goal check for hours, or a line for it is refused.
     /// A cut turn holds no line and no restart; past `seats.hand_stop_wait_min` with nobody's word the agent is told once.
     #[test]
     fn an_agent_cut_by_esc_can_be_written_to_and_is_told_once_to_carry_on() {
@@ -7037,7 +7087,7 @@ mod relaunch_tests {
         assert!(matches!(typed, super::TypeAs::Sent(_)) && env.events().last().is_some_and(|e| e.contains("1 ask waits")), "{typed:?} {:?}", env.events());
     }
 
-    // danger: stuck: a seat stands at a page nobody recorded, fleet's lines wait there, and no lead hears of it or can answer it.
+    // danger: reached-people: a seat stands at a page nobody recorded, fleet's lines wait there, and no lead hears of it or can answer it.
     /// Fleet's own line waits at an unknown page and its lead is shown the page; `fleet seat type` and `fleet seat key` go in.
     #[test]
     fn an_unknown_page_keeps_fleets_line_waiting_and_shows_the_lead_and_the_asked_doors_go_in() {
@@ -7092,7 +7142,7 @@ mod relaunch_tests {
             let mut r = rec("sleeping");
             // The sleeping expert: its goal ended and its seat was stopped on purpose.
             r["expert"] = json!({"topic": "fleetd front", "sid": SID, "until": now - 3600.0});
-            r["stopped"] = json!({"by": "fleet-demohd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
+            r["stopped"] = json!({"by": "fleet-demokd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
             r
         });
         let proc_of = |pid: i32, comm: &str| {
@@ -8044,6 +8094,45 @@ mod relaunch_tests {
         assert!(seats.join("oc.json").is_file() && !seats.join("OpenCode.json").exists(), "{text}");
     }
 
+    #[test]
+    fn a_rename_types_its_notice_into_the_renamed_seats_pane() {
+        let mut env = opencode_on_a_real_walk("oc-rename-pane-note");
+        let noted = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = Arc::clone(&noted);
+        let note: crate::rename::PaneNote = Arc::new(move |seat: &str, text: &str| {
+            seen.lock().unwrap().push((seat.to_owned(), text.to_owned()));
+            Ok(())
+        });
+        let seams = crate::rename::RenameSeams {
+            chat: Some(Arc::new(NoIdentity)),
+            tell: Some(Arc::new(|_: &str, _: &str, _: &str| Ok(()))),
+            note: Some(note),
+            ..Default::default()
+        };
+        let text = rename_oc_to(&mut env, "oc2", seams);
+        assert!(text.contains("fleet seat rename oc oc2: renamed"), "{text}");
+        assert!(text.contains("pane: the rename notice was typed into oc2's pane"), "{text}");
+        let noted = noted.lock().unwrap();
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert_eq!(noted[0].0, "oc2", "the notice is typed under the NEW name: {noted:?}");
+        assert!(noted[0].1.contains("oc2") && noted[0].1.contains("renamed oc -> oc2"), "{noted:?}");
+    }
+
+    #[test]
+    fn a_rename_stands_when_its_pane_notice_is_held() {
+        let mut env = opencode_on_a_real_walk("oc-rename-pane-held");
+        let note: crate::rename::PaneNote = Arc::new(|_: &str, _: &str| Err("its input box holds text".to_owned()));
+        let seams = crate::rename::RenameSeams {
+            chat: Some(Arc::new(NoIdentity)),
+            tell: Some(Arc::new(|_: &str, _: &str, _: &str| Ok(()))),
+            note: Some(note),
+            ..Default::default()
+        };
+        let text = rename_oc_to(&mut env, "oc2", seams);
+        assert!(text.contains("fleet seat rename oc oc2: renamed"), "{text}");
+        assert!(text.contains("pane: the rename notice was not typed into oc2's pane (its input box holds text); its inbox row stands"), "{text}");
+    }
+
     /// REVIEW: the seat-key pass grants a held key what its name earns, and `seats.integrator_seat` names the seat that
     /// earns the integrator's verbs (identity.add, seats.manage, settings.set, settings.revert). A seat renamed itself
     /// onto that vacant name and its key was given them at the next pass, a grant no caller of `fleet seat grant` could
@@ -8337,7 +8426,7 @@ mod relaunch_tests {
         assert_eq!(register.get_map("oc").unwrap().unwrap(), rec);
     }
 
-    // danger: stuck: a tmux name the seat's own dead window keeps lets no new start of the seat have it.
+    // danger: reached-people: a tmux name the seat's own dead window keeps lets no new start of the seat have it.
     /// The other side: a window fleet opened for the seat, whose program ended and left a shell, still closes.
     #[test]
     fn a_stop_closes_the_seats_own_leftover_pane() {

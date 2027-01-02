@@ -1,7 +1,7 @@
 
 use crate::readop::{py_exc_name, rooms};
 use crate::render::ID_SHOWN;
-use crate::rows::read_checked;
+use crate::rows::read_checked_render;
 use crate::store::ChatStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,9 +13,18 @@ pub fn row_by_id_for_seat(store: &ChatStore, id: &str, seat: &str) -> Option<(St
     if let Ok(Some(Some(view))) = crate::span_index::read_single_row_for_display_path(&path, &id) {
         return Some((room, view.row));
     }
-    let read = crate::rows::read_checked_path(store, &path);
+    let read = crate::rows::read_checked_path_render(store, &path);
     let row = read.rows.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str()))?.clone();
     Some((room, row))
+}
+
+/// Whether the chat ever held the row with this whole `id`: in some lane now, by the look `fleet chat read --id` takes, or in
+/// one it was cut out of since ([`crate::rotate::rowhome_rooms_of`]).
+/// None: it was not found, and a lane that does not read may hold it.
+pub(crate) fn stood(store: &ChatStore, id: &str) -> Option<bool> {
+    let (hits, faults) = scan(store, &[id.to_owned()], false);
+    let stood = hits.values().flatten().any(|hit| hit.2) || crate::rotate::rowhome_rooms_of(store, id).contains_key(id);
+    (stood || faults.is_empty()).then_some(stood)
 }
 
 /// pendingview.py NO_MATCH.
@@ -80,7 +89,7 @@ pub fn locate_rows(store: &ChatStore, ids: &[String], verb: &str) -> Vec<Result<
 }
 
 /// Locate every id in one scan and read each matching row via `span_index::find_first_obj_by_id_path`
-/// (with a per-room `read_checked` fallback so an unindexed room is read at most once per batch,
+/// (with a per-room `read_checked_render` fallback so an unindexed room is read at most once per batch,
 /// and indexed lookups never pollute the hot `chat.rows.hold` cache).
 pub fn locate_and_read_rows(
     store: &ChatStore,
@@ -98,9 +107,9 @@ pub fn locate_and_read_rows(
             }
             let checked = fallback_rooms
                 .entry(room.clone())
-                .or_insert_with(|| read_checked(store, &room));
+                .or_insert_with(|| read_checked_render(store, &room));
             let Some(index) = checked.matching(&id).first().copied() else {
-                return Err(format!("no message matches id {id} in room {room}"));
+                return Err(format!("no message matches id {id} in room {room} (fleet chat read)"));
             };
             Ok((id, room, checked.rows[index].clone()))
         })
@@ -240,7 +249,7 @@ fn scan(store: &ChatStore, tids: &[String], numeric_prefixes: bool) -> (Hits, BT
                     }
                 }
                 crate::rowindex::RoomScan::Suspect => {
-                    let got = read_checked(store, &room);
+                    let got = read_checked_render(store, &room);
                     faults.extend(got.fault.clone());
                     crate::rowindex::build(store, &room, &got);
                     for rid in got.rows.iter().filter_map(|m| m.get("id").map(crate::render::py_str).filter(|s| !s.is_empty() && s != "None")) {
@@ -281,7 +290,7 @@ fn resolve_rooms(
         return Err(if faults.is_empty() {
             match tails.get(tid).and_then(Option::as_ref) {
                 Some(full) => format!("{}; the row that begins so is {}", no_match(tid), full),
-                None => no_match(tid),
+                None => format!("{} (fleet chat read)", no_match(tid)),
             }
         } else {
             format!("cannot prove {} is absent \u{2014} {} could not be read; repair that and retry rather than re-typing the id", py_quote(tid), kinds())
@@ -304,7 +313,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// danger: stuck: locate_and_read_rows scans a cold multi-MB room from byte 0 instead of using rowindex single-row pread
     #[test]
     fn locate_and_read_rows_uses_rowindex_pread_without_full_room_scan() {
         let dir = std::env::temp_dir().join(format!("g5-locate-pread-{}", std::process::id()));
@@ -325,9 +333,9 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
         assert!(body.len() > 1_800_000, "fixture must exceed 1.8 MB, got {}", body.len());
 
-        // Build rowindex via read_checked + rowindex::build, then drop hot caches by locating from a fresh store path?
-        // Instead, read_checked populates rowindex; clear span_index via a second room or cold path without warming span_index!
-        let checked = crate::rows::read_checked(&store, room);
+        // Build rowindex via read_checked_render + rowindex::build, then drop hot caches by locating from a fresh store path?
+        // Instead, read_checked_render populates rowindex; clear span_index via a second room or cold path without warming span_index!
+        let checked = crate::rows::read_checked_render(&store, room);
         crate::rowindex::build(&store, room, &checked);
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");

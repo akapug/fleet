@@ -26,19 +26,8 @@ pub enum Reading {
 }
 
 impl Reading {
-    /// Did the sensor measure the seat at all? `Unknown` did not.
-    pub fn is_read(&self) -> bool { !matches!(self, Reading::Unknown(_)) }
-
     /// Is the seat measured AND faulty? The only answer that opens an episode.
     pub fn is_unwell(&self) -> bool { matches!(self, Reading::Unwell(_)) }
-
-    /// The reason the sensor did not read, or `None` when it did.
-    pub fn why(&self) -> Option<&str> {
-        match self {
-            Reading::Unknown(why) => Some(why),
-            _ => None,
-        }
-    }
 }
 
 
@@ -3811,7 +3800,7 @@ mod prompt_block_tests {
             "the named-only dialog still reads blocked and pages: {fired:?}");
     }
 
-    // danger: stuck: a seat stands in its helper's page for good, or Esc goes into a pane whose turn still runs and ends it.
+    // danger: reached-people: a seat stands in its helper's page for good, or Esc goes into a pane whose turn still runs and ends it.
     /// Esc goes to a helper's page once, after the same screen stood page_still_s, with no turn running by the seat's hooks; one
     /// that did not bring the input box back is never tried again on that stand, and the reading fires with why.
     #[test]

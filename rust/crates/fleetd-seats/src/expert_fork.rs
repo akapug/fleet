@@ -1427,7 +1427,6 @@ mod tests {
         assert!(read_stream(err.as_bytes()).5);
     }
 
-    /// danger: stuck: expert_fork::ask copies entire multi-GB transcripts from byte 0 instead of the self-contained post-compact_boundary tail, blowing resident read/write rate past 100 MB/s
     #[cfg(target_os = "linux")]
     #[test]
     fn ask_copies_only_self_contained_post_compact_boundary_tail_and_falls_back_when_uncompacted() {

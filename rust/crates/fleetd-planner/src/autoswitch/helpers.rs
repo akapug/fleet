@@ -413,7 +413,7 @@ pub fn for_continue(root: &Path) -> fleetd_seats::duty::HelpersFn {
 mod tests {
     use super::*;
 
-    /// danger: stuck: uncached read_json and runs_again re-read settled autoswitch docs and dead helper transcripts every pass
+    /// danger: reached-people: uncached read_json and runs_again re-read settled autoswitch docs and dead helper transcripts every pass
     #[test]
     fn runs_again_and_read_json_cache_settled_files() {
         let dir = std::env::temp_dir().join(format!("g5-asw-helpers-cache-{}", std::process::id()));
@@ -446,7 +446,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: autoswitch started_since reads 1 MiB per helper transcript to parse line 1 and re-reads uncached every pass (0.24-0.30 MB/s in autoswitch-pass)
+    /// danger: revert: autoswitch started_since reads 1 MiB per helper transcript to parse line 1 and re-reads uncached every pass (0.24-0.30 MB/s in autoswitch-pass)
     #[test]
     fn started_since_reads_progressive_first_line_and_caches_settled_helpers() {
         let dir = std::env::temp_dir().join(format!(

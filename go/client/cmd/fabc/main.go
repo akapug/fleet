@@ -140,7 +140,7 @@ const (
 	capacityUsage  = "usage: fab capacity [HOST...] [--json] [--meter] [--check] [--project P] [--client-root DIR]\nfab capacity: live probes, running load, queue and claimed/used resource meter. --meter: compact view; --check: exit 2 RED, 3 UNKNOWN, 0 OK.\n" + capacityLegend + "\nexample: fab capacity --meter\n"
 	whoamiUsage    = "usage: fab whoami [--client-root DIR] [--own-connection]\nfab whoami: the fleet and principal this binding authenticates as, from fabd's own answer.\n--own-connection uses a private gateway connection, never a shared master.\n"
 	agreementUsage = "usage: fab agreement publish --file FILE [--project P --fabd-repo R]\n"
-	inputUsage     = "usage: fab input drop <sha256> [--project P] [--repo R] [--host H] [--json] [--client-root DIR]\nfab input drop: end one kept input immediately on the hub and reachable nodes (refused while a live job holds it).\nexample: fab input drop 3b1f...e2 --dry-run\n"
+	inputUsage     = "usage: fab input drop <sha256> [--project P] [--repo ID] [--host H] [--json] [--client-root DIR]\nfab input drop: end one kept input immediately on the hub and reachable nodes (refused while a live job holds it).\nexample: fab input drop 3b1f...e2 --dry-run\n"
 	trunkUsage     = "usage: fab trunk declare --ref refs/heads/BRANCH [--apply] [--base-revision N] [--key KEY]\n"
 	prUsage        = "usage: fleet pr open HEAD --base BASE --tip SHA --title TITLE | reviews NUMBER | merge NUMBER --tip SHA\n"
 )
@@ -750,7 +750,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		return die(err.Error())
 	}
 	if len(sendNamed) > 0 && servedRef != "" {
-		return die("fab: --send names a file git does not track, and --ref sends a commit: drop one. Nothing was submitted")
+		return die("fab: --send names a file git does not track, and --ref sends a commit: drop one, or put the file into a folder of its own: fab test --ref SHA --input FOLDER -- bash -c 'bash \"$FAB_INPUT_DIR/FILE\"'. Nothing was submitted")
 	}
 	sendLoose, argv := flag(argv, "--send-loose")
 	serves, err := fabd.ServesWords(servesNamed, repoDir, servedRef)
@@ -894,6 +894,15 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if byname.Asked(argv, command, defaultKind) {
 		names, argv = argv, nil
 	}
+	if defaultKind == "TEST" && (kind == "" || kind == "TEST") && len(command) > 0 && byname.Asked(argv, nil, "TEST") {
+		quoted := make([]string, len(command))
+		for i, word := range command {
+			quoted[i] = byname.Quote(word)
+		}
+		return die(fmt.Sprintf("fab test: %s names a test and the words after -- are a command: take one."+
+			" fab test %s runs that test; fab test -- %s runs the command. Nothing was submitted",
+			strings.Join(argv, " "), strings.Join(argv, " "), strings.Join(quoted, " ")))
+	}
 	if len(argv) > 0 {
 		return die(unknownTestArgs(argv, command, defaultKind))
 	}
@@ -1013,7 +1022,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		if repoFlag != "" {
 			prefix, _ = fabd.Git(repoFlag, "rev-parse", "--show-prefix")
 		}
-		built, lines, err := byname.Command(repoDir, tip, prefix, names)
+		built, lines, err := byname.CommandBy(repoDir, tip, prefix, names, fabd.TestByNameWords(project))
 		if err != nil {
 			return die(err.Error())
 		}

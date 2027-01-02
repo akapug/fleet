@@ -2,7 +2,7 @@
 
 Everything of yours lives in `~/.fleet/_global`, beside what Fleet ships. A release is one sealed folder in that
 tree: `~/.fleet/_global/artifacts/fleet/runtime/releases/<commit>`, and the link
-`~/.fleet/_global/artifacts/fleet/runtime/live` points at the newest one. An update builds a new folder beside the
+`~/.fleet/_global/artifacts/fleet/runtime/live` points at the one installed last. An update builds a new folder beside the
 old ones and moves that link. Outside `artifacts/` the installer only makes the folders `fleetd-front` and `seats` where
 they are missing, and keeps both closed to other users of the computer. So put your own things anywhere in
 `~/.fleet/_global` except `artifacts/`, and an update leaves them as they were.
@@ -13,7 +13,8 @@ that list.
 ## A skill of your own
 
 Your agents read the skills in `~/.fleet/_global/skills-hub`. Add a folder there and they see it at their next
-start:
+start. An agent in a program other than Claude Code does not see them where you already have a `skills` folder of your
+own in that program's folder, such as `~/.claude/skills`: Fleet leaves yours alone.
 
 ```sh
 mkdir -p ~/.fleet/_global/skills-hub/my-style
@@ -35,8 +36,8 @@ JSON
 fleet settings set mcp.standard_inventory my-servers.json --because "my own tool server"
 ```
 
-A relative path resolves under `~/.fleet/_global`. Every Claude Code agent you start launches with these servers, and
-`fleet seat add` records them on the seat. Another agent program keeps its own list of servers. A file that does not read stops the start; it is never taken for "none".
+A relative path resolves under `~/.fleet/_global`. Every Claude Code agent whose own sources carry no server launches with these, and
+`fleet seat add` records the file on a seat that names none; an agent that already names servers keeps its own. Another agent program keeps its own list of servers. A file that does not read stops the start; it is never taken for "none".
 
 ## A rule of your own
 

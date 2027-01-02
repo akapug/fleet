@@ -14,7 +14,7 @@
 //!    sessions); anything else stays shut and alerts both seats loudly. - A dry look (`apply` off) names every
 //!    conversation the next real clean would take, store by store. - After an unfinished run that made a backup
 //!    copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed check, alerts
-//!    `demofc` and `fleet-demohd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
+//!    `demogc` and `fleet-demokd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
 //!    whether the store remains shut). No backup copy is ever removed.
 
 use crate::devin_clean::{self, CleanFailure, CleanOutcome};
@@ -40,7 +40,7 @@ const CLEAN_IDLE_DAYS: f64 = 30.0;
 pub const CLEAN_EVERY_DAYS: &str = "devin.stores.clean_every_days";
 
 /// Seats paged when any check fails during the monthly clean.
-const FAIL_TELL_SEATS: [&str; 2] = ["demofc", "fleet-demohd-expert"];
+const FAIL_TELL_SEATS: [&str; 2] = ["demogc", "fleet-demokd-expert"];
 /// Decimal bytes in the GB the bar and the lines read.
 const GB: f64 = 1_000_000_000.0;
 /// Seconds in a day.
@@ -664,7 +664,7 @@ fn fail_mentions() -> String {
     FAIL_TELL_SEATS.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Tell both `demofc` and `fleet-demohd-expert` truthfully on any failed monthly-clean check
+/// Tell both `demogc` and `fleet-demokd-expert` truthfully on any failed monthly-clean check
 /// (distinguishing pre-COMMIT vs post-COMMIT and whether the store remains shut).
 #[allow(clippy::too_many_arguments)]
 fn tell_clean_failure(

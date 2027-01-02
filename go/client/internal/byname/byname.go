@@ -15,6 +15,9 @@ import (
 	"strings"
 )
 
+// Program says whether a word is one of programs: a lent computer may hold it where this one does not.
+func Program(word string) bool { return slices.Contains(programs, word) }
+
 // programs are first words that mean a command whose `--` was forgotten: unknownTestArgs answers those.
 var programs = []string{"bash", "cargo", "cd", "env", "go", "just", "make", "node", "npm", "npx", "pnpm", "pytest", "python", "python3", "python3.14", "sh", "timeout", "uv", "yarn"}
 
@@ -35,6 +38,76 @@ func (t *testTree) vitestRun(file, filter string) (testRun, bool) {
 }
 
 var rubySpec = regexp.MustCompile(`_(?:spec|test)\.rb$`)
+
+const byNameKey = "test.by_name"
+
+// byNameRuns are the starts test.by_name gives for the files asked whose ending its words name: one start per kind,
+// each run as `sh -c` with {files} the files of that ending quoted and {sha} the commit this job ships. Every file of
+// one ending stands in ONE start, and the starts stand before vitestRun and rubyRun are asked: a project whose own
+// container runs its tests (a sibling project's gate) never reaches the built-in guess. A word is read the way named()
+// reads one, so a base name from the repo root stands for that tree file. left are the asked words no ending names,
+// which the built-in guess answers for as it always has.
+func (t *testTree) byNameRuns(prefix string, words []string) (runs []testRun, left []string) {
+	sha := Quote(t.tip)
+	asked := map[string][]string{} // ending -> the files of that ending asked, in the order asked
+	for _, word := range words {
+		// A bare word names every file of the tree whose stem fits it, and one stem stands under several endings:
+		// a file of an ending a setting names is run by that setting's command, and a file of no ending is answered
+		// by the built-in guess beside it, as a word of no ending is. Before this the word was marked covered by the
+		// first file that matched and the files of the other endings were dropped without a word.
+		covered := false
+		var unmatched []string
+		for _, file := range t.named(word, prefix) {
+			matched := false
+			for _, entry := range t.byName {
+				end, command, ok := strings.Cut(entry, "=")
+				if !ok || end == "" || strings.TrimSpace(command) == "" || !strings.HasSuffix(file, end) {
+					continue
+				}
+				// One ending answers once: the first setting entry that names it stands for that ending, and a file
+				// is appended only if no asked word has held it yet, so two words of one ending do not run it twice.
+				if !slices.Contains(asked[end], file) {
+					asked[end] = append(asked[end], file)
+				}
+				matched, covered = true, true
+				break
+			}
+			if !matched {
+				unmatched = append(unmatched, file)
+			}
+		}
+		if covered {
+			left = append(left, unmatched...)
+		} else {
+			left = append(left, word)
+		}
+	}
+	answered := map[string]bool{} // an ending answered once: its first entry stands for the files it holds
+	for _, entry := range t.byName {
+		end, command, ok := strings.Cut(entry, "=")
+		if !ok || end == "" || strings.TrimSpace(command) == "" || answered[end] {
+			continue
+		}
+		held := asked[end]
+		if len(held) == 0 {
+			continue
+		}
+		answered[end] = true
+		// {files} stands for the files of THIS ending, not every file asked: each kind is run by its own word, and a
+		// word no ending names is answered by the built-in guess beside it.
+		quoted := make([]string, 0, len(held))
+		for _, file := range held {
+			quoted = append(quoted, Quote(file))
+		}
+		script := strings.ReplaceAll(strings.ReplaceAll(command, "{files}", strings.Join(quoted, " ")), "{sha}", sha)
+		count := "shell"
+		if strings.Contains(command, "vitest") {
+			count = "js"
+		}
+		runs = append(runs, testRun{count: count, dir: ".", argv: []string{"sh", "-c", script}, more: held})
+	}
+	return runs, left
+}
 
 // rubyRun is the rspec start for one spec file: `bundle exec rspec` in the folder that holds its Gemfile, the file
 // given as it stands in that folder. The gems are the project's own — fab installs none (the row's keep). The judge
@@ -121,6 +194,7 @@ type testTree struct {
 	has       map[string]bool
 	crates    map[string]*crateTargets
 	unmounted []string // why a .rs file under tests/ has no target
+	byName []string
 
 	// Each search reads the whole tree, so one call runs each once, for all its words.
 	names  []string // what the words may call a test
@@ -184,7 +258,8 @@ func (t *testTree) above(file, marker string) (string, bool) {
 }
 
 var shellTest = regexp.MustCompile(`(^test[-_].*\.sh$)|([-_.]test(\.sh)?$)`)
-var pyTest = regexp.MustCompile(`(^test_.*|_test)\.py$`)
+
+var pyTest = regexp.MustCompile(`(^test[_-].*|[_-]test)\.py$`)
 
 var jsTest = regexp.MustCompile(`\.(test|spec)\.(ts|tsx|js|mjs)$`)
 
@@ -228,7 +303,11 @@ func (t *testTree) rustRun(file, filter string) (testRun, bool) {
 	default:
 		return testRun{}, false
 	}
-	argv := append([]string{"cargo", "test", "--manifest-path", manifest}, target...)
+	flags := []string{"cargo", "test", "--manifest-path", manifest}
+	if features := t.featuresOf(file); len(features) > 0 {
+		flags = append(flags, "--features", strings.Join(sortedFeatures(features), ","))
+	}
+	argv := append(flags, target...)
 	if filter != "" {
 		argv = append(argv, "--", filter)
 	}
@@ -242,7 +321,107 @@ type crateTargets struct {
 }
 
 // mount is one file read into another: as the module name, or by include! ("").
-type mount struct{ parent, name string }
+type mount struct {
+	parent, name string
+	features     []string // the cfg(feature = "X") of the mounting line, and of the attributes above it
+}
+
+// sortedFeatures lists features once each, in one order.
+func sortedFeatures(features []string) []string {
+	seen := map[string]bool{}
+	var once []string
+	for _, feature := range features {
+		if !seen[feature] {
+			seen[feature], once = true, append(once, feature)
+		}
+	}
+	slices.Sort(once)
+	return once
+}
+
+// cfgFeature reads the features a cfg asks for: feature = "X", whether the cfg stands alone, inside cfg(any(...)) or
+// inside cfg(all(feature = "x", test)).
+var cfgFeature = regexp.MustCompile(`\bfeature\s*=\s*"([^"]+)"`)
+
+// withoutNot is line with every not(...) group taken out.
+func withoutNot(line string) string {
+	for {
+		at := notGroup.FindStringIndex(line)
+		if at == nil {
+			return line
+		}
+		end, depth := at[1], 1
+		for ; end < len(line) && depth > 0; end++ {
+			switch line[end] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+		}
+		line = line[:at[0]] + line[end:]
+	}
+}
+
+var notGroup = regexp.MustCompile(`\bnot\s*\(`)
+
+// ownAttribute is an attribute of its own line, a comment after it aside: an item's cfg stands over it alone, while a
+// line that also carries the item (`#[cfg(feature = "samel")] mod samel;`) belongs to that item, not to the one under
+// it. A comment line over the attributes is not one of them and does not end the walk.
+var ownAttribute = regexp.MustCompile(`^#\[[^\[\]]*\](\s*//.*)?$`)
+var comment = regexp.MustCompile(`^//`)
+
+// featuresOf lists the cargo features the way up from the repo root to file needs: the features of the cfg of every
+// mounting line that reaches it, each named once. A file whose way up carries no cfg gets none, and its line stays as
+// it was.
+func (t *testTree) featuresOf(file string) []string {
+	var features []string
+	seen := map[string]bool{}
+	crate, ok := t.above(file, "Cargo.toml")
+	if !ok {
+		return nil
+	}
+	var visit func(file string)
+	visit = func(file string) {
+		if seen[file] {
+			return
+		}
+		seen[file] = true
+		for _, m := range t.crate(crate).mounts[file] {
+			features = append(features, m.features...)
+			visit(m.parent)
+		}
+	}
+	visit(file)
+	return features
+}
+
+// lineFeatures reads the features of the attributes over the line at number of file: the cfg on the line itself, and
+// the cfg of the attribute lines above it (a mod stands under every attribute of its own, one per line).
+func (t *testTree) lineFeatures(file string, number int) []string {
+	lines := strings.Split(t.show(file), "\n")
+	if number < 1 || number > len(lines) {
+		return nil
+	}
+	var features []string
+	for i := number - 1; i >= 0 && i > number-6; i-- {
+		line := strings.TrimSpace(lines[i])
+		if i < number-1 && !comment.MatchString(line) && !ownAttribute.MatchString(line) {
+			break
+		}
+		// Only a cfg asks for a feature: a comment names one, a cfg_attr stands without it, and not(...) wants it off.
+		line, _, _ = strings.Cut(line, "//")
+		if !strings.Contains(line, "cfg(") || strings.Contains(line, "not(") {
+			continue
+		}
+		// A comment asks for nothing, and under not(...) a feature is one that compiles the module away.
+		code, _, _ := strings.Cut(line, "//")
+		for _, m := range cfgFeature.FindAllStringSubmatch(withoutNot(code), -1) {
+			features = append(features, m[1])
+		}
+	}
+	return features
+}
 
 var (
 	testName  = regexp.MustCompile(`(?m)^[ \t]*name[ \t]*=[ \t]*"([^"]+)"`)
@@ -307,7 +486,7 @@ func (t *testTree) crate(dir string) *crateTargets {
 		here := path.Dir(file)
 		add := func(child, name string) {
 			if t.has[child] {
-				c.mounts[child] = append(c.mounts[child], mount{file, name})
+				c.mounts[child] = append(c.mounts[child], mount{file, name, t.lineFeatures(file, at)})
 			}
 		}
 		if m := inclusion.FindStringSubmatch(text); m != nil {
@@ -920,7 +1099,83 @@ func (t *testTree) treeFileNote(word, prefix string) string {
 // Command is the job's command for the words and the lines it will run, or why there is none (no job is sent then).
 // tip is the commit that will run, so a test that comes with --patch or --ref is found.
 func Command(repo, tip, prefix string, words []string) ([]string, []string, error) {
-	t := &testTree{repo: repo, tip: tip, has: map[string]bool{}, crates: map[string]*crateTargets{}, bodies: map[string]string{}}
+	return CommandBy(repo, tip, prefix, words, nil)
+}
+
+func CommandBy(repo, tip, prefix string, words, byName []string) ([]string, []string, error) {
+	t := &testTree{repo: repo, tip: tip, has: map[string]bool{}, crates: map[string]*crateTargets{}, bodies: map[string]string{}, byName: byName}
+	t.load()
+	if len(byName) == 0 {
+		return t.command(prefix, words)
+	}
+	runs, left := t.byNameRuns(prefix, words)
+	for i := range runs {
+		runs[i].label = strings.Join(runs[i].more, " ")
+	}
+	// A by-name start's argv holds the project's whole script, spaces and quotes and all, so its line stands quoted
+	// as runLine quotes it: copying the line runs the script it says. Joined unquoted it said `sh -c sh -c 'echo …'`,
+	// which a shell runs as `sh -c echo` and prints nothing.
+	var lines []string
+	for _, run := range runs {
+		if line := runLine(run); !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	// A word no ending names is the built-in guess's, answered beside the project's own starts and refused as today
+	// when the tree answers nothing for it: no asked word is dropped.
+	if len(left) > 0 {
+		built, notes, err := t.resolveRuns(prefix, left)
+		if err != nil {
+			return nil, nil, err
+		}
+		runs = append(runs, built...)
+		lines = append(lines, plainLines(built)...)
+		return t.finish(runs, lines, notes)
+	}
+	return t.finish(runs, lines, nil)
+}
+
+func (t *testTree) finish(runs []testRun, lines []string, notes []string) ([]string, []string, error) {
+	install := t.has["pnpm-lock.yaml"] && slices.ContainsFunc(runs, func(r testRun) bool { return r.count == "js" })
+	return []string{"bash", "-c", jobScript(runs, install)}, append(lines, notes...), nil
+}
+
+// plainLines are the lines a built-in start says: its argv joined unquoted, as Command has always said them.
+func plainLines(runs []testRun) []string {
+	var lines []string
+	for _, run := range runs {
+		line := strings.Join(run.argv, " ")
+		if run.dir != "." {
+			line = "cd " + run.dir + " && " + line
+		}
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// load reads the tree's file list once: every search reads it, so one call does it for all of them.
+func (t *testTree) load() {
+	t.files = t.git("ls-tree", "-r", "--name-only", "--full-tree", t.tip)
+	for _, f := range t.files {
+		t.has[f] = true
+	}
+	t.searched = slices.DeleteFunc(slices.Clone(t.files), vendoredFile)
+}
+
+// command is the built-in guess: what the tree's own shapes say about the words, as Command has always answered.
+func (t *testTree) command(prefix string, words []string) ([]string, []string, error) {
+	runs, notes, err := t.resolveRuns(prefix, words)
+	if err != nil {
+		return nil, nil, err
+	}
+	return t.finish(runs, plainLines(runs), notes)
+}
+
+// resolveRuns is the built-in guess's starts for the words, before jobScript wraps them: what the tree's own shapes
+// say about each word, as Command has always answered.
+func (t *testTree) resolveRuns(prefix string, words []string) ([]testRun, []string, error) {
 	for _, word := range words {
 		if _, name := split(strings.TrimSuffix(word, "::")); identifier.MatchString(name) {
 			t.names = append(t.names, name)
@@ -928,11 +1183,6 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 	}
 	slices.Sort(t.names)
 	t.names = slices.Compact(t.names)
-	t.files = t.git("ls-tree", "-r", "--name-only", "--full-tree", tip)
-	for _, f := range t.files {
-		t.has[f] = true
-	}
-	t.searched = slices.DeleteFunc(slices.Clone(t.files), vendoredFile)
 	var runs []testRun
 	var notes []string
 	for _, word := range words {
@@ -957,7 +1207,7 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 				return nil, nil, fmt.Errorf("fab test: %s", note)
 			}
 			near := t.nearest(word)
-			msg := fmt.Sprintf("fab test: no test or test file is called %s in the tree this job ships (%s), and it is no program here; no job was sent.", word, tip[:min(10, len(tip))])
+			msg := fmt.Sprintf("fab test: no test or test file is called %s in the tree this job ships (%s), and it is no program here; no job was sent.", word, t.tip[:min(10, len(t.tip))])
 			if len(near) > 0 {
 				msg += " Nearest names: " + strings.Join(near, ", ")
 			}
@@ -974,20 +1224,7 @@ func Command(repo, tip, prefix string, words []string) ([]string, []string, erro
 			notes = append(notes, note)
 		}
 	}
-	runs = mergeVitestRuns(runs)
-	// The said lines are every start's argv, joined unquoted, as before: the script quotes each word on its own.
-	var lines []string
-	for _, run := range runs {
-		line := strings.Join(run.argv, " ")
-		if run.dir != "." {
-			line = "cd " + run.dir + " && " + line
-		}
-		if !slices.Contains(lines, line) {
-			lines = append(lines, line)
-		}
-	}
-	install := t.has["pnpm-lock.yaml"] && slices.ContainsFunc(runs, func(r testRun) bool { return r.count == "js" })
-	return []string{"bash", "-c", jobScript(runs, install)}, append(lines, notes...), nil
+	return mergeVitestRuns(runs), notes, nil
 }
 
 // runLine is the line jobScript writes for one run: cd to its folder, then its argv, every word quoted.

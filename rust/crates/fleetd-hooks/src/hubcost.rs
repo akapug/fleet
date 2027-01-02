@@ -13,6 +13,8 @@ use fleetd_infra::fs::{read_regular, regular_files, replace_unsynced, ReplaceOpt
 use fleetd_infra::shell;
 use serde_json::{json, Value};
 
+use crate::facts::setting;
+
 /// Path of the published book, relative to the fleet global dir.
 pub const BOOK_FILE: &str = ".state/hooks/hub-cost-book.json";
 pub const BOOK_VERSION: i64 = 1;
@@ -76,10 +78,6 @@ pub(crate) fn recorded_operand(global_dir: &Path, id: &str, command: &str) -> Op
     let tail = args.strip_prefix(&shell::quote(script.to_str()?))?.strip_prefix(' ')?;
     let inner = raw_payload(&root, command)?;
     (tail == shell::quote(&inner)).then(|| fleetd_chat::delivery::without_own_call(&inner).to_owned())
-}
-
-fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
 /// The one path of the published book.

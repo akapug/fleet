@@ -1103,7 +1103,7 @@ fn advisory_mode_for(
 
 /// Whether `seat` (or its `family`) has a configured prepaid API-credit account that is NOT currently draining.
 /// Resolves the same key `Credit::gate` uses (seat first, else family), so a family-keyed draining account (such as
-/// `openai-api-astra` for `fleet-astra-demovb`) is never mistaken for non-draining prepaid credit.
+/// `openai-api-astra` for `fleet-astra-demowb`) is never mistaken for non-draining prepaid credit.
 fn prepaid_non_draining(credit: &crate::apicredit::Credit, seat: &str, family: Option<&str>) -> bool {
     let key = [Some(seat), family]
         .into_iter()
@@ -1149,7 +1149,7 @@ fn strength_for(held: &crate::resident::Held, root: &Path, seat: &str, now: f64)
         advisory_mode_for(advisory_words, fam, &pool_fam, mode.as_deref())
     });
     let facts = crate::board::StrengthFacts {
-        credit_shut: held.inputs.credit_gate(seat).is_some(),
+        credit_shut: held.inputs.ask_gate(seat).is_some(),
         prepaid: prepaid_non_draining(&held.inputs.credit, seat, family.as_deref()),
         answers_only: rest(&|r| fleetd_seats::wake::rest::answers_only(r)),
         advisory_mode,
@@ -1964,7 +1964,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
-    // danger: stuck: every reader takes the published count, so a wrong one stops or doubles every agent at once.
+    // danger: reached-people: every reader takes the published count, so a wrong one stops or doubles every agent at once.
     #[test]
     fn a_published_count_that_differs_from_the_living_is_told_once_and_written_anew() {
         let r = Counting::new("red", false);
@@ -2042,7 +2042,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
-    // danger: stuck: when write_slots could not write (e.g. Unread::Other limit), the red claimed "it is written anew now" while the stale memo remained on disk.
     #[test]
     fn a_stale_memo_when_write_slots_cannot_write_does_not_claim_written_anew() {
         let root = std::env::temp_dir().join(format!("g5-seatlive-unwritten-{}", std::process::id()));
@@ -2231,10 +2230,10 @@ mod tests {
             gated: None,
         };
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(0.0)));
-        assert!(prepaid_non_draining(&credit, "fleet-astra-demovb", Some("openai-api-astra")));
+        assert!(prepaid_non_draining(&credit, "fleet-astra-demowb", Some("openai-api-astra")));
         // Family-keyed account actively draining must NOT count as non-draining prepaid credit.
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(40.0)));
-        assert!(!prepaid_non_draining(&credit, "fleet-astra-demovb", Some("openai-api-astra")));
+        assert!(!prepaid_non_draining(&credit, "fleet-astra-demowb", Some("openai-api-astra")));
         // Advisory order must match the seat's actual mode, not merely name the family.
         let rules = ["codex=SIP"];
         assert!(advisory_mode_for(&rules, "codex", "codex", Some("SIP")));

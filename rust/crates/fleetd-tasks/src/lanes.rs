@@ -856,14 +856,14 @@ impl Source<'_> {
             }
         };
         let name_of = |k: &String, r: &Value| r.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| k.clone());
-        let mut selected: Vec<(String, &Value)> = population.iter().filter(|(_, r)| r.is_object()).map(|(k, r)| (name_of(k, r), r)).collect();
+        let mut selected: Vec<(String, String, &Value)> = population.iter().filter(|(_, r)| r.is_object()).map(|(k, r)| (k.clone(), name_of(k, r), r)).collect();
         if selected.len() != population.len() {
             board.unavailable.push("registry contains malformed project records".into());
         }
         if let Some(p) = project {
-            selected.retain(|(k, _)| k == p);
+            selected.retain(|(key, name, _)| key == p || name == p);
             if selected.is_empty() {
-                board.unavailable.push(format!("project {} is not registered", text::repr(p)));
+                board.unavailable.push(format!("project {} is not registered; `fleet projects list` names them", text::repr(p)));
             }
         }
         let (roster, roster_bad) = self.roster();
@@ -883,9 +883,9 @@ impl Source<'_> {
         let mut grouped: HashMap<Option<String>, Vec<Lane>> = names.values().map(|n| (Some(n.clone()), Vec::new())).collect();
         grouped.insert(None, Vec::new());
         let mut read = Read { population: &population, locations: &locations, retired: &retired, known: &known, task_bad: task_bad.as_deref(), now, measured: HashSet::new() };
-        selected.sort_by(|a, b| (&a.0, a.1.get("path").and_then(Value::as_str).unwrap_or("")).cmp(&(&b.0, b.1.get("path").and_then(Value::as_str).unwrap_or(""))));
-        for (key, rec) in &selected {
-            let (info, rows) = self.project(key, rec, &mut read);
+        selected.sort_by(|a, b| (&a.1, a.2.get("path").and_then(Value::as_str).unwrap_or("")).cmp(&(&b.1, b.2.get("path").and_then(Value::as_str).unwrap_or(""))));
+        for (_key, name, rec) in &selected {
+            let (info, rows) = self.project(name, rec, &mut read);
             board.projects.push(info);
             for (owner, row) in rows {
                 let seat = (!owner.is_empty()).then(|| names.get(&owner.to_lowercase()).cloned().unwrap_or(owner));
@@ -1322,8 +1322,11 @@ enum Grade {
 impl Source<'_> {
     fn check_sources(&self, project: Option<&str>) -> Result<Roots, String> {
         let population = self.projects()?;
-        if let Some(p) = project.filter(|p| !population.contains_key(*p)) {
-            return Err(format!("project {} is not registered", text::repr(p)));
+        let known = |p: &str| population.iter().any(|(key, rec)| {
+            key == p || rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).is_some_and(|n| n == p)
+        });
+        if let Some(p) = project.filter(|p| !known(p)) {
+            return Err(format!("project {} is not registered; `fleet projects list` names them", text::repr(p)));
         }
         let (mut roots, mut missing) = (Vec::new(), Vec::new());
         for (key, rec) in &population {
@@ -1340,6 +1343,16 @@ impl Source<'_> {
             }
         }
         Ok((roots, missing))
+    }
+
+    /// The project a task row's own record names, when the ledger reads and the row carries one.
+    fn row_project(&self, tid: &str) -> Option<String> {
+        let known = self.tasks().ok()?;
+        let holder = record::s(known.get(tid)?, "project");
+        if holder.is_empty() {
+            return None;
+        }
+        Some(crate::custodyserve::Today::of(self.root()).name(holder).to_owned())
     }
 
     /// One commit graded against one root's trunk: the same ancestry read `check_commit` runs per root, shared so the
@@ -1485,6 +1498,8 @@ impl Source<'_> {
     }
 
     fn check_task(&mut self, tid: &str, project: Option<&str>) -> (String, i32) {
+        let held = project.map(str::to_owned).or_else(|| self.row_project(tid));
+        let project = held.as_deref();
         let data = self.snapshot(project, true, true);
         let rows: Vec<&Lane> = data.seats.iter().flat_map(|s| &s.lanes).filter(|r| r.task.as_deref() == Some(tid)).collect();
         let landed: Vec<&&Lane> = rows.iter().filter(|r| r.state == Some("integrated")).collect();
@@ -1522,7 +1537,7 @@ impl Source<'_> {
                 held_back.push(format!("{}: {why}", info["project"].as_str().unwrap_or("None")));
             }
         }
-        if let Some(p) = project.filter(|p| holder.is_none() && !data.projects.iter().any(|i| i["project"] == *p)) {
+        if let Some(p) = project.filter(|_| holder.is_none() && data.projects.is_empty()) {
             held_back.push(format!("project {} was not read", text::repr(p)));
         }
         if !held_back.is_empty() {
@@ -2388,5 +2403,82 @@ mod hardening_tests {
             "checkout_member must refuse symlinked worktree gitdir backlink"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn init_lane_repo(root: &Path, branch: &str) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+                .output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f0"), "base\n").unwrap();
+        git(&["add", "f0"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", branch]);
+        std::fs::write(repo.join("open1"), "open1\n").unwrap();
+        git(&["add", "open1"]);
+        git(&["commit", "-q", "-m", "open1"]);
+        git(&["checkout", "-q", "main"]);
+        repo
+    }
+
+    fn run_check_task(tag: &str, branch: &str, projects: Value, row: Value, tid: &str, project: Option<&str>) -> (String, i32) {
+        let root = std::env::temp_dir().join(format!("g5-lanes-18700-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
+        let repo = init_lane_repo(&root, branch);
+        let reg = projects.to_string().replace("__REPO__", &repo.display().to_string()).replace("__GONE__", &root.join("gone").display().to_string());
+        std::fs::write(root.join("registry.json"), reg).unwrap();
+        std::fs::write(root.join("follow.jsonl"), format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
+        let tasks = Tasks::open(&root);
+        let st = Settings::load(&root).unwrap();
+        let mut resident = crate::board::Resident::new(&st);
+        let mut source = Source { tasks: &tasks, st: &st, kept: resident.kept(&st), lens: fleetd_store::ProjectLens::new(&root) };
+        let ans = source.check_task(tid, project);
+        let _ = std::fs::remove_dir_all(&root);
+        ans
+    }
+
+    #[test]
+    fn check_task_answers_about_the_rows_own_project_not_every_registered_one() {
+        let (line, rc) = run_check_task(
+            "own", "lane/task-101-alpha",
+            json!({"version": 1, "projects": {"repo": {"name": "repo", "path": "__REPO__"}, "gone": {"name": "gone", "path": "__GONE__"}}}),
+            json!({"id": "task/101", "title": "alpha", "kind": "task", "state": "open", "owner": "seat-a", "project": "repo", "priority": "P2", "at": 1_767_225_600.0, "ts": "2026-01-01T00:00:00Z"}),
+            "task/101", None,
+        );
+        assert!(!line.contains("gone") && !line.contains("unavailable on this host"), "neighbour failure leaked: {line}");
+        assert_ne!(rc, 3, "row's own project reads: {line}");
+    }
+
+    #[test]
+    fn check_task_resolves_a_row_filed_under_a_former_project_name() {
+        let (line, rc) = run_check_task(
+            "renamed", "lane/task-101-alpha",
+            json!({"version": 1, "projects": {"new-name": {"name": "new-name", "aliases": ["old-name"], "path": "__REPO__"}}}),
+            json!({"id": "task/101", "title": "alpha", "kind": "task", "state": "open", "owner": "seat-a", "project": "old-name", "priority": "P2", "at": 1_767_225_600.0, "ts": "2026-01-01T00:00:00Z"}),
+            "task/101", None,
+        );
+        assert!(!line.contains("not registered") && rc != 3, "former name did not resolve: {line}");
+    }
+
+    #[test]
+    fn check_task_accepts_registry_key_distinct_from_display_name() {
+        let reg = json!({"version": 1, "projects": {"key-a": {"name": "display-a", "path": "__REPO__"}}});
+        let row = json!({"id": "task/999", "title": "no project", "kind": "task", "state": "open", "owner": "seat-a", "priority": "P2", "at": 1_767_225_600.0, "ts": "2026-01-01T00:00:00Z"});
+        let (line, rc) = run_check_task("key-lane", "lane/task-999-alpha", reg.clone(), row.clone(), "task/999", Some("key-a"));
+        assert_eq!(rc, 1, "key-a was read cleanly; expected rc 1, got: {line}");
+        assert!(line.contains("lane/task-999-alpha") && !line.contains("was not read"), "unexpected line: {line}");
+        let (absent, absent_rc) = run_check_task("key-absent", "lane/task-999-alpha", reg, row, "task/998", Some("key-a"));
+        assert_eq!(absent_rc, 1, "absent task on readable key-a must be rc 1: {absent}");
+        assert!(absent.contains("no lane on this row") && !absent.contains("was not read"), "unexpected line: {absent}");
     }
 }

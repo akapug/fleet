@@ -89,15 +89,6 @@ pub struct OwnerDoor {
 }
 
 impl OwnerDoor {
-    pub fn new(
-        settings: OwnerDoorSettings,
-        backend: Arc<dyn OwnerDoorBackend>,
-    ) -> io::Result<Self> {
-        let door = Self::new_unpublished(settings, backend)?;
-        door.publish_discovery()?;
-        Ok(door)
-    }
-
     /// Construct an `OwnerDoor` without publishing CLI discovery files (`run/ownerweb.json`,
     /// `run/ownerweb.token`) or starting the rotation thread yet. Callers that bind HTTP
     /// listeners separately should call [`Self::publish_discovery`] only after listeners are
@@ -152,14 +143,6 @@ impl OwnerDoor {
 
     pub fn bearer(&self) -> &str {
         &self.bearer
-    }
-
-    pub fn bootstrap_token(&self) -> String {
-        let mut tables = self.lock_auth();
-        if tables.bootstrap_until <= Instant::now() {
-            self.rotate_bootstrap_locked(&mut tables);
-        }
-        tables.bootstrap_token.clone()
     }
 
     pub fn stop(&self) {
@@ -621,6 +604,10 @@ impl OwnerDoor {
         if let Some(why) = self.auth_origin_error(req) {
             return Some(why);
         }
+        // Only a signed-in page can make a keeper press, not the programmatic bearer.
+        if path == post::ROOM_MOVE {
+            return (!holds(self.session(req).as_ref(), post::right(path))).then_some("a room move needs the owner's session");
+        }
         (!holds(self.who(req).as_ref(), post::right(path))).then_some("a write carries the owner's bearer or session cookie")
     }
 
@@ -677,9 +664,7 @@ struct ErrSpec {
     already: &'static [&'static str],
 }
 
-fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use fleetd_infra::heap::locked as lock_unpoison;
 
 fn json_err(status: u16, msg: impl Into<String>) -> HttpResponse {
     HttpResponse::json(status, serde_json::json!({"error": msg.into()}))
@@ -1070,8 +1055,8 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         }
         post::NODE if !matches!(req_str(payload, "action")?, "free" | "down" | "up") =>
             Err("action must be \"free\", \"down\" or \"up\"".into()),
-        post::POSTURE if !matches!(req_str(payload, "action")?, "away" | "back" | "notice" | "clear") =>
-            Err("action must be \"away\", \"back\", \"notice\" or \"clear\"".into()),
+        post::POSTURE if !matches!(req_str(payload, "action")?, "away" | "back") =>
+            Err("action must be \"away\" or \"back\"".into()),
         post::ACTUATORS if payload.is_empty() => Err("actuator update payload is required".into()),
         post::CONFIG if !payload.get("content").is_some_and(Value::is_string) => Err("content string is required".into()),
         post::FRICTION_DIAL if !payload.get("value").is_some_and(Value::is_number) => Err("numeric value is required".into()),

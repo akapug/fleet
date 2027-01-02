@@ -137,7 +137,7 @@ mod tests {
     use super::*;
     use crate::kinds::{ChangeId, Landed, Place, Touched};
 
-    // danger: false-green: a late pass for an older head after a newer head was listed drops the older head's reads from the
+    // danger: reached-people: a late pass for an older head after a newer head was listed drops the older head's reads from the
     // folded log, and nobody can trace back to where the test was green
     #[test]
     fn late_pass_keeps_the_listing_of_its_head_when_a_newer_head_was_listed_first() {

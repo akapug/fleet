@@ -223,10 +223,6 @@ pub fn path_of(data_dir: &Path, setting: Option<&Value>) -> Option<PathBuf> {
     (!name.is_empty()).then(|| data_dir.join(name))
 }
 
-pub fn fold(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) {
-    let _ = fold_changed(doc, run, runs_kept, max_rows);
-}
-
 fn fold_changed(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) -> bool {
     let mut changed = false;
     if doc.get("v").and_then(Value::as_u64) != Some(1) || !doc.get("rows").is_some_and(Value::is_object) {
@@ -504,18 +500,18 @@ mod tests {
             r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#: { "project": "prj_a", "repo": "rep_b", "kind": "k1",
                 "executor": "fab-nodes", "node": "node-a", "seen": 10, "samples": [{ "job": "prior_job", "at": 10, "used": { "cores": 1.0 } }] }
         }});
-        fold(&mut doc, &run("j1", "node-a", 20.0), 3, 512);
-        fold(&mut doc, &run("j1", "node-a", 21.0), 3, 512);
+        fold_changed(&mut doc, &run("j1", "node-a", 20.0), 3, 512);
+        fold_changed(&mut doc, &run("j1", "node-a", 21.0), 3, 512);
         let row = &doc["rows"][r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#];
         assert_eq!(row["samples"].as_array().unwrap().len(), 2, "{doc}");
         assert_eq!(row["samples"][1]["used"]["cores"], json!(3.5));
         assert_eq!(row["samples"][1]["claimed"]["cores"], json!(8.0));
         assert_eq!(doc["witness"], json!({ "since": 1 }), "the rest of the document stays");
-        for (i, at) in [(2, 30.0), (3, 40.0), (4, 50.0)] { fold(&mut doc, &run(&format!("j{i}"), "node-a", at), 3, 512); }
+        for (i, at) in [(2, 30.0), (3, 40.0), (4, 50.0)] { fold_changed(&mut doc, &run(&format!("j{i}"), "node-a", at), 3, 512); }
         let jobs: Vec<&str> = doc["rows"][r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#]["samples"].as_array().unwrap()
             .iter().map(|s| s["job"].as_str().unwrap()).collect();
         assert_eq!(jobs, ["j2", "j3", "j4"], "a row keeps its last runs");
-        fold(&mut doc, &run("j5", "node-b", 60.0), 3, 1);
+        fold_changed(&mut doc, &run("j5", "node-b", 60.0), 3, 1);
         assert_eq!(doc["rows"].as_object().unwrap().len(), 1, "the rows that learned last stay");
         assert!(doc["rows"].as_object().unwrap().keys().next().unwrap().contains("node-b"));
     }

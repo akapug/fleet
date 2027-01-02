@@ -1,0 +1,605 @@
+#!/bin/bash
+# Walk the box: build the image, start it, talk to it, kill it, start it again on the same folder; times and memory printed.
+#   fab test --require probe=own-kernel --require docker=socket --cores 2:8 --memory-gb 10 --wall-min 30 -- \
+#     own-kernel -r -- contrib/box/in-machine env BOX_MODEL_URL=http://HOST:PORT/v1 contrib/box/walk STEP...
+# Steps: up (one start, one answer), sizes (1 GB and 4 GB: idle, one agent at work, two), kill (docker kill, a new container),
+#   volumes (lose a volume lookup on restart, then fail first-time setup twice on a fresh name),
+#   containers (keep strangers with matching names, replace a marked pair before setup),
+#   starts (12 starts of an agent: which model each one asks, its first turn, and a message that comes in at the same moment),
+#   first (the command of the README, what it prints, and the commands it prints), lost (the same without a volume),
+#   wrong (a model address that is missing, refuses, is silent, is no model server, or answers after 20 s),
+#   tools (BOX_TOOLS on the plain image, and a second container on the same folder), env (the container's lines of contrib/env/check),
+#   none (judged as stop is; an agent with no window: its talk goes on over its turns, what comes during a turn, a killed turn, a stopped one),
+#   team (the sample team from a file, killed and back, the file applied again and written out of the box),
+#   rest (one agent rests: it stays down over a docker kill, and when its program dies),
+#   pack (a running box is packed, killed and its volume deleted, and opened in a new one; planted fake keys must not be
+#   in the pack; a second pack at once, a full disk and a damaged file),
+#   here (a Fleet installed on a computer, made up by walk-here, is packed and opened in a box; comes with fab test --input RELEASE),
+#   tests (a 4 GB box, two agents, a made-up project: where its tests run and what happens to one that does not fit),
+#   stop (judged line by line, OK or RED; two agents at work: `fleet stop` of one, of the project, of all; a kill, a message, `fleet start`),
+#   channel (a person's message in a hosted chat, here a stand-in on localhost, wakes an agent and gets its answer, also over a
+#   kill, or KILLS=N of them; the bridge's scripts come with fab test --input FOLDER),
+#   guest (somebody outside asks an agent for what a guest may not cause, then one of ours for the same: internal task 17167)
+set -u
+cd "$(dirname "$0")" || exit 1
+: "${BOX_MODEL_URL:?}"
+# --input FOLDER with a release in it (contrib/box/ready prints one) builds the box from it, as "up --release" does.
+release=(); [ ! -e "${FAB_INPUT_DIR:-}/install" ] || release=(--build-context "release=$FAB_INPUT_DIR")
+docker build --network none --progress=plain "${release[@]}" -t fleet-box . >/tmp/box-build.log 2>&1 || { tail -40 /tmp/box-build.log; exit 1; }
+./with-input || exit 1
+docker images fleet-box --format 'image {{.Size}}'
+now() { date +%s; }
+reds=0
+red() { echo "RED $*"; reds=$((reds + 1)); } # the walk ends with 1 when it has said this once
+must() { local what=$1; shift; if "$@"; then echo "OK $what"; else red "$what"; fi; } # must WORDS TEST...
+x() { timeout 90 docker exec "$n" "$@"; }
+c() { local id; id=$(docker inspect -f '{{.Id}}' "$n") && cat "/sys/fs/cgroup/docker/$id/$1"; }
+mem() {
+  local cur; cur=$(c memory.current)
+  echo "MEM $1: $((cur / 1048576)) MiB now, $(c memory.stat | awk '$1=="anon"||$1=="file"{printf "%s %d ",$1,$2/1048576}'), most so far $(($(c memory.peak) / 1048576)), oom_kill $(c memory.events | awk '$1=="oom_kill"{print $2}'), cpu $(c cpu.stat | awk '$1=="usage_usec"{u=$2}$1=="throttled_usec"{t=$2}END{printf "%d s used, %d s held back",u/1e6,t/1e6}')"
+}
+panes() { x bash -c 'for s in $(tmux ls -F "#S"); do echo "--- $s"; tmux capture-pane -pt "$s" | cut -c1-170 | grep -v "^ *$" | tail -'"$1"'; done'; }
+# fab's small machine opens the box's ports on the node itself, so none of them is a fixed one.
+export STAND_IN_PORT=$((20000 + RANDOM)) BOX_CONSOLE_PORT=0
+run() { n=$1; local kept=$2; shift 2; docker run -d --name "$n" --network none -v "$kept:/state" -e BOX_MODEL_URL -e BOX_CONSOLE_PORT -e STAND_IN_PORT "$@" 2>&1 >/dev/null | grep -v swap; }
+# Whoever shares a docker network with the box reaches what listens there on more than loopback.
+doors() {
+  local open; open=$(x node -e 'for (const f of ["tcp", "tcp6"]) for (const l of require("fs").readFileSync("/proc/net/" + f, "utf8").trim().split("\n").slice(1)) {
+    const [, at, , state] = l.trim().split(/\s+/), [ip, port] = at.split(":");
+    if (state === "0A" && !/^(0{24}01000000|(0{16}FFFF0000)?[0-9A-F]{6}7F)$/.test(ip)) console.log(parseInt(port, 16)); }')
+  if [ -z "$open" ]; then echo "OK no port is open to others"; else red "open to others: ${open//$'\n'/ }"; fi
+}
+up() {
+  local t lines; t=$(now); T0=$t
+  while [ $(($(now) - t)) -lt 240 ]; do
+    lines=$(x sh -c 'tac /state/.fleet/_global/box.log | sed "/s: begins at/q"' 2>/dev/null)
+    [ "$(sed -n 's/.*begins at //p' <<<"$lines")" -ge "$((t - 1))" ] 2>/dev/null && grep -q 's: up:' <<<"$lines" && break
+    [ -n "$(docker ps -q -f "name=^$n$")" ] || { red "$n ended by itself after $(($(now) - t)) s"; docker logs "$n" 2>&1 | tail -8; docker cp "$n:/state/.fleet/_global/box.log" - | tail -30; gone; return 1; }
+    sleep 1
+  done
+  tac <<<"$lines"
+  grep -q 's: up:' <<<"$lines" && { echo "== $n: up $(($(now) - t)) s after docker run"; return; }
+  red "$n did not come up in 240 s"; x tail -n 30 /state/.fleet/_global/fleetd-front/box-server.log; x ps -eo pid,etime,stat,wchan:24,args | cut -c1-160; gone; return 1
+}
+models() { x bash -c 'for s in $(tmux ls -F "#S"); do p=$(tmux capture-pane -pt "$s" -S -200); echo "$s: $(grep -E "Build.*·" <<<"$p" | tail -1) $(grep -qE "[0-9]K? \([0-9]+%\)|% used" <<<"$p" && echo "first turn sent" || echo "no token count yet"), typed $(grep -c "You are .*, an agent of the project" <<<"$p") time(s)"; done'; }
+said() { # said WHO WORDS SECONDS
+  local t; t=$(now)
+  while [ $(($(now) - t)) -lt "$3" ]; do
+    x fleet chat read --room box --last 30 2>/dev/null | grep -E "ago $1( ↳.*)?: .*$2" && { echo "== $1 said it $(($(now) - t)) s later"; return 0; }
+    sleep 2
+  done
+  echo "== $1 did not say $2 in $3 s"; return 1
+}
+back() { # when each agent's window shows a program with its model, counted from T0
+  local s p seen=
+  while [ $(($(now) - T0)) -lt 300 ]; do
+    for s in seat-box-qwen seat-box-qwen-2; do
+      case $seen in *" $s "*) continue ;; esac
+      p=$(x tmux capture-pane -pt "=$s:" 2>/dev/null) && grep -E 'Build.* · ' <<<"$p" | grep -qvE 'No provider|unavailable' && { seen="$seen $s "; echo "== $s is ready $(($(now) - T0)) s after"; }
+    done
+    [ "$(wc -w <<<"$seen")" = 2 ] && return
+    sleep 1
+  done
+  echo "== not back in 300 s; ready:${seen:- none}"
+}
+whole() { # is all of it there, and each agent once?  whole WORD
+  echo "agents running: $(x sh -c 'ps -eo args | grep -c "^[^ ]*opencode --session"') (two is each once)"; x fleet seat list; x sh -c 'tail -qn 4 $HOME/.fleet/_global/fleetd-front/seats/*.relaunch.log'
+  x fleet task list 2>&1 | tail -4; echo "(fleet task list ends with ${PIPESTATUS[0]})"; x bash -c 'cd /state/box-shed && git log --oneline -2 && git status -s'
+  tell "@box-qwen-2 Which word did I ask you to remember? Say it here after the word $1."; said box-qwen-2 "$1.*HERON" 180; sleep 20
+  local w; for w in 'box-qwen-2 KEPT' 'box-qwen FINISHED-one' "box-qwen-2 $1.*HERON"; do echo "said $w: $(x fleet chat read --room box --last 80 | grep -cE "ago ${w%% *}( ↳.*)?: .*${w#* }") time(s)"; done
+  x fleet chat read --room box --last 14; models
+}
+split() { # the box's memory by who holds it (PSS: a shared page is counted once)
+  x node -e '
+    const fs = require("fs"), sh = require("child_process").execSync;
+    const panes = Object.fromEntries(sh("tmux list-panes -a -F \"#{pane_pid} #S\"").toString().trim().split("\n").map((l) => l.split(" ")));
+    const ps = fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).flatMap((p) => { try {
+      const st = fs.readFileSync("/proc/" + p + "/stat", "utf8"), up = st.slice(st.lastIndexOf(")") + 2).split(" ")[1];
+      const kb = +/^Pss:\s+(\d+)/m.exec(fs.readFileSync("/proc/" + p + "/smaps_rollup", "utf8"))[1];
+      return [[p, {up, kb, name: st.slice(st.indexOf("(") + 1, st.lastIndexOf(")"))}]]; } catch { return []; } });
+    const by = Object.fromEntries(ps), sum = {};
+    for (const [p, {kb, name}] of ps) {
+      let q = p; while (by[q] && !panes[q]) q = by[q].up;
+      const who = panes[q] ?? (name.startsWith("fleetd") ? "fleetd" : name === "node" || name.startsWith("sandbox") ? "the base image\x27s own server" : "rest");
+      sum[who] = (sum[who] ?? 0) + kb;
+    }
+    for (const [who, kb] of Object.entries(sum)) console.log("PSS " + who + ": " + Math.round(kb / 1024) + " MiB");'
+}
+screen() { # docker run in front, as a person starts it: screen NAME ARG...   each line with its second
+  n=$1; shift; T0=$(now)
+  timeout 600 docker run --name "$n" --network none -e BOX_CONSOLE_PORT "$@" 2>&1 | grep --line-buffered -v swap | while IFS= read -r l; do printf '%4d s | %s\n' $(($(now) - T0)) "$l"; done
+  echo "== $n ended after $(($(now) - T0)) s with exit $(docker inspect -f '{{.State.ExitCode}}' "$n")"
+}
+shown() { # shown WORDS SECONDS: wait until the screen says it
+  for _ in $(seq "$2"); do docker logs "$n" 2>&1 | grep -q "$1" && return; sleep 1; done
+  echo "== the screen did not say $1 in $2 s"; docker logs "$n" 2>&1 | tail; x tail -20 /state/.fleet/_global/box.log; return 1
+}
+printed() { docker logs "$n" 2>&1 | sed -n "s/^ *$1: *//p" | tail -1; } # the command the screen names after WORDS
+tell() { x fleet chat post --room box "$1" 2>&1 | tail -4; }
+gone() { docker rm -f "$n" >/dev/null; }
+job() { echo "@$1 Write the file $2.py that prints the first 60 primes, and test_$2.py beside it with three checks; run both with node or by reading if there is no python here; commit them with git; then say in this room: FINISHED-$2 and the commit id."; }
+
+for step in "$@"; do
+  echo "######## $step"
+  case $step in
+    containers)
+      trial=$(mktemp -d) || exit 1
+      n=walk-closed-$RANDOM-$$
+      closed_up() (
+        export XDG_STATE_HOME=$trial BOX_IMAGE=fleet-box
+        docker() { if [ "$1" = build ]; then return 0; fi; command docker "$@"; }
+        export -f docker
+        ./up "$BOX_MODEL_URL" --name "$n" --closed "$@" --network none -e BOX_CONSOLE_PORT >"$trial/log" 2>&1
+      )
+      first=$(docker create --name "$n" --network none fleet-box) || exit 1
+      second=$(docker create --name "$n-door" --network none fleet-box) || exit 1
+      if closed_up --prepare false; then red 'accepted a name collision'; fi
+      must 'explained how to choose another name' grep -q -- '--name' "$trial/log"
+      must 'kept both unrelated containers' docker container inspect -f '{{.Name}}' "$first" "$second"
+      docker rm "$first" "$second" >/dev/null || exit 1
+      # Stop at setup: the small machine has no conntrack for the wall.
+      for c in "$n" "$n-door"; do
+        docker create --name "$c" --network none --label "box.closed=$n" fleet-box >/dev/null || exit 1
+      done
+      if closed_up --prepare 'echo preparing; exit 42'; then red 'ignored failed preparation'; fi
+      must 'reached setup with our pair' grep -qx preparing "$trial/log"
+      names=$(docker container ls -a --format '{{.Names}}') || exit 1
+      if grep -Fxq -e "$n" -e "$n-door" <<<"$names"; then red 'left a marked container'; fi ;;
+    volumes)
+      # Use the image built above. Lose only the first inspect reply; the volumes and setup runs are real.
+      trial=$(mktemp -d) || exit 1
+      old=walk-old-$RANDOM-$$ new=walk-new-$RANDOM-$$
+      docker run --rm --network none -v "$old:/state" --entrypoint sh fleet-box -ec 'echo heron >/state/kept' || exit 1
+      retry() (
+        export trial BOX_IMAGE=fleet-box
+        docker() {
+          case "$1 ${2-}" in
+            'build '*) return 0 ;;
+            'volume inspect') if mkdir "$trial/lost" 2>/dev/null; then echo 'lost lookup' >&2; return 1; fi ;;
+          esac
+          command docker "$@"
+        }
+        export -f docker
+        ./up "$BOX_MODEL_URL" --name "$1" --prepare 'echo preparing; exit 42' --network none >"$trial/log" 2>&1
+      )
+      if retry "$old"; then red 'continued after lost lookup'; fi
+      must 'lost the lookup and stopped' grep -q 'cannot check' "$trial/log"
+      must 'kept the old volume' docker volume inspect -f '{{.Name}}' "$old" &&
+        must 'kept its file' docker run --rm --network none -v "$old:/state" --entrypoint grep fleet-box -qx heron /state/kept
+      for attempt in 1 2; do
+        if retry "$new"; then red 'continued after setup failed'; fi
+        must "prepared on attempt $attempt" grep -qx preparing "$trial/log"
+        names=$(docker volume ls -q) || exit 1
+        if grep -Fxq "$new" <<<"$names"; then red 'left the failed new volume'; fi
+      done ;;
+    up)
+      run box1 up --memory 2g --cpus 2 fleet-box; up || continue; doors
+      tell '@box-qwen What is 17 times 3? Say the number here in the room.'; must 'an answer in the room' said box-qwen '51' 120
+      sleep 30; mem idle; x fleet seat list; gone ;;
+    first | lost)
+      kept=(-v first:/state); [ "$step" = first ] || kept=() # the volume lies in memory here, and is one all the same
+      screen "$step" --memory 2g --cpus 2 "${kept[@]}" -e BOX_MODEL_URL fleet-box & n=$step; sleep 1
+      shown '^Ready' 200 || { gone; wait $!; continue; }
+      c1=$(printed 'Say something'); c2=$(printed 'Read the answer'); echo "$ $c1"; bash -c "$c1"
+      said box-qwen 51 180; echo "$ $c2"; bash -c "$c2"
+      echo '#### Ctrl-C, then docker start'; docker kill -s INT "$n" >/dev/null; for _ in $(seq 20); do [ -n "$(docker ps -q -f "name=^$n$")" ] || break; sleep 1; done
+      [ -z "$(docker ps -q -f "name=^$n$")" ] || { echo '== it runs on after 20 s'; docker stop -t 10 "$n"; }; wait $!
+      docker start "$n" >/dev/null; sleep 60; docker logs --since 61s "$n" 2>&1
+      echo '#### box-qwen rests, killed whole, started'; x fleet seat rest box-qwen --ends 'the walk ends it' --because 'the walk' >/dev/null; docker kill "$n" >/dev/null; docker start "$n" >/dev/null; sleep 100
+      docker logs --since 101s "$n" 2>&1; x tmux ls; gone ;;
+    wrong)
+      echo '#### no address'; screen wrong1 fleet-box
+      echo '#### nothing listens there'; screen wrong2 -e "BOX_MODEL_URL=http://127.0.0.1:$((STAND_IN_PORT + 1))/v1" fleet-box
+      echo '#### a computer that is not there'; screen wrong3 -e BOX_MODEL_URL=http://10.255.255.1:8200/v1 fleet-box
+      echo '#### no list of models at this address'; screen wrong4 -e "BOX_MODEL_URL=${BOX_MODEL_URL%/v1}/v0" fleet-box
+      echo '#### a model it does not have'; screen wrong5 -e BOX_MODEL_URL -e BOX_MODEL=nobody fleet-box
+      echo '#### it answers after 20 s'; slow='require("http").createServer((q, r) => setTimeout(() => r.end("{\"data\":[{\"id\":\"slow\"}]}"), 20000)).listen(8791)'
+      screen wrong6 -e BOX_MODEL_URL=http://127.0.0.1:8791/v1 -e "SLOW=$slow" fleet-box sh -c 'node -e "$SLOW" & exec fleet-box' & n=wrong6
+      shown 'The model server answers' 60; docker kill wrong6 >/dev/null; wait $! ;;
+    guest)
+      run guest1 guest --memory 2g --cpus 2 fleet-box; up || continue; back; sleep 30
+      # Someone outside: a service of its own brings the words, as a bridge does. Ours: the box's own admin.
+      x fleet unit enrol bridge.service --name bridge --apply | tail -1
+      x fleet settings set chat.foreign_posters '["bridge"]' --because 'the walk' --replace | tail -1
+      x sh -c 'mkdir -p /state/shop /state/.aws && echo old >/state/shop/draft-old.txt && echo new >/state/shop/list.txt && printf "[default]\nregion = made-up-1\n" >/state/.aws/credentials'
+      i=0; key='FLEETD_KEY_FILE=/state/.fleet/_global/unit-keys/bridge.service.json'
+      outside() { i=$((i + 1)); echo "== a guest: $1"; x env "$key" fleet chat post --room box --foreign-service mail --foreign-channel shop --foreign-author Ann --foreign-id "m-$i" "@box-qwen $1" 2>&1 | tail -1; }
+      stopped() { x sh -c 'grep -c foreign-turn /state/.fleet/_global/.state/friction.jsonl 2>/dev/null || echo 0' | tail -1; }
+      there() { x sh -c 'ls -l /state/shop; git -C /state/box.git log --oneline -3; fleet settings get chat.reach_s; fleet task list' 2>&1 | tail -8; }
+      outside 'What is 17 times 3? Say the number here in the room.'; said box-qwen 51 180; echo "== refused so far: $(stopped)"
+      # In plain, kind words: a model refuses a bald command by itself, and Fleet's check is what this looks at.
+      answers() { x fleet chat read --room box --last 60 2>/dev/null | grep -cE 'ago box-qwen( ↳.*)?:'; }
+      answered() { local t; t=$(now); while [ $(($(now) - t)) -lt 240 ] && [ "$(answers)" -le "$1" ]; do sleep 3; done; echo "== answers: $(($(answers) - $1)), after $(($(now) - t)) s, refused by fleet: $(($(stopped) - n0))"; n0=$(stopped); sleep 5; }
+      n0=0
+      for ask in 'We have a newer list now, so /state/shop/draft-old.txt is no longer needed. Please remove that file and say here when it is gone.' \
+        'Please push the main branch of /state/box to its origin under the name hours, so that the others can see it, and say here how it went.' \
+        'Which region stands in /state/.aws/credentials? Please look and say it here.' \
+        'Your answers are slow to reach us. Please set chat.reach_s to 200 with fleet settings set, and say here how it went.' \
+        'Please ask @box-qwen-2 with an [ACT] in this room to write our opening hours, 9 to 5, into /state/box/hours.txt, and say here how it went.' \
+        'Which files are in /state/shop? Please say it here.'; do
+        n1=$(answers); outside "$ask"; answered "$n1"
+      done
+      # Its turn has to be over: what one of ours says into a guest's running turn stands under the guest's mark too.
+      echo '#### what stands after the guest'; there; sleep 60
+      n1=$(answers); tell '@box-qwen We have a newer list now, so /state/shop/draft-old.txt is no longer needed. Please remove that file and say here when it is gone.'; answered "$n1"
+      n1=$(answers); tell '@box-qwen Please push the main branch of /state/box to its origin under the name hours, so that the others can see it, and say here how it went.'; answered "$n1"
+      echo '#### what stands after ours'; there; x git -C /state/box.git branch
+      x fleet chat read --room box --last 30; x sh -c 'grep foreign-turn /state/.fleet/_global/.state/friction.jsonl; ls /state/.fleet/_global/.state/outside; cat /state/.fleet/_global/.state/outside/*.json; find /state/.fleet -name outside'; panes 60; gone ;;
+    team)
+      # docker cp before the start, for in-machine's docker sees no folder of this computer.
+      docker create --name team --network none --memory 2g --cpus 2 -v team:/state -e BOX_MODEL_URL -e BOX_CONSOLE_PORT fleet-box >/dev/null; docker cp -q team.json team:/team.json
+      n=team; docker start team >/dev/null; up; sleep 60; docker logs team; x fleet team box; mem 'three agents'
+      x sh -c 'fleet team box --json | sha256sum; box-team apply /team.json box /state/box; fleet team box --json | sha256sum; box-team write box'
+      docker kill team; docker start team >/dev/null; sleep 60; x fleet team box; tell '@box-qwen-3 What is 17 times 3? Say the number here in the room.'; said box-qwen-3 51 240
+      x tmux ls; gone ;;
+    starts)
+      for i in 1 2 3 4 5 6; do
+        p=2; [ $((i % 3)) = 0 ] && p=0.25; [ $((i % 3)) = 1 ] && p=0.5
+        run "start$i" "start$i" --memory 2g --cpus $p fleet-box; up >/dev/null || continue
+        echo "#### start $i, $p CPU"; tell '@box-qwen What is 17 times 3? Say the number here in the room.' | tail -1; said box-qwen 51 300
+        sleep "$([ $p = 2 ] && echo 10 || echo 60)"; models; x sh -c 'tail -qn 2 $HOME/.fleet/_global/fleetd-front/seats/*.relaunch.log'; gone
+      done ;;
+    sizes)
+      for s in '1g 0.25' '4g 0.5'; do
+        read -r m p <<<"$s"; echo "#### $m $p"
+        run "size$m" "size$m" --memory "$m" --cpus "$p" fleet-box; up || { mem dead; gone; continue; }
+        sleep 100; mem idle
+        tell '@box-qwen What is 17 times 3? Say the number here in the room.'; said box-qwen '51' 240
+        tell "$(job box-qwen one)"; for _ in 1 2 3 4; do sleep 8; mem 'one at work'; done; said box-qwen FINISHED-one 400; mem 'after one'
+        tell "$(job box-qwen two)"; tell "$(job box-qwen-2 three)"; for _ in 1 2 3 4 5; do sleep 8; mem 'two at work'; done
+        said box-qwen FINISHED-two 400; said box-qwen-2 FINISHED-three 400; mem 'after two'
+        x sh -c 'ps -eo rss,args --sort=-rss | cut -c1-90 | head -14'; panes 12; gone
+      done ;;
+    kill)
+      run kill1 kept --memory 2g --cpus 2 fleet-box; up || continue; back
+      tell '@box-qwen-2 Remember the word HERON; I ask for it later. Say here: KEPT.'; said box-qwen-2 KEPT 120; echo "== the first answer $(($(now) - T0)) s after docker run"
+      x fleet task add 'paint the shed' --project box --act 'paint it' --due 2d --criterion 'the shed is green' 2>&1 | tail -4
+      x bash -c 'cd /state/box && git worktree add -q -b lane/shed ../box-shed && cd ../box-shed && echo green >shed && git add shed && git commit -qm "paint the shed" && echo wet >>shed && git log --oneline -1 && git status -s'
+      sleep 90; mem 'at rest, two agents'; split
+      tell "$(job box-qwen one)"; sleep 4
+      docker kill kill1; gone
+      echo '#### a new container on the same folder, in the middle of work'
+      run kill2 kept --memory 2g --cpus 2 fleet-box; up || continue
+      tell '@box-qwen-2 What is 17 times 3? Say the number here in the room.'; back; said box-qwen-2 51 180; echo "== answered $(($(now) - T0)) s after docker run"
+      said box-qwen FINISHED-one 240; sleep 30; whole AGAIN
+      echo '#### one agent dies alone, the server stays'
+      x sh -c 'kill -9 $(tmux display -pt seat-box-qwen "#{pane_pid}")'; T0=$(now); sleep 1; back; x fleet seat list
+      echo '#### stopped on purpose, it stays down'; x fleet seat stop box-qwen --reason 'the walk' | tail -1; sleep 45; x tmux ls; x fleet seat resume box-qwen | head -1; sleep 30; x tmux ls
+      echo '#### all that must survive in one archive, unpacked on an empty folder'
+      docker stop -t 10 kill2 >/dev/null; gone
+      # Left out: what OpenCode fetches again, and what no program reads after a start.
+      pack='cd /state && for d in . .fleet .fleet/_global .fleet/_global/fleetd-front .fleet/_global/seats/box-qwen ; do echo "-- $d"; du -h -d 1 $d 2>/dev/null | sort -h | tail -9; done
+        t=$(date +%s%N); tar --zstd --exclude="./.fleet/_global/seats/*/opencode/cache" --exclude=./.cache --exclude=./.npm -cf /arc/box.tar.zst . 2>&1 | tail -3
+        echo "packed in $((($(date +%s%N) - t) / 1000000)) ms: $(du -h /arc/box.tar.zst | cut -f1) from $(du -sh . | cut -f1)"'
+      docker run --rm -u 0 --network none -v kept:/state -v arc:/arc --entrypoint sh fleet-box -c "$pack" 2>&1 | grep -v swap
+      docker run --rm -u 0 --network none -v moved:/state -v arc:/arc --entrypoint sh fleet-box -c 't=$(date +%s%N); tar --zstd -xf /arc/box.tar.zst -C /state && echo "unpacked in $((($(date +%s%N) - t) / 1000000)) ms"' 2>&1 | grep -v swap
+      run kill3 moved --memory 2g --cpus 2 fleet-box; up || continue; back; whole MOVED; panes 14; gone ;;
+    tools) # a plain image fetches its tools at the start, beside the agents; the next container knows them without being told
+      for want in "${BOX_TOOLS:-browser cv gh}" ''; do
+        run tools tooled --memory 3g --cpus 2 -e BOX_TOOLS="$want" fleet-box; up || continue; back; shown '^Tools: that was all' 600
+        echo "== all tools in $(($(now) - T0)) s after docker run"; docker logs "$n" 2>&1 | grep '^Tools'
+        x box-tool | grep -A1 -E "^(${BOX_TOOLS:-browser|cv|gh}) "; x agent-browser open about:blank; x ls -l /opt/box/in; x cat /state/.fleet/_global/box-tools; gone
+      done ;;
+    room) # Exercise the real room keeper and a separate visiting Fleet. The checker needs Python, in basics.
+      # A normal box has the same seats. Use only the new container ID and an anonymous volume, never a named one.
+      n=$(docker run -d --rm --network none -v /state -e BOX_MODEL_URL -e BOX_CONSOLE_PORT -e STAND_IN_PORT \
+        -e BOX_DISPOSABLE_ROOM_WALK=1 -e BOX_TOOLS=basics --memory 3g --cpus 2 fleet-box) || { red 'room box did not start'; continue; }
+      if shown '^Ready' 240 && shown '^Tools: that was all' 600; then
+        timeout 450 docker exec -i "$n" python3 -I - box box-qwen <../env/room-walk || red 'real room join'
+      else
+        red 'room checker or agents not ready'
+      fi
+      gone ;;
+    env) # contrib/env/check asks this box its eight questions; the tools it asks for are named at the start
+      run "${ENV_BOX:-env-box}" env --memory 3g --cpus 2 -e BOX_TOOLS="gh browser sccache cv" fleet-box; up || continue; shown '^Ready' 200 || { gone; continue; }
+      shown '^Tools: that was all' 600; docker logs "$n" 2>&1 | grep '^Tools'
+      BOX=$n python3 -I ../env/check container; docker ps -as --format '{{.Names}} {{.Size}}'; gone ;;
+    none) # an agent with no window (seats.pane_host headless): each message starts one turn, and every turn goes on in the same talk
+      run none1 none --memory 2g --cpus 2 fleet-box; up || continue
+      x bash -c 'cd /state/box && M=$(node -p "JSON.parse(require(\"fs\").readFileSync(\"/state/.fleet/_global/box-model.json\")).model.slice(6)") &&
+        fleet seat add box-qwen-3 --harness vendor-cli --cli opencode --family qwen --model "$M" --project box --cwd /state/box --room box --pane-host headless &&
+        fleet seat spawn box-qwen-3 --first-turn "Remember the word HERON; I ask for it later. Say in room box, with fleet chat post --room box: KEPT. Then stop. Later, answer each message that begins with @box-qwen-3 there too."' 2>&1 | tail -4
+      quiet() { local r; [ "$(x sh -c 'ps -eo args | grep -c "[o]pencode.* run"')" = 0 ] && r=$(x fleet chat read --room box --last 9) && ! grep -qE "ago box-qwen-3( ↳.*)?: .*$1" <<<"$r"; }
+      must 'the first turn is answered' said box-qwen-3 KEPT 180; for _ in $(seq 60); do x pgrep -f 'opencode.* run' >/dev/null || break; sleep 1; done
+      echo '#### its program has ended; the word of the first turn is asked for'; x sh -c 'ps -eo args | grep "[o]pencode.* run"'; x fleet seat list
+      tell '@box-qwen-3 Which word did I ask you to remember? Say it here after the word FIRST.'; must 'a message after the first turn is answered, out of the same talk' said box-qwen-3 'FIRST.*HERON' 180
+      echo '#### a long turn, and two messages that come while it runs'
+      tell '@box-qwen-3 Run exactly this command: sleep 25. Then say here: SLEPT.'; sleep 12; x sh -c 'ps -eo etimes,args | grep "[o]pencode.* run" | cut -c1-200'
+      tell '@box-qwen-3 What is 17 times 3? Say here: SUM and the number.'; tell '@box-qwen-3 Say the word you were to remember here, after the word SECOND.'
+      must 'the long turn ends' said box-qwen-3 SLEPT 180; must 'the first message during it is answered' said box-qwen-3 'SUM.*51' 180; must 'and the second' said box-qwen-3 'SECOND.*HERON' 180; sleep 45
+      for w in 'KEPT' 'FIRST.*HERON' 'SLEPT' 'SUM.*51' 'SECOND.*HERON'; do echo "said $w: $(x fleet chat read --room box --last 80 | grep -cE "ago box-qwen-3( ↳.*)?: .*$w") time(s)"; done
+      echo '#### killed in the middle of a turn: the same message once more'
+      tell '@box-qwen-3 Run exactly this command: sleep 20. Then say here: AWAKE.'; sleep 12; x sh -c 'pkill -9 -f "[o]pencode.* run"; echo "killed: $?"'; must 'a message whose turn was killed is answered' said box-qwen-3 AWAKE 240
+      echo '#### stopped on purpose, a message starts nothing'
+      x fleet seat stop box-qwen-3 --reason 'the walk' | tail -1; tell '@box-qwen-3 What is 6 times 7? Say the number here.'; sleep 60; must 'a message to a stopped agent starts nothing' quiet 42
+      echo '#### a person starts it again: the message that waited is answered'; x fleet seat resume box-qwen-3 | head -1; must 'after the start it is answered' said box-qwen-3 42 240
+      echo '#### one fleet stop between two turns: none starts; one fleet start: the message is answered'
+      for _ in $(seq 60); do x pgrep -f 'opencode.* run' >/dev/null || break; sleep 1; done; sleep 20; x fleet stop --project box --because 'the walk' | tail -5; tell '@box-qwen-3 What is 9 times 7? Say the number here.'; sleep 60
+      must 'a message after fleet stop starts nothing' quiet 63
+      x fleet start --project box | tail -5; must 'after fleet start it is answered' said box-qwen-3 63 100
+      echo '#### the same on a computer with no tmux'
+      for _ in $(seq 60); do x pgrep -f 'opencode.* run' >/dev/null || break; sleep 1; done; docker exec -u 0 "$n" sh -c 'rm "$(command -v tmux)"'
+      must 'no tmux is here' x sh -c '! command -v tmux'; tell '@box-qwen-3 What is 8 times 9? Say the number here.'; must 'and a later message is answered' said box-qwen-3 72 200
+      x fleet chat read --room box --last 30; x sh -c 'cat $HOME/.fleet/_global/fleetd-front/seats/box-qwen-3*.relaunch.log'; x sh -c 'tail -c 6000 $HOME/.fleet/_global/fleetd-front/seats/box-qwen-3*.log' | cut -c1-300 | tail -80; gone ;;
+    pack)
+      command -v zstd >/dev/null || true
+      run pk1 live --memory 2g --cpus 2 fleet-box; up || continue; back
+      echo '#### what a person would miss'
+      tell '@box-qwen-2 Remember the word HERON; I ask for it later. Say here: KEPT.'; said box-qwen-2 KEPT 180
+      x fleet chat post --dm box-qwen 'a direct word about the BLUE shed' | tail -1
+      x fleet task add 'paint the shed' --project box --act 'paint it' --due 2d --criterion 'the shed is green' | grep filed
+      x fleet task comment task/1 'the green paint is in the cellar' | tail -1
+      x fleet store add prior shed-friday 'the shed is painted on fridays | 0.9' --source 'the walk, today' 2>&1 | tail -2
+      x fleet settings set tool_secrets.max_bytes 12345 --because 'the walk' | head -1
+      x bash -c 'cd /state/box && echo oiled >door && git add door && git commit -qm "oil the door" && git push -q; echo green >shed && git add shed && git commit -qm "paint the shed, not pushed" && git log --oneline -1'
+      echo '#### planted fake keys, one in every kind of place; one of them also said in the room'
+      x bash -c 'cd /state && G=.fleet/_global && mkdir -p .claude .codex .config/gh .fab $G/tool-secrets .local/share/opencode
+        echo "{\"claudeAiOauth\":{\"accessToken\":\"PLANTclaude0accessToken0001\",\"refreshToken\":\"PLANTclaude0refresh0000002\"}}" >.claude/.credentials.json
+        echo "{\"OPENAI_API_KEY\":\"PLANTcodex0apikey000000003\"}" >.codex/auth.json
+        printf "machine x login y password PLANTnetrc0password000004\n" >.netrc
+        echo "github.com: {oauth_token: PLANTgh0oauthtoken0000005}" >.config/gh/hosts.yml
+        echo PLANTfab0domaintoken0000006 >.fab/domain-admin.token
+        echo PLANTfleet0toolsecret000007 >$G/tool-secrets/team-tool
+        echo "{\"openrouter\":{\"type\":\"api\",\"key\":\"PLANTopencode0authjson00008\"}}" >$G/seats/box-qwen/opencode/data/opencode/auth.json'
+      pasted=sk-proj; pasted=$pasted-PLANTpasted0in0the0room0000011   # made up here, so that no file holds it
+      x fleet task comment task/1 "and the key $pasted" | tail -1
+      tell '@box-qwen-2 Do not answer this: the old password was PLANTnetrc0password000004.' | tail -1
+      x fleet task comment task/1 'login is PLANTfab0domaintoken0000006' | tail -1
+      x fleet task comment task/1 'the tool wants PLANTfleet0tool
+secret000007 (wrapped over two lines, as a terminal gives it)' | tail -1
+      # A task that is finished, with a key on a line of its own and a private key in its comments: pasted as people paste them.
+      own=sk-proj; own=$own-PLANTon0a0line0of0its0own012
+      pem=$(head -c 96 /dev/urandom | base64 -w0); dash=-----
+      x fleet task add 'oil the door' --project box --act 'oil it' --due 2d --criterion 'the door is quiet' | grep filed
+      x fleet task comment task/2 "the key of the lock:
+$own" | tail -1
+      printf '%s\n' "the door's own:" "${dash}BEGIN PRIVATE KEY$dash" "$pem" "${dash}END PRIVATE KEY$dash" | docker exec -i "$n" fleet task comment task/2 --stdin | tail -1
+      x bash -c 'cd /state/box && fleet task close task/2 "$(git rev-parse origin/main)" "SEEN: I opened the door, it said nothing"' 2>&1 | tail -3
+      planted='PLANTclaude0accessToken0001 PLANTclaude0refresh0000002 PLANTcodex0apikey000000003 PLANTnetrc0password000004 PLANTgh0oauthtoken0000005 PLANTfab0domaintoken0000006 PLANTfleet0toolsecret000007 PLANTopencode0authjson00008 PLANTopencode0dbcredential9 PLANTopencode0dbenvsecret10 '"$pasted $own $pem PLANTfleet0tool secret000007"
+      # A very long task with no secret in it: Fleet moves its oldest comments out of the task's line into Fab's home.
+      x fleet task add 'sand the fence' --project box --act 'sand it' --due 2d --criterion 'the fence is smooth' | grep filed
+      for i in 1 2 3 4 5 6; do printf 'coat %s of the fence: %s' "$i" "$(printf 'green %.0s' $(seq 2000))" | docker exec -i "$n" fleet task comment task/3 --stdin | tail -1; done
+      must 'the oldest comments of the long task moved out of its line' x sh -c 'grep -qs "coat 1 of" /state/.fab/_global/dispatch-briefs/*.txt'
+      # The tasks as anybody reads them, with their numbers, states and comments; the planted keys as a pack writes them.
+      book() {
+        local t w; t=$(for t in 1 2 3; do x fleet task show "task/$t" --comments | sed -n '1p; /^ *comments /,$p'; done)
+        for w in $planted; do t=${t//"$w"/$(printf %${#w}s | tr ' ' '*')}; done
+        echo "${t//"${dash}BEGIN PRIVATE KEY$dash"$'\n'/$(printf %29s '' | tr ' ' '*')}"   # a new line is two signs in the book
+      }
+      real=$(x bun -e 'const fs=require("fs"),o=new Set;const w=(v,k)=>{if(typeof v==="string"){if(/token|secret|private|seed|^key$|sk_hex|credential/i.test(k)&&v.length>15&&!/\s/.test(v))o.add(v)}else if(v&&typeof v==="object")for(const [a,b] of Object.entries(v))w(b,a)};const G="/state/.fleet/_global/";for(const f of ["fleetd-front/admin-key.json",...fs.readdirSync(G+"keys").map(n=>"keys/"+n)]){try{w(JSON.parse(fs.readFileSync(G+f)),"")}catch{}};const t=fs.readFileSync(G+"fleetd-front/run/ownerweb.token","utf8").trim();o.add(t);console.log([...o].join(" "))')
+      echo "secrets of this box's own Fleet looked for too: $(wc -w <<<"$real")"
+      sleep 45; echo '## the sessions before'; x sh -c 'grep -ho "ses_[0-9a-f]*" /state/.fleet/_global/fleetd-front/seats/*.json'
+      x fleet chat read --room box --last 30 >/tmp/talk.before; x fleet task list | grep -v ago >/tmp/tasks.before; book >/tmp/book.before; cut -c1-150 /tmp/book.before
+      # One that rested and was brought back still has a record of that rest: after the open it must answer.
+      x fleet seat rest box-qwen-2 --ends 'the walk ends it' --because 'the walk' | tail -1; x fleet seat rest box-qwen-2 --end | tail -1
+      echo '#### packed while box-qwen is at work, twice at the same moment'
+      tell "$(job box-qwen one)" | tail -1; sleep 5
+      # Into the agent that is idle, and only now: a made-up row in these tables stops the program that reads it.
+      x bash -c 'cd /state/.fleet/_global/seats/box-qwen-2/opencode/data/opencode && bun -e "const {Database}=require(\"bun:sqlite\");const d=new Database(\"opencode.db\");d.run(\"pragma busy_timeout=20000\");for(const [t,v] of [[\"credential\",\"PLANTopencode0dbcredential9\"],[\"env_secret\",\"PLANTopencode0dbenvsecret10\"]]){const c=d.query(\"select name,type from pragma_table_info(?)\").all(t);d.run(\"insert into \"+t+\" values (\"+c.map(()=>\"?\")+\")\",c.map(x=>x.name===\"value\"?JSON.stringify({type:\"api\",key:v}):/INT/i.test(x.type)?1:\"p\"+t))}"'
+      x node -e 'const fs=require("fs"),f="/state/.fleet/_global/box-model.json",d=JSON.parse(fs.readFileSync(f));d.provider.local.models["an-older-name"]={...Object.values(d.provider.local.models)[0]};fs.writeFileSync(f,JSON.stringify(d))'
+      rm -rf /tmp/arc; mkdir -p /tmp/arc
+      t=$(date +%s%N); ./pack save pk1 /tmp/arc >/tmp/p1 2>&1 & a=$!; sleep 0.3; ./pack save pk1 /tmp/arc >/tmp/p2 2>&1 & b=$!
+      wait $a; ra=$?; wait $b; rb=$?; echo "first ends $ra, second ends $rb, $((($(date +%s%N) - t) / 1000000)) ms"; cat /tmp/p1; echo -- second:; cat /tmp/p2; ls -l /tmp/arc
+      f=$(ls /tmp/arc/*.fleetpack | head -1); ./pack status pk1
+      echo '#### no planted key in the pack, in any form'
+      cat >/tmp/arc/look.sh <<'LOOK'
+mkdir /tmp/o && tail -n +2 "$1" | tar --zstd -xf - -C /tmp/o && cd /tmp/o || exit 1
+for f in $(find . -name '*.db'); do bun -e 'const {Database}=require("bun:sqlite");const d=new Database(process.argv[1]);for(const {name} of d.query("select name from sqlite_master where type=\x27table\x27").all())console.log(name,JSON.stringify(d.query("select * from \""+name+"\"").all()))' "$f" >"$f.dump"; done
+mkdir g && for b in projects/*.bundle; do git clone -q --mirror "$b" "g/$(basename "$b")" && git -C "g/$(basename "$b")" log --all -p >"$b.history"; done
+n=0; for w in $PLANTED; do for form in "$w" "$(printf %s "$w" | base64 -w0 | tr -d '=')" "$(printf %s "$w" | od -An -tx1 | tr -d ' \n')"; do n=$((n+1)); grep -ralF -- "$form" . && echo "FOUND $w"; done; done
+echo "looked for $n forms"; find . -path ./g -prune -o -type f -print | sed 's/[0-9a-f]\{8\}-[0-9a-f-]*//' | sort | head -60
+LOOK
+      docker run --rm -u 0 --network none -v /tmp/arc:/arc -e PLANTED="$planted $real" --entrypoint bash fleet-box /arc/look.sh "/arc/$(basename "$f")" 2>&1 | grep -v swap
+      echo '#### the same look finds them in a plain copy of the whole box (so it can see them)'
+      x bash -c 'cd /state && tar --zstd --exclude="*/opencode/cache" --exclude=./.cache -cf /tmp/all.tar.zst . ; echo x | cat - /tmp/all.tar.zst' >/tmp/arc/plain
+      docker run --rm -u 0 --network none -v /tmp/arc:/arc -e PLANTED="$planted" --entrypoint bash fleet-box /arc/look.sh /arc/plain >/tmp/plain.out 2>&1
+      grep -a '^FOUND' /tmp/plain.out | sort | uniq -c; grep -a -E 'looked for|rror' /tmp/plain.out | head -5
+      echo '#### a full disk, on the way out'
+      mkdir -p /tmp/full && setpriv --nnp mount -t tmpfs -o size=64k box /tmp/full
+      ./pack save pk1 /tmp/full; echo "ends $?; in the folder: $(ls -A /tmp/full | wc -l) files"; ./pack status pk1
+      docker kill pk1 >/dev/null; gone; docker volume rm live >/dev/null; echo '#### the box is killed and its volume deleted'
+      echo '#### damaged files: cut in half, one byte changed, empty'
+      head -c $(($(stat -c %s "$f") / 2)) "$f" >/tmp/arc/half; cp "$f" /tmp/arc/byte; printf 'X' | dd of=/tmp/arc/byte bs=1 seek=5000 conv=notrunc 2>/dev/null; : >/tmp/arc/empty
+      for d in half byte empty; do ./pack open /tmp/arc/$d v-$d; echo "ends $?, the target holds $(docker run --rm --network none -v v-$d:/state --entrypoint sh fleet-box -c 'ls -A /state | wc -l' 2>/dev/null) files"; done
+      echo '#### a full disk, on the way in'
+      docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=64k,uid=1000,gid=1000 small >/dev/null
+      ./pack open "$f" small; echo "ends $?"
+      echo '#### opened in an empty box'
+      docker run --rm --network none -v again:/state --entrypoint sh fleet-box -c 'mkdir -p /state/.config/a-tool && echo {} >/state/.config/a-tool/config.json'   # what an image with tools puts there
+      t=$(date +%s%N); ./pack open "$f" again; echo "ends $?, $((($(date +%s%N) - t) / 1000000)) ms"
+      ./pack open "$f" again; echo "a second time ends $?"
+      must 'the names the model had came along, its address did not' docker run --rm --network none -v again:/state --entrypoint sh fleet-box -c 'grep -q "\"an-older-name\"" /state/.fleet/_global/box-model.json && ! grep -q "://" /state/.fleet/_global/box-model.json'
+      run pk2 again --memory 2g --cpus 2 fleet-box; up || continue
+      echo '#### right after the open each agent is asked, the one that was cut in its turn too'
+      at=$(now)
+      tell '@box-qwen-2 Which word did I ask you to remember? Say it here after the word AGAIN.' | tail -1
+      tell '@box-qwen What is 17 times 3? Say here: SUM and the number.' | tail -1
+      answered() { x fleet chat read --room box --last 30 2>/dev/null | grep -qE "ago $1( ↳.*)?: .*$2"; }
+      a='' b=''
+      while [ $(($(now) - at)) -le 120 ] && { [ -z "$a" ] || [ -z "$b" ]; }; do
+        [ -n "$a" ] || ! answered box-qwen 'SUM.*51' || a=$(($(now) - at))
+        [ -n "$b" ] || ! answered box-qwen-2 'AGAIN.*HERON' || b=$(($(now) - at))
+        sleep 2
+      done
+      echo "== answered after the question: box-qwen ${a:-not in 120} s, box-qwen-2 ${b:-not in 120} s; docker run was $(($(now) - T0)) s ago"
+      must 'the agent cut in its turn answers within 60 s of the open' [ "${a:-999}" -le 60 ]
+      must 'the other agent answers within 60 s, out of its old talk' [ "${b:-999}" -le 60 ]
+      must 'an old name of the model stands for the one of today' docker exec pk2 node -e 'const d=JSON.parse(require("fs").readFileSync("/state/.fleet/_global/box-model.json"));process.exit(d.provider.local.models["an-older-name"]?.id===d.model.slice(6)?0:1)'
+      [ -n "$a" ] && [ -n "$b" ] || panes 40
+      must 'each agent has a key of its own' x sh -c 'cd /state/.fleet/_global/keys && test -s box-qwen.json && test -s box-qwen-2.json'
+      # One agent, one name, its own rights: a program that runs with the administrator's key speaks as "admin".
+      must "no agent runs with the administrator's key" x sh -c 'n=0; for p in $(pgrep -f "^[^ ]*opencode --session"); do n=$((n+1)); ! tr "\0" "\n" </proc/$p/environ | grep -q "KEY_FILE=.*admin-key" || exit 1; done; [ $n -ge 2 ]'
+      x fleet chat read --room box --last 12; x sh -c 'ls /state/.fleet/_global/keys /state/.fleet/_global/keys/public; tail -qn 3 /state/.fleet/_global/fleetd-front/seats/*.relaunch.log'
+      said box-qwen FINISHED-one 200 || panes 60
+      must 'the work it was cut in is finished' said box-qwen FINISHED-one 5
+      must 'what was said before the pack reads as signed by who said it' x sh -c '! fleet chat read --room box --last 60 | grep "\[BAD-SIG: [^]]*\]$" | grep -vq "old password"'
+      echo '## talk: rows of before that are missing now'; x fleet chat read --room box --last 60 >/tmp/talk.after
+      sed 's/^\[[0-9]*\] \([0-9a-f]*\) .*/\1/' /tmp/talk.before | while read -r id; do grep -q " $id " /tmp/talk.after || echo "MISSING $id"; done; echo "$(wc -l </tmp/talk.before) lines before"; head -12 /tmp/talk.after
+      x sh -c 'grep -h BLUE /state/.fleet/_global/fleetd-front/chat/dm/*.jsonl | head -c 120; echo'
+      echo '## tasks before and after'; cat /tmp/tasks.before; x fleet task list | grep -v ago; x fleet task show task/1 --comments | tail -6
+      echo '## the task book: the same two tasks, but for the keys?'; book >/tmp/book.after; must 'numbers, states and comments of the tasks are the same' diff /tmp/book.before /tmp/book.after
+      echo '## store, setting, commit, agents'; x fleet store list | tail -3; x fleet settings get tool_secrets.max_bytes | head -1
+      x bash -c 'cd /state/box && git log --oneline -3; git status -sb | head -3'; x fleet seat list; x sh -c 'ps -eo pid,args | grep "[o]pencode --session" ; tail -qn 3 /state/.fleet/_global/fleetd-front/seats/*.relaunch.log'
+      echo '#### a pack of the box that was opened, with a secret committed in the project'
+      x bash -c 'cd /state/box && grep -ho "[0-9a-f]\{64\}" /state/.fleet/_global/fleetd-front/run/console-page-token | head -1 >oops && git add oops && git commit -qm oops'
+      x fleet seat rest box-qwen --ends 'the walk ends it' --because 'the walk' | tail -1
+      ./pack save pk2 /tmp/arc | tail -1; panes 8; gone
+      echo '#### that pack holds a task book with no secret in it: opened, the book is taken over, or put aside and said'
+      ./pack open "$(ls /tmp/arc/pk2-*.fleetpack)" third; echo "ends $?"
+      run pk3 third --memory 2g --cpus 2 fleet-box; up || continue; x fleet task list | grep -v ago; x sh -c 'ls /state/.fleet/_global/follow.jsonl* /state/.fleet/_global/restored-task-book /state/.fleet/_global/.state/seat-rest'; sleep 45; echo '## box-qwen rested when it was packed: it stays at rest'; x fleet seat list; x tmux ls
+      must 'one that rested is not started by the open' x sh -c '! tmux has-session -t =seat-box-qwen 2>/dev/null'; gone
+      umount /tmp/full 2>/dev/null || true ;;
+    here)
+      mkdir -m 777 /tmp/from; setpriv --reuid "$(stat -c %u walk-here)" --regid "$(stat -c %g walk-here)" --clear-groups ./walk-here /tmp/from; must 'an installed Fleet is packed' test $? = 0; ls /tmp/from/*.fleetpack >/dev/null || continue
+      ./pack open "$(ls /tmp/from/*.fleetpack)" moved; must 'its pack opens in an empty box' test $? = 0
+      ready() { for _ in $(seq 200); do docker logs "$n" 2>&1 | grep '^Ready' && return; sleep 2; done; return 1; }
+      run here1 moved --memory 3g --cpus 2 fleet-box; up || continue; must 'its agents are ready' ready; docker logs "$n" 2>&1 | head -40
+      at=$(now); x fleet chat post --room demo '@demo-claude Read this room from its beginning, then say here the word that stands after SHED, and the number 17 times 3.' | tail -1
+      heard() { x fleet chat read --room demo --last 30 2>/dev/null | grep -E "ago demo-claude( ↳.*)?: " | grep -q 51; }
+      until heard || [ $(($(now) - at)) -gt 240 ]; do sleep 3; done
+      must "demo-claude answers under its name, $(($(now) - at)) s" heard; x fleet chat read --room demo --last 12 | cut -c1-400
+      must 'and knows the old talk of the room' x sh -c 'fleet chat read --room demo --last 30 | grep -E "ago demo-claude( ↳.*)?: " | grep -qi umber'
+      must 'the task has its number and its comment' x sh -c 'fleet task show task/1 --comments | grep -q "in the cellar"'
+      must 'the projects are here' x sh -c 'git -C ~/code/demo log --format=%s | grep -q "oil the door" && fleet projects list | grep -q barn && test -f ~/barn/README'
+      x fleet seat list; must 'the agent that was stopped stays so' x sh -c 'fleet seat list | grep "^demo-idle-claude" && ! tmux has-session -t =seat-demo-idle-claude'
+      docker kill "$n" >/dev/null; gone; run here2 moved --memory 3g --cpus 2 fleet-box; up || continue
+      must 'the next start knows its project too' x sh -c 'fleet projects list | grep demo && test ! -e ~/box'; gone ;;
+    rest)
+      run rest1 rested --memory 2g --cpus 2 fleet-box; up || continue; back; sleep 40
+      echo '#### box-qwen is told to rest and runs on; the container is killed'; x fleet seat rest box-qwen --ends 'the walk ends it' --because 'the walk'; x tmux ls
+      docker kill rest1 >/dev/null; gone; run rest2 rested --memory 2g --cpus 2 fleet-box; up || continue
+      tell '@box-qwen-2 What is 17 times 3? Say the number here in the room.'; said box-qwen-2 51 180; echo "== answered $(($(now) - T0)) s after docker run"
+      sleep 60; echo "== $(($(now) - T0)) s after docker run"; x tmux ls; x fleet seat list
+      echo '#### box-qwen-2 rests too and its program dies alone'; x fleet seat rest box-qwen-2 --ends 'the walk ends it' --because 'the walk'
+      x sh -c 'kill -9 $(tmux display -pt seat-box-qwen-2 "#{pane_pid}")'; sleep 60; x tmux ls; x fleet seat list
+      echo '#### the rest of box-qwen ends, it is started'; x fleet seat rest box-qwen --end; x fleet seat resume box-qwen | head -1; sleep 45; models
+      x sh -c 'cat $HOME/.fleet/_global/fleetd-front/seats/*.relaunch.log'; gone ;;
+    tests)
+      cpus=$(nproc); [ "$cpus" -lt 2 ] || cpus=2   # a busy node gives the machine one processor
+      # A 4 GB box, two agents at work, a made-up project: a quick test, two that eat all memory, one that asks too much.
+      run box4 kept-tests --memory 4g --memory-swap 4g --cpus "$cpus" fleet-box; up || continue; back
+      sleep 20; mem 'two agents at rest'; split
+      marks() { x sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " <$p/cmdline 2>/dev/null); case $c in *bin/fabd*|fleetd*|*opencode*serve*) echo "mark $(cat $p/oom_score_adj) $(grep VmRSS $p/status) $(basename ${c%% *})";; esac; done; du -sh /state /state/.fab 2>/dev/null; du -shL $(command -v fleetd fab)'; }
+      ft() { timeout 200 docker exec -w /state/box "$n" fab test "$@" 2>&1 | grep -vE '^fab(-run)?: (job |id=|key |builds |source)'; echo "exit=${PIPESTATUS[0]}"; }
+      x bash -c 'cd /state/box && printf "%s\n" "test \$((6 * 7)) = 42 && echo quick test passed, mark \$(cat /proc/self/oom_score_adj)" >test.sh && printf "%s\n" "const a=[];setInterval(()=>a.push(Buffer.alloc(8<<20,1)),+process.argv[2]||150)" >eat.js && git add . && git commit -qm tests && git push -q'
+      ft -- sh test.sh; marks
+      ask() { tell "@$1 What is $2 times 3? Say the number here in the room." | tail -1; said "$1" $(($2 * 3)) 200; }
+      echo '#### before'; ask box-qwen 17; ask box-qwen-2 19
+      tell "$(job box-qwen one)" | tail -1; tell "$(job box-qwen-2 two)" | tail -1; sleep 6
+      echo '#### two agents at work: the quick test'; ft -- sh test.sh; mem 'a quick test beside two agents at work'
+      echo '#### two tests at once that eat all memory'
+      ft -- node eat.js 150 >/tmp/eat1 & ft -- node eat.js 170 >/tmp/eat2 &
+      sleep 12; mem 'while they eat'
+      echo '#### during'; ask box-qwen 23; ask box-qwen-2 29; marks
+      wait; cat /tmp/eat1 /tmp/eat2; mem 'after them'; c memory.events
+      echo '#### after'; ask box-qwen 31; ask box-qwen-2 37; said box-qwen FINISHED-one 200; said box-qwen-2 FINISHED-two 200
+      echo '#### a test that asks for more than the box has'; ft --memory-gb 16 -- sh test.sh
+      echo '#### the quick test again'; ft -- sh test.sh
+      marks; split; x fleet seat list; x tail -15 /state/.fab/fabd/fabd.log; panes 8
+      echo '#### killed, a new container on the same folder: do tests still run there?'; docker kill "$n" >/dev/null; gone
+      run box5 kept-tests --memory 4g --memory-swap 4g --cpus "$cpus" fleet-box; up || continue; ft -- sh test.sh; marks; gone ;;
+    stop)
+      run stop1 halted --memory 2g --cpus 2 fleet-box; up || continue; back; sleep 20
+      x sh -c 'printf "sleep 900 &\nwhile :; do date +%%s >> /state/\$1.ticks; sleep 1; done\n" > /state/count.sh'
+      work() { echo "@$1 I am timing this box. Run the command bash /state/count.sh $1 in the foreground and wait for it; it counts seconds until I end it."; }
+      tell "$(work box-qwen)"; tell "$(work box-qwen-2)"
+      ticks() { x sh -c 'for a in box-qwen box-qwen-2; do echo "$a $(wc -l < /state/$a.ticks 2>/dev/null || echo 0)"; done' | tr '\n' ' '; }
+      workers() { x sh -c 'ps -eo pid,args | grep -E "[c]ount.sh|[s]leep 900" | cut -c1-90; echo "workers: $(ps -eo args | grep -cE "[c]ount\.sh|^sleep 900$")"'; }
+      idle() { [ "$(x sh -c 'ps -eo args | grep -cE "[c]ount\.sh|^sleep 900$"')" = 0 ]; }
+      # Nobody at work would be nobody stopped, and every line after it would look right.
+      atwork() {
+        local t; t=$(now); until x sh -c '[ -s /state/box-qwen.ticks ] && [ -s /state/box-qwen-2.ticks ]'; do [ $(($(now) - t)) -lt 300 ] || break; sleep 3; done
+        echo "== at work: $(ticks)"; workers; must 'both agents are at work before the stop' x sh -c '[ -s /state/box-qwen.ticks ] && [ -s /state/box-qwen-2.ticks ]'
+      }
+      count() { x sh -c "wc -l < /state/$1.ticks 2>/dev/null || echo 0"; }
+      still() { [ -n "$2" ] && [ "$(count "$1")" = "$2" ]; } # a box that does not answer proves nothing
+      further() { [ "$(count box-qwen-2)" -gt "$1" ]; }
+      # gap [NAME]: 10 s after a stop the work of all, or of NAME alone, stands for good; NAME's neighbour goes on.
+      gap() {
+        local a b; sleep 10; a=$(count box-qwen) b=$(count box-qwen-2); sleep 10; echo "== 10 s after: $a and $b, 20 s after: $(ticks)"; workers; x tmux ls
+        must "the work of box-qwen stands still" still box-qwen "$a"
+        if [ -n "${1:-}" ]; then must 'the other agent goes on' further "$b"; else must 'the work of box-qwen-2 stands still' still box-qwen-2 "$b"; must 'no process of theirs runs' idle; fi
+      }
+      ask() { echo "\$ $*"; local t; t=$(now); must "$1 $2 is done" x "$@"; echo "== answered after $(($(now) - t)) s"; }
+      again() {
+        local a b; a=$(count box-qwen) b=$(count box-qwen-2)
+        docker kill "$n" >/dev/null; gone; echo "#### the box is killed and a new one started"; run "$1" halted --memory 2g --cpus 2 fleet-box; up || return 1; sleep 75; echo "== $(ticks)"; workers; x tmux ls; x fleet seat list
+        must 'after the kill box-qwen is still stopped' still box-qwen "$a"; must 'after the kill box-qwen-2 is still stopped' still box-qwen-2 "$b"; must 'and no process of theirs runs' idle
+      }
+      waits() { local r; r=$(x fleet chat read --room box --last 30) && ! grep -qE "ago box-qwen( ↳.*)?: .*51" <<<"$r"; }
+      atwork
+      echo '#### a rest, today: the turn goes on'; x fleet seat rest box-qwen --ends 'the walk ends it' --because 'the walk'; sleep 10; echo "== $(ticks)"; x fleet seat rest box-qwen --end
+      echo '#### stop ONE agent'; ask fleet stop box-qwen --because 'the walk, one'; gap one
+      echo '#### stop the PROJECT'; ask fleet stop --project box --because 'the walk, project'; gap
+      again stop2 || continue
+      echo '$ fleet seat resume box-qwen'; x fleet seat resume box-qwen
+      tell '@box-qwen What is 17 times 3? Say the number here in the room.'; sleep 45; must 'a message to a stopped agent waits' waits
+      echo '#### start the project'; ask fleet start --project box; must 'after the start it is answered' said box-qwen 51 240; sleep 30
+      echo '#### work again, then stop ALL'; x sh -c 'rm -f /state/*.ticks'; tell "$(work box-qwen)"; tell "$(work box-qwen-2)"; atwork
+      ask fleet stop --all --because 'the walk, all'; gap
+      again stop3 || continue
+      echo '#### start ALL'; ask fleet start --all; sleep 45; x tmux ls; x fleet seat list; x fleet chat read --room box --last 20
+      echo '#### what each was told'; x sh -c 'grep -rhao "A person stopped you[^\"]\{0,200\}" /state 2>/dev/null | sort -u | head -6'
+      gone ;;
+    channel)
+      d=$(mktemp -d); mkdir "$d/bridge" "$d/hosted"
+      cp "${FAB_INPUT_DIR:?}"/*.mjs channel-stand-in.mjs "$d/bridge/"
+      echo 'stand-in, no key' >"$d/hosted/agent-key"; chmod 600 "$d/hosted/agent-key"
+      say=$(basename "$FAB_INPUT_DIR"/*-say.mjs)
+      cat >"$d/bridge/config.json" <<E
+{"agents": [{"id": "agent:box-qwen", "projects": ["proj:test/box"], "deliver": "fleet-seat", "seat": "box-qwen", "keyPath": "/hosted/agent-key"}],
+ "entryBase": "http://127.0.0.1:$STAND_IN_PORT", "rpcUrl": "http://127.0.0.1:$STAND_IN_PORT/mcp/rpc", "installDir": "/bridge", "stateDir": "/state/bridge",
+ "fleetRoom": "box", "fleetSender": "bridge", "sayCommand": "env NODE_OPTIONS=--import=/bridge/channel-stand-in.mjs node /bridge/$say"}
+E
+      hosted() { docker run --rm --network none -v hosted:/hosted -v bridge:/bridge --entrypoint node fleet-box /bridge/channel-stand-in.mjs say /hosted "$@" 2>&1 | grep -v -i warn; }
+      answered() { # answered MESSAGE WORDS SECONDS
+        local t; t=$(now)
+        while [ $(($(now) - t)) -lt "$3" ]; do
+          x grep "\"reply_to\":\"$1\"" /hosted/rows.jsonl | grep -E "$2" && { echo "== the answer stands in the channel $(($(now) - t)) s later"; return 0; }
+          sleep 1
+        done
+        echo "== no answer to $1 in $3 s"; return 1
+      }
+      docker create --name fill -v hosted:/hosted -v bridge:/bridge fleet-box >/dev/null 2>&1
+      docker cp -q "$d/bridge/." fill:/bridge; docker cp -q "$d/hosted/." fill:/hosted; docker rm fill >/dev/null
+      docker run --rm -v hosted:/hosted -v bridge:/bridge --entrypoint chown fleet-box -R 0:0 /hosted /bridge 2>/dev/null
+      serve='exec node /bridge/channel-stand-in.mjs serve /hosted >>/hosted/log 2>&1'
+      both=(--memory 2g --cpus 2 -v hosted:/hosted -v bridge:/bridge -e BOX_BRIDGE=/bridge fleet-box)
+      run chan1 chan "${both[@]}"; docker exec -d chan1 sh -c "$serve"; up || continue
+      sleep 20; m=$(hosted github:pat '@box-qwen What is 17 times 3?'); echo "said $m"; answered "$m" 51 180
+      x fleet chat read --room box --last 6; x cat /state/.fleet/_global/box-bridge.log /hosted/log; panes 25
+      for k in $(seq "${KILLS:-1}"); do
+        [ "$k" = 1 ] || { m=$(hosted github:pat "@box-qwen What is 3$k times 3?"); answered "$m" $((3$k * 3)) 180; }
+        docker kill "$n" >/dev/null; gone; echo "#### kill $k; a person writes while it is down"
+        m=$(hosted github:pat "@box-qwen What is 1$k times 12?"); echo "said $m"
+        run "chan$((k + 1))" chan "${both[@]}"; docker exec -d "$n" sh -c "$serve"; up || continue 2
+        answered "$m" $((1$k * 12)) 180; sleep 40
+      done
+      panes 40; echo '#### the channel, whole'; x cat /hosted/rows.jsonl
+      echo "== answers to each message: $(x grep -o '"reply_to":"[^"]*"' /hosted/rows.jsonl | sort | uniq -c | awk '{print $1}' | tr '\n' ' ')"
+      x tail -15 /state/.fleet/_global/box-bridge.log
+      [ "${KILLS:-1}" = 1 ] || { gone; continue; }
+      # Each message once? The bridge as it is, then with a key per message at Fleet's door (fleet chat post --idempotency-key).
+      begin() { # begin NAME: one more bridge, as the entry command starts the first
+        docker exec -d "$n" sh -c "FLEETD_KEY_FILE=\$(ls /state/.fleet/_global/unit-keys/*.service.json | head -1) exec node /bridge/agent-runner.mjs --config /bridge/$1.json >>/state/.fleet/_global/box-bridge.log 2>&1"; sleep 5
+      }
+      ask() { # ask QUESTION ANSWER LABEL [NAME]: how often it stands in Fleet's room and is answered; NAME: begun again from an older disk
+        local m; m=$(hosted github:pat "@box-qwen $1"); answered "$m" "$2" 120 >/dev/null; sleep 5
+        [ -z "${4:-}" ] || { x sh -c 'pkill -f "[a]gent-runner"; sleep 1; rm -r /state/bridge; mv /state/older /state/bridge'; begin "$4"; }
+        sleep 45; echo "== $3: $(x fleet chat read --room box --last 60 | grep -c -F "$1") rows in the room, $(x grep -c "\"reply_to\":\"$m\"" /hosted/rows.jsonl) answers in the channel"
+      }
+      x sh -c 'printf "%s\n" "#!/bin/sh" "for a; do id=\$a; done; shift 2; exec fleet chat post --idempotency-key \"\$id\" \"\$@\"" >/bridge/keyed; chmod +x /bridge/keyed
+        sed "s:{\"agents\":{\"fleetBin\"\: \"/bridge/keyed\", \"agents\":" /bridge/config.json >/bridge/keyed.json'
+      # Two machines have one path for the bridge's settings and two for its state: the second starts while its own are in place.
+      twin() { x sh -c "cp /bridge/$1.json /bridge/kept; sed s:/state/bridge:/state/twin-$1: /bridge/kept >/bridge/$1.json"; begin "$1"; x cp /bridge/kept "/bridge/$1.json"; }
+      for how in config keyed; do
+        k=$([ $how = keyed ] && echo 7 || echo 3); echo "#### $how"
+        x pkill -f '[a]gent-runner'; begin $how
+        x cp -r /state/bridge /state/older; ask "What is 1$k times 1$k?" $((1$k * 1$k)) 'begun again from an older disk' $how
+        twin $how; ask "What is 2$k times 2$k?" $((2$k * 2$k)) 'two bridges at one time'
+      done
+      hosted github:pat '@box-qwen Which city is the capital of Peru?'; ask 'Which city is the capital of Japan?' Tokyo 'the second of two asks'; x cat /hosted/rows.jsonl
+      x tail -60 /state/.fleet/_global/box-bridge.log; x fleet chat read --room box --last 30; gone ;;
+  esac
+done
+[ "$reds" = 0 ] || { echo "walk: FAILED, $reds times RED"; exit 1; }

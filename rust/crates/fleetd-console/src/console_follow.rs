@@ -1,6 +1,7 @@
 
 use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
+use fleetd_infra::fs::plain_file_name as is_single_component;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,8 +16,7 @@ use fleetd_infra::release_same::same_release;
 const MAX_JSON_BYTES: u64 = 4 << 20;
 
 fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
-    let bytes = fleetd_infra::filecache::read_bounded(path, MAX_JSON_BYTES).ok()?;
-    serde_json::from_slice::<Value>(&bytes).ok()?.as_object().cloned()
+    crate::backing::read_json_document(path, MAX_JSON_BYTES as usize).ok().and_then(|(doc, _)| doc.as_object().cloned())
 }
 
 fn is_readonly_err(e: &std::io::Error) -> bool {
@@ -67,10 +67,6 @@ pub fn live_release(estate: &Path) -> Option<String> {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn is_single_component(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 fn release_dir(estate: &Path, live: &str) -> Option<PathBuf> {
@@ -830,6 +826,9 @@ pub(crate) struct CdpClient {
     mask_seq: u32,
     /// Requests that would have written, stopped in the browser. None until `presses::hold_writes` holds them.
     stopped: Option<BTreeMap<String, u64>>,
+    /// A request address a test holds back (tests/support/hands.rs `hold`), and the ids the browser paused for it.
+    pub(crate) hold: Option<String>,
+    pub(crate) paused: Vec<Value>,
 }
 
 impl CdpClient {
@@ -869,7 +868,17 @@ impl CdpClient {
             return Err(format!("cdp websocket upgrade refused: {status_line}"));
         }
         buf.drain(..head_end);
-        Ok(Self { stream, buf, next_id: 1, mask_seq: 1, stopped: None })
+        Ok(Self { stream, buf, next_id: 1, mask_seq: 1, stopped: None, hold: None, paused: Vec::new() })
+    }
+
+    /// Send one request of its own, outside a `call`: the answer to a browser event is nobody's, as [CdpClient::call]
+    /// passes over an id it did not send.
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let wire = serde_json::to_string(&json!({"id": id, "method": method, "params": params}))
+            .map_err(|e| format!("encode cdp {method}: {e}"))?;
+        self.write_frame(0x1, wire.as_bytes())
     }
 
     pub(crate) fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {

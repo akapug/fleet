@@ -332,8 +332,8 @@ function today(row: Row, now: number): Day {
   return fresh;
 }
 
-const ORCHESTRATOR_LINE = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u2014 first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u2014 and keep your own calls for choosing, reading results and landing.";
-const ORCHESTRATOR_LINE_HEADLESS = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nFleet starts a helper for each row of yours whose brief is whole. Your calls are for reading what comes back, answering, landing, closing and completing briefs; start by hand only what no row holds.";
+const ORCHESTRATOR_LINE = "[fleet seat] You orchestrate up to {width} helpers. A job that fits in one head goes whole to ONE helper; split only what can be read and landed apart.\nTake each ready row to a helper with a brief \u2014 area expert first, then a worker with room; an own helper only between areas \u2014 keeping your calls for choosing, reading and landing.";
+const ORCHESTRATOR_LINE_HEADLESS = "[fleet seat] You orchestrate up to {width} helpers. A job that fits in one head goes whole to ONE helper; split only what can be read and landed apart.\nFleet starts a helper for each whole-brief row. Use your calls to read, answer, land, close and write briefs; start by hand only what no row holds.";
 const HAND_STEER = "[fleet hand] {free} of {width} helpers free{waiting}; ready: {rows}. {n} calls of your own in {minutes} min and no helper started.{helpers} You orchestrate: give each piece of that work its own helper now, then read and land what comes back.";
 
 /** Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as

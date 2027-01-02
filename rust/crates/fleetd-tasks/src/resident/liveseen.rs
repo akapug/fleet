@@ -334,6 +334,14 @@ pub(crate) fn criterion_speaks_of_test(row: &Map<String, Value>) -> bool {
     false
 }
 
+fn criterion_speaks_of_a_run(row: &Map<String, Value>) -> bool {
+    let low = criterion_text(row).to_lowercase();
+    let words = word_runs(&low);
+    words.windows(2).any(|w| {
+        matches!(w, ["job", "number"] | ["job", "numbers"] | ["run", "back"])
+    })
+}
+
 /// Whether a word-run of `low` is one of `words`, matched whole (not inside a longer word).
 fn has_word_run(low: &str, words: &[&str]) -> bool {
     word_runs(low).into_iter().any(|run| words.contains(&run))
@@ -638,7 +646,7 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     if text.contains("it said \"...\"") || text.contains("it said \"<what came back>\"") {
         return Some(BARE_SEEN_LACK);
     }
-    let allow_test = criterion_speaks_of_test(row) || criterion_names_a_test(row, text);
+    let allow_test = criterion_speaks_of_test(row) || criterion_speaks_of_a_run(row) || criterion_names_a_test(row, text);
     let allow_fab_test = row_names_fab_client(row);
     if seen_with_proof_for(text, allow_test, allow_fab_test) {
         return None;
@@ -1230,8 +1238,9 @@ pub fn live_rows(
         if !is_live {
             continue;
         }
-        if crate::commitproof::taken_out_at(Path::new(repo), sha, live) == Some(true) {
-            continue;
+        match crate::commitproof::taken_out_at(Path::new(repo), sha, live) {
+            None | Some(true) => continue,
+            Some(false) => {}
         }
         if crate::fabd_follows(global, Path::new(repo), sha).is_some() {
             continue;
@@ -1269,7 +1278,9 @@ pub fn message_text(author: &str, live: &str, rows: &[&Live], at: f64) -> String
         };
         text.push_str(&format!("- {} ({}) sha {}: {ask}\n", row.id, row.title, row.sha));
     }
-    text.push_str("One answer per row; a row with SEEN is offered for its close in the same answer.");
+    text.push_str("One answer per row, from exactly the thing its criterion names (whose record, which app, which crate, all or one), not from the landing or the row itself; out of your reach: 'NOT SEEN: <why>' is a good answer too. ");
+    text.push_str("ONLY TIME CAN SHOW THE REST (a day live, a later count): fab task update ROW --after at:YYYY-MM-DDTHH:MM:SSZ, and stop. ");
+    text.push_str("A row with SEEN is offered for its close in the same answer. ");
     text.push_str(
         "Then close this ask: fleet chat ack ID done --task task/N (ID is this row's).",
     );
@@ -1469,6 +1480,7 @@ pub fn run_one_look(
     let text = match &ran {
         Err(why) => lookrun::could_not_run_text(look, why),
         Ok(None) => lookrun::moment_look_not_run_text(look)
+            .or_else(|| lookrun::unholdable_look_not_run_text(look))
             .unwrap_or_else(|| lookrun::reason_text(look, &None, "the reading cannot be run as written")),
         Ok(Some(r)) if r.rc != 0 => lookrun::failed_run_text(look, r),
         // A ledger that RAN and counted, and whose count is not what the row said: its own reason, with what it
@@ -1654,11 +1666,11 @@ mod tests {
         assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
     }
 
-    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demoxd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demoxd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
-    const NOT_MET: &str = "NOT MET: helper of fleet-demohd-expert, one restart of test agent demoxd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demoxd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demohd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demobf-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demobf-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demokd-expert, one restart of test agent demobf-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demobf-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demokd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
 
     const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
-    const NOT_MET_LINE: &str = "helper of fleet-demohd-expert, one restart of test agent demoxd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+    const NOT_MET_LINE: &str = "helper of fleet-demokd-expert, one restart of test agent demobf-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
 
     #[test]
     fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
@@ -1758,7 +1770,7 @@ mod tests {
         }
     }
 
-    /// danger: false-green: without this a bare SEEN closes work nobody tried.
+    /// danger: reached-people: without this a bare SEEN closes work nobody tried.
     #[test]
     fn a_seen_is_proof_only_with_an_act_and_an_answer() {
         let bad = [
@@ -1895,6 +1907,30 @@ mod tests {
     }
 
     #[test]
+    fn a_run_time_criterion_accepts_a_test_run_seen() {
+        let tree_seen = "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks`, it said \"86 passed, 0 failed\"";
+        let run_row = Map::from_iter([(
+            "criterion".into(),
+            json!("the row names why the run takes 194 s instead of 39 s, with the two job numbers read, and either the run is back under 60 s or the row says why the cost is right"),
+        )]);
+        assert_eq!(seen_lack(&run_row, tree_seen), None, "a run-time criterion must accept the test run SEEN");
+        // What it refuses still: a criterion speaking of neither a test nor a run.
+        let plain = Map::from_iter([("criteria".into(), json!(["reach also names code whose only callers are tests; fleet q shows the count"]))]);
+        assert_eq!(seen_lack(&plain, tree_seen), Some(TREE_TEST_LACK), "a non-run-time criterion still refuses");
+        assert!(!criterion_speaks_of_a_run(&plain));
+        assert!(criterion_speaks_of_a_run(&run_row));
+        let back = Map::from_iter([("criteria".into(), json!(["the two job numbers are read, the run is back under 60 s"]))]);
+        assert!(criterion_speaks_of_a_run(&back));
+        let readme = Map::from_iter([("criteria".into(), json!(["the README names every verb"]))]);
+        assert!(!criterion_speaks_of_a_run(&readme));
+        // A bare run-time figure names a latency bound, not a test run: it still refuses the SEEN.
+        let bound = Map::from_iter([("criteria".into(), json!(["a message reaches the woken agent in 30 s"]))]);
+        assert!(!criterion_speaks_of_a_run(&bound));
+        assert_eq!(seen_lack(&bound, "SEEN: I ran `cargo test -p fleetd-chat`, it said \"9 passed\""), Some(TREE_TEST_LACK));
+
+    }
+
+    #[test]
     fn fab_client_row_accepts_a_fab_test_seen() {
         let tree_seen = "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-fab`, it said \"86 passed, 0 failed\"";
         let fab_ref = Map::from_iter([("refs".into(), json!(["rust/crates/fleetd-fab/src/lib.rs"]))]);
@@ -1965,7 +2001,7 @@ mod tests {
         let live = json!({"criterion": "fleet q shows no such row"});
         let live = live.as_object().unwrap();
         assert_eq!(seen_lack(live, seen), Some(GIT_ONLY_LACK), "{seen}");
-        // fleet-demodc-devin's read on the first cut: a token carrying punctuation ("main,"), an adverb between the
+        // fleet-demofc-devin's read on the first cut: a token carrying punctuation ("main,"), an adverb between the
         // words ("are now gone from main") and "were" for the aux all missed a bare-token match.
         for cut in [
             "the listed files are gone from main, and nothing else is deleted",

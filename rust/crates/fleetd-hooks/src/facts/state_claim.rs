@@ -15,10 +15,8 @@ use super::{LiveFactContext, LiveReader};
 /// starts is the act's first read, and every later read sees what the budget has left.
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("state.read", |c, a| read_state(c, &c.state_read_first, a))];
 
-/// `state_claim.read_budget_ms`'s shipped default (shipped_fleet.json), restated for the code fallback.
+/// The act's shared state.read budget.
 const READ_BUDGET_MS_DEFAULT: f64 = 400.0;
-/// `state_claim.read_budget_ms`'s catalog ceiling (shipped_fleet.json `max`), restated for the code clamp.
-const READ_BUDGET_MS_MAX: f64 = 60_000.0;
 /// `state_claim.headroom_share`'s shipped default: the share of the call's remaining deadline reserved
 /// so a timed-out `state.read` child can be `killpg`+reaped and QuickJS can finish answering first.
 const HEADROOM_SHARE_DEFAULT: f64 = 0.25;
@@ -56,15 +54,7 @@ fn read_state(
         return Err("state.read.subject must be a non-empty string".into());
     }
     let object = obj.get("object").and_then(Value::as_str);
-    // The act's shared budget (state_claim.read_budget_ms, default 400): the first read starts the clock, each read
-    // is bounded by what remains, and a spent budget answers "not read in time" without touching the system. A git
-    // that cannot even spawn reads the same way — holds stays null either way, never a benign default.
-    let budget_ms = ctx
-        .settings
-        .get("state_claim.read_budget_ms")
-        .and_then(Value::as_f64)
-        .unwrap_or(READ_BUDGET_MS_DEFAULT)
-        .max(0.0);
+    let budget_ms = READ_BUDGET_MS_DEFAULT;
     let began = {
         let mut slot = first_read.lock().unwrap_or_else(|e| e.into_inner());
         *slot.get_or_insert_with(Instant::now)
@@ -114,22 +104,13 @@ const SESSION_SCAN_BYTES: u64 = 4 << 20;
 /// Tools whose input is words sent, not a read: a brief or a message naming a sha is no reading of it.
 const SPEAKING_TOOLS: [&str; 5] = ["Agent", "Task", "Workflow", "SendMessage", "TeamCreate"];
 
-/// Remaining read deadline from `ctx.state_read_first` + `state_claim.read_budget_ms` and `ctx.deadline`.
+/// Remaining read deadline from `ctx.state_read_first` + the fixed read budget and `ctx.deadline`.
 fn remaining_deadline(ctx: &LiveFactContext) -> Option<Instant> {
     let budget_deadline = ctx
         .state_read_first
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .map(|began| {
-            let budget_ms = ctx
-                .settings
-                .get("state_claim.read_budget_ms")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite())
-                .unwrap_or(READ_BUDGET_MS_DEFAULT)
-                .clamp(0.0, READ_BUDGET_MS_MAX);
-            began + fleetd_infra::time::safe_duration_secs(budget_ms / 1000.0)
-        });
+        .map(|began| began + fleetd_infra::time::safe_duration_secs(READ_BUDGET_MS_DEFAULT / 1000.0));
     match (ctx.deadline, budget_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

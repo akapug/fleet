@@ -154,14 +154,9 @@ func patchNamesCureFor(repo, base string, patch []byte, gitWords string) string 
 	return ""
 }
 
-// patchNames are the file paths the patch's --- and +++ lines name, each as git apply reads it: -p1 takes the a/ or b/
-// off, and a leading / goes too. A name that is not a path at all (a device, a file made from nothing) goes back out.
-// The `diff --git a/X b/Y` line is NOT read: its two paths cannot be split apart when a name carries a space, and the
-// --- and +++ lines name the same files (git apply needs them to apply a patch at all).
 func patchNames(patch []byte) []string {
 	var names []string
-	add := func(raw string) {
-		name := strings.TrimPrefix(strings.TrimPrefix(raw, "a/"), "b/")
+	add := func(name string) {
 		name = strings.TrimPrefix(name, "/")
 		if i := strings.IndexByte(name, '\t'); i >= 0 { // git names a timestamp or mode after it
 			name = name[:i]
@@ -174,9 +169,25 @@ func patchNames(patch []byte) []string {
 	for _, line := range bytes.Split(patch, []byte("\n")) {
 		switch {
 		case bytes.HasPrefix(line, []byte("--- ")):
-			add(string(line[len("--- "):]))
+			add(strings.TrimPrefix(strings.TrimPrefix(string(line[len("--- "):]), "a/"), "b/"))
 		case bytes.HasPrefix(line, []byte("+++ ")):
-			add(string(line[len("+++ "):]))
+			add(strings.TrimPrefix(strings.TrimPrefix(string(line[len("+++ "):]), "a/"), "b/"))
+		case bytes.HasPrefix(line, []byte("rename from ")):
+			add(string(line[len("rename from "):]))
+		case bytes.HasPrefix(line, []byte("rename to ")):
+			add(string(line[len("rename to "):]))
+		case bytes.HasPrefix(line, []byte("copy from ")):
+			add(string(line[len("copy from "):]))
+		case bytes.HasPrefix(line, []byte("copy to ")):
+			add(string(line[len("copy to "):]))
+		case bytes.HasPrefix(line, []byte("diff --git a/")):
+			// rest is X + " b/" + X only when the two paths are one file; the middle " b/" is then at the one spot
+			// where the two halves match, so a name carrying " b/" or a space cannot be split wrong.
+			rest := string(line[len("diff --git a/"):])
+			if half := (len(rest) - 3) / 2; half >= 0 && 2*half+3 == len(rest) &&
+				rest[half:half+3] == " b/" && rest[:half] == rest[half+3:] {
+				add(rest[:half])
+			}
 		}
 	}
 	return names

@@ -224,8 +224,12 @@ fn in_callers_folder(release: &[String], cwd: Option<&str>) -> Vec<String> {
         return out;
     };
     let repo = repo.map_or_else(|| cwd.to_owned(), |named| cwd.join(named)).to_string_lossy().into_owned();
-    match out.iter().position(|w| w == "--repo" || w.starts_with("--repo=")) {
-        Some(at) if out[at] == "--repo" => out[at + 1] = repo,
+    match out.iter().take_while(|w| w.as_str() != "--").position(|w| w == "--repo" || w.starts_with("--repo=")) {
+        Some(at) if out[at] == "--repo" => {
+            if let Some(slot) = out.get_mut(at + 1) {
+                *slot = repo;
+            }
+        }
         Some(at) => out[at] = format!("--repo={repo}"),
         None => out.splice(2..2, ["--repo".to_owned(), repo]).for_each(drop),
     }
@@ -258,11 +262,6 @@ fn release_capability(words: &[String]) -> Option<&'static str> {
 
 /// Parse and execute a `release ...` (or `fab release ...`) argv slice against `settings`.
 /// Invalid flags or usage errors return `CliAnswer` with `rc = 2` (`ExitCode::CODE_USAGE`).
-pub fn serve_release_argv(settings: &ReleaseSettings, words: &[String], now_secs: u64) -> CliAnswer {
-    serve_release_argv_as(settings, words, now_secs, None)
-}
-
-/// [`serve_release_argv`] for a proved caller, who is the actor of what it writes, never a flag's word: a seat pin's, a break glass's (which asks for the integrator or the owner, and refuses with no proof) and a hand rollback's.
 pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_secs: u64, attested: Option<&Proof>) -> CliAnswer {
     let tail = match words.first().map(String::as_str) {
         Some("fab") if words.get(1).map(String::as_str) == Some("release") => &words[2..],
@@ -541,7 +540,7 @@ fn execute_parsed_release(
         }
         ParsedReleaseCommand::Proofs | ParsedReleaseCommand::ProofsAsk { .. } | ParsedReleaseCommand::ExportTree { .. }
         | ParsedReleaseCommand::ExportNameCounts { .. } | ParsedReleaseCommand::Daily => {
-            return Err(ReleaseError::Usage("handled directly by serve_release_argv".to_owned()));
+            return Err(ReleaseError::Usage("handled directly by serve_release_argv_as".to_owned()));
         }
         ParsedReleaseCommand::DoorStatus { channel } => RouteCommand::Door(match channel {
             Some(ch) => DoorCommand::Status { channel: ch },
@@ -923,5 +922,62 @@ mod tests {
         assert!(!dir.join("artifacts").exists(), "no door ledger was written");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_callers_folder_ignores_repo_tokens_after_double_dash() {
+        let bare: Vec<String> = ["release", "export", "--check", "--", "--repo"]
+            .into_iter().map(str::to_owned).collect();
+        let rewritten = in_callers_folder(&bare, Some("/work/repo"));
+        assert_eq!(
+            parse_release_argv(&rewritten[1..]).expect("rewritten bare --repo after -- parses"),
+            ParsedReleaseCommand::ExportTree {
+                sha: "--repo".to_owned(),
+                repo: Some("/work/repo".to_owned()),
+                to: None,
+                check: true,
+                dry_run: false,
+                names_file: None,
+                needles_file: None,
+                pull_label: None,
+                onto: None,
+            }
+        );
+
+        let eq: Vec<String> = ["release", "export", "--check", "--", "--repo=foo"]
+            .into_iter().map(str::to_owned).collect();
+        let rewritten_eq = in_callers_folder(&eq, Some("/work/repo"));
+        assert_eq!(
+            parse_release_argv(&rewritten_eq[1..]).expect("rewritten --repo=foo after -- parses"),
+            ParsedReleaseCommand::ExportTree {
+                sha: "--repo=foo".to_owned(),
+                repo: Some("/work/repo".to_owned()),
+                to: None,
+                check: true,
+                dry_run: false,
+                names_file: None,
+                needles_file: None,
+                pull_label: None,
+                onto: None,
+            }
+        );
+
+        let both: Vec<String> = ["release", "export", "--check", "--repo", "sub", "--", "--repo"]
+            .into_iter().map(str::to_owned).collect();
+        let rewritten_both = in_callers_folder(&both, Some("/work"));
+        assert_eq!(
+            parse_release_argv(&rewritten_both[1..]).expect("rewritten real --repo plus -- --repo parses"),
+            ParsedReleaseCommand::ExportTree {
+                sha: "--repo".to_owned(),
+                repo: Some("/work/sub".to_owned()),
+                to: None,
+                check: true,
+                dry_run: false,
+                names_file: None,
+                needles_file: None,
+                pull_label: None,
+                onto: None,
+            }
+        );
     }
 }

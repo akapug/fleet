@@ -456,7 +456,7 @@ fn untrusted_words(wt: &Path) -> String {
 stop at Claude Code's folder-trust page until someone answers it", wt.display())
 }
 
-// danger: stuck: a plain start that knows its next page is Claude Code's trust page must refuse before opening a pane
+// danger: refusal: a plain start that knows its next page is Claude Code's trust page must refuse before opening a pane
 #[test]
 fn a_plain_start_that_knows_its_next_page_is_the_trust_page_refuses_before_opening_a_pane() {
     const SEAT: &str = "demo-expert";
@@ -708,33 +708,6 @@ fn spawn_finds_a_program_installed_into_local_bin_after_the_front_started() {
     start.argv[0] = name.into();
     start.pin_pane_program(Some(other.as_os_str())).unwrap();
     assert_eq!(start.argv[0], other.join(name).to_str().unwrap());
-}
-
-#[test]
-fn spawn_finds_a_program_installed_into_opencode_bin_after_the_front_started() {
-    let e = Estate::new("arc");
-    let name = "agent-fixture";
-    let home = e.user.join("home");
-    let bin = home.join(".opencode/bin");
-    fs::create_dir_all(&bin).unwrap();
-    let exe = bin.join(name);
-    fs::write(&exe, "not executable yet").unwrap();
-    let host_path = std::ffi::OsStr::new("/bin:/usr/bin");
-    let mut start = crate::recipe::Start { argv: vec![name.into()], cwd: e.wt.to_string_lossy().into_owned(),
-        env: BTreeMap::from([("HOME".into(), home.to_string_lossy().into_owned())]), ..Default::default() };
-    let err = start.pin_pane_program(Some(host_path)).unwrap_err();
-    for word in [name, "is not installed on this computer", "start fleetd again", "no session was started"] {
-        assert!(err.contains(word), "the refusal must name {word}: {err}");
-    }
-    for word in ["pane host", "Fleet service", "PATH"] {
-        assert!(!err.contains(word), "the refusal must not name {word}: {err}");
-    }
-    start.argv[0] = format!("./{name}");
-    assert!(start.pin_pane_program(Some(host_path)).is_err());
-    stub_agent(&exe);
-    start.argv[0] = name.into();
-    start.pin_pane_program(Some(host_path)).unwrap();
-    assert_eq!(start.argv[0], exe.to_str().unwrap());
 }
 
 #[test]
@@ -1232,7 +1205,7 @@ fn a_walled_seat_rested_by_hand_with_its_folder_gone_is_resumed_by_one_wall_door
         fn typed_rows(&self, _: &str) -> std::collections::BTreeMap<String, Value> { std::collections::BTreeMap::new() }
     }
     let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
-    let seams = walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&NoPane), quiet: None, tell: &tell, hands: None };
+    let seams = walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&NoPane), quiet: None, tell: &tell, hands: None, page: None };
     let meter = |_: &str, window: &str, _: f64| -> Result<f64, String> { Err(format!("its {window} window reads 10% used")) };
     let lines = e.duty.wall_door_turn(&walldoor::Door::new(&e.global), &seams, &|_| None, &meter, end + 1.0);
     assert!(room.is_dir(), "its gone room is made again: {lines:?}\n{said}");

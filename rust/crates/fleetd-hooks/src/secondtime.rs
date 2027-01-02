@@ -295,13 +295,8 @@ fn minute(at: &str) -> String {
     at.chars().take(16).collect()
 }
 
-/// The question about one message, whole, without the agent's last text.
-pub fn build_prompt(new: &Message, earlier: &[&Message]) -> String {
-    build_prompt_with_tail(new, None, earlier)
-}
-
 /// The question about one message, including the agent's last text before his sentence when known.
-/// When `tail` is None or empty, the output is byte-for-byte identical to [`build_prompt`].
+/// When `tail` is None or empty, the output is byte-for-byte identical to passing no tail.
 pub fn build_prompt_with_tail(new: &Message, tail: Option<&str>, earlier: &[&Message]) -> String {
     let mut out = format!("{QUESTION}\n\nEARLIER MESSAGES (oldest first):\n");
     for m in earlier {
@@ -1114,11 +1109,6 @@ impl Reader<'_> {
         all.iter().enumerate().filter(|(_, m)| texts.contains(&m.words)).map(|(n, _)| n).collect()
     }
 
-    /// One pass over the new messages, oldest first. Returns where their repeats were counted.
-    pub fn pass(&self) -> Result<Vec<Landed>, String> {
-        self.pass_with_alignment(None)
-    }
-
     /// One pass over the new messages, using `alignment_judge` for structured v2 step-in calls on `seat:`/`router:`
     /// routes when bound by the front's composition.
     pub fn pass_with_alignment(&self, alignment_judge: Option<&AlignmentJudgeFn>) -> Result<Vec<Landed>, String> {
@@ -1264,7 +1254,6 @@ mod rchar_tests {
         fn say(&self, _: &Said, _: usize) -> Result<Landed, String> { Err("unused".into()) }
     }
 
-    /// danger: stuck: secondtime::Reader::pass re-reads the entire multi-megabyte owner-words.jsonl from byte 0 on every due Stop instead of only newly appended bytes
     #[test]
     fn pass_reads_only_appended_record_delta() {
         crate::facts::ownerwords::own_index_for_this_test();
@@ -1272,25 +1261,26 @@ mod rchar_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         let record = dir.join(".state/owner-words.jsonl");
-        let pad = "word ".repeat(80);
-        let mut body = String::with_capacity(1_600_000);
-        for i in 0..3200usize {
+        let pad = "w".repeat(1200);
+        let mut body = Vec::with_capacity(340_000);
+        for i in 0..240usize {
             let line = json!({
                 "id": format!("msg-{i:05}"),
                 "at": "2026-12-25T10:00:00Z",
-                "seat": "fleet-demonc",
+                "seat": "fleet-demopc",
                 "session": "sess-1",
                 "text": format!("message number {i} {pad}")
             });
-            body.push_str(&line.to_string());
-            body.push('\n');
+            serde_json::to_writer(&mut body, &line).unwrap();
+            body.push(b'\n');
         }
         std::fs::write(&record, &body).unwrap();
         let offset_before_tail = body.len() as u64;
+        assert!(offset_before_tail > 256 * 1024, "fixture must exceed 4x the 64 KiB delta cap");
         let first_new = json!({
             "id": "msg-new-1",
             "at": "2026-12-25T10:01:00Z",
-            "seat": "fleet-demonc",
+            "seat": "fleet-demopc",
             "session": "sess-1",
             "text": "check cache warm"
         })
@@ -1316,12 +1306,12 @@ mod rchar_tests {
             rules: &[], judge: &judge, local: &local, rows: &NoopRows,
         };
         // Cold pass warms the cache.
-        reader.pass().unwrap();
+        reader.pass_with_alignment(None).unwrap();
         // Append one small new message and measure incremental pass rchar.
         let second_new = json!({
             "id": "msg-new-2",
             "at": "2026-12-25T10:02:00Z",
-            "seat": "fleet-demonc",
+            "seat": "fleet-demopc",
             "session": "sess-1",
             "text": "second incremental message"
         })
@@ -1329,7 +1319,7 @@ mod rchar_tests {
         std::fs::OpenOptions::new().append(true).open(&record).unwrap()
             .write_all(format!("{second_new}\n").as_bytes()).unwrap();
         let mark = fleetd_infra::proc::thread_read_mark();
-        reader.pass().unwrap();
+        reader.pass_with_alignment(None).unwrap();
         let delta = fleetd_infra::proc::thread_read_delta(mark).expect("thread_read_delta");
         let after_state = ReadState::load(&dir).unwrap().unwrap();
         let expected_len = std::fs::metadata(&record).unwrap().len();

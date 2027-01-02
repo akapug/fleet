@@ -255,16 +255,8 @@ fn env_non_empty(key: &str) -> Option<String> {
 }
 
 fn expand_home(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = env_non_empty("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    } else if raw == "~" {
-        if let Some(home) = env_non_empty("HOME") {
-            return PathBuf::from(home);
-        }
-    }
-    PathBuf::from(raw)
+    let home = env_non_empty("HOME");
+    fleetd_infra::fs::configwrite::tilde_path(raw, home.as_deref().map(Path::new), fleetd_infra::fs::configwrite::TILDE_PATH)
 }
 
 /// A configured path wins, then `$FLEET_HOME`, `$MELD_HOME`, `$HOME/.fleet`; the door and the line gates read it too.

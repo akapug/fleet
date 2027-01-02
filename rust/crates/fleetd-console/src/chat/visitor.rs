@@ -189,12 +189,25 @@ impl ChatPage {
         places
     }
 
+    /// A kept room gets its project from the role that opened it, not from a card id or a room name.
+    pub(super) fn may_answer_here(&self, by: &Eyes, room: &str) -> bool {
+        if !by.writes(room) || !self.settings.try_snapshot().is_ok_and(|s| s.flag(fleetd_chat::owner_cards::PEOPLE_ANSWER)) { return false; }
+        let Some(one) = self.listed_people().into_iter().find(|one| Viewer::of(&someone(one)) == by.whose) else { return false };
+        self.places(&one).into_iter().find(|p| p.room == room && p.open.kept && p.open.writes).and_then(|p| p.person).is_some_and(|me| {
+            let By::LocalProject { project, .. } = &me.by else { return false };
+            may(&me, Right { to: To::AnswerCard, of: Of::Project(project) })
+        })
+    }
+
     /// What somebody who is not the owner does on the Chat page, by the address the page presses; None for a press that is not his.
     /// With `listed` he came by the owner's list, else he is signed in here as `from` says.
     pub(crate) fn person_presses(&self, path: &str, fields: &Map<String, Value>, from: &Sender, listed: Option<&Listed>) -> Option<(u16, Value)> {
         Some(match path {
             press::CHAT_FIND => self.find_words(fields, Some(from)),
             press::CHAT_READ => self.mark_read(fields, Some(from)),
+            press::REACT => self.react_shared(fields, Some(from))?,
+            press::CHAT_TAKE_BACK => self.take_back(fields, Some(from)),
+            press::VERDICT => self.answer_shared(fields, from)?,
             press::CHAT_VOTE => self.vote(fields, Some(from)),
             press::PROJECTS_RULE => self.set_rule(fields, Some(from)),
             press::CHAT | press::REPLY | press::DM => self.person_says(path, fields, from, listed),

@@ -129,21 +129,42 @@ pub fn undecided(answers: &[RuleAnswer], event: Event, tool: Option<&str>, polic
         .collect()
 }
 
-/// The refusal one listed rule's `cannot_decide` composes: the rule, why it could not read the call (the shell parser's
-/// first unread reason, with 1-based line number when known), and the readable form.
-pub fn undecided_refusal(rule: &str, why: &str) -> String {
+/// The text inside a rule's `shell unread (...)` — its first unread reason — and, when that reason names a place, the
+/// cause and where the sign stands (`line L`, or `line L, column C`). `None` when the reason carries no `why` at all.
+fn unread_reason(why: &str) -> Option<(&str, Option<(&str, String)>)> {
     const UNREAD: &str = "shell unread (";
-    let because = match why.find(UNREAD) {
-        Some(at) => {
-            let rest = &why[at + UNREAD.len()..];
-            let reason = rest.rfind(')').map_or(rest, |end| &rest[..end]);
-            match reason.rsplit_once(", line ") {
-                Some((cause, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => {
-                    format!("the shell parser could not read the command (could not read line {line}: {cause})")
-                }
-                _ => format!("the shell parser could not read the command ({reason})"),
-            }
+    let rest = &why[why.find(UNREAD)? + UNREAD.len()..];
+    let reason = rest.rfind(')').map_or(rest, |end| &rest[..end]);
+    let (reason, col) = match reason.rsplit_once(", column ") {
+        Some((head, col)) if !col.is_empty() && col.bytes().all(|b| b.is_ascii_digit()) => (head, Some(col)),
+        _ => (reason, None),
+    };
+    let place = reason.rsplit_once(", line ").and_then(|(cause, line)| {
+        if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        let where_ = match col {
+            Some(col) if cause == "quote" || cause == "backtick" => format!("line {line}, column {col}"),
+            _ => format!("line {line}"),
+        };
+        Some((cause, where_))
+    });
+    Some((reason, place))
+}
+
+/// The refusal one listed rule's `cannot_decide` composes: the rule, why it could not read the call (the shell parser's first unread reason, with 1-based line number when known), and the readable form.
+pub fn undecided_refusal(rule: &str, why: &str) -> String {
+    if let Some((_, Some((cause, where_)))) = unread_reason(why) {
+        if cause == "quote" || cause == "backtick" {
+            return format!(
+                "this line has an open sign: {cause} at {where_}; bash would not run it either. Put the pattern in single quotes. \
+                 (setting {REFUSE_ON_CANNOT_DECIDE_KEY})"
+            );
+        }
+    }
+    let because = match unread_reason(why) {
+        Some((_, Some((cause, where_)))) => format!("the shell parser could not read the command (could not read {where_}: {cause})"),
+        Some((reason, None)) => format!("the shell parser could not read the command ({reason})"),
         None => format!("it could not tell what the call does ({why})"),
     };
     format!(

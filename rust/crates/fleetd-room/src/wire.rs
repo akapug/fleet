@@ -208,6 +208,22 @@ pub struct ProjectView {
     /// field, is like one where nobody did.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "those_that_read")]
     pub machines: Vec<MachineView>,
+    /// Current, directional permissions for agents of a moved project. No grants on older homes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "inbound_grants")]
+    pub moved_inbound: Vec<MovedInbound>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MovedInbound {
+    pub fleet: String,
+    pub source: String,
+    pub target: String,
+    pub rooms: Vec<String>,
+}
+
+// Malformed authority grants nothing, but does not make the whole roster unavailable.
+fn inbound_grants<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<MovedInbound>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).unwrap_or_default())
 }
 /// A computer behind the room, as the home passes it on. An OFFER and no more: the key is the home's word until a person has
 /// compared it with that computer's owner, and nothing may use it before.
@@ -215,6 +231,9 @@ pub struct ProjectView {
 pub struct MachineView {
     /// As `origin.caller` stands in that Fleet's rows.
     pub fleet: String,
+    /// Only for a current visit following a move. Not a pin: the receiver must already know that old Fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_fleet: Option<String>,
     pub name: String,
     /// Its public key, 64 hex letters.
     pub key: String,
@@ -222,7 +241,14 @@ pub struct MachineView {
 /// One that does not read is left out: it takes neither the others nor the rooms along.
 fn those_that_read<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<MachineView>, D::Error> {
     let all = Value::deserialize(from)?;
-    Ok(all.as_array().into_iter().flatten().filter_map(|one| serde_json::from_value(one.clone()).ok()).collect())
+    let Some(rows) = all.as_array() else { return Ok(Vec::new()) };
+    let mut machines: Vec<MachineView> = rows.iter().filter_map(|one| serde_json::from_value(one.clone()).ok()).collect();
+    // Keep readable offers as before. A missing or malformed row could hide a second claim to the same visit.
+    if machines.len() != rows.len() || machines.iter().any(|m| m.fleet.trim().is_empty() || m.name.trim().is_empty()
+        || machine_key(&m.key).as_ref() != Some(&m.key) || m.old_fleet.as_ref().is_some_and(|id| id.trim().is_empty())) {
+        for machine in &mut machines { machine.old_fleet = None; }
+    }
+    Ok(machines)
 }
 /// A machine's public key as it may be kept: 64 hex letters, small ones.
 pub fn machine_key(said: &str) -> Option<String> {
@@ -637,6 +663,15 @@ impl Shown {
     /// The row it shows, and how the message looks now, for a reader that draws from rows: [`event`] turned round. What a
     /// home never shows is empty.
     pub fn row(self) -> (Entry, Option<Look>) {
+        let (body, fact) = match self.body {
+            Some(Value::String(words)) => (Some(words), None),
+            Some(raw) => {
+                // Untagged facts can match a known shape while silently dropping newer fields.
+                let fact = Fact::deserialize(&raw).ok().filter(|fact| value(fact) == raw).unwrap_or(Fact::Other(raw));
+                (None, Some(fact))
+            }
+            None => (None, None),
+        };
         let entry = Entry {
             n: self.n,
             id: self.id,
@@ -648,23 +683,33 @@ impl Shown {
             decided_by: self.decided_by,
             said: Said {
                 kind: self.kind,
-                body: self.body.and_then(|body| body.as_str().map(str::to_owned)),
+                body,
                 reply_to: self.reply_to,
                 thread: self.thread,
                 mentions: self.mentions,
                 card_id: self.card_id.clone(),
                 choices: self.choices,
                 choice: self.choice,
+                work_id: self.work_id,
+                state: self.state,
+                agent_id: self.agent_id,
                 target: self.target,
+                sign: self.sign,
+                on: self.on,
+                attachments: self.attachments,
                 meld: self.meld,
                 ..Said::default()
             },
             adds: Adds {
                 root: self.root,
+                body: fact,
                 card_id: self.card_id,
                 revision: self.revision,
                 work: self.work,
                 cards: self.cards,
+                reason: self.reason,
+                mark: self.mark,
+                carried: self.carried,
                 runs_on: self.runs_on,
                 paid_by: self.paid_by,
                 member: self.member,
@@ -710,6 +755,7 @@ fn home(caller: &Caller, answers: &[(String, Reply)]) -> Http {
         votes: home.votes.clone(),
         // The door knows them, not the rows.
         machines: vec![],
+        moved_inbound: vec![],
     };
     let starts = || homes.iter().map(|home| (home.id.clone(), home.start)).collect();
     let view = HomeView {

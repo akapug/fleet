@@ -2,24 +2,13 @@
 //! (score.rs) and read once an hour by the scoreboard tick from records that already exist. Nothing here starts, stops or
 //! judges a landing: a number past its limit is a page (fleetd-front fab_alarm.rs with_costs), never a refusal.
 //!
-//! - `door_per_landing`: the CPU core-hours of the landing system (its log: the type check and the scan a change waits for, the
-//!   tests run behind it) over the changes it landed in the window. This is the cost of a landing that has the limit.
-//!   It is counted at one node's speed ([`Speeds`], read from the scans, the same work each time): the same check takes up to
-//!   four times the CPU on a slow node, and a day whose checks ran there is no dearer day.
-//! - `used_per_landing`: the CPU core-hours, as each node used them, of all of one project's jobs that ended in the window, over its landings (the
-//!   merges on main's first-parent line). Shown beside the door's, with the seats' own share, and never limited: how much
-//!   seats try is not the door's cost.
-//! - `bought_nothing`: the share of the project's core-hours that bought no answer: a false red, the same answer about the same tree
-//!   and command once more, a run thrown away. A true red bought its answer.
-//! - `waiting_per_landing`: hours in which a session had a job open, each hour once however many were open, over the
-//!   landings. Parts: the seats. It is the most an agent can have waited: no record says whether it worked on meanwhile.
-//!
 //! What the record cannot say is None and named in `unknown`, never 0. A limit starts at the median of its first days, moves only
 //! down by itself, and never from a window whose CPU was read for a smaller share of the jobs than the limit's own: a meter
-//! that breaks would look like a saving.
+//! that breaks would look like a saving. A saved day, a saved limit or a saved suite row of no unit of today's is kept for
+//! display and read for no limit: the limit is made anew from its first good days, as when there are none.
 
 use crate::score::{git, registry_entry, Setting};
-use crate::suite_cost::{self, median, Reason, Run, Speeds};
+use crate::suite_cost::{self, median, Reason, Run};
 use fleetd_land::kinds::{Answer, Check};
 use fleetd_land::log::{Entry, Event};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -61,7 +50,7 @@ const SLACK: f64 = 1.2;
 
 /// Each number: its key, what it is in words, its unit.
 const NUMBERS: [(&str, &str, &str); 4] = [
-    ("door_per_landing", "the landing system's core-hours per landed change, at one node's speed", "core-h"),
+    ("door_per_landing", "the landing system's core-hours per landed change, as each box used it", "core-h"),
     ("used_per_landing", "every job's core-hours per landed change, as used", "core-h"),
     ("bought_nothing", "share of core-hours that bought nothing", "%"),
     ("waiting_per_landing", "hours with a job open per landed change", "h"),
@@ -360,7 +349,6 @@ pub struct Facts {
     pub reasons: Vec<Reason>,
     /// How many test programs each crate of main has now ([`suite_cost::programs_of`]).
     pub programs: BTreeMap<String, (u64, u64)>,
-    pub speeds: Speeds,
     /// The tests that were red on main; None when no log says.
     pub main_reds: Option<usize>,
 }
@@ -481,16 +469,14 @@ pub fn read(f: &Facts) -> Reading {
     Reading { coverage, ran: ran.len(), used_h, seats: kept(seats), others_h, stepped_h, compile_h, landings: f.landings, per_crate: (f.crates > 0 && blind.is_none()).then(|| used_h / f.crates as f64), main_reds: f.main_reds, numbers }
 }
 
-/// The landing system's core-hours in the window by what they were for, each at one node's speed.
-fn door(checks: &[Checked], speeds: &Speeds, from: f64, to: f64) -> Num {
-    let (mut num, mut read, mut all, mut unpaced) = (Num::default(), 0usize, 0usize, 0usize);
+/// The landing system's core-hours in the window by what they were for, each as its own box used it.
+fn door(checks: &[Checked], from: f64, to: f64) -> Num {
+    let (mut num, mut read, mut all) = (Num::default(), 0usize, 0usize);
     for c in checks.iter().filter(|c| c.at > from && c.at <= to) {
         all += 1;
         let Some(h) = c.cpu_h else { continue };
         read += 1;
-        let even = speeds.even(c.what, &c.node, h);
-        unpaced += usize::from(even.is_none());
-        *num.parts.entry(c.what.to_owned()).or_default() += even.unwrap_or(h);
+        *num.parts.entry(c.what.to_owned()).or_default() += h;
     }
     if all > 0 {
         num.value = Some(num.parts.values().sum());
@@ -500,9 +486,6 @@ fn door(checks: &[Checked], speeds: &Speeds, from: f64, to: f64) -> Num {
     }
     if read < all {
         num.unknown.push(format!("{} of its {all} checks left no CPU reading, so this is the least it can be", all - read));
-    }
-    if unpaced > 0 {
-        num.unknown.push(format!("{unpaced} of its checks were on a node whose speed no scan has shown yet, and count as used"));
     }
     num
 }
@@ -601,6 +584,11 @@ pub fn moved(num: &Num, limit_parts: &BTreeMap<String, f64>) -> Option<(String, 
 /// One number against its limit, after this reading: its slot in the snapshot and the pages it is owed.
 fn judge(key: &'static str, num: &Num, old: &Value, limit: Option<Value>, beside: &str, d: &Dials, now: f64) -> (Value, Vec<Value>) {
     let (_, says, unit) = NUMBERS.iter().find(|(k, _, _)| *k == key).expect("a declared number");
+    // A limit carries the unit it was made in, so a day of another unit never tightens it.
+    let mut limit = limit;
+    if let Some(obj) = limit.as_mut().and_then(Value::as_object_mut) {
+        obj.insert("unit".into(), json!(unit));
+    }
     let bar = limit.as_ref().and_then(|l| l["value"].as_f64());
     let (mut since, mut runs) = (old["over"]["since"].as_f64(), old["over"]["readings"].as_u64().unwrap_or(0));
     match (num.value, bar) {
@@ -651,12 +639,23 @@ fn short(v: f64) -> String {
     if v.abs() >= 10.0 { format!("{v:.1}") } else { format!("{v:.2}") }
 }
 
+/// The unit a number is kept in, the one its days and its limit must carry to be read.
+fn unit_of(key: &str) -> &'static str {
+    NUMBERS.iter().find(|(k, _, _)| *k == key).map_or("", |(_, _, u)| *u)
+}
+
+/// Whether a saved value of `key` is in today's unit. Only the door's was ever another, so only its older values,
+/// which name none, are kept for display and read for no limit.
+fn in_unit(key: &str, saved: &Value) -> bool {
+    saved["unit"].as_str().map_or(key != "door_per_landing", |unit| unit == unit_of(key))
+}
+
 fn day_name(at: f64) -> Option<String> {
     fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map(|t| t.format_utc_date())
 }
 
 fn dated(days: &Map<String, Value>, key: &str) -> Vec<Dated> {
-    let mut out: Vec<Dated> = days.iter().map(|(day, row)| Dated {
+    let mut out: Vec<Dated> = days.iter().filter(|(_, row)| in_unit(key, &row["numbers"][key])).map(|(day, row)| Dated {
         day: day.clone(),
         at: row["at"].as_f64().unwrap_or(0.0),
         coverage: row["numbers"][key]["coverage"].as_f64().or_else(|| row["coverage"].as_f64()).unwrap_or(0.0),
@@ -669,7 +668,9 @@ fn dated(days: &Map<String, Value>, key: &str) -> Vec<Dated> {
 fn day_row(r: &Reading, at: f64) -> Value {
     let numbers: Map<String, Value> = r.numbers.iter().map(|(k, n)| {
         let mut v = n.to_json();
-        v.as_object_mut().expect("an object").remove("by_kind");
+        let obj = v.as_object_mut().expect("an object");
+        obj.remove("by_kind");
+        obj.insert("unit".into(), json!(unit_of(k)));
         ((*k).to_owned(), v)
     }).collect();
     json!({"at": at, "coverage": r.coverage, "landings": r.landings, "numbers": numbers})
@@ -700,14 +701,13 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     let same = old["project"].as_str().is_none_or(|p| p == d.project);
     let mut own = if same { old["days"].as_object().cloned().unwrap_or_default() } else { Default::default() };
     let mut doc = json!({"at": now, "project": d.project});
-    let (mut suites, mut programs, mut warnings, mut speeds) = (old["suites"].clone(), old["programs"].clone(), Vec::new(), old["speeds"].clone());
+    let (mut suites, mut programs, mut warnings) = (old["suites"].clone(), old["programs"].clone(), Vec::new());
     suite_cost::retire_missing(&mut suites, old["at"].as_f64());
     let reading = window(now - DAY, now).map(|f| {
-        (suites, warnings) = suite_cost::pass(&suites, &f.runs, &f.speeds, &f.reasons, now);
+        (suites, warnings) = suite_cost::pass(&suites, &f.runs, &f.reasons, now);
         let more;
         (programs, more) = suite_cost::programs(&old["programs"], &f.programs, &f.reasons, now);
         warnings.extend(more);
-        speeds = f.speeds.to_json();
         read(&f)
     });
     let (reading, unread) = match reading {
@@ -730,7 +730,8 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     let (mut numbers, mut pages) = (Map::new(), Vec::new());
     for (key, num) in &reading.numbers {
         let before = if same { old["numbers"][*key].clone() } else { Value::Null };
-        let held = Some(&before["limit"]).filter(|l| l.is_object());
+        // A limit of another unit is display only: the limit is made anew from its first good days.
+        let held = Some(&before["limit"]).filter(|l| l.is_object() && in_unit(key, l));
         let limit = tightened(held, &dated(&own, key), TIGHTEN_DAYS, now);
         let (slot, owed) = judge(key, num, &before, limit, &beside, d, now);
         numbers.insert((*key).to_owned(), slot);
@@ -742,7 +743,6 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     }));
     doc["suites"] = suites;
     doc["programs"] = programs;
-    doc["speeds"] = speeds;
     doc["compiling"] = json!({"used_h": r3(reading.stepped_h), "compile_h": r3(reading.compile_h)});
     doc["unread"] = json!(unread);
     doc["coverage"] = json!(reading.coverage.map(r3));
@@ -809,8 +809,6 @@ pub fn lines(doc: &Value) -> Vec<String> {
 pub struct Live<'a> {
     pub sources: &'a Sources,
     pub global_dir: &'a Path,
-    /// The speeds the last reading left (the snapshot's `speeds`), Null at first.
-    pub speeds: &'a Value,
 }
 
 const WORK_COST_LOG_CACHE_CAP: usize = 8;
@@ -904,21 +902,17 @@ impl Live<'_> {
             let manifests = git(&repo, &["grep", "-E", suite_cost::MANIFEST_LINES, "origin/main", "--", ":(glob)rust/crates/*/Cargo.toml"])?;
             programs = suite_cost::programs_of(&manifests, &git(&repo, &["ls-tree", "-r", suite_cost::TREE_FORMAT, "origin/main", "rust/crates/"])?);
         }
-        // The last week's scans, whichever window is read: both are then counted at the same speeds.
-        let scan = |c: &Checked| Some(Run { suite: c.what.to_owned(), node: c.node.clone(), at: c.at, cpu_s: c.cpu_h? * HOUR });
-        let speeds = Speeds::read(&all.iter().filter(|c| c.what == SCAN && c.at > now - 7.0 * DAY).filter_map(scan).collect::<Vec<Run>>(), self.speeds);
         let within = |at: f64| at > from && at <= to;
         let reds: HashSet<&str> = all.iter().filter(|c| within(c.at)).filter_map(|c| c.red.as_deref()).collect();
         Ok(Facts {
             waiting: waited(jobs.iter().chain(&still), from, to),
-            door: door(&all, &speeds, from, to),
+            door: door(&all, from, to),
             landed: landed_at.into_iter().filter(|at| within(*at)).count(),
             main_reds: Some(reds.len()),
             checks: all.iter().map(|c| (c.job.clone(), c.what)).collect(),
             runs,
             reasons,
             programs,
-            speeds,
             jobs,
             landings,
             crates,
@@ -1049,7 +1043,7 @@ mod tests {
         let mut jobs: Vec<Job> = (0..30).map(|i| job(i, Some(whole))).collect();
         jobs.extend((30..30 + dark).map(|i| job(i, None)));
         let checks: Vec<Checked> = (0..30).flat_map(|i| parts.iter().map(move |(what, h)| Checked { at: from + 1.0, job: format!("job_{i}"), what, cpu_h: Some(*h), ..Checked::default() })).collect();
-        let door = door(&checks, &Speeds::default(), from, from + DAY);
+        let door = door(&checks, from, from + DAY);
         Facts { jobs, checks: checks.iter().map(|c| (c.job.clone(), TESTS)).collect(), door, landed: landings, landings, crates: 40, main_reds: Some(1), ..Facts::default() }
     }
 
@@ -1067,7 +1061,7 @@ mod tests {
 
     #[test]
     fn missing_suite_keeps_its_limit_but_not_its_warning() {
-        let row = json!({"at": NOW - DAY, "lowest_s": 431, "set_at": NOW - DAY, "raised": {"sha":"abc"}, "spent":["abc"],
+        let row = json!({"at": NOW - DAY, "unit": suite_cost::UNIT, "lowest_s": 431, "set_at": NOW - DAY, "raised": {"sha":"abc"}, "spent":["abc"],
             "last_s":561, "times":1.30, "runs":60, "status":"dearer", "readings":16});
         let mut old = json!({"at": NOW, "suites":{"staging":row, "fleet/live":row}, "pages":[{"key":"suite:staging"},{"key":"suite:fleet/live"}]});
         old["suites"]["fleet/live"]["at"] = json!(NOW);
@@ -1082,7 +1076,6 @@ mod tests {
         let sample = |before: &Value, at, suite: &str| pass(before, &dials(), at, &mut |from, _| {
             let mut f = day(from, 30, 0.0, 0);
             f.runs = vec![Run { suite: suite.into(), node: "unit".into(), at, cpu_s: 561.0 }; 10];
-            f.speeds = Speeds::read(&f.runs, &Value::Null);
             Ok(f)
         }).unwrap();
         let next = sample(&old, NOW + HOUR, "fleet/live");
@@ -1300,12 +1293,33 @@ mod tests {
 }
 
 #[test]
+fn brief17137_plain_cpu_and_no_old_unit_limit() {
+    let now = 1_800_000_000.0;
+    let checks = [Checked { at: now - 1.0, job: "j1".into(), what: TYPES, node: "box-a".into(), cpu_h: Some(1.0), ..Checked::default() },
+        Checked { at: now - 1.0, job: "j2".into(), what: TYPES, node: "box-b".into(), cpu_h: Some(3.0), ..Checked::default() }];
+    assert_eq!(door(&checks, now - DAY, now).value, Some(4.0), "the door counts the CPU each box used");
+    let d = Dials::of(&|_| None);
+    // A day as the snapshot held it before the unit: no unit on the number, and a limit made of those days.
+    let day = |n: usize, unit: Option<&str>| json!({"at": now - (n + 1) as f64 * DAY,
+        "numbers": {"door_per_landing": {"value": 3.0, "coverage": 1.0, "unit": unit}}});
+    let days = |unit: Option<&str>| Value::Object((0..3).map(|n| (format!("day-{n}"), day(n, unit))).collect());
+    let read = |old: &Value| pass(old, &d, now, &mut |_, _| Ok(Facts { jobs: vec![], door: Num::default(), ..Facts::default() })).unwrap();
+    let old = json!({"project": d.project, "at": now - 2.0 * HOUR, "numbers": {"door_per_landing": {"limit": {"value": 2.875, "set_at": now - 4.0 * DAY, "coverage": 1.0}}}, "days": days(None)});
+    assert!(read(&old)["numbers"]["door_per_landing"]["limit"].is_null(), "a day of no unit sets no limit");
+    let fresh = json!({"project": d.project, "at": now - 2.0 * HOUR, "days": days(Some("core-h"))});
+    let limit = &read(&fresh)["numbers"]["door_per_landing"]["limit"];
+    assert_eq!(limit["value"], json!(3.0), "its first good days make the limit anew: {limit:#}");
+    assert_eq!(limit["unit"], json!("core-h"));
+    let waits = json!({"project": d.project, "at": now - 2.0 * HOUR, "numbers": {"waiting_per_landing": {"limit": {"value": 0.424, "set_at": now - HOUR, "coverage": 1.0}}}});
+    assert_eq!(read(&waits)["numbers"]["waiting_per_landing"]["limit"]["value"], json!(0.424), "a number whose unit never changed keeps its limit");
+}
+
+#[test]
 fn brief17137_same_jobs_do_not_confirm_a_rise() {
     let start = 1_800_000_000.0;
-    let old = json!({"toy/check": {"lowest_s":100, "set_at": start, "at": start, "readings":0}});
+    let old = json!({"toy/check": {"unit": suite_cost::UNIT, "lowest_s":100, "set_at": start, "at": start, "readings":0}});
     let mut runs: Vec<_> = (0..10).map(|i| Run { suite:"toy/check".into(), node:"unit".into(), at:start + f64::from(i), cpu_s:130.0 }).collect();
-    let speed = Speeds::read(&runs, &Value::Null);
-    let read = |doc: &Value, rs: &[Run], hours: f64| suite_cost::pass(doc, rs, &speed, &[], start + hours * HOUR);
+    let read = |doc: &Value, rs: &[Run], hours: f64| suite_cost::pass(doc, rs, &[], start + hours * HOUR);
     let (first, p1) = read(&old, &runs, 1.0);
     assert!(p1.is_empty());
     assert_eq!(first["toy/check"]["readings"], 1);

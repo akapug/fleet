@@ -393,7 +393,6 @@ mod tests {
         assert!(doc.out.contains(&tip), "the take-out the planner's read consumed: {doc:?}");
     }
 
-    /// danger: stuck: three independent lands::Every readers in fleetd-front (landrecord::land_reader,
     /// planner lands_reader, and fleetd_console::seat_lands) each re-read the entire ~165 MiB rotated
     /// landing log (~500 MiB burst per rotation) and race on land.every-state.tmp.
     #[cfg(target_os = "linux")]

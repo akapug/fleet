@@ -11,7 +11,7 @@ pub use ratings::*;
 use crate::clock::{hold, now_system_time, Body, Ctx, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Kernel, State};
 use crate::Bones;
-use fleetd_infra::tail::{stat_key, StatKey};
+use fleetd_infra::filecache::{stat_key, FileStamp};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -46,17 +46,6 @@ pub enum ReadState {
     Read,
     Absent,
     Unreadable,
-}
-
-impl ReadState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReadState::Never => "never",
-            ReadState::Read => "read",
-            ReadState::Absent => "absent",
-            ReadState::Unreadable => "unreadable",
-        }
-    }
 }
 
 /// Result of decoding one line in `FileTail`.
@@ -144,7 +133,7 @@ impl FileTail {
     /// Unread bytes currently on disk past this tail's cursor (`0` if absent, unreadable, or at EOF).
     pub fn unread_bytes(&self) -> u64 {
         let Ok(Some(st)) = stat_key(&self.path) else { return 0 };
-        if self.identity != Some((st.dev, st.ino)) || st.size < self.offset { st.size } else { st.size - self.offset }
+        if self.identity != Some((st.dev, st.ino)) || st.len < self.offset { st.len } else { st.len - self.offset }
     }
 
     /// This tail's resume point at its current inode, when it has read one.
@@ -173,7 +162,7 @@ impl FileTail {
             self.why = Some(format!("refusing symlink {}", self.path.display()));
             return PollSlice::default();
         }
-        let st: StatKey = match stat_key(&self.path) {
+        let st: FileStamp = match stat_key(&self.path) {
             Ok(Some(k)) => k,
             Ok(None) => {
                 self.read_state = ReadState::Absent;
@@ -192,7 +181,7 @@ impl FileTail {
     /// [`FileTail::poll_bounded`] once the path's stat said `st`. The path is opened again here, so a rotation in between
     /// opens another file than the one the cursor counts in: nothing is read that round, and the next poll finds the tail
     /// as this one did.
-    fn read_at<F>(&mut self, st: StatKey, now: f64, max_bytes: u64, mut decode_line: F) -> PollSlice
+    fn read_at<F>(&mut self, st: FileStamp, now: f64, max_bytes: u64, mut decode_line: F) -> PollSlice
     where
         F: FnMut(&str, f64) -> DecodeAction,
     {
@@ -201,12 +190,12 @@ impl FileTail {
         let mut out = Vec::new();
         let mut need_cold_seek = false;
         let staged = self.rotation_donor.take();
-        if self.identity != Some(ident) || st.size < self.offset {
+        if self.identity != Some(ident) || st.len < self.offset {
             // The inode this path named rotated: a staged donor resumes the sibling read's
             // cursor on it, so only its unread tail emits. Without one the reset is a real
             // rotation/truncation and the gap is reported as before.
             let donor = if self.identity != Some(ident) {
-                staged.filter(|m| m.identity == ident && st.size >= m.offset)
+                staged.filter(|m| m.identity == ident && st.len >= m.offset)
             } else {
                 None
             };
@@ -229,7 +218,7 @@ impl FileTail {
             self.decode_gap = donor.and_then(|m| m.decode_gap);
             need_cold_seek = donor.is_none() && self.cold_seek.is_some();
         }
-        if st.size == self.offset {
+        if st.len == self.offset {
             self.read_state = ReadState::Read;
             self.why = None;
             return PollSlice { events: out, bytes_read: 0, remaining_bytes: 0 };
@@ -257,11 +246,11 @@ impl FileTail {
         }
         if need_cold_seek {
             if let Some(seeker) = self.cold_seek.as_ref() {
-                if let Ok(pos) = seeker(&mut file, st.size, now) {
-                    self.offset = pos.min(st.size);
+                if let Ok(pos) = seeker(&mut file, st.len, now) {
+                    self.offset = pos.min(st.len);
                 }
             }
-            if self.offset >= st.size {
+            if self.offset >= st.len {
                 self.read_state = ReadState::Read;
                 self.why = None;
                 return PollSlice { events: out, bytes_read: 0, remaining_bytes: 0 };
@@ -327,7 +316,7 @@ impl FileTail {
                                 });
                                 self.decode_gap = Some((ident, self.offset));
                             }
-                            if st.size >= fleetd_infra::fs::COLD_FADVISE_BYTES && slice_bytes > 0 {
+                            if st.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && slice_bytes > 0 {
                                 fleetd_infra::fs::fadvise_dontneed_range(reader.get_ref(), start_offset, slice_bytes);
                             }
                             return PollSlice { events: out, bytes_read: slice_bytes, remaining_bytes: 0 };
@@ -341,13 +330,13 @@ impl FileTail {
                 }
             }
         }
-        if st.size >= fleetd_infra::fs::COLD_FADVISE_BYTES && slice_bytes > 0 {
+        if st.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && slice_bytes > 0 {
             fleetd_infra::fs::fadvise_dontneed_range(reader.get_ref(), start_offset, slice_bytes);
         }
         self.read_state = ReadState::Read;
         self.why = None;
         let remaining_bytes = if hit_cap {
-            let len = reader.get_ref().metadata().map_or(st.size, |m| m.len());
+            let len = reader.get_ref().metadata().map_or(st.len, |m| m.len());
             len.saturating_sub(self.offset)
         } else {
             0

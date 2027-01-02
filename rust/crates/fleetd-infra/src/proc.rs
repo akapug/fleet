@@ -2559,7 +2559,7 @@ mod tests {
         }
     }
 
-    // danger: stuck: "stopped" is said and what the agent started works on, for it never hears the stop.
+    // danger: reached-people: "stopped" is said and what the agent started works on, for it never hears the stop.
     /// The server blocks SIGTERM on its threads, and a program that does not reset its mask (sleep) kept that.
     #[test]
     fn a_stop_ends_what_a_session_started_from_a_thread_that_blocks_the_signal() {
@@ -2880,7 +2880,6 @@ mod hardening_tests {
         let _ = shared_child.wait();
     }
 
-    /// danger: stuck: a child just being started carried copies of the cleaner's own open files, so a room or a trash entry
     /// read as held and stayed for an hour more.
     #[test]
     #[cfg(target_os = "linux")]

@@ -671,6 +671,17 @@ fn terms(flat: &str) -> (Vec<Term>, Vec<Term>) {
     (single, joined)
 }
 
+pub fn cut_words(text: &str) -> Vec<String> {
+    let (single, _) = terms(&fold(text));
+    let mut out: Vec<String> = Vec::with_capacity(single.len());
+    for term in single {
+        if !out.contains(&term.shown) {
+            out.push(term.shown);
+        }
+    }
+    out
+}
+
 fn hash(kind: u8, key: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     (kind, key).hash(&mut hasher);
@@ -932,7 +943,7 @@ fn question(text: &str) -> HashMap<(u8, String), (String, f64)> {
 mod tests {
     use super::*;
 
-    // danger: stuck: a disk that hangs under the owner's record holds every chat row of every seat
+    // danger: reached-people: a disk that hangs under the owner's record holds every chat row of every seat
     #[test]
     fn a_lookup_that_hangs_answers_not_checked_in_its_time() {
         let dir = std::env::temp_dir().join(format!("fleet-asked-hang-{}", std::process::id()));

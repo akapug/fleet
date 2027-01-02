@@ -169,7 +169,7 @@ mod tests {
         assert!(!live(&json!({"exp_mono": 1e12}), 10.0) && !live(&json!(7), 10.0));
     }
 
-    /// danger: stuck: claimsbook::path re-reads the ~144 KiB settings.json uncached on every width-note, lead-hand, capacity-board, chat_read, and custody call
+    /// danger: revert: claimsbook::path re-reads the ~144 KiB settings.json uncached on every width-note, lead-hand, capacity-board, chat_read, and custody call
     #[cfg(target_os = "linux")]
     #[test]
     fn path_caches_settled_settings_and_still_checks_one_book() {

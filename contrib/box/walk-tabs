@@ -1,0 +1,268 @@
+#!/bin/bash
+# The agents' tabs of the project's page, with each program that can hold their windows: tmux, herdr and Orca. No model: a
+# stand-in answers in its place, and in the memory boxes the real agent program runs; in the others a toy stands where it
+# stands and writes down what it was typed. Run as `walk` is run (see its head), without BOX_MODEL_URL:
+#   fab test --require probe=own-kernel --require docker=socket --cores 2:4 --memory-gb 14 --wall-min 30 --artifact box-tabs \
+#     -- own-kernel -r -- contrib/box/in-machine contrib/box/walk-tabs
+# WINDOWS names fewer programs. The pictures of the page, at a phone's width and a computer's, come back in box-tabs/.
+set -u
+cd "$(dirname "$0")" || exit 1
+out=$(cd ../.. && pwd)/box-tabs
+mkdir -p "$out" /tmp/toyimg
+docker build --network none --progress=plain --build-arg TOOLS="herdr orca terminal browser" -t box-w . >/tmp/w.log 2>&1 || { tail -40 /tmp/w.log; exit 1; }
+cat >/tmp/toyimg/toy <<'E'
+#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv.includes("--version")) { console.log("2.5.1"); process.exit(0); }
+process.title = "opencode";
+const log = "/tmp/toy-" + process.env.FLEET_CHAT_NAME + ".log";
+const say = (what) => { fs.appendFileSync(log, what + "\n"); process.stdout.write(what + "\r\n"); };
+process.stdout.write("\x1b[2J\x1b[H\x1b[?2004h");
+say("TOY " + process.env.FLEET_CHAT_NAME + " pid " + process.pid + " size " + process.stdout.columns + "x" + process.stdout.rows);
+const LONG = "This is one long line of the agent, and a person with a phone has to read it whole, from its first word to its LASTWORD.";
+process.stdout.on("resize", () => { say("SIZE " + process.stdout.columns + "x" + process.stdout.rows); say(LONG); });
+process.stdin.setRawMode(true);
+// As an agent's program does: one Ctrl-C is heard, a second and third one end it.
+let stops = 0;
+process.stdin.on("data", (d) => { say("GOT " + JSON.stringify(d.toString())); stops = d.toString() === "\x03" ? stops + 1 : 0; if (stops === 3) process.exit(0); });
+E
+printf '%s\n' 'FROM box-w' 'USER root' 'RUN rm "$(command -v opencode)"' 'COPY --chmod=755 toy /usr/local/bin/opencode' 'USER agent' >/tmp/toyimg/Dockerfile
+docker build --network none -t box-toy /tmp/toyimg >/tmp/t.log 2>&1 || { tail -20 /tmp/t.log; exit 1; }
+cat >/tmp/model.js <<'E'
+// A model that answers every question with "ok", so that an agent's first turn is over and it is idle.
+require("http").createServer((q, r) => {
+  let body = "";
+  q.on("data", (d) => (body += d)).on("end", () => {
+    if (!q.url.endsWith("/chat/completions")) return r.end(JSON.stringify({ data: [{ id: "stand-in" }] }));
+    const piece = (delta, finish_reason = null) => ({ id: "x", object: "chat.completion.chunk", created: 0, model: "stand-in", choices: [{ index: 0, delta, finish_reason }] });
+    if (!JSON.parse(body).stream) return r.end(JSON.stringify({ ...piece({}), object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    r.setHeader("content-type", "text/event-stream");
+    r.end([piece({ role: "assistant", content: "ok" }), piece({}, "stop")].map((p) => "data: " + JSON.stringify(p) + "\n\n").join("") + "data: [DONE]\n\n");
+  });
+}).listen(8123, "127.0.0.1");
+E
+cat >/tmp/look.mjs <<'E'
+import http from "node:http"; import fs from "node:fs"; import { execFile, execFileSync } from "node:child_process";
+const w = process.env.BOX_WINDOWS;
+let reds = 0;
+const ok = (what, good, seen = "") => { console.log((good ? "OK " : "RED ") + w + ": " + what + (seen === "" ? "" : ": " + String(seen).slice(0, 300))); if (!good) reds++; };
+const wait = (ms) => new Promise((n) => setTimeout(n, ms));
+const until = async (f, ms = 10000) => { const end = Date.now() + ms; for (;;) { const v = await f(); if (v || Date.now() > end) return v; await wait(200); } };
+// The site's end of the box's line, as far as the list of windows needs it.
+let line, heard = () => {}, next = 0;
+const site = http.createServer();
+site.on("upgrade", (q, socket) => {
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: box-door\r\nConnection: Upgrade\r\n\r\n");
+  line = socket;
+  let rest = "";
+  socket.setEncoding;
+  socket.on("end", () => socket.destroy()).on("close", () => { if (line === socket) line = undefined; }).on("data", (d) => { const lines = (rest + d).split("\n"); rest = lines.pop(); lines.forEach((l) => heard(JSON.parse(l))); });
+});
+site.listen(7999, "127.0.0.1");
+async function windows() {
+  if (!(await until(() => line, 40000))) return [];
+  const id = "w" + ++next, t = Date.now();
+  const body = await new Promise((done) => {
+    const parts = [];
+    heard = (f) => { if (f.id !== id) return; if (f.b) parts.push(Buffer.from(f.b, "base64")); if (f.end) done(Buffer.concat(parts).toString()); };
+    line.write(JSON.stringify({ open: id, door: "terminal", method: "GET", path: "/windows", headers: {}, ws: false }) + "\n");
+    setTimeout(() => done('{"windows":[]}'), 5000);
+  });
+  windows.ms = Date.now() - t;
+  return JSON.parse(body).windows;
+}
+// One who looks, as the terminal page does: ttyd's own words over its socket.
+function viewer(name, columns, rows) {
+  const s = new WebSocket("ws://127.0.0.1:7681/ws?arg=" + name, ["tty"]), v = { s, text: "", closed: false };
+  s.binaryType = "arraybuffer";
+  const bytes = (t) => new TextEncoder().encode(t);
+  s.onopen = () => s.send(bytes(JSON.stringify({ AuthToken: "", columns, rows })));
+  s.onmessage = ({ data }) => { const b = Buffer.from(data); if (b[0] === 48) v.text += b.subarray(1); };
+  s.onclose = () => (v.closed = true);
+  v.send = (keys) => s.send(bytes("0" + keys));
+  // What was written to the screen, without the places it was written to.
+  v.sees = (words) => v.text.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?$ ]*[A-Za-z]|\s/g, "").includes(words.replace(/\s/g, ""));
+  return v;
+}
+const log = (name) => { try { return fs.readFileSync("/tmp/toy-" + name + ".log", "utf8").trim().split("\n"); } catch { return []; } };
+const got = (name) => { const l = log(name); return l.slice(l.findLastIndex((x) => x.startsWith("TOY"))).filter((x) => x.startsWith("GOT ")).map((x) => JSON.parse(x.slice(4))).join(""); };
+const sizes = (name) => log(name).filter((x) => x.startsWith("SIZE")).join();
+const procs = (re) => execFileSync("ps", ["-eo", "pid,args"], { encoding: "utf8" }).split("\n").filter((l) => re.test(l)).map((l) => parseInt(l));
+
+await until(() => log("box-qwen").length && log("box-qwen-2").length, 90000);
+await wait(3000);
+let list = await windows();
+ok("a tab for each agent, with its state, and the shell", list.map((x) => x.name).join() === "box-qwen,box-qwen-2,shell" && list[0].state && list[0].kind === "agent", JSON.stringify(list) + " in " + windows.ms + " ms");
+const before = sizes("box-qwen");
+// The size tmux has for a window now, and whether it comes back to one.
+const tsize = () => execFileSync("tmux", ["display-message", "-p", "-t", "=seat-box-qwen:", "#{window_width}x#{window_height}"], { encoding: "utf8" }).trim();
+const rest = w === "tmux" ? tsize() : "";
+const back = async (how) => ok("after " + how + " the window has its size again", await until(() => tsize() === rest, 12000), tsize() + ", was " + rest);
+let a = viewer("box-qwen", 130, 45);
+ok("the tab shows the agent's window", await until(() => a.sees("TOY box-qwen pid")), JSON.stringify(a.text.slice(-200)));
+const second = viewer("box-qwen-2", 130, 45);
+ok("the other tab shows the other agent's", await until(() => second.sees("TOY box-qwen-2 pid")));
+second.s.close();
+a.send("hello"); a.send("\r");
+ok("a typed line and Enter reach the agent", await until(() => got("box-qwen").includes("hello\r")), JSON.stringify(got("box-qwen")));
+ok("and the person sees what it answers", await until(() => a.sees('hello')));
+a.send("\x03");
+ok("Ctrl-C reaches it", await until(() => got("box-qwen").includes("\x03")), JSON.stringify(got("box-qwen")));
+const paste = "\x1b[200~one\rtwo\rthree\x1b[201~";
+a.send(paste);
+ok("a paste of 3 lines arrives whole and marked as one", await until(() => got("box-qwen").includes(paste)), JSON.stringify(got("box-qwen")));
+const many = "abcdefghijklmnopqrstuvwxyz0123456789";
+for (const c of many) a.send(c);
+ok("keys pressed quickly keep their order", await until(() => got("box-qwen").endsWith(many)), JSON.stringify(got("box-qwen").slice(-50)));
+a.send("marker");
+await until(() => got("box-qwen").includes("marker"));
+const b = viewer("box-qwen", 40, 20);
+ok("a second person with a narrow screen sees it too", await until(() => b.sees("marker")), JSON.stringify(b.text.slice(-200)));
+b.send("narrow");
+ok("what they type arrives, and both see it", await until(() => got("box-qwen").includes("narrow") && a.sees("narrow") && b.sees("narrow")));
+b.s.close();
+await wait(1000);
+if (w !== "tmux") ok("the window kept its size throughout", sizes("box-qwen") === before, "before [" + before + "] after [" + sizes("box-qwen") + "]");
+a.send("still");
+ok("the first one goes on after the second left", await until(() => got("box-qwen").includes("still")) && !a.closed);
+
+const pid = () => log("box-qwen").findLast((x) => x.startsWith("TOY"));
+const old = pid(), size = (line) => line.split(" size ")[1];
+// Not waited for in place: who looks has to go on answering meanwhile.
+const said = await new Promise((done) => execFile("fleet", ["seat", "relaunch", "box-qwen", "--no-drain", "--fresh", "--force"], { encoding: "utf8", timeout: 90000 }, (e, out, err) => done(out + err)));
+const again = await until(() => pid() !== old, 90000);
+ok("the agent is started again while somebody looks", again, old + " -> " + pid() + " " + said.trim().split("\n").at(-1));
+ok("the new one has the size the old one had", size(pid()) === size(old) && (w === "tmux" || sizes("box-qwen") === before), size(old) + " -> " + size(pid()) + " [" + sizes("box-qwen") + "]");
+await wait(5000);
+// tmux closes the window with the agent, and the terminal page then asks for it again, as it always did.
+if (w === "tmux" && a.closed) { console.log("NOTE tmux: the page's socket ended with the old window and is asked for again"); a = viewer("box-qwen", 130, 45); }
+ok("they see the new one", await until(() => a.sees(pid())) && !a.closed, "closed " + a.closed + " " + JSON.stringify(a.text.slice(-200)));
+a.send("anew\r");
+ok("and what they type reaches the new one", await until(() => got("box-qwen").includes("anew\r")), JSON.stringify(got("box-qwen")));
+
+// A Fleet that does not answer: the one who looks keeps the window and the keys. tmux asks Fleet nothing here.
+if (w !== "tmux") {
+  const fleetd = procs(/^ *\d+ (\S*\/)?fleetd( |$)/);
+  for (const p of fleetd) process.kill(p, "SIGSTOP");
+  await wait(14000);
+  a.send("stalled");
+  const late = viewer("box-qwen", 80, 24);
+  ok("while Fleet does not answer, the one who looks keeps the window and the keys", fleetd.length && await until(() => got("box-qwen").includes("stalled")) && !a.closed && !a.sees("no window"), fleetd.join() + " " + JSON.stringify(a.text.slice(-150)));
+  ok("and one who comes then is told so, not that there is no window", await until(() => late.sees("Fleet did not answer, try again"), 20000), JSON.stringify(late.text.slice(-100)));
+  for (const p of fleetd) process.kill(p, "SIGCONT");
+  late.s.close();
+  await wait(5000);
+}
+
+const doors = () => procs(/node \S*\/box-door$/);
+const was = doors();
+for (const p of was) process.kill(p);
+await until(() => doors().some((d) => !was.includes(d)) && line, 30000);
+list = await windows();
+ok("box-door starts again and lists the windows", list.length === 3, was + " -> " + doors());
+a.send("after");
+ok("and the one who looks noticed nothing", await until(() => got("box-qwen").includes("after")) && !a.closed);
+
+if (w === "tmux") {
+  a.s.close();
+  await back("the tab is closed");
+  const phone = viewer("box-qwen", 46, 54);
+  ok("a phone's look gives the window the phone's size", await until(() => tsize() === "46x53" && log("box-qwen").includes("SIZE 46x53")), tsize() + " from " + rest);
+  const wide = viewer("box-qwen", 130, 45);
+  await until(() => tsize() === "130x44");
+  wide.send("both");
+  ok("two who look both see it", await until(() => phone.sees("both") && wide.sees("both")), tsize());
+  wide.s.close();
+  await wait(1500);
+  ok("one leaves and the window stays with who looks", tsize() !== rest, tsize());
+  phone.s.close();
+  await back("the last one left");
+  // Killed, not closed: the process of the viewer.
+  const doomed = viewer("box-qwen", 46, 54);
+  await until(() => tsize() === "46x53");
+  for (const p of procs(/box-door window box-qwen/)) process.kill(p, "SIGKILL");
+  await back("the viewer is killed");
+  doomed.s.close();
+  // Through the site's door: the line is cut, and box-door is killed, under a look.
+  for (const how of ["the line is cut", "box-door is killed"]) {
+    await until(() => line, 30000);
+    const id = "v" + ++next, say = (f) => line.write(JSON.stringify(f) + "\n"), bytes = (t) => Buffer.from(t).toString("base64");
+    heard = () => {};
+    say({ open: id, door: "terminal", method: "GET", path: "/ws?arg=box-qwen", headers: { "sec-websocket-protocol": "tty" }, ws: true });
+    say({ id, b: bytes(JSON.stringify({ AuthToken: "", columns: 46, rows: 54 })) });
+    ok("a look through the door has the phone's size", await until(() => tsize() === "46x53"), tsize());
+    if (how === "the line is cut") line.destroy();
+    else for (const p of procs(/node \S*\/box-door$/)) process.kill(p, "SIGKILL");
+    line = undefined;
+    await back(how);
+  }
+  ok("no size is left forced on the window", execFileSync("tmux", ["show-options", "-w", "-v", "-t", "=seat-box-qwen:", "window-size"], { encoding: "utf8" }).trim() === "");
+  a = viewer("box-qwen", 130, 45);
+}
+
+const none = viewer("nosuch", 80, 24);
+ok("a name that is no agent gets no window", await until(() => none.sees("There is no such window") || none.sees("can't find session")), JSON.stringify(none.text.slice(-100)));
+none.s.close();
+const sh = viewer("shell", 80, 24);
+await wait(2000);
+sh.send("echo sh$((6*7))\r");
+ok("the shell is there as before", await until(() => sh.sees("sh42")));
+sh.s.close(); a.s.close();
+const left = () => procs(/box-door window box-qwen|herdr terminal session observe|tmux attach-session .*seat-box/);
+ok("nothing is left running when nobody looks", await until(() => !left().length, 12000), left().join());
+site.close(); line?.destroy();
+process.exit(reds ? 1 : 0);
+E
+cat >/tmp/mem.sh <<'E'
+s=/sys/fs/cgroup/memory.stat
+awk '$1=="anon"{a=$2}$1=="file"{f=$2}$1=="kernel"{k=$2}END{printf "%d MiB of the programs, %d MiB of files held, %d MiB of the kernel", a/1048576, f/1048576, k/1048576}' $s
+echo ", $(($(cat /sys/fs/cgroup/memory.current)/1048576)) MiB in all"
+E
+reds=0
+# box IMAGE WINDOWS
+box() {
+  n=$2-$1
+  docker create --name $n --network none --memory 3g --cgroupns private -e BOX_MODEL_URL=http://127.0.0.1:8123/v1 -e BOX_WINDOWS=$2 -e BOX_CONSOLE_PORT=0 \
+    -e BOX_LOOK_PORT=$((21000 + RANDOM % 900)) -e BOX_DOOR=http://127.0.0.1:7999/line --entrypoint tini $1 -- sh -c 'node /tmp/model.js & exec fleet-box' >/dev/null || return 1
+  for f in model.js look.mjs mem.sh; do docker cp /tmp/$f $n:/tmp/$f; done
+  docker start $n >/dev/null
+}
+x() { timeout 400 docker exec "$n" "$@"; }
+up() { for _ in $(seq "$2"); do docker logs $n 2>&1 | grep -q "$1" && return; sleep 1; done; echo "RED $n: no '$1'"; docker logs $n 2>&1 | tail; x tail -n 30 /state/.fleet/_global/box.log; return 1; }
+for w in ${WINDOWS:-tmux herdr orca}; do
+  box box-w $w || exit 1
+  if up '^Ready' 260; then
+    sleep 90
+    echo "MEM $w, two real agents idle, nobody looks: $(x sh /tmp/mem.sh)"
+    x sh -c 'ps -eo rss,args --sort=-rss | head -7 | cut -c1-110'
+  else reds=$((reds + 1)); fi
+  docker rm -f $n >/dev/null
+  box box-toy $w || exit 1
+  up 'agents are starting' 120 || exit 1
+  x node /tmp/look.mjs || reds=$((reds + 1))
+  for width in 390:844 1280:800; do
+    x agent-browser set viewport ${width%:*} ${width#*:} >/dev/null
+    x agent-browser open 'http://127.0.0.1:7681/?arg=box-qwen' >/dev/null
+    sleep 4
+    x agent-browser keyboard type "typed on the page at ${width%:*}" >/dev/null
+    x agent-browser press Enter >/dev/null
+    sleep 2
+    if x node -e 'const t=require("fs").readFileSync("/tmp/toy-box-qwen.log","utf8").split("\n").filter((l)=>l.startsWith("GOT ")).map((l)=>JSON.parse(l.slice(4))).join("");process.exit(t.includes("typed on the page at "+process.argv[1]+"\r")?0:1)' ${width%:*}; then echo "OK $w: typed on the page at ${width%:*} px arrives"; else echo "RED $w: nothing from the page at ${width%:*} px"; reds=$((reds + 1)); fi
+    if [ $w = tmux ]; then
+      now=$(x tmux display-message -p -t =seat-box-qwen: '#{window_width}')
+      [ ${width%:*} != 390 ] || { if [ "$now" -lt 60 ]; then echo "OK $w: under the page at 390 px the window is $now wide"; else echo "RED $w: under the page at 390 px the window is $now wide"; reds=$((reds + 1)); fi; }
+    elif [ "$(x grep -c '^SIZE' /tmp/toy-box-qwen.log)" = 0 ]; then echo "OK $w: the window kept its size under the page at ${width%:*} px"
+    else echo "RED $w: the page at ${width%:*} px sized the window: $(x grep '^SIZE' /tmp/toy-box-qwen.log | tr '\n' ' ')"; reds=$((reds + 1)); fi
+    x agent-browser screenshot /tmp/shot.png >/dev/null && docker cp $n:/tmp/shot.png "$out/$w-${width%:*}.png"
+  done
+  x agent-browser close >/dev/null
+  if [ $w = tmux ]; then
+    sleep 3
+    now=$(x tmux display-message -p -t =seat-box-qwen: '#{window_width}x#{window_height}')
+    if [ "$now" = 220x50 ]; then echo "OK $w: with the page closed the window is $now again"; else echo "RED $w: with the page closed the window is $now"; reds=$((reds + 1)); fi
+  fi
+  [ $reds = 0 ] || { x tail -n 8 /state/.fleet/_global/box-door.log; x fleet seat list; }
+  docker rm -f $n >/dev/null
+done
+[ $reds = 0 ] && echo "all OK" || echo "$reds RED"
+exit $((reds > 0))

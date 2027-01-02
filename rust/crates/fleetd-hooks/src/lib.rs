@@ -89,10 +89,10 @@ pub mod strip;
 pub mod tailmeter;
 pub mod transcript_tail;
 mod turned;
+mod turnend;
 pub mod twice;
 pub mod verbs;
 pub mod wander;
-pub mod watchrenew;
 #[cfg(test)]
 mod away_inject_27_tests;
 #[cfg(test)]
@@ -119,9 +119,6 @@ pub const DUTY: &str = "hooks engine + rule host (TS rules kept)";
 
 /// The stamps that mark a call as not the seat's own: a subagent, a helper, a sidechain or a machine envelope.
 pub(crate) const MACHINE_STAMPS: [&str; 7] = ["agent_id", "agentId", "agent_type", "isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
-
-/// The stamps that mark a prompt as a machine envelope, not a real prompt: a sidechain result, a meta or synthetic message, a compaction summary.
-pub(crate) const MACHINE_ENVELOPE_STAMPS: [&str; 4] = ["isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
 
 /// Canonical event roots. Vendor spellings are normalized by the adapter, not here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,7 +266,10 @@ impl fmt::Debug for PeerEnviron {
 impl Call {
     /// The call over a payload already read, which it shares and never copies.
     pub fn new(event: Event, payload: impl Into<payload::Payload>) -> Result<Self, InputError> {
-        let payload = payload.into();
+        let mut payload = payload.into();
+        if let Some(wake) = (event == Event::UserPromptSubmit).then(|| fleetd_chat::wake::hook_wake(payload.get("prompt")?.as_str()?)).flatten() {
+            payload.insert("prompt".into(), Value::String(wake));
+        }
         if let Some(name) = payload.get("hook_event_name").filter(|name| truthy(name)) {
             if name.as_str() != Some(event.as_str()) {
                 return Err(InputError::EventMismatch);

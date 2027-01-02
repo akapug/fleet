@@ -1,0 +1,49 @@
+#!/bin/bash
+# The closed wall, tried from behind it: box-fence --only, the word fleet-box waits for over a restart, and box-door-key.
+# A box and "everything else" are two containers on a network of their own, whose addresses are of no private net. No internet
+# is needed. Green: every line says OK. On a computer with docker and the built image (BOX_IMAGE, fleet-box):
+#   contrib/box/walk-fence
+set -u
+cd "$(dirname "$0")" || exit 1
+image=${BOX_IMAGE:-fleet-box} n=dogfood-box-walk reds=0
+ok() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "RED $1"; reds=1; fi; }
+clean() { docker rm -f $n-box $n-out >/dev/null 2>&1; docker network rm $n >/dev/null 2>&1; }
+trap clean EXIT; clean
+docker network create --ipv6 --subnet 203.0.113.0/24 --subnet fd00:d0::/64 $n >/dev/null || exit 1
+docker run -d --name $n-out --network $n --ip 203.0.113.9 --cap-drop ALL --entrypoint node "$image" -e \
+  'for (const p of [22, 80, 8099]) require("net").createServer((c) => c.end()).listen(p, "::")' >/dev/null || exit 1
+docker run -d --name $n-box --network $n --cap-drop ALL --entrypoint sleep "$image" infinity >/dev/null || exit 1
+far6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' $n-out)
+x() { docker exec -i $n-box "$@"; }
+reach() { x timeout 3 bash -c "</dev/tcp/$1/$2"; }
+name() { x timeout 5 getent hosts $n-out; }
+# Old trees have no --only: their wall is then built as they build it, and what it lets through shows.
+fence() {
+  docker run -i --rm --network container:$n-box -u 0 --cap-drop ALL --cap-add NET_ADMIN --entrypoint sh "$image" -s -- "$@" <box-fence 2>/dev/null
+}
+sleep 1
+ok "before the wall the box reaches another site, version 6 and docker's name server" 'reach 203.0.113.9 80 && reach $far6 80 && name'
+word=$(fence --only 203.0.113.9:8099) || word=$(fence 203.0.113.9:8099)
+word=${word##*$'\n'}
+ok "the named IP:PORT is reached" 'reach 203.0.113.9 8099'
+ok "the same computer's other port is not" '! reach 203.0.113.9 22'
+ok "another web site there is not" '! reach 203.0.113.9 80'
+ok "the computer it runs on is not, at the gateway" '! reach 203.0.113.1 22'
+ok "version 6 is not" '! reach $far6 80'
+ok "docker's name server answers nothing" '! name'
+ok "no rights in the box" 'x grep -qx "CapEff:.0000000000000000" /proc/self/status'
+# A stopped box's next start gets the same network number and no wall: the word of the start before must not hold.
+printf '%s\n' "$word" | x sh -c 'cat >/tmp/fence'
+docker restart -t 0 $n-box >/dev/null
+ok "after a restart the old word is no wall, and fleet-box waits" 'x env BOX_FENCE=/tmp/fence timeout 2 bash -c "$(grep -m1 "BOX_FENCE:-" fleet-box)"; [ $? = 124 ]'
+# The door with the key, on the box's own loopback, before a site that says back what it was asked.
+x sh -c 'cat >/tmp/door' <box-door-key 2>/dev/null
+x bash -c 'cd /tmp && echo "Authorization: Bearer the-real-key" >key
+  setsid node -e "require(\"http\").createServer((q, a) => a.end(q.method + \" \" + q.url + \" \" + q.headers.authorization + \" \" + q.headers.cookie)).listen(7443, \"127.0.0.1\")" >/dev/null 2>&1 &
+  setsid node door http://127.0.0.1:7443 key 7444 >/dev/null 2>&1 & sleep 1'
+get() { x curl -s --path-as-is -m 5 -H 'Authorization: Bearer nothing' -H 'Cookie: mine' "http://127.0.0.1:7444$1"; }
+ok "the room is asked with the real key, which the box did not send, and nothing else of the box's own goes along" '[ "$(get "/v1/home?a=1")" = "GET /v1/home?a=1 Bearer the-real-key undefined" ]'
+ok "nothing else of the site is asked" '[ -n "$(get /v1/home)" ] && [ -z "$(get /)$(get /v1/home/)$(get /v1/x/../home)$(get /v1/keys)$(get //v1/home)" ]'
+x rm /tmp/key
+ok "without its key the door asks nothing" '[ -z "$(get /v1/home)" ]'
+exit $reds

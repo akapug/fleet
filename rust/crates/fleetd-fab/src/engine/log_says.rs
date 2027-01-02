@@ -121,8 +121,14 @@ impl EndLog {
                 .or_else(|| not_exec.as_deref().map(not_executable_why));
             (no_tool(o.exit_code, buf), move_ok && not_exec.is_none(), not_exec, cut, disk_full_line(buf), full_disk_end(buf), says, false, false)
         } else {
-            // A part of a whole ask may hold a changed module that has no test of its own.
-            match with_empty_filter(log_says_with_cmd(&wide, wide_cut, node_test_cmd), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
+            let ran_tests = test_summary.as_ref().is_some_and(|s| s.ran > 0);
+            let said = log_says_with_cmd(&wide, wide_cut, node_test_cmd);
+            let kept = if again_of.is_some() && !ran_tests {
+                said
+            } else {
+                with_empty_filter(said, &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none())
+            };
+            match kept {
                 Some(ls) => (false, false, None, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
                 None => (false, false, None, false, None, None, None, false, false),
             }
@@ -809,12 +815,7 @@ pub(super) fn summary_for_exit(summary: Option<TestSummary>, exit_code: i32, zer
         return Some(format!("log count contradicts exit 0 (parsed: {}); going by exit 0", summary.line));
     }
     if exit_code != 0 && summary.failed == 0 && summary.ran > 0 {
-        let parsed = if summary.line.contains("0 failed") {
-            summary.line
-        } else {
-            format!("{}, 0 failed", summary.line)
-        };
-        return Some(format!("log count contradicts exit {exit_code} (parsed: {parsed}); going by exit {exit_code}"));
+        return Some(format!("log count contradicts exit {exit_code} (parsed: {}, 0 failed); going by exit {exit_code}", summary.line));
     }
     Some(summary.line)
 }
@@ -878,7 +879,7 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     let mut last_unittest: Option<(usize, usize, usize, usize)> = None;
     let mut unittests_after_last_run: Vec<(usize, usize, usize)> = Vec::new();
     let lines: Vec<&str> = text.lines().skip(usize::from(cut)).map(str::trim_end).collect();
-    let part = text.lines().any(|l| l.starts_with(crate::reds_first::AGAIN_LINE));
+    let part = text.lines().any(|l| l.starts_with(crate::reds_first::AGAIN_LINE) || l.starts_with(crate::reds_first::NO_TEST_RAN));
 
     for (idx, &line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -966,21 +967,16 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
             let suites = if nested { 1 } else { unittests_after_last_run.len() + 1 };
             let line = if suites > 1 {
                 let head = if cut { format!("at least {} in {suites} suites", plural(u_ran, "test", "tests")) } else { format!("{} in {suites} suites", plural(u_ran, "test", "tests")) };
-                let head = if cut { format!("{head}, the log's start was not read") } else { head };
-                if u_skipped > 0 {
-                    format!("{head}, {u_failed} failed, {u_skipped} skipped")
-                } else if u_failed > 0 {
-                    format!("{head} ({u_failed} failed)")
-                } else {
-                    head
-                }
-            } else if u_skipped > 0 {
-                // One suite: the same words as today.
-                format!("{}, {u_failed} failed, {u_skipped} skipped", plural(u_ran, "test", "tests"))
-            } else if u_failed > 0 {
-                format!("{} ({u_failed} failed)", plural(u_ran, "test", "tests"))
+                if cut { format!("{head}, the log's start was not read") } else { head }
             } else {
                 plural(u_ran, "test", "tests")
+            };
+            // A green count never says "failed": the door reads that word as red (fleetd-gates own_red.rs).
+            let line = match (u_failed, u_skipped) {
+                (0, 0) => line,
+                (0, skipped) => format!("{line}, {skipped} skipped"),
+                (failed, 0) => format!("{line} ({failed} failed)"),
+                (failed, skipped) => format!("{line}, {failed} failed, {skipped} skipped"),
             };
             return Some(TestSummary { ran: u_ran, failed: u_failed, line });
         }
@@ -1893,6 +1889,19 @@ mod tests {
         let got = test_summary(zero_one.as_bytes(), false).expect("zero single crate");
         assert_eq!((got.ran, got.line.as_str()), (0, "0 tests in fleetd-planner"));
         assert!(log_says(zero_one.as_bytes(), false).is_some_and(|l| l.reason.starts_with("no test ran (count 0)")));
+        let dir = std::env::temp_dir().join(format!("fab-log-says-18637-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("job_18637.log");
+        let zero_part = format!("{zero_one}{}\n", crate::reds_first::NO_TEST_RAN);
+        std::fs::write(&path, &zero_part).expect("write log");
+        let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput {
+            exit_code: 0, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None,
+        });
+        let end = super::EndLog::inspect(&out, &[vec!["suite".to_owned()]], super::NodeTestCommand::Wrapper);
+        assert_eq!(end.tests_ran, Some(0), "{:?}", end.tests_ran);
+        assert!(end.reason.as_deref().is_some_and(|r| r.starts_with("no test ran (count 0)")), "reason={:?}", end.reason);
+        assert!(end.zero_tests_fail, "a part that ran no test is not green");
+        std::fs::remove_dir_all(&dir).ok();
 
         // Failed tests include "(N failed)".
         let red = "     Running tests/suite.rs (/tmp/fab-sccache/target/debug/build/fleetd-chat/1111111122222222/out/suite-1111111122222222)\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n";
@@ -2117,14 +2126,14 @@ mod tests {
             ".\n----------------------------------------------------------------------\nRan 149 tests in 73.206s\n\nOK (skipped=1)\n",
         );
         let got = test_summary(witness.as_bytes(), false).expect("unittest summary");
-        assert_eq!((got.ran, got.failed, got.line.as_str()), (149, 0, "149 tests, 0 failed, 1 skipped"));
+        assert_eq!((got.ran, got.failed, got.line.as_str()), (149, 0, "149 tests, 1 skipped"));
         let end = inspect("witness.log", 0, witness.as_bytes());
         assert!(!end.failed && end.tests_ran == Some(149));
-        assert_eq!(super::summary_for_exit(end.test_summary, 0, end.zero_tests_fail).as_deref(), Some("149 tests, 0 failed, 1 skipped"));
+        assert_eq!(super::summary_for_exit(end.test_summary, 0, end.zero_tests_fail).as_deref(), Some("149 tests, 1 skipped"));
 
         // Nested column-0 fake cargo + inner unittest before outer unittest, plus FAILED/skipped/NO TESTS RAN, plus cargo child-fail and cargo-over-unittest.
         for (log, want) in [
-            ("test result: ok. 2 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed\nRan 3 tests in 0.001s\n\nFAILED (failures=1)\n.\nRan 149 tests in 73.206s\n\nOK (skipped=1)\n", (149, 0, "149 tests, 0 failed, 1 skipped")),
+            ("test result: ok. 2 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed\nRan 3 tests in 0.001s\n\nFAILED (failures=1)\n.\nRan 149 tests in 73.206s\n\nOK (skipped=1)\n", (149, 0, "149 tests, 1 skipped")),
             ("Ran 10 tests in 0.250s\n\nFAILED (failures=1, errors=2)\n", (10, 3, "10 tests (3 failed)")),
             ("Ran 10 tests in 0.250s\n\nFAILED (failures=1, errors=1, skipped=2)\n", (10, 2, "10 tests, 2 failed, 2 skipped")),
             ("Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", (0, 0, "0 tests")),
@@ -2185,7 +2194,7 @@ mod tests {
         // Exit-code reconciliation: contradictions say so in words and go by exit; agreements stay plain.
         for (name, code, log, want) in [
             ("fail-0.log", 0, "red on purpose: demo\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n", "log count contradicts exit 0 (parsed: 3 tests (1 failed)); going by exit 0"),
-            ("ok-1.log", 1, "Ran 149 tests in 73.206s\n\nOK (skipped=1)\n", "log count contradicts exit 1 (parsed: 149 tests, 0 failed, 1 skipped); going by exit 1"),
+            ("ok-1.log", 1, "Ran 149 tests in 73.206s\n\nOK (skipped=1)\n", "log count contradicts exit 1 (parsed: 149 tests, 1 skipped, 0 failed); going by exit 1"),
             ("ok-101.log", 101, "test result: ok. 5 passed; 0 failed; 0 ignored\n", "log count contradicts exit 101 (parsed: 5 tests, 0 failed); going by exit 101"),
             ("agree-1.log", 1, "Ran 10 tests in 0.250s\n\nFAILED (failures=2)\n", "10 tests (2 failed)"),
             ("zero-5.log", 5, "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", "0 tests"),

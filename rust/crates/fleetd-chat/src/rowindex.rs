@@ -28,7 +28,7 @@ fn idx_path(store: &ChatStore, room: &str) -> PathBuf {
 /// What `scan_room` answers for one lane.
 pub enum RoomScan {
     /// The lane's matching rows without a whole-lane JSON parse: (asked id, row id, exact) hits and
-    /// the lane's scan fault, exactly what `locate` reads off `read_checked`.
+    /// the lane's scan fault, exactly what `locate` reads off `read_checked_render`.
     Covered { found: Vec<(String, String, bool)>, fault: Option<String> },
     /// A row the index cannot name safely (a non-string id): the caller reads the lane
     /// whole, as it always did, and `build` may index what that read found.
@@ -261,7 +261,7 @@ enum Whole {
 }
 
 fn scan_whole(path: &Path) -> Whole {
-    // fail-open-allow: a lane that will not open is "unreadable", exactly what read_checked reports
+    // fail-open-allow: a lane that will not open is "unreadable", exactly what read_checked_render reports
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Whole::Empty,
@@ -279,7 +279,7 @@ fn scan_whole(path: &Path) -> Whole {
     }
 }
 
-/// Write a room's whole index from a `read_checked` the caller already paid for (the suspect path):
+/// Write a room's whole index from a `read_checked_render` the caller already paid for (the suspect path):
 /// the same rids `locate` computes, through `py_str`, so even a row the scan cannot name is
 /// indexed once the whole read has named it. A rid the TSV cannot hold keeps the room unindexed.
 pub fn build(store: &ChatStore, room: &str, checked: &Checked) {

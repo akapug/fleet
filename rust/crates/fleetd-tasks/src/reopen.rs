@@ -99,6 +99,7 @@ pub(crate) fn reopen(t: &Tasks, args: &[String], caller: &Caller, cwd: Option<&s
                 crate::verbs::stamp(&mut next, "reopen", by, serde_json::Value::from(because.as_str()), at);
                 next.insert("rev".into(), serde_json::Value::from(current.get("rev").and_then(serde_json::Value::as_u64).unwrap_or(0) + 1));
                 next.insert("touched".into(), serde_json::Value::from(at));
+                next.insert("reopen_at".into(), serde_json::Value::from(at));
                 r.publish(next, Expect::Row(&current))?;
                 Ok((format!("reopened {id}"), true))
             })

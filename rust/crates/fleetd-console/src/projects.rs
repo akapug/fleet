@@ -2,6 +2,7 @@
 use crate::backing::{read_json_document, BackingStore, PageData};
 use crate::home_work::{TaskHealth, TaskRows};
 use crate::live::LiveSources;
+use crate::pages_b2::sv as str_of;
 use crate::registry::Page;
 use crate::settings::ConsoleSettings;
 use fleetd_infra::time::UtcTimestamp;
@@ -13,10 +14,6 @@ use std::path::Path;
 const LIGHTS: &[&str] = &["red", "orange", "yellow", "green"];
 
 use fleetd_infra::time::now_epoch as now_s;
-
-fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("")
-}
 
 fn same_location(one: &str, other: &str) -> bool {
     if one.trim_end_matches('/') == other.trim_end_matches('/') {
@@ -340,7 +337,7 @@ pub(crate) fn read(
     let lands = crate::estate_readers::newest_land_by_repo(store).or_else(|why| if why == crate::backing::ReadError::NotFound.to_string() { Ok(BTreeMap::new()) } else { Err(why) });
     let mut settings_map = read_json_document(&store.global_path("settings.json"), limit)
         .ok()
-        .and_then(|(v, _)| v.as_object().cloned())
+        .and_then(|(v, _)| v.as_object().map(|map| fleetd_infra::settings_until::until_view(map, now)))
         .unwrap_or_default();
     fleetd_infra::settings_keyed::merge_shipped(&mut settings_map, fleetd_infra::settings_read::shipped_fleet_json());
     let ships = ship_modes(&settings_map, now);

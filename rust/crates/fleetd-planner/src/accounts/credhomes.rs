@@ -6,37 +6,14 @@
 
 use crate::settings::Settings;
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{self, read_regular};
+use fleetd_infra::fs::read_regular;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, io};
 
-pub const CLAUDE_JSON: &str = ".claude.json";
 pub const OPENAI_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-pub const POOL_MEASURED: &str = "measured";
-pub const POOL_EMPTY: &str = "empty";
-pub const POOL_MISSING: &str = "missing";
-pub const POOL_UNREAD: &str = "unread";
-pub const BLOCKS_MAX: usize = 512;
-pub const DEFAULT_STAT_RACY_NS: i128 = 2_000_000_000;
-pub const DEFAULT_IDENTITY_MAX_BYTES: u64 = 16 << 20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State { Absent, Unread, NotDict, Ok }
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Absent => "absent", Self::Unread => "unread", Self::NotDict => "notdict", Self::Ok => "ok" }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct IdentityRead { pub state: State, pub block: Option<Map<String, Value>> }
 
 /// Every credential root a reader uses, bound explicitly so tests never read the environment.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,12 +29,6 @@ pub struct MemberHint<'a> { pub user_id: Option<&'a str>, pub email: Option<&'a 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PoolKind { Measured, Empty, Missing, Unread }
-
-impl PoolKind {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Measured => POOL_MEASURED, Self::Empty => POOL_EMPTY, Self::Missing => POOL_MISSING, Self::Unread => POOL_UNREAD }
-    }
-}
 
 /// The pool directory read once: MEASURED, EMPTY, MISSING, or UNREAD (never read as empty).
 /// Custom `Debug` omits record JSON bodies so raw tokens never reach logs or assertions.
@@ -98,9 +69,6 @@ impl PooledRow {
         })
     }
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MeasuredLogin { pub name: String, pub provider: String, pub email: Option<String> }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PoolMemberInput<'a> {
@@ -295,9 +263,6 @@ fn user_id_from_tokens(tokens: &Map<String, Value>) -> Option<String> {
     None
 }
 
-/// `(account_id, user_id)`: on a Team plan the account id is the workspace's, so user id names the member.
-pub fn member_key(auth: &Value) -> (Option<String>, Option<String>) { (identity(auth).account_id, user_id(auth)) }
-
 pub fn address(value: &str) -> Option<String> {
     let spelled = value.trim().to_lowercase();
     spelled.contains('@').then_some(spelled)
@@ -462,76 +427,9 @@ pub fn short(account_id: Option<&str>) -> String {
     }
 }
 
-// -- identity memo (statkey racy-clean rule) & measured inventory --------------------------------------
-
-type StatIdentity = (u64, u64, u64, i128, i128);
-type BlockCache = HashMap<(PathBuf, String, u64), (StatIdentity, IdentityRead)>;
-
-fn block_cache() -> &'static Mutex<BlockCache> {
-    static CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// own-stamp: a saturating ns fold of the identity for the credhome's own block
-fn stat_identity(meta: &std::fs::Metadata) -> StatIdentity {
-    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-    (meta.dev(), meta.ino(), meta.size(), ns(meta.mtime(), meta.mtime_nsec()), ns(meta.ctime(), meta.ctime_nsec()))
-}
-
-fn stat_settled(id: StatIdentity, window_ns: i128) -> bool {
-    SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| (now.as_nanos() as i128).saturating_sub(id.3.max(id.4)) > window_ns)
-}
-
-pub fn identity_block(doc: &Value, source: &str) -> Option<Map<String, Value>> {
-    let picked = if source == "cfg" { doc.as_object()?.get("oauthAccount")? } else { doc };
-    picked.as_object().cloned()
-}
-
-pub fn identity_read(path: &Path, source: &str, max_bytes: u64) -> IdentityRead {
-    identity_read_with_window(path, source, max_bytes, DEFAULT_STAT_RACY_NS)
-}
-
-/// Like `identity_read`, with an explicit racy-clean window in nanoseconds (`0` always settled; large never).
-pub fn identity_read_with_window(path: &Path, source: &str, max_bytes: u64, window_ns: i128) -> IdentityRead {
-    let stat_key = std::fs::symlink_metadata(path).ok().map(|m| stat_identity(&m)).filter(|&id| stat_settled(id, window_ns));
-    let cache_key = (path.to_path_buf(), source.to_owned(), max_bytes);
-    if let (Some(key), Ok(guard)) = (stat_key, block_cache().lock()) {
-        if let Some((hk, hv)) = guard.get(&cache_key) { if *hk == key { return hv.clone(); } }
-    }
-    let got = match fs::read_no_follow(path, max_bytes, false) {
-        Ok((_, true)) => IdentityRead { state: State::Unread, block: None },
-        Ok((bytes, false)) => match fleetd_infra::json::decode::<Value>(&bytes) {
-            Err(_) => IdentityRead { state: State::Unread, block: None },
-            Ok(doc) if !doc.is_object() => IdentityRead { state: State::NotDict, block: None },
-            Ok(doc) => IdentityRead { state: State::Ok, block: identity_block(&doc, source) },
-        },
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
-            IdentityRead { state: State::Absent, block: None }
-        }
-        Err(_) => IdentityRead { state: State::Unread, block: None },
-    };
-    if let (Some(key), Ok(mut guard)) = (stat_key, block_cache().lock()) {
-        if guard.len() >= BLOCKS_MAX { guard.clear(); }
-        guard.insert(cache_key, (key, got.clone()));
-    }
-    got
-}
-
-/// Human plan tier from a Claude `oauthAccount` block (`Team`, `Max 20x`, `Max 5x`, `Max`, `Pro`, `Enterprise`).
-pub fn plan_tier(oa: &Map<String, Value>) -> Option<&'static str> {
-    let org = oa.get("organizationType").and_then(Value::as_str).unwrap_or("");
-    let rl = non_empty_str(oa.get("organizationRateLimitTier")).or_else(|| non_empty_str(oa.get("userRateLimitTier"))).unwrap_or("");
-    if org == "claude_team" || oa.get("seatTier").and_then(Value::as_str).unwrap_or("").starts_with("team") { return Some("Team"); }
-    if rl.contains("max_20x") { return Some("Max 20x"); }
-    if rl.contains("max_5x") { return Some("Max 5x"); }
-    if org == "claude_max" { return Some("Max"); }
-    if org == "claude_pro" || rl.contains("pro") { return Some("Pro"); }
-    (org == "claude_enterprise").then_some("Enterprise")
-}
-
-pub fn clean_email(v: Option<&Value>) -> Option<String> { clean_email_str(v?.as_str()?) }
-
-/// String-typed variant of `clean_email`.
+/// Normalized trimmed lowercase, exactly one `@`, a dot in the domain, a surviving alphanumeric and no control
+/// characters. `fleetd-front` reads this through `credhomes::clean_email_str` (src/lib.rs:2417); the login-address
+/// readers that used to call it are gone, and the live copies live in `publisher/claude.rs` and `burn/accounts.rs`.
 pub fn clean_email_str(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
     let (_, domain) = email.rsplit_once('@')?;
@@ -542,106 +440,6 @@ pub fn clean_email_str(raw: &str) -> Option<String> {
         return None;
     }
     Some(email)
-}
-
-/// The login address named by a Claude config dir's `.claude.json` (content only, never dir name).
-pub fn claude_email(config_dir: &Path) -> Option<String> {
-    let read = identity_read(&realpath_or_lexical(config_dir).join(CLAUDE_JSON), "cfg", DEFAULT_IDENTITY_MAX_BYTES);
-    clean_email(read.block.as_ref().and_then(|m| m.get("emailAddress")))
-}
-
-/// The `id_token` email claim from a Codex home's `auth.json`, or `None`.
-pub fn codex_email(home: &Path) -> Option<String> {
-    let auth = read_json(&home.join("auth.json"))?;
-    let tokens = auth.as_object()?.get("tokens")?.as_object()?;
-    let claims = jwt_claims(tokens.get("id_token").and_then(Value::as_str).unwrap_or(""));
-    non_empty_str(claims.get("email")).map(str::to_owned)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PathState { Absent, Present, Unreadable }
-
-fn path_state(path: &Path) -> PathState {
-    match std::fs::metadata(path) {
-        Ok(_) => PathState::Present,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => PathState::Absent,
-        Err(e) if e.kind() == io::ErrorKind::NotADirectory => PathState::Present,
-        Err(_) => PathState::Unreadable,
-    }
-}
-
-fn dedup_dirs(root: &Path, seen: &mut HashSet<(u64, u64)>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(names) = entries(root) else { return out; };
-    for name in names.into_iter().filter(|n| !n.starts_with('.')) {
-        let candidate = root.join(&name);
-        if !std::fs::metadata(&candidate).is_ok_and(|m| m.is_dir()) { continue; }
-        let real = realpath_or_lexical(&candidate);
-        if let Ok(st) = std::fs::metadata(&real) {
-            if seen.insert((st.dev(), st.ino())) { out.push(real); }
-        }
-    }
-    out
-}
-
-/// Map of canonical Claude config directories to their metadata email address (never reads token files).
-pub fn native_identities(p: &Paths) -> BTreeMap<PathBuf, Option<String>> {
-    let mut seen = HashSet::new();
-    let mut homes = dedup_dirs(&p.claude_homes, &mut seen);
-    let default = realpath_or_lexical(&p.user_home.join(".claude"));
-    if let Ok(st) = std::fs::metadata(&default) {
-        if !seen.contains(&(st.dev(), st.ino())) && path_state(&default.join(".credentials.json")) != PathState::Absent {
-            homes.push(default);
-        }
-    }
-    homes.into_iter().map(|path| { let email = claude_email(&path); (path, email) }).collect()
-}
-
-fn push_measured(rows: &mut Vec<MeasuredLogin>, names: &mut HashSet<String>, name: String, provider: &str, home: Option<&Path>, email: Option<String>, host: Option<&str>) {
-    let final_name = if names.contains(&name) {
-        let suffix = home.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| host.unwrap_or_default().to_owned());
-        format!("{name}#{suffix}")
-    } else {
-        name
-    };
-    names.insert(final_name.clone());
-    rows.push(MeasuredLogin { name: final_name, provider: provider.to_owned(), email });
-}
-
-/// Measured login inventory: Claude homes, Codex homes, default `~/.claude` and `~/.codex`, and host-kept logins.
-pub fn measured(p: &Paths, kept: &[(String, String)]) -> Vec<MeasuredLogin> {
-    let (mut seen, mut rows, mut names) = (HashSet::new(), Vec::new(), HashSet::new());
-    for home in dedup_dirs(&p.claude_homes, &mut seen) {
-        let email = claude_email(&home);
-        let base = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let row_name = email.clone().unwrap_or_else(|| format!("unidentified#{base}"));
-        push_measured(&mut rows, &mut names, row_name, "anthropic", Some(&home), email, None);
-    }
-    for home in dedup_dirs(&p.codex_homes, &mut seen) {
-        let base = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let email = codex_email(&home);
-        push_measured(&mut rows, &mut names, base, "codex", Some(&home), email, None);
-    }
-    for (rel, name, provider, authfile) in [
-        (".claude", "(default-claude)", "anthropic", ".credentials.json"),
-        (".codex", "(default-codex)", "codex", "auth.json"),
-    ] {
-        let real = realpath_or_lexical(&p.user_home.join(rel));
-        let Ok(st) = std::fs::metadata(&real) else { continue; };
-        let state = path_state(&real.join(authfile));
-        if seen.contains(&(st.dev(), st.ino())) || state == PathState::Absent { continue; }
-        seen.insert((st.dev(), st.ino()));
-        let email = if state == PathState::Unreadable { None } else if provider == "anthropic" { claude_email(&real) } else { codex_email(&real) };
-        push_measured(&mut rows, &mut names, name.to_owned(), provider, Some(&real), email, None);
-    }
-    let held: HashSet<String> = rows.iter().filter(|r| r.provider == "anthropic")
-        .map(|r| r.email.as_deref().unwrap_or("").to_lowercase()).collect();
-    for (email, host) in kept {
-        if !held.contains(&email.to_lowercase()) {
-            push_measured(&mut rows, &mut names, email.clone(), "anthropic", None, Some(email.clone()), Some(host.as_str()));
-        }
-    }
-    rows
 }
 
 // -- codex seat capacity -------------------------------------------------------------------------------

@@ -121,7 +121,13 @@ pub struct RenameSeams {
     /// DUTY 2's pane retitle (host + read-back), or `None` when this front has no host to retitle in.
     pub pane: Option<std::sync::Arc<dyn record::seams::PaneRetitle + Send + Sync>>,
     pub canon: Option<std::sync::Arc<dyn record::seams::CanonCheck + Send + Sync>>,
+    pub tell: Option<fleetd_bones::bnw::Tell>,
+    /// The same notice typed into the renamed seat's pane — the `fleet seat type` door (`seat_type_as`), bound by the front.
+    pub note: Option<PaneNote>,
 }
+
+/// `(seat, text)` typed into the seat's pane, `Ok` when the line went in ([`crate::duty::seat_type_as`]'s door).
+pub type PaneNote = std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// IT LIVES IN `rename` RATHER THAN `record::seams` BECAUSE IT READS THE HOST. `record` is the light module
 /// (`duty2_naming_canon.rs` case 14 refuses a host-module or duty-module reference there), and resolving a host needs
@@ -562,6 +568,13 @@ impl<'a> Rename<'a> {
             lines.push(format!("  face: {face} stays worn, under {new}"));
         }
         lines.push(format!("  pane: {pane}"));
+        let inbox = if self.seams.tell.is_some() {
+            format!("one inbox row telling {new} its new name")
+        } else {
+            "no inbox door is bound; the seat is not told".to_owned()
+        };
+        let pane_note = if self.seams.note.is_some() { ", and the same notice typed into its pane" } else { "" };
+        lines.push(format!("  seat: {inbox}{pane_note}"));
         lines.extend(plan.authority.iter().map(|a| format!("  {}", a.line())));
         lines.push("nothing was written; --apply renames".to_owned());
         Answer { lines, rc: 0 }
@@ -948,10 +961,30 @@ impl<'a> Rename<'a> {
              and your next relaunch starts as {}.",
             self.old, self.new, self.new, self.old, self.new
         );
-        // The self-rename answers the line on stdout; another seat's caller would be DMed (duty 9's door, not this
-        // crate's to open), and the same line is the honest answer when that path is not bound.
-        let _ = &self.who;
-        vec![format!("beacon: {line}")]
+        let mut said = vec![format!("beacon: {line}")];
+        let body = format!(
+            "@{} your seat was renamed {} -> {}: you are @{} now — answer the lines that begin @{}. Your environment \
+             still names {}; {keys}; your next relaunch starts as {}. If you run `fleet chat wait`, re-arm it under \
+             the new name: the one running waits under the name its start froze.",
+            self.new, self.old, self.new, self.new, self.new, self.old, self.new
+        );
+        match &self.seams.tell {
+            Some(tell) => {
+                let key = format!("seats/rename/{}/{}", self.old, self.new);
+                match tell(&self.new, &body, &key) {
+                    Ok(()) => said.push(format!("seat: {} was told its new name in its inbox", self.new)),
+                    Err(why) => said.push(format!("seat: {} was not told its new name in its inbox ({why})", self.new)),
+                }
+            }
+            None => said.push(format!("seat: no inbox door is bound; {} was not told its new name", self.new)),
+        }
+        if let Some(note) = &self.seams.note {
+            match note(&self.new, &body) {
+                Ok(()) => said.push(format!("pane: the rename notice was typed into {}'s pane", self.new)),
+                Err(why) => said.push(format!("pane: the rename notice was not typed into {}'s pane ({why}); its inbox row stands", self.new)),
+            }
+        }
+        said
     }
 
     // ---- the plan's supporting reads ----

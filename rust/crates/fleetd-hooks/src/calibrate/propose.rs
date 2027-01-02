@@ -4,10 +4,6 @@ use super::{append_jsonl, has_val, jbool, jstr, read_json_or, sha256_hex, write_
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{create_private_dirs, read_regular, LockGuard};
 use fleetd_infra::regex::python as py_regex;
-use fleetd_store::settings::{
-    catalog::Catalog, products::Product,
-    products_write::{RevertOpts, SetOpts, WriteResult}, val,
-};
 use fleetd_store::store_model::{
     act_route, cells as entry_prompt_cells, host_generic_words, load_all_rows,
     routes as entry_routes, Generic, StoreEntry, STATUS_LIVE, STATUS_PROVISIONAL,
@@ -31,10 +27,7 @@ const DEFAULT_ROUTE_SKIP_ACTS: [&str; 18] = [
     "cmd.head", "cmd.tail", "cmd.sleep", "cmd.python3", "cmd.bash", "cmd.for", "cmd.renice",
     "cmd.find", "cmd.wc", "fleet.chat",
 ];
-const DOOR_ACTS: [&str; 4] = ["act.fleet.", "act.cmd.", "act.edit.", "act.brief."];
-
 fn is_stop_word(w: &str) -> bool { STOP_WORDS.split(' ').any(|s| s == w) }
-fn door_act(route: &str) -> bool { route == "act.spawn" || DOOR_ACTS.iter().any(|p| route.starts_with(p)) }
 
 fn route_cell(cell: &str) -> Option<String> {
     let c = cell.trim().to_ascii_lowercase();
@@ -146,14 +139,11 @@ impl StoreSnap {
     }
 }
 
-pub(crate) fn door_rules(cfg: &Cfg) -> (Vec<String>, HashSet<String>) {
-    let listed = cfg.words("door.rules", &[]);
-    let mut keep: HashSet<String> = listed.iter().cloned().collect();
+pub(crate) fn door_rules(cfg: &Cfg) -> HashSet<String> {
+    let mut keep: HashSet<String> = cfg.words("door.rules", &[]).into_iter().collect();
     keep.extend(fleetd_store::door_rules::local_rules(&cfg.global));
-    (listed, keep)
+    keep
 }
-
-fn door_kinds_on(cfg: &Cfg) -> bool { cfg.bool("calibrate.door_rules_kinds", false) }
 
 fn regex_escape(s: &str) -> String {
     const META: &str = r"\.+*?()|[]{}^$";
@@ -177,8 +167,6 @@ const COMMON_WORD_SHARE: f64 = 0.04;
 const SOFTEN_MIN_OVERRIDDEN_SHARE: f64 = 0.5;
 /// Minimum ignored share before proposing to strengthen a rule.
 const STRONGER_MIN_IGNORED_SHARE: f64 = 0.6;
-/// Minimum harmful-miss labels before proposing to strengthen a rule.
-const STRONGER_MIN_MISSES: usize = 3;
 /// Minimum act share across precursor calls before proposing an act route.
 const ROUTE_MIN_SHARE: f64 = 0.5;
 /// Maximum candidate common keywords tried per narrowing proposal.
@@ -301,11 +289,10 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
     let common = COMMON_WORD_SHARE;
     let soften_min = SOFTEN_MIN_OVERRIDDEN_SHARE;
     let stronger_min = STRONGER_MIN_IGNORED_SHARE;
-    let stronger_misses = STRONGER_MIN_MISSES;
     let route_share = ROUTE_MIN_SHARE;
     let narrow_cands = NARROW_CANDIDATES;
     let owned_door;
-    let door = match door_override { Some(d) => d, None => { owned_door = door_rules(cfg).1; &owned_door } };
+    let door = match door_override { Some(d) => d, None => { owned_door = door_rules(cfg); &owned_door } };
     let frac = |w: &str| snap.map_or(0.0, |s| s.census_frac(w));
     let mut out = Vec::new();
     let casebook = read_json_or(&cfg.state_path("casebook.json"), json!({}));
@@ -377,17 +364,15 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                     let v: Vec<String> = r.get("acts")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect();
                     (!v.is_empty()).then_some(v)
                 }).collect();
-                if with_acts.len() >= min_fires {
+                if with_acts.len() >= min_fires && door.contains(ident) {
                     if let Some((cell, n, of)) = act_route_pick(cfg, &with_acts, &rtext, route_share, min_fires) {
                         if !declared.contains(cell.strip_prefix("route:").unwrap_or(&cell)) {
-                            let steps = if door.contains(ident) { "" } else { "; and the rule joins door.rules, so its note speaks there" };
                             let pretty = cell.strip_prefix("route:act.").unwrap_or(&cell).replace('.', " ");
                             out.push(with_base(&base, json!({
                                 "kind": "route", "word": cell, "tweak": ["keywords", ident, "--add", cell],
                                 "inverse": ["keywords", ident, "--remove", cell],
-                                "door": if door.contains(ident) { Value::Null } else { json!({ "action": "add", "id": ident }) },
                                 "fires": fires8, "quiet": [], "applies": true, "score": n as f64,
-                                "why": format!("{n} of {of} firings with a recorded act held `{pretty}`, an act its own text names: bind it there (`{cell}`){steps}")
+                                "why": format!("{n} of {of} firings with a recorded act held `{pretty}`, an act its own text names: bind it there (`{cell}`)")
                             })));
                         }
                     }
@@ -416,24 +401,22 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                             "applies": true, "score": 2.0 * misses.len() as f64,
                             "why": format!("{} owner correction(s) matched it with no firing in the turns before; the act just before used '{word}', which its own text names", misses.len())
                         })));
-                    } else if let Some((cell, n, of)) = at.filter(|(c, _, _)| !declared.contains(c.strip_prefix("route:").unwrap_or(c))) {
-                        let pretty = cell.strip_prefix("route:act.").unwrap_or(&cell).replace('.', " ");
-                        out.push(with_base(&base, json!({
-                            "kind": "earlier", "word": cell, "tweak": ["keywords", ident, "--add", cell],
-                            "inverse": ["keywords", ident, "--remove", cell],
-                            "door": if door.contains(ident) { Value::Null } else { json!({ "action": "add", "id": ident }) },
-                            "fires": fires8, "quiet": [], "applies": true, "score": 2.0 * misses.len() as f64,
-                            "why": format!("{} owner correction(s) matched it with no firing before; {n} of {of} came just after `{pretty}`, an act its own text names: bind it at that act (`{cell}`)", misses.len())
-                        })));
-                    } else if misses.len() >= stronger_misses && !door.contains(ident) && declared.iter().any(|r| door_act(r)) {
-                        let mut da: Vec<&str> = declared.iter().filter(|r| door_act(r)).map(String::as_str).collect();
-                        da.sort_unstable();
-                        out.push(with_base(&base, json!({
-                            "kind": "stronger", "tweak": Value::Null, "inverse": Value::Null,
-                            "door": { "action": "add", "id": ident }, "fires": fires8, "quiet": [], "applies": true,
-                            "score": 2.0 * misses.len() as f64,
-                            "why": format!("{} owner correction(s) it was silent before, and it already binds an act ({}): its note now speaks there (door.rules)", misses.len(), da.join(", "))
-                        })));
+                    } else if door.contains(ident) {
+                        if let Some((cell, n, of)) = at.filter(|(c, _, _)| !declared.contains(c.strip_prefix("route:").unwrap_or(c))) {
+                            let pretty = cell.strip_prefix("route:act.").unwrap_or(&cell).replace('.', " ");
+                            out.push(with_base(&base, json!({
+                                "kind": "earlier", "word": cell, "tweak": ["keywords", ident, "--add", cell],
+                                "inverse": ["keywords", ident, "--remove", cell],
+                                "fires": fires8, "quiet": [], "applies": true, "score": 2.0 * misses.len() as f64,
+                                "why": format!("{} owner correction(s) matched it with no firing before; {n} of {of} came just after `{pretty}`, an act its own text names: bind it at that act (`{cell}`)", misses.len())
+                            })));
+                        } else {
+                            out.push(with_base(&base, json!({
+                                "kind": "earlier", "tweak": Value::Null, "inverse": Value::Null, "fires": fires8, "quiet": quiet,
+                                "applies": false, "score": misses.len() as f64,
+                                "why": format!("{} owner correction(s) matched it with no firing before; no precursor word or act its own text names (drafted, not written)", misses.len())
+                            })));
+                        }
                     } else {
                         out.push(with_base(&base, json!({
                             "kind": "earlier", "tweak": Value::Null, "inverse": Value::Null, "fires": fires8, "quiet": quiet,
@@ -443,13 +426,6 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                     }
                 }
             }
-        } else if t.force == STEER && ident.is_some_and(|id| door.contains(id)) && judged >= min_fires && (over as f64) >= soften_min * (judged as f64) {
-            out.push(with_base(&base, json!({
-                "kind": "softer", "tweak": Value::Null, "inverse": Value::Null,
-                "door": { "action": "remove", "id": ident.unwrap() }, "fires": [], "quiet": [], "applies": true,
-                "score": over as f64,
-                "why": format!("{over} of {judged} judged notes were stepped around: the note leaves door.rules, the rule still arrives on its words")
-            })));
         } else if t.force == BLOCK && judged >= min_fires && (over as f64) >= soften_min * (judged as f64) {
             let mut shapes: HashMap<String, usize> = HashMap::new();
             for r in t.rows.iter().filter(|r| jstr(r, "label") == "overridden-legitimately") {
@@ -473,9 +449,8 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
         }
     }
 
-    if !door_kinds_on(cfg) { out.retain(|p| !has_val(p, "door")); }
     for p in &mut out {
-        let prot = is_protection(cfg, jstr(p, "rule"), "") || has_val(p, "door");
+        let prot = is_protection(cfg, jstr(p, "rule"), "");
         if let Some(o) = p.as_object_mut() { o.insert("protection".into(), json!(prot)); }
     }
     out.sort_by(|a, b| {
@@ -651,56 +626,21 @@ fn changed_entry(e: &StoreEntry, plan: &ReplayPlan) -> (StoreEntry, Vec<String>)
     apply_ops(e, &plan.remove, &plan.add)
 }
 
-fn rehearse_door(proposal: &Value, entries: &[StoreEntry], snap: &StoreSnap, doors: &(Vec<String>, HashSet<String>), casebook: &Value) -> (bool, String) {
-    let Some(d) = proposal.get("door").and_then(Value::as_object) else { return (false, "replay refused: missing door change".into()); };
-    let (_, e) = match target_entry(proposal, entries) { Ok(x) => x, Err(w) => return (false, w) };
-    let (did, action) = (d.get("id").and_then(Value::as_str).unwrap_or(""), d.get("action").and_then(Value::as_str).unwrap_or(""));
-    if did != e.id || !matches!(action, "add" | "remove") { return (false, "replay refused: door change names another rule".into()); }
-    if action == "add" {
-        if doors.1.contains(did) { return (false, "replay refused: already a door rule".into()); }
-        let mut acts: Vec<String> = entry_routes(&e.keywords).into_iter().filter(|r| door_act(r)).collect();
-        acts.sort();
-        return if acts.is_empty() { (false, "replay refused: a door note needs an act route the door reads to speak at".into()) }
-        else { (true, format!("joins door.rules; speaks at {}", acts.join(", "))) };
+pub(crate) fn rehearse(proposal: &Value, snap: &StoreSnap, casebook: &Value) -> (bool, String) {
+    if !has_val(proposal, "tweak") {
+        return (false, "replay refused: nothing to rehearse".into());
     }
-    if !doors.0.iter().any(|x| x == did) {
-        return (false, "replay refused: not in the door.rules setting (a host's own door rule stays the host's)".into());
+    let mut candidate = snap.entries.clone();
+    let plan = match replay_plan(proposal, snap, casebook) { Ok(p) => p, Err(w) => return (false, w) };
+    let (idx, e) = match target_entry(proposal, &snap.entries) { Ok(x) => x, Err(w) => return (false, w) };
+    let (changed, new) = changed_entry(e, &plan);
+    if new.is_empty() { return (false, "replay refused: canonical store forbids an empty keyword result".into()); }
+    if !plan.remove.is_empty() && entry_prompt_cells(&changed.keywords).is_empty() {
+        return (false, "replay refused: at least one prompt keyword must remain".into());
     }
-    let mut cases = dedup_strings(&[casebook_helped_fires(casebook, jstr(proposal, "rule")), str_list(proposal.get("fires"))]);
-    if cases.is_empty() {
-        let kws: Vec<String> = entry_keywords(e).into_iter().filter(|k| is_prompt_keyword(k)).collect();
-        let phr: Vec<String> = kws.iter().filter(|k| k.contains(' ')).take(4).cloned().collect();
-        cases = if phr.is_empty() { kws.into_iter().take(2).collect() } else { phr };
-    }
-    let held = cases.iter().filter(|c| snap.resolve(c, Some(entries)).iter().any(|(h, _)| h.id == e.id && h.entry_type == e.entry_type)).count();
-    if held == 0 || held < cases.len() {
-        (false, format!("replay refused: softer would leave a recorded case that no longer reaches it ({held} of {} hold)", cases.len()))
-    } else {
-        (true, format!("leaves door.rules; {held} recorded case(s) still reach it as a whisper"))
-    }
-}
-
-pub(crate) fn rehearse(proposal: &Value, snap: &StoreSnap, casebook: &Value, doors: &(Vec<String>, HashSet<String>)) -> (bool, String) {
-    let (mut details, mut candidate) = (Vec::new(), snap.entries.clone());
-    if has_val(proposal, "tweak") {
-        let plan = match replay_plan(proposal, snap, casebook) { Ok(p) => p, Err(w) => return (false, w) };
-        let (idx, e) = match target_entry(proposal, &snap.entries) { Ok(x) => x, Err(w) => return (false, w) };
-        let (changed, new) = changed_entry(e, &plan);
-        if new.is_empty() { return (false, "replay refused: canonical store forbids an empty keyword result".into()); }
-        if !plan.remove.is_empty() && entry_prompt_cells(&changed.keywords).is_empty() {
-            return (false, "replay refused: at least one prompt keyword must remain".into());
-        }
-        candidate[idx] = changed;
-        let (ok, detail, _) = evaluate(proposal, &candidate, snap, &plan);
-        if !ok { return (false, detail); }
-        details.push(detail);
-    }
-    if has_val(proposal, "door") {
-        let (ok, detail) = rehearse_door(proposal, &candidate, snap, doors, casebook);
-        if !ok { return (false, detail); }
-        details.push(detail);
-    }
-    if details.is_empty() { (false, "replay refused: nothing to rehearse".into()) } else { (true, details.join("; ")) }
+    candidate[idx] = changed;
+    let (ok, detail, _) = evaluate(proposal, &candidate, snap, &plan);
+    (ok, detail)
 }
 
 fn receipt_id() -> String {
@@ -806,85 +746,12 @@ fn make_binding(cfg: &Cfg, proposal: &Value, snap: &StoreSnap, op: &str) -> Resu
     Ok(m)
 }
 
-fn door_read(cfg: &Cfg) -> (Vec<String>, bool) {
-    let file = std::fs::canonicalize(&cfg.global).unwrap_or_else(|_| cfg.global.clone()).join("settings.json");
-    if let Ok(bytes) = read_regular(&file) {
-        if let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(arr) = doc.get("door.rules").and_then(Value::as_array) {
-                return (arr.iter().filter_map(Value::as_str).map(str::to_string).collect(), true);
-            }
-        }
+fn record_casebook(cfg: &Cfg, casebook: &mut Value, rule: &str, chosen: &Value, rec: &Map<String, Value>) {
+    if let Some(bo) = casebook.as_object_mut().and_then(|cb| cb.entry(rule.to_string()).or_insert_with(|| json!({ "helped_fires": [], "quiet": [] })).as_object_mut()) {
+        bo.insert("helped_fires".into(), json!(dedup_strings(&[str_list(bo.get("helped_fires")), str_list(chosen.get("fires"))])));
+        bo.insert("quiet".into(), json!(dedup_strings(&[str_list(bo.get("quiet")), str_list(rec.get("cured"))])));
     }
-    (door_rules(cfg).0, false)
-}
-
-fn toggle_door(old: &[String], action: &str, ident: &str) -> Vec<String> {
-    if action == "add" {
-        if old.iter().any(|w| w == ident) { old.to_vec() } else { let mut n = old.to_vec(); n.push(ident.to_string()); n }
-    } else {
-        old.iter().filter(|w| w.as_str() != ident).cloned().collect()
-    }
-}
-
-fn cas_set_door<F>(cfg: &Cfg, product: &Product, because: &str, compute: F) -> i64
-where F: Fn(&[String]) -> Vec<String> {
-    for _ in 0..4 {
-        let Ok(ver) = product.version() else { return 1; };
-        let next = compute(&door_read(cfg).0);
-        // A calibrate toggle's end is its undo record, so its generated reason is not held to settings.temporary_words.
-        let opts = SetOpts { because, expected_version: Some(ver), ends_elsewhere: true, ..Default::default() };
-        match product.set_key("door.rules", val::Value::Array(next.into_iter().map(val::Value::Str).collect()), "calibrate", &opts, &|_| Ok(())) {
-            WriteResult::Wrote { .. } | WriteResult::Unchanged(_) => return 0,
-            WriteResult::VersionConflict => continue,
-            _ => return 1,
-        }
-    }
-    1
-}
-
-fn door_write(cfg: &Cfg, rec: &mut Map<String, Value>, d: &Map<String, Value>) -> &'static str {
-    if !door_kinds_on(cfg) { rec.insert("door_error".into(), json!("calibrate.door_rules_kinds is off; no write sent")); return "refused"; }
-    let (action, ident) = (d.get("action").and_then(Value::as_str).unwrap_or(""), d.get("id").and_then(Value::as_str).unwrap_or(""));
-    let (listed, overridden) = door_read(cfg);
-    let after = toggle_door(&listed, action, ident);
-    if after == listed { return "refused"; }
-    let mut door_rec = d.clone();
-    door_rec.insert("before".into(), json!(listed)); door_rec.insert("after".into(), json!(after)); door_rec.insert("override_before".into(), json!(overridden));
-    rec.insert("door".into(), Value::Object(door_rec)); rec.insert("phase".into(), json!("door-attempt"));
-    let mut attempt = rec.clone(); attempt.insert("status".into(), json!("UNKNOWN"));
-    save_receipt(cfg, &Value::Object(attempt));
-    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet_arc());
-    let because = format!("calibrate {}: {}", rec.get("id").and_then(Value::as_str).unwrap_or(""), rec.get("why").and_then(Value::as_str).unwrap_or("").chars().take(160).collect::<String>());
-    let rc = cas_set_door(cfg, &product, &because, |cur| toggle_door(cur, action, ident));
-    if let Some(o) = rec.get_mut("door").and_then(Value::as_object_mut) { o.insert("rc".into(), json!(rc)); }
-    if rc == 0 { "applied" } else if door_read(cfg).0 == listed { "refused" } else { "UNKNOWN" }
-}
-
-fn door_undo(cfg: &Cfg, rec: &Value) -> &'static str {
-    let Some(d) = rec.get("door").and_then(Value::as_object) else { return "UNKNOWN"; };
-    let (action, ident) = (d.get("action").and_then(Value::as_str).unwrap_or(""), d.get("id").and_then(Value::as_str).unwrap_or(""));
-    let (before, after) = (str_list(d.get("before")), str_list(d.get("after")));
-    if !matches!(action, "add" | "remove") || ident.is_empty() { return "UNKNOWN"; }
-    let (now_list, _) = door_read(cfg);
-    if now_list == before { return "undone"; }
-    if now_list != after { return "changed"; }
-    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet_arc());
-    let compute_undo = |old: &[String]| -> Vec<String> {
-        if action != "remove" { return old.iter().filter(|w| w.as_str() != ident).cloned().collect(); }
-        if old.iter().any(|w| w == ident) { return old.to_vec(); }
-        let nxt: HashSet<&str> = before.iter().position(|w| w == ident).map(|p| before[p + 1..].iter().map(String::as_str).collect()).unwrap_or_default();
-        let at = old.iter().position(|w| nxt.contains(w.as_str())).unwrap_or(old.len());
-        let mut out = old.to_vec(); out.insert(at, ident.to_string()); out
-    };
-    let because = format!("calibrate undo {}", jstr(rec, "id"));
-    // No list of this machine's own stood before: take ours away whole, so the culture's list is read again as it changes.
-    if !d.get("override_before").and_then(Value::as_bool).unwrap_or(false) && compute_undo(&now_list) == before {
-        let keys = vec!["door.rules".to_string()];
-        let _ = product.revert_keys(Some(&keys), false, "calibrate", &RevertOpts { because: &because, to_default: true, ..Default::default() }, &|_| Ok(()));
-        return if door_read(cfg) == (before, false) { "undone" } else { "UNKNOWN" };
-    }
-    let rc = cas_set_door(cfg, &product, &because, compute_undo);
-    if door_read(cfg).0 == before { "undone" } else if rc != 0 { "UNKNOWN" } else { "changed" }
+    let _ = write_json_atomic(&cfg.state_path("casebook.json"), casebook);
 }
 
 fn rollback_keywords(cfg: &Cfg, proposal: &Value, rec: &mut Map<String, Value>, plan: Option<&ReplayPlan>, now: f64) -> Option<StoreSnap> {
@@ -914,26 +781,24 @@ fn mutation_lock(cfg: &Cfg) -> Option<LockGuard> {
     LockGuard::exclusive_until(&cfg.state_path("mutation.lock"), Instant::now() + Duration::from_secs(30), Duration::from_millis(20)).ok()
 }
 
-pub(crate) fn apply<F>(cfg: &Cfg, proposals: &[Value], initial_snap: &StoreSnap, now: f64, limit: Option<usize>, doors_override: Option<&(Vec<String>, HashSet<String>)>, post: F) -> Vec<Value>
+pub(crate) fn apply<F>(cfg: &Cfg, proposals: &[Value], initial_snap: &StoreSnap, now: f64, limit: Option<usize>, post: F) -> Vec<Value>
 where F: Fn(&Value) {
     let _lock = mutation_lock(cfg);
     let limit = limit.unwrap_or(super::MAX_TWEAKS_PER_RUN);
     let mut casebook = read_json_or(&cfg.state_path("casebook.json"), json!({}));
     let (mut receipts, budget, mut rehearsals, mut touched) = (Vec::<Value>::new(), super::MAX_REHEARSALS_PER_RUN, 0usize, HashSet::<String>::new());
-    let owned_doors;
-    let doors = match doors_override { Some(d) => d, None => { owned_doors = door_rules(cfg); &owned_doors } };
     let mut owned_snap: Option<StoreSnap> = None;
 
     for p in proposals {
         if receipts.iter().filter(|r| jstr(r, "status") == "applied").count() >= limit || rehearsals >= budget { break; }
         let rule = jstr(p, "rule").to_string();
-        if !jbool(p, "applies") || (!has_val(p, "tweak") && !has_val(p, "door")) || touched.contains(&rule) { continue; }
+        if !jbool(p, "applies") || !has_val(p, "tweak") || touched.contains(&rule) { continue; }
         let cur_snap = owned_snap.as_ref().unwrap_or(initial_snap);
         let (mut ok, mut detail, mut chosen, mut tried) = (false, String::new(), p.clone(), 0usize);
         for cand in candidates(p) {
             if rehearsals >= budget { break; }
             rehearsals += 1; tried += 1;
-            let (h, d) = rehearse(&cand, cur_snap, &casebook, doors);
+            let (h, d) = rehearse(&cand, cur_snap, &casebook);
             ok = h; detail = d; chosen = cand;
             if ok { break; }
         }
@@ -945,80 +810,54 @@ where F: Fn(&Value) {
             ("why", chosen.get("why").cloned().unwrap_or(Value::Null)), ("protection", chosen.get("protection").cloned().unwrap_or(json!(false))),
             ("rehearsal", json!(detail)), ("tried", json!(tried)),
         ] { rec.insert(k.into(), v); }
-        if let Some(d) = chosen.get("door").filter(|v| !v.is_null()) { rec.insert("door".into(), d.clone()); }
 
         let mut next_snap: Option<StoreSnap> = None;
         let run_err: Result<(), String> = (|| {
             if !ok { return Err(detail.clone()); }
-            if has_val(&chosen, "tweak") {
-                let plan = replay_plan(&chosen, cur_snap, &casebook)?;
-                let op = rec.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                let binding = make_binding(cfg, &chosen, cur_snap, &op)?;
-                let cap = store_verb(cfg, &bound_argv(&binding, &["--inspect-operation".into()]), &binding);
-                if jstr(&cap, "status") != "not_applied" {
-                    let why = cap.get("error").or_else(|| cap.get("status")).and_then(Value::as_str).unwrap_or("unknown");
-                    return Err(format!("bound retag/1 read-only capability unavailable ({why}); no mutation sent"));
-                }
-                rec.insert("binding".into(), Value::Object(binding.clone())); rec.insert("status".into(), json!("UNKNOWN")); rec.insert("phase".into(), json!("attempt"));
-                save_receipt(cfg, &Value::Object(rec.clone()));
-                let mut action: Vec<String> = chosen.get("tweak").and_then(Value::as_array)
-                    .map(|a| a[2..].iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-                action.extend(["--expect".into(), binding.get("before_digest").and_then(Value::as_str).unwrap_or("").to_string()]);
-                let outcome = request_retag(cfg, &binding, &action);
-                rec.insert("store".into(), outcome.clone());
-                match jstr(&outcome, "status") {
-                    "not_applied" | "refused" => { rec.insert("status".into(), json!("refused")); return Ok(()); }
-                    "applied" => {}
-                    _ => { rec.insert("status".into(), json!("UNKNOWN")); return Ok(()); }
-                }
-                let after_digest = outcome.get("digest").cloned().unwrap_or(Value::Null);
-                rec.insert("after_digest".into(), after_digest.clone());
-                let fresh = StoreSnap::load(cfg, now).ok_or("fresh store unavailable")?;
-                let (fidx, _) = target_entry(&chosen, &fresh.entries)?;
-                if fresh.digests.get(fidx).and_then(Option::as_deref) != after_digest.as_str() {
-                    return Err("fresh artifact does not match canonical mutation result".into());
-                }
-                let (holds, replay, cured) = evaluate(&chosen, &fresh.entries, &fresh, &plan);
-                rec.insert("replay".into(), json!(replay));
-                if holds { rec.insert("status".into(), json!("applied")); rec.insert("cured".into(), json!(cured)); next_snap = Some(fresh); }
-                else { next_snap = rollback_keywords(cfg, &chosen, &mut rec, Some(&plan), now); }
-            } else if has_val(&chosen, "door") {
-                let fresh = StoreSnap::load(cfg, now).ok_or("fresh store unavailable")?;
-                let (holds, replay) = rehearse(&chosen, &fresh, &casebook, doors);
-                if !holds { return Err(replay); }
-                rec.insert("replay".into(), json!(replay));
-                next_snap = Some(fresh);
+            let plan = replay_plan(&chosen, cur_snap, &casebook)?;
+            let op = rec.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let binding = make_binding(cfg, &chosen, cur_snap, &op)?;
+            let cap = store_verb(cfg, &bound_argv(&binding, &["--inspect-operation".into()]), &binding);
+            if jstr(&cap, "status") != "not_applied" {
+                let why = cap.get("error").or_else(|| cap.get("status")).and_then(Value::as_str).unwrap_or("unknown");
+                return Err(format!("bound retag/1 read-only capability unavailable ({why}); no mutation sent"));
             }
-            if let Some(d) = chosen.get("door").and_then(Value::as_object) {
-                let has_tw = has_val(&chosen, "tweak");
-                if rec.get("status").and_then(Value::as_str) == Some("applied") || !has_tw {
-                    let st = door_write(cfg, &mut rec, d);
-                    rec.insert("door_status".into(), json!(st));
-                    if st == "applied" { rec.insert("status".into(), json!("applied")); }
-                    else if has_tw {
-                        rec.insert("replay".into(), json!(format!("door.rules write {st}; the route cell is taken back")));
-                        next_snap = rollback_keywords(cfg, &chosen, &mut rec, None, now);
-                        if st == "UNKNOWN" { rec.insert("status".into(), json!("UNKNOWN")); }
-                    } else { rec.insert("status".into(), json!(st)); }
-                }
+            rec.insert("binding".into(), Value::Object(binding.clone())); rec.insert("status".into(), json!("UNKNOWN")); rec.insert("phase".into(), json!("attempt"));
+            save_receipt(cfg, &Value::Object(rec.clone()));
+            let mut action: Vec<String> = chosen.get("tweak").and_then(Value::as_array)
+                .map(|a| a[2..].iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            action.extend(["--expect".into(), binding.get("before_digest").and_then(Value::as_str).unwrap_or("").to_string()]);
+            let outcome = request_retag(cfg, &binding, &action);
+            rec.insert("store".into(), outcome.clone());
+            match jstr(&outcome, "status") {
+                "not_applied" | "refused" => { rec.insert("status".into(), json!("refused")); return Ok(()); }
+                "applied" => {}
+                _ => { rec.insert("status".into(), json!("UNKNOWN")); return Ok(()); }
             }
+            let after_digest = outcome.get("digest").cloned().unwrap_or(Value::Null);
+            rec.insert("after_digest".into(), after_digest.clone());
+            let fresh = StoreSnap::load(cfg, now).ok_or("fresh store unavailable")?;
+            let (fidx, _) = target_entry(&chosen, &fresh.entries)?;
+            if fresh.digests.get(fidx).and_then(Option::as_deref) != after_digest.as_str() {
+                return Err("fresh artifact does not match canonical mutation result".into());
+            }
+            let (holds, replay, cured) = evaluate(&chosen, &fresh.entries, &fresh, &plan);
+            rec.insert("replay".into(), json!(replay));
+            if holds { rec.insert("status".into(), json!("applied")); rec.insert("cured".into(), json!(cured)); next_snap = Some(fresh); }
+            else { next_snap = rollback_keywords(cfg, &chosen, &mut rec, Some(&plan), now); }
             Ok(())
         })();
 
         if let Err(err_msg) = run_err {
             let ph = rec.get("phase").and_then(Value::as_str).unwrap_or("");
-            rec.insert("status".into(), json!(if matches!(ph, "attempt" | "door-attempt") { "UNKNOWN" } else { "refused" }));
+            rec.insert("status".into(), json!(if ph == "attempt" { "UNKNOWN" } else { "refused" }));
             rec.insert("error".into(), json!(err_msg.chars().take(160).collect::<String>()));
         } else if !rec.contains_key("status") { rec.insert("status".into(), json!("refused")); }
 
         if let Some(sn) = next_snap { owned_snap = Some(sn); }
         if rec.get("status").and_then(Value::as_str) == Some("applied") {
             touched.insert(rule.clone());
-            if let Some(bo) = casebook.as_object_mut().and_then(|cb| cb.entry(rule.clone()).or_insert_with(|| json!({ "helped_fires": [], "quiet": [] })).as_object_mut()) {
-                bo.insert("helped_fires".into(), json!(dedup_strings(&[str_list(bo.get("helped_fires")), str_list(chosen.get("fires"))])));
-                bo.insert("quiet".into(), json!(dedup_strings(&[str_list(bo.get("quiet")), str_list(rec.get("cured"))])));
-            }
-            let _ = write_json_atomic(&cfg.state_path("casebook.json"), &casebook);
+            record_casebook(cfg, &mut casebook, &rule, &chosen, &rec);
         }
         rec.insert("phase".into(), json!("result"));
         let rec_val = Value::Object(rec);
@@ -1041,30 +880,15 @@ pub(crate) fn undo(cfg: &Cfg, receipt_id: &str) -> (bool, String) {
         if jstr(&r, "id") == receipt_id { latest = Some(r); }
     }
     let Some(latest) = latest else { return (false, format!("no canonical applied/ambiguous operation {receipt_id}")); };
-    let has_door_after = latest.get("door").and_then(Value::as_object).is_some_and(|d| d.contains_key("after"));
-    let has_binding = latest.get("binding").is_some_and(Value::is_object);
-    if (!has_binding && !has_door_after) || jstr(&latest, "status") == "refused" {
+    let Some(binding) = latest.get("binding").and_then(Value::as_object) else {
+        return (false, format!("no canonical applied/ambiguous operation {receipt_id}"));
+    };
+    if jstr(&latest, "status") == "refused" {
         return (false, format!("no canonical applied/ambiguous operation {receipt_id}"));
     }
     if matches!(jstr(&latest, "status"), "undone" | "reverted") { return (true, "already verified undone".into()); }
     let mut rec = latest.as_object().cloned().unwrap_or_default();
     rec.insert("status".into(), json!("UNKNOWN")); rec.insert("phase".into(), json!("undo-attempt"));
-    if has_door_after {
-        let du = door_undo(cfg, &latest);
-        rec.insert("door_undo".into(), json!(du));
-        if du != "undone" {
-            let st = if du == "changed" { "undo_failed" } else { "UNKNOWN" };
-            rec.insert("phase".into(), json!("undo-result")); rec.insert("status".into(), json!(st));
-            save_receipt(cfg, &Value::Object(rec));
-            return (false, st.into());
-        }
-        if !has_binding {
-            rec.insert("phase".into(), json!("undo-result")); rec.insert("status".into(), json!("undone"));
-            save_receipt(cfg, &Value::Object(rec));
-            return (true, "undone".into());
-        }
-    }
-    let Some(binding) = latest.get("binding").and_then(Value::as_object) else { return (false, "UNKNOWN".into()); };
     let real_global = std::fs::canonicalize(&cfg.global).unwrap_or_else(|_| cfg.global.clone());
     if binding.get("root").and_then(Value::as_str) != Some(real_global.to_string_lossy().as_ref()) {
         return (false, "receipt belongs to another state root".into());
@@ -1115,10 +939,11 @@ mod steer_narrower_tests {
         let dir = std::env::temp_dir().join(format!("fleetd-calibrate-keep-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let (cfg, snap) = (Cfg::new(dir.clone()), snap_of(&dir, false));
+        let _ = &cfg;
         let said = |fires: &[&str]| {
             let p = json!({ "rule": "store:times-in-pacific", "tweak": ["keywords", "times-in-pacific", "--remove", "pacific"],
                 "fires": fires, "quiet": ["a walk by the pacific"] });
-            rehearse(&p, &snap, &json!({}), &door_rules(&cfg))
+            rehearse(&p, &snap, &json!({}))
         };
         let (ok, detail) = said(&["what zone is this"]);
         assert!(ok, "control: a removal that keeps its fire case rehearses: {detail}");
@@ -1155,7 +980,7 @@ mod steer_narrower_tests {
         StoreSnap { entries: vec![entry], state_root: dir.to_path_buf(), by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df: HashMap::new() }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
     }
 
-    /// danger: false-green: the write half tunes store rules by itself and another family reads before it lands.
+    /// before it lands.
     #[test]
     fn an_earlier_add_word_tweak_rehearses_and_applies_with_the_added_word_as_its_witness() {
         let dir = std::env::temp_dir().join(format!("fleetd-calibrate-earlier-{}", std::process::id()));
@@ -1175,15 +1000,14 @@ mod steer_narrower_tests {
 
         // The rehearsal must witness the change: the added word reaches the rule (its own text names
         // it), so the witness guard passes and the tweak rehearses clean.
-        let doors = door_rules(&cfg);
-        let (ok, detail) = rehearse(p, &snap, &json!({}), &doors);
+        let (ok, detail) = rehearse(p, &snap, &json!({}));
         assert!(ok, "an earlier add-word tweak did not rehearse: {detail}");
         assert!(detail.contains("intended change witnessed"), "the rehearsal did not witness the change: {detail}");
 
         // The whole run reaches the write step, and the witness guard is off its path: a receipt may
         // still stop at the store verb this sandbox has no `fleet` CLI for, but never at the guard
         // that killed all 2224 `earlier` proposals on the hub.
-        let receipts = apply(&cfg, &proposals, &snap, 0.0, None, Some(&doors), |_| {});
+        let receipts = apply(&cfg, &proposals, &snap, 0.0, None, |_| {});
         let witness: Vec<&Value> = receipts.iter().filter(|r| jstr(r, "rehearsal").contains("no reached change witness") || jstr(r, "error").contains("no reached change witness")).collect();
         assert!(witness.is_empty(), "the run still died at the witness guard: {}", witness.iter().map(|r| jstr(r, "error").to_string()).collect::<Vec<_>>().join(" | "));
         assert!(!receipts.is_empty(), "the run reached no receipt at all");
@@ -1191,7 +1015,6 @@ mod steer_narrower_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: false-green: the write half tunes store rules by itself and another family reads
     /// before it lands. A rule of force `steer` must reach the write branch; an owner-said rule
     /// must never be offered for a write; `calibrate.apply` off must still write nothing.
     #[test]
@@ -1351,8 +1174,8 @@ mod calibrate_4_invariants_tests {
             tmp.prior("prior-times.md", &format!("---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone\nsource: \"{src}\"\n---\nTimes are Pacific.\n"));
             let (cfg, snap) = (Cfg::new(tmp.0.clone()), StoreSnap::load(&Cfg::new(tmp.0.clone()), 0.0).unwrap());
             let doors = door_rules(&cfg);
-            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
-            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}), &doors);
+            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors));
+            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}));
             assert_eq!(props.iter().any(|p| jbool(p, "applies")), allow, "{tag}: propose={props:?}");
             assert_eq!(ok, allow, "{tag}: rehearse={d}");
         }
@@ -1362,27 +1185,27 @@ mod calibrate_4_invariants_tests {
     #[test]
     fn legacy_casebook_fires_and_earlier_miss_or_reach_do_not_unlock_removal() {
         let tmp = Tmp::new("cb");
-        fs::write(tmp.0.join("settings.json"), r#"{"calibrate.door_rules_kinds":true}"#).unwrap();
         tmp.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone, route:act.cmd.deploy\n---\nTimes are Pacific; check deploy.\n");
         let cfg = Cfg::new(tmp.0.clone());
         let (snap, doors) = (StoreSnap::load(&cfg, 0.0).unwrap(), door_rules(&cfg));
         let legacy = json!({ "store:times-in-pacific": { "fires": ["what zone is this"], "quiet": [] } });
         fs::create_dir_all(cfg.state_dir()).unwrap();
         fs::write(cfg.state_path("casebook.json"), legacy.to_string()).unwrap();
-        let props = propose(&cfg, &rows(8, None), Some(&snap), Some(&doors.1));
+        let props = propose(&cfg, &rows(8, None), Some(&snap), Some(&doors));
         assert!(props.iter().all(|p| !jbool(p, "applies")), "legacy casebook['fires'] unlocked propose: {props:?}");
         let mut direct = narrow(&[]);
         direct["reach"] = json!(["what zone is this"]);
-        assert!(!rehearse(&direct, &snap, &legacy, &doors).0, "legacy casebook['fires'] unlocked rehearse");
+        assert!(!rehearse(&direct, &snap, &legacy).0, "legacy casebook['fires'] unlocked rehearse");
         let miss = vec![json!({ "rule": "store:times-in-pacific", "force": WHISPER, "label": "harmful-miss", "how": "INFERRED", "cell": ["zone"], "precursor": ["check"], "precursor_act": "cmd.date" })];
-        let ep = propose(&cfg, &miss, Some(&snap), Some(&doors.1));
+        let ep = propose(&cfg, &miss, Some(&snap), Some(&doors));
         assert!(str_list(ep.iter().find(|p| jstr(p, "kind") == "earlier").unwrap().get("fires")).is_empty(), "earlier leaked miss cell: {ep:?}");
         let _ = fs::remove_file(cfg.state_path("casebook.json"));
-        let dr = vec![json!({ "rule": "store:times-in-pacific", "kind": "stronger", "tweak": Value::Null, "inverse": Value::Null, "door": { "action": "add", "id": "times-in-pacific" }, "fires": [], "reach": ["what zone is this"], "quiet": [], "applies": true, "why": "t" })];
-        assert_eq!(jstr(&apply(&cfg, &dr, &snap, 0.0, None, Some(&doors), |_| {})[0], "status"), "applied");
-        assert!(!rehearse(&direct, &snap, &read_json_or(&cfg.state_path("casebook.json"), json!({})), &doors).0, "apply leaked reach into casebook");
-        let okp = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
-        assert!(okp.iter().any(|p| jstr(p, "kind") == "narrower" && jbool(p, "applies")) && rehearse(&okp[0], &snap, &json!({}), &doors).0);
+        let chosen = json!({ "rule": "store:times-in-pacific", "kind": "earlier", "fires": [], "reach": ["what zone is this"], "quiet": [] });
+        let mut cb = json!({});
+        record_casebook(&cfg, &mut cb, "store:times-in-pacific", &chosen, &Map::new());
+        assert!(!rehearse(&direct, &snap, &read_json_or(&cfg.state_path("casebook.json"), json!({}))).0, "apply leaked reach into casebook");
+        let okp = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors));
+        assert!(okp.iter().any(|p| jstr(p, "kind") == "narrower" && jbool(p, "applies")) && rehearse(&okp[0], &snap, &json!({})).0);
     }
 
     /// danger: refusal: removing the last real prompt keyword (leaving only declaring cells) or witnessing via `e.id`/`gate_probes` strips triggers.
@@ -1392,18 +1215,18 @@ mod calibrate_4_invariants_tests {
         tmp_a.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, route:act.fleet.land, notice:idle, answer:ASKED\n---\nTimes are Pacific.\n");
         let cfg_a = Cfg::new(tmp_a.0.clone());
         let (snap_a, doors_a) = (StoreSnap::load(&cfg_a, 0.0).unwrap(), door_rules(&cfg_a));
-        assert!(propose(&cfg_a, &rows(9, Some("times-in-pacific")), Some(&snap_a), Some(&doors_a.1)).iter().all(|p| jstr(p, "kind") != "narrower"));
-        assert!(!rehearse(&narrow(&["times-in-pacific"]), &snap_a, &json!({}), &doors_a).0);
+        assert!(propose(&cfg_a, &rows(9, Some("times-in-pacific")), Some(&snap_a), Some(&doors_a)).iter().all(|p| jstr(p, "kind") != "narrower"));
+        assert!(!rehearse(&narrow(&["times-in-pacific"]), &snap_a, &json!({})).0);
 
         let tmp_b = Tmp::new("gate");
         tmp_b.prior("prior-donor.md", "---\nid: donor-rule\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: donorword\n---\nDonor.\n");
         tmp_b.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone\ngates: donor-rule\n---\nTimes are Pacific.\n");
         let cfg_b = Cfg::new(tmp_b.0.clone());
-        let (snap_b, doors_b) = (StoreSnap::load(&cfg_b, 0.0).unwrap(), door_rules(&cfg_b));
+        let snap_b = StoreSnap::load(&cfg_b, 0.0).unwrap();
         for w in ["times-in-pacific", "pacific times-in-pacific", "donorword", "pacific donorword"] {
-            assert!(!rehearse(&narrow(&[w]), &snap_b, &json!({}), &doors_b).0, "witness `{w}` must not authorize removal");
+            assert!(!rehearse(&narrow(&[w]), &snap_b, &json!({})).0, "witness `{w}` must not authorize removal");
         }
-        assert!(rehearse(&narrow(&["what zone is this"]), &snap_b, &json!({}), &doors_b).0, "control keyword witness must hold");
+        assert!(rehearse(&narrow(&["what zone is this"]), &snap_b, &json!({})).0, "control keyword witness must hold");
     }
 
     /// danger: refusal: `e.pin = true` on a `jit` entry is pinned and must never be narrowed.
@@ -1414,8 +1237,8 @@ mod calibrate_4_invariants_tests {
             tmp.prior("prior-times.md", &format!("---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nload_class: jit\npin: {pin}\nkeywords: pacific, zone\n---\nTimes are Pacific.\n"));
             let cfg = Cfg::new(tmp.0.clone());
             let (snap, doors) = (StoreSnap::load(&cfg, 0.0).unwrap(), door_rules(&cfg));
-            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
-            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}), &doors);
+            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors));
+            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}));
             assert_eq!(props.iter().any(|p| jbool(p, "applies")), allow, "{tag}: propose={props:?}");
             assert_eq!(ok, allow, "{tag}: rehearse={d}");
             if !allow { assert!(d.contains("pinned"), "{tag}: expected pinned refusal, got {d}"); }

@@ -1,37 +1,12 @@
-//! An append-only record read past a cursor, and a file's stat key. A ledger reader takes only the bytes appended since
-//! its last read, whole lines only, and starts over when the file was replaced or cut short (a rotation or a trim), so no
-//! reader walks a whole ledger to find what is new.
+//! An append-only record read past a cursor. A ledger reader takes only the bytes appended since its last read, whole
+//! lines only, and starts over when the file was replaced or cut short (a rotation or a trim), so no reader walks a whole
+//! ledger to find what is new. The stamp a cursor compares is [`crate::filecache::FileStamp`], the one stamp of this
+//! crate; [`crate::filecache::stat_key`] is the read that answers it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-
-/// What a file is and how it last changed: equal keys mean no change a reader could see.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatKey {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_ns: i128,
-    pub ctime_ns: i128,
-}
-
-/// own-stamp: the tail reader's StatKey, its own no-follow shape
-/// The file's key now, or None when nothing is at the path.
-pub fn stat_key(path: &Path) -> io::Result<Option<StatKey>> {
-    match std::fs::metadata(path) {
-        Ok(m) => Ok(Some(StatKey {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
-            ctime_ns: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
-        })),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
 
 /// Bytes appended since the last read: whole lines, and whether the cursor started over.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -271,10 +246,10 @@ mod tests {
         f.write_all(b"ial\n").unwrap();
         assert_eq!(t.read(1024).unwrap().bytes, b"partial\n");
         assert_eq!(t.read(1024).unwrap().bytes, b"");
-        let before = stat_key(&path).unwrap().unwrap();
+        let before = crate::filecache::stat_key(&path).unwrap().unwrap();
         std::fs::write(dir.join("new"), b"z\n").unwrap();
         std::fs::rename(dir.join("new"), &path).unwrap();
-        assert_ne!(stat_key(&path).unwrap().unwrap(), before);
+        assert_ne!(crate::filecache::stat_key(&path).unwrap().unwrap(), before);
         let d = t.read(1024).unwrap();
         assert!(d.reset);
         assert_eq!(d.bytes, b"z\n");

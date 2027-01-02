@@ -318,7 +318,7 @@ pub(crate) fn name_gain(global_dir: &Path, old: &str, new: &str) -> Result<Vec<S
 /// A recipe read and cancelling a queue are not relaunches.
 pub(super) fn require_act(duty: &SeatsDuty, call: &Call<'_>, label: &str, act: &str, seat: &str, record: &Map<String, Value>, beyond: &Beyond<'_>) -> Result<(), CliAnswer> {
     if act == "relaunch" && call.caller_text("name") == Some(seat) {
-        super::projectbox::allow_self_change(duty, seat).map_err(|why| {
+        super::legacy_projects::allow_self_change(duty, seat).map_err(|why| {
             CliAnswer::refuse(2, format!("{label}: refused - {why}; ask the project lead to relaunch this seat"))
         })?;
     }
@@ -327,7 +327,7 @@ pub(super) fn require_act(duty: &SeatsDuty, call: &Call<'_>, label: &str, act: &
 
 pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str, dry: bool) -> Option<CliAnswer> {
     if call.caller_text("name") == Some(seat) {
-        if let Err(why) = super::projectbox::allow_self_change(duty, seat) {
+        if let Err(why) = super::legacy_projects::allow_self_change(duty, seat) {
             return Some(CliAnswer::refuse(2, format!("fleet seat {verb}: refused - {why}; ask the project lead to change the record")));
         }
     }

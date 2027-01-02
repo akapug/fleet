@@ -17,7 +17,7 @@ pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
 pub mod accepts; pub(crate) mod cache_ram; pub(crate) mod layers; pub(crate) mod pkg_base; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
-pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod hot_quota; pub mod incremental; pub mod job_tmp; pub mod job_view; mod job_top; pub mod jobmeter; pub mod kind_identity; pub mod programs;
+pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; mod job_top; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
 mod node_defaults;
 mod own_cores;
@@ -1040,12 +1040,6 @@ impl FabService {
             *count = count.saturating_add(1);
             cvar.notify_all();
         }
-    }
-
-    /// Number of wire connections that received a `DRAINING` refusal from this service.
-    pub fn draining_refusals(&self) -> u64 {
-        let (lock, _) = &*self.draining_refusals;
-        lock.lock().map(|g| *g).unwrap_or(0)
     }
 
     /// Block until at least `min_count` wire connections have received a `DRAINING` refusal,

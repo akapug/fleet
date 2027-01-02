@@ -159,7 +159,7 @@ use super::*;
     }
 
     #[test]
-    fn tier_fill_skips_unbriefed_and_floor_alarm_pages_once() {
+    fn tier_fill_skips_unbriefed_rows() {
         let dir = std::env::temp_dir().join(format!("g5-15046-lead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -187,22 +187,6 @@ use super::*;
         assert_eq!(m.pairs.len(), 1);
         assert_eq!(m.pairs[0].id, "task/9202", "unbriefed task/9201 skipped on tier 2 qwen4");
 
-        let no_brief = fleetd_tasks::brief::BriefCheck {
-            read_only: false, has_wrong: false, has_cause_file_line: false, has_input_path: false,
-            has_must_not_change: false, has_test_or_cmd: false, has_when_to_ask: false, has_draft_test: false,
-            has_same_shape: false, self_brief_ignored: false,
-        };
-        fleetd_tasks::brief::record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/9201", &no_brief, true).unwrap();
-        let told = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let told_c = Arc::clone(&told);
-        let tick = Tick::new(&dir, Reads {
-            lead_of: Some(Arc::new(|_| Ok("lead-a".into()))),
-            tell: Some(Arc::new(move |to, line, _| {
-                told_c.lock().unwrap().push((to.to_owned(), line.to_owned()));
-                Ok(())
-            })),
-            ..Reads::default()
-        });
         let cured = |id: &str| json!({"id": id, "kind": "task", "state": "open", "project": "project-a", "owner": "worker-q",
             "next": "cured on main by d88a8fb9c63: the pin now reads null", "criteria": ["green on main"], "created": now});
         let mut waits = cured("task/26302");
@@ -214,12 +198,6 @@ use super::*;
         let asked = Tick::new(&dir, Reads::default()).needs_brief_lines(&s, now + 5.0, std::slice::from_ref(&qwen), None,
             &[waits, open, unbriefed_held], &BTreeSet::new(), &fleetd_tasks::finished::Finished::empty(&dir, now + 5.0));
         assert_eq!(asked.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["task/9201"], "a cured row is asked no brief");
-
-        tick.check_tier_brief_floor(&s, now + 10.0);
-        tick.check_tier_brief_floor(&s, now + 20.0);
-        let dms = told.lock().unwrap();
-        assert_eq!(dms.len(), 1, "below-80% floor alarm fires once per day: {dms:?}");
-        assert!(dms[0].1.contains("under 80%"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -361,7 +339,7 @@ use super::*;
         let m_info = extract_look_info(&moment);
         assert!(m_info.command.as_deref() == Some("`fleet q idle-seat` (must hold \"seat idle now\")"), "{:?}", m_info.command);
         let mut by_name = moment.clone();
-        by_name["look_must"] = json!("fleet-demovc-qwen-2");
+        by_name["look_must"] = json!("fleet-demoxc-qwen-2");
         assert!(extract_look_info(&by_name).command.is_none(), "a must that is a seat's name proves the clock, not the work");
         // (2)(3)(4)(5)(6) Per-seat cap, single-seat retry/escalation, fail-closed full_rows & state, look settings.
         std::fs::write(dir.join(crate::settings::OVERRIDES), json!({"runnext.plan_project": "project-a"}).to_string()).unwrap();

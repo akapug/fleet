@@ -1069,13 +1069,18 @@ impl RefLockTick {
     }
 
     /// One look over every shared checkout: -> (line, key) per lock moved aside.
-    fn run_looks(&mut self) -> Vec<(String, String)> {
+    fn run_looks(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> Vec<(String, String)> {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let now_s = now_epoch_f64();
-        shared_checkouts(&self.global, self.release_root.as_deref())
+        let checkouts = ctx.time_part("checkouts", || shared_checkouts(&self.global, self.release_root.as_deref()));
+        let moved = checkouts
             .iter()
             .flat_map(|root| self.watch.look(Path::new(root), now_s, Path::new("/proc")))
-            .collect()
+            .collect::<Vec<_>>();
+        for (part, spent) in self.watch.take_spent() {
+            ctx.note_part(part, &spent);
+        }
+        moved
     }
 }
 
@@ -1083,7 +1088,7 @@ impl fleetd_bones::clock::Body for RefLockTick {
     fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
         use fleetd_bones::clock::Outcome;
         ctx.wake_in(Duration::from_secs(fleetd_housekeeping::shared_ff::REF_LOCK_BEAT_S));
-        let moved = self.run_looks();
+        let moved = self.run_looks(ctx);
         for (line, key) in &moved {
             (self.tell)(line, key);
         }
@@ -1320,7 +1325,7 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(global);
     }
 
-    // danger: false-green: a checkout that is gone, or a file that does not read, is told as "never set up".
+    // danger: reached-people: a checkout that is gone, or a file that does not read, is told as "never set up".
     #[test]
     fn only_an_install_that_names_no_checkout_is_off() {
         let global = temp_dir("none-named");

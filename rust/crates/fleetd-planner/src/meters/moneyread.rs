@@ -24,6 +24,9 @@ pub const SNAPSHOT_VERSION: u64 = 1;
 pub const DEVIN_READER: &str = "devin-user-status";
 pub const KIMI_READER: &str = "kimi-code-usage";
 pub const PASS_ID: &str = "timer:pass:moneyread";
+
+/// The money readers' cadence, in seconds.
+pub const INTERVAL_S: f64 = 1800.0;
 pub const PASS_DOC: &str = "the money readers pass: probes devin-user-status and kimi-code-usage into .state/money-readers.json preserving carried readers and appends money-history.jsonl";
 
 const OWNED: [&str; 2] = [DEVIN_READER, KIMI_READER];
@@ -41,7 +44,7 @@ const RECORD_MAX_BYTES: u64 = 1 << 20;
 const DAY_S: i64 = 86_400;
 const DEVIN_FREE_WINDOW_S: i64 = 3600;
 /// A settings file that does not read is retried on this cadence: slower than the worker poll so a corrupt file
-/// cannot spin the pass, faster than moneyread.interval_s so a repaired file is noticed within a minute. A failure
+/// cannot spin the pass, faster than the money readers' cadence so a repaired file is noticed within a minute. A failure
 /// cadence inside the pass, not an operator dial.
 const SETTINGS_RETRY: Duration = Duration::from_secs(60);
 /// The shortest a reported devin free-limit window reads: under it the window would claim to have closed while the
@@ -943,10 +946,8 @@ impl Pass {
     }
 }
 
-fn safe_interval(s: &Settings) -> Duration {
-    let raw = s.number("moneyread.interval_s").unwrap_or(1800.0);
-    let secs = if raw.is_finite() { raw.clamp(1.0, 86_400.0) } else { 1800.0 };
-    fleetd_infra::time::safe_duration_secs(secs)
+fn safe_interval() -> Duration {
+    fleetd_infra::time::safe_duration_secs(INTERVAL_S)
 }
 
 /// The worker poll cadence: how soon a pass looks again while a probe is in flight or was just spawned.
@@ -962,7 +963,7 @@ impl Body for Pass {
                 return Outcome::Failed(why);
             }
         };
-        let interval = safe_interval(&s);
+        let interval = safe_interval();
         let poll = WORKER_POLL;
         if s.meter_off("moneyread.enabled").is_some() {
             ctx.wake_in(interval);
@@ -1048,55 +1049,6 @@ mod hardening_w2_tests {
         let (status, _, windows) = kimi_usage(Some(&payload), 1_700_000_000.0);
         assert_eq!(status, "ok");
         assert_eq!(windows.len(), 1);
-    }
-
-    #[test]
-    fn pass_run_does_not_panic_on_huge_interval_setting() {
-        struct Probe {
-            pass: Pass,
-            tx: std::sync::mpsc::Sender<bool>,
-        }
-        impl Body for Probe {
-            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.pass.run(ctx)
-                }));
-                let ok = matches!(&res, Ok(Outcome::Unchanged));
-                let _ = self.tx.send(ok);
-                res.unwrap_or_else(|_| Outcome::Failed("panicked".into()))
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("g5-w2-moneyread-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"moneyread.enabled": false, "moneyread.interval_s": 1e30});
-        std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
-
-        let loaded = Settings::load(&dir).expect("load the fixture settings");
-        assert!(loaded.number("moneyread.interval_s").is_some_and(|secs| secs > u64::MAX as f64));
-        assert!(!loaded.flag("moneyread.enabled"));
-
-        let bones = fleetd_bones::Bones::start_in(&dir, &|_| None).expect("start the clock");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let send: SendFn = Arc::new(|_| panic!("the disabled pass must not probe"));
-        let pass = Pass::new(&dir, send);
-        bones
-            .mount(
-                PASS_ID,
-                fleetd_bones::clock::Mount {
-                    inputs: vec![],
-                    due_in: None,
-                    at_start: true,
-                    doc: "hardening w2 moneyread probe".into(),
-                    body: Box::new(Probe { pass, tx }),
-                },
-            )
-            .expect("mount the registered moneyread timer");
-        let ok = rx.recv_timeout(Duration::from_secs(10)).expect("probe ran");
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(ok, "moneyread Pass::run must not panic on huge moneyread.interval_s");
     }
 
     #[test]

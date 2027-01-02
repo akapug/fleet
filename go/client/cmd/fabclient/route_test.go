@@ -127,12 +127,6 @@ func TestRunRoutedUnboundVerbsEndToEnd(t *testing.T) {
 	sock := startRouteStub(t, func(op string, req map[string]any) map[string]any {
 		rpcCount.Add(1)
 		switch op {
-		case "node.list":
-			return map[string]any{"ok": true, "nodes": []any{map[string]any{"name": "n003"}}}
-		case "capacity.read":
-			return map[string]any{"ok": true, "nodes": []any{map[string]any{"host": "n003", "state": "UP"}}, "queued": []any{}}
-		case "whoami":
-			return map[string]any{"ok": true, "principal": "proj-client"}
 		case "job.get":
 			if req["job"] == jobID {
 				return map[string]any{"ok": true, "job": map[string]any{"id": jobID, "state": "SUCCEEDED"}}
@@ -161,42 +155,19 @@ func TestRunRoutedUnboundVerbsEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	// Unbound `nodes` (human table & `--json`) and `capacity` from outside resolve through box root.
+	// Unbound `job get` from outside locates holding root via probe and caches it.
 	if err := os.Chdir(outside); err != nil {
 		t.Fatal(err)
 	}
-	code, out, stderr := captureRouted([]string{"nodes"})
-	if code != 0 || !strings.Contains(out, "NODE") || !strings.Contains(out, "n003") {
-		t.Fatalf("unbound nodes: code=%d out=%q err=%q", code, out, stderr)
-	}
-	code, out, stderr = captureRouted([]string{"nodes", "--json"})
-	if code != 0 || !strings.Contains(out, `"n003"`) {
-		t.Fatalf("unbound nodes --json: code=%d out=%q err=%q", code, out, stderr)
-	}
-	code, out, stderr = captureRouted([]string{"capacity", "--json"})
-	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"n003"`) {
-		t.Fatalf("unbound capacity: code=%d out=%q err=%q", code, out, stderr)
-	}
-
-	// Unbound `job get` from outside locates holding root via probe and caches it.
-	code, out, stderr = captureRouted([]string{"job", "get", jobID})
+	code, out, stderr := captureRouted([]string{"job", "get", jobID})
 	if code != 0 || !strings.Contains(out, `"SUCCEEDED"`) {
 		t.Fatalf("unbound job get: code=%d out=%q err=%q", code, out, stderr)
-	}
-
-	// Unbound `whoami` from registered checkout resolves own root.
-	if err := os.Chdir(checkout); err != nil {
-		t.Fatal(err)
-	}
-	code, out, stderr = captureRouted([]string{"whoami"})
-	if code != 0 || !strings.Contains(out, `"proj-client"`) {
-		t.Fatalf("unbound whoami: code=%d out=%q err=%q", code, out, stderr)
 	}
 
 	// Partial env refuses with exit 2 and sends ZERO RPCs.
 	before := rpcCount.Load()
 	t.Setenv("FABD_PROJECT", "proj")
-	code, _, stderr = captureRouted([]string{"nodes"})
+	code, _, stderr = captureRouted([]string{"job", "get", jobID})
 	if code != 2 || !strings.Contains(stderr, "FABD_PROJECT is set with no FABD_CLIENT_ROOT or FABD_SOCKET") {
 		t.Fatalf("partial env: code=%d err=%q", code, stderr)
 	}

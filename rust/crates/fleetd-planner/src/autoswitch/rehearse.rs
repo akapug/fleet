@@ -927,7 +927,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: the one shared 1h blind alarm must cover claude, codex, and gemini uniformly and re-arm after recovery
+    // danger: reached-people: the one shared 1h blind alarm must cover claude, codex, and gemini uniformly and re-arm after recovery
     #[test]
     fn shared_blind_alarm_covers_all_three_switches_once_per_stretch_and_rearms() {
         let dir = std::env::temp_dir().join(format!("g5-blind-all3-{}", std::process::id()));

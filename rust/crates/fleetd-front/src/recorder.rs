@@ -644,7 +644,6 @@ struct Queue {
     held: usize,
     gap: u64,
     closed: bool,
-    busy: bool,
 }
 
 struct Shared {
@@ -748,20 +747,6 @@ impl Recorder {
         true
     }
 
-    /// Wait until every queued call is written.
-    pub fn flush(&self, patience: Duration) -> bool {
-        let until = Instant::now().checked_add(patience);
-        while until.is_none_or(|u| Instant::now() < u) {
-            {
-                let q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.items.is_empty() && !q.busy {
-                    return true;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        false
-    }
 
     /// Stop taking calls, write what is queued, and end the writer.
     pub fn close(&self) {
@@ -835,7 +820,6 @@ impl Writer {
                 }
                 let batch: Vec<(f64, Offer)> = q.items.drain(..).collect();
                 q.held = 0;
-                q.busy = !batch.is_empty();
                 (std::mem::take(&mut q.seen), batch, std::mem::take(&mut q.gap))
             };
             for sighting in seen {
@@ -849,7 +833,6 @@ impl Writer {
                     self.keep_callers();
                 }
             }
-            self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
         }
     }
 
@@ -1529,7 +1512,6 @@ mod tests {
         }
         assert!(!rec.offer(ping(QUEUE_MAX)) && !rec.offer(ping(QUEUE_MAX + 1)));
         rec.start().unwrap();
-        assert!(rec.flush(Duration::from_secs(20)));
         rec.close();
         let lines = rig.lines();
         let gaps: Vec<&Value> = lines.iter().filter(|l| l.get("gap").is_some()).collect();
@@ -1554,7 +1536,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(rec.offer(ping(1)));
-        assert!(rec.flush(Duration::from_secs(5)));
+        // The writer's own count is the event: ping(1) is written before the cap returns to 0.
+        crate::testwait::until("ping(1) written", || rec.counts().get("written") == Some(&1));
         fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0}).to_string()).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while rec.on() && Instant::now() < until {
@@ -1581,7 +1564,6 @@ mod tests {
             call.body = serde_json::to_vec(&serde_json::json!({"ok": true, "data": {"pad": "x".repeat(500)}})).unwrap();
             rec.offer(call);
         }
-        assert!(rec.flush(Duration::from_secs(10)));
         rec.close();
         assert!(!rig.dir.join("rec").join(&old[0]).exists());
         assert_eq!(rec.counts().get("hours_deleted"), Some(&1));

@@ -429,10 +429,10 @@ impl ChatDuty {
                         return err_reply(format!("fleet chat: id '{id}' is ambiguous in #{r} — use more of it"));
                     }
                     Ok(crate::span_index::IdResolve::NotFound) => {
-                        return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}"));
+                        return err_reply(format!("fleet chat: no message matches id '{id}' in #{r} (fleet chat read)"));
                     }
                     Err(_) => {
-                        let checked = crate::rows::read_checked(&self.store, r);
+                        let checked = crate::rows::read_checked_render(&self.store, r);
                         if checked.fault.as_deref() == Some("unreadable") {
                             return err_reply(format!("fleet chat: room {r} is unreadable"));
                         }
@@ -454,7 +454,7 @@ impl ChatDuty {
                             None if prefix_hits.len() > 1 => {
                                 return err_reply(format!("fleet chat: id '{id}' is ambiguous in #{r} — use more of it"));
                             }
-                            None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}")),
+                            None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r} (fleet chat read)")),
                         }
                     }
                 }
@@ -469,7 +469,7 @@ impl ChatDuty {
             .ok()
             .flatten()
         else {
-            return err_reply(format!("fleet chat: no message matches id '{rid}'"));
+            return err_reply(format!("fleet chat: no message matches id '{rid}' (fleet chat read)"));
         };
         if room.starts_with(DM_PREFIX) {
             let aliases = crate::roster::aliases_for(&self.store, &seat);
@@ -604,6 +604,25 @@ impl ChatDuty {
             requested_hold_ms,
             call.deadline.saturating_duration_since(std::time::Instant::now()),
         );
+        if let Some(target) = opt_str(call.request, "idle").map_err(|_| bad())? {
+            let target = target.trim();
+            if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Refusal::with("invalid_request", "chat.wait: idle must name a seat"));
+            }
+            let now = crate::readop::now_epoch_f64() as i64;
+            let canon = crate::roster::resolve_live_seat(&self.store, target, now).unwrap_or_else(|| target.to_owned());
+            if self.seat_side().is_some_and(|s| {
+                let rec = s.record(&canon);
+                !rec.is_empty() && s.hookless(&rec)
+            }) {
+                return Err(Refusal::with(
+                    "not_supported",
+                    format!("chat.wait --idle: {canon} has no turn-end hook; Fleet does not hear when its turn ends"),
+                ));
+            }
+            let out = self.wake.wait_idle(&self.store, &canon, hold_ms, call.deadline)?;
+            return serde_json::to_value(&out).map_err(|e| Refusal::with("internal_error", e.to_string()));
+        }
         let follow = opt_bool(call.request, "follow").map_err(|_| bad())?.unwrap_or(false);
         let client = call.request.get("client");
         let release = client.and_then(|c| c.get("release")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -619,12 +638,14 @@ impl ChatDuty {
         };
         // `--bundle`: a client fact, so a front that does not know it holds nothing back. A follower's Monitor ends it
         // `LEASE_S` after its start: what is held goes out a minute before. One that lives past that has no such end.
+        let fact = |key: &str| client.and_then(|c| c.get(key)).is_some_and(|v| crate::render::truthy(Some(v)));
+        let (hook, inbox) = (fact("hook"), fact("hook") && fact("inbox") && session.is_some());
         let bundle = client.and_then(|c| c.get("bundle")).and_then(Value::as_f64).filter(|every| *every > 0.0).map(|every| {
             let hz = fleetd_infra::proc::clock_ticks().filter(|hz| cfg!(target_os = "linux") && *hz > 0);
             let ends = start.filter(|_| follow).zip(hz).zip(fleetd_infra::proc::host_boot_epoch())
                 .map(|((ticks, hz), boot)| boot + ticks as f64 / hz as f64 + fleetd_seats::wake::waiters::LEASE_S as f64)
                 .filter(|ends| crate::look::epoch_now() < *ends);
-            crate::look::Bundle { every, flush: ends.map(|ends| ends - 60.0) }
+            crate::look::Bundle { every, flush: ends.map(|ends| ends - 60.0), hook, inbox }
         });
         // A wait whose home checkout does not read still arms: refusing it makes the seat deaf, so it falls
         // back to main (the rows addressed to the seat are scanned regardless) and says why in the answer's
@@ -649,6 +670,17 @@ impl ChatDuty {
             seat, session, primary, ambient, follow, kind, token, release, hold_ms,
             pid, start, rings_max: crate::settings::WAIT_RINGS_MAX,
         };
+        if hook {
+            if let Some(why) = self.hook_wait_refusal(&req.seat, req.session.as_deref(), pid) {
+                return Err(Refusal::with("hook_wait_off", why));
+            }
+            // It stands for a day, so without this a cure in it would reach an agent a day late: it goes over to this front's release.
+            if let Some(own) = fleetd_infra::proc::own_release().filter(|own| fact("carries") && req.release.as_ref().is_some_and(|r| r != own)) {
+                let mut over = self.wake.superseded_answer();
+                (over.superseded, over.moved) = (false, Some(own));
+                return serde_json::to_value(&over).map_err(|e| Refusal::with("internal_error", e.to_string()));
+            }
+        }
         if let Some(why) = crate::look::rest_refusal(&self.store, &req.seat, crate::readop::now_epoch_f64()) {
             return Err(Refusal::with("resting", why));
         }
@@ -680,7 +712,7 @@ impl ChatDuty {
             self.wake.note_arm(command, pid, start);
         }
         let mut outcome = self.wake.wait_with_fence(&self.store, &req, call.deadline, Some(self.room_watch()), fence.as_ref(), bundle)?;
-        self.end_wait(&req, armed, &outcome)?;
+        if !inbox || outcome.superseded { self.end_wait(&req, armed, &outcome)?; }
         if let Some(note) = home_note {
             outcome.notes.push(note);
         }
@@ -704,16 +736,34 @@ impl ChatDuty {
     }
 
     /// The seat's own beacon arm (`beaconcensus::own_arm` over its census record), the arm every refusal this door says names.
-    fn own_arm(&self, seat: &str) -> fleetd_seats::wake::waiters::Arm {
+    pub(crate) fn own_arm(&self, seat: &str) -> fleetd_seats::wake::waiters::Arm {
         let record = self.census.as_ref().map(|c| c.seats().record(seat)).unwrap_or_default();
         crate::beaconcensus::own_arm(&self.settings, &record, seat)
     }
 
-    /// A `--follow` wait for a seat whose own beacon (`beaconcensus::seat_arm`: `beacons.arm_recipes` by its family, then its harness) is a one-shot: the refusal, naming the seat's recipe; None when the seat's recipe follows (the Claude Code harnesses'), or no census is bound, or its record names no family or harness.
+    /// Why the wait of fleet's own hook is none of `seat`'s, asked at each call, so a name taken out of `chat.hook_wait` ends
+    /// it: the setting leaves the seat out, its program is not Claude Code or has no window, or a run of Claude Code that the
+    /// seat started inside its own session asks, whose wait would end the seat's.
+    fn hook_wait_refusal(&self, seat: &str, session: Option<&str>, pid: Option<u64>) -> Option<String> {
+        let record = self.census.as_ref().map(|c| c.seats().record(seat)).unwrap_or_default();
+        let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+        if !crate::beaconcensus::own_arm(&self.settings, &record, seat).by_hook || fleetd_seats::recipe::fleet_wakes(harness, Some(&record)) {
+            return Some(format!("fleet chat wait --hook for {seat}: {} leaves it out, or its program is not Claude Code in a window", fleetd_seats::wake::waiters::HOOK_WAIT_KEY));
+        }
+        fleetd_seats::nested::nested_run(&record, session.unwrap_or(""), pid.and_then(|p| u32::try_from(p).ok()))
+            .then(|| format!("fleet chat wait --hook for {seat}: this run is not the seat's own session"))
+    }
+
+    /// A `--follow` wait for a seat whose program does not stream its rows: only Claude Code holds a follower through its Monitor, so a seat of any other named program is refused, the refusal naming the seat's own one-shot arm; None when the seat's program is Claude Code's, no census is bound, or its record names no family or harness.
     pub fn follow_refusal(&self, seat: &str) -> Option<String> {
         let record = self.census.as_ref()?.seats().record(seat);
-        let arm = crate::beaconcensus::seat_arm(&self.settings, &record, seat)?;
-        (!arm.warm).then(|| format!(
+        let names = fleetd_seats::recipe::arm_names(&record);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if names.is_empty() || fleetd_seats::wake::waiters::claude_program(&names) {
+            return None;
+        }
+        let arm = crate::beaconcensus::own_arm(&self.settings, &record, seat);
+        Some(format!(
             "fleet chat wait --follow for {seat}: {}. Arm `{}` as a background task instead (it exits to wake you, so arm it again after each wake); a follower already running stops with `fleet chat wait --down --seat {seat}`.",
             crate::beaconcensus::follow_not_this_seats_beacon(seat, &arm.command), arm.command
         ))
@@ -783,6 +833,14 @@ impl ChatDuty {
         let ring = req_str(call.request, "ring")?;
         let agy = self.seat_side().is_some_and(|s| fleetd_seats::recipe::arm_names(&s.record(&seat)).iter().any(|n| n == "agy"));
         let (store, wake) = (self.store_for(call), &self.wake);
+        // The waiting process wrote the ring into its session's inbox, and the prompt that shows it has not come yet.
+        if crate::render::truthy(call.request.get("sent")) {
+            let session = req_str(call.request, "session")?;
+            crate::boundary::takes_off(&store, &seat, session);
+            let turn_runs = crate::look::inbox_waits(&store, session, crate::look::epoch_now());
+            wake.on_its_way(&seat, ring, turn_runs);
+            return Ok(json!({ "turn_runs": turn_runs }));
+        }
         let moved = if agy { wake.rung_handed(&store, &seat, ring, true) } else { wake.rung(&store, &seat, ring) }.map_err(map_err)?;
         Ok(json!({ "moved": moved, "ring": ring }))
     }

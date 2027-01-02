@@ -130,7 +130,7 @@ impl Estate {
 /// The wall door's seams with no lane, no ticket and no waker; its own pages go nowhere.
 fn seams<T>(f: impl FnOnce(&Seams<'_>) -> T) -> T {
     let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
-    f(&Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None })
+    f(&Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None, page: None })
 }
 
 fn ahead() -> f64 { (record::now_epoch() + 7200.0).floor() }

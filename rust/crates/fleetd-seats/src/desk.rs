@@ -95,6 +95,7 @@ pub(crate) struct Ask<'a> {
     pub settings: &'a Map<String, Value>,
     pub global_dir: &'a Path,
     pub seat: &'a str,
+    pub same_seat: &'a dyn Fn(&str) -> bool,
     pub record: &'a Map<String, Value>,
     /// The folder the seat runs in.
     pub path: &'a Path,
@@ -723,7 +724,7 @@ impl Proc {
 /// cannot touch the home ([Proc::touches]), and the shells that only wait above one of those. For a seat that asks itself
 /// nothing of its own is work. Anything else is, a helper's harness too. A process whose folder this user may not read is
 /// not seen.
-fn worker(proc_root: &Path, top: &Path, seat: &str, harness: &Harness, asked: bool, clean: bool) -> Result<(Option<String>, usize), String> {
+fn worker(proc_root: &Path, top: &Path, same_seat: &dyn Fn(&str) -> bool, harness: &Harness, asked: bool, clean: bool) -> Result<(Option<(String, bool)>, usize), String> {
     let mains = &harness.mains;
     let mut here = Vec::new();
     for entry in fs::read_dir(proc_root).map_err(|e| format!("the processes did not read ({e})"))?.flatten() {
@@ -734,8 +735,7 @@ fn worker(proc_root: &Path, top: &Path, seat: &str, harness: &Harness, asked: bo
     }
     let servers: Vec<(i32, u64)> = here.iter().filter(|p| mains.contains(&p.pid)).map(|p| (p.session, p.start)).collect();
     let beside = |p: &Proc| p.session != 0 && servers.iter().any(|(session, start)| p.session == *session && (*start..=start + SERVERS_TICKS).contains(&p.start));
-    // Its own by name, or with no name below its harness, as a tool server started with an empty environment is.
-    let mut own: BTreeSet<i32> = here.iter().filter(|p| p.whose.as_deref() == Some(seat)).map(|p| p.pid).collect();
+    let mut own: BTreeSet<i32> = here.iter().filter(|p| p.whose.as_deref().is_some_and(same_seat)).map(|p| p.pid).collect();
     loop {
         let below: Vec<i32> = here.iter().filter(|p| p.whose.is_none() && !own.contains(&p.pid) && (mains.contains(&p.ppid) || (own.contains(&p.ppid) && !mains.is_empty()))).map(|p| p.pid).collect();
         if below.is_empty() { break; }
@@ -756,7 +756,7 @@ fn worker(proc_root: &Path, top: &Path, seat: &str, harness: &Harness, asked: bo
         waits.extend(above);
     }
     let work = here.iter().find(|p| !waits.contains(&p.pid) && !p.comm.starts_with("fleetd") && !p.idle_shell())
-        .map(|p| format!("{BUSY} (pid {}, {}{})", p.pid, p.comm, p.whose.as_ref().map(|w| format!(" of {w}")).unwrap_or_default()));
+        .map(|p| (format!("{BUSY} (pid {}, {}{})", p.pid, p.comm, p.whose.as_ref().map(|w| format!(" of {w}")).unwrap_or_default()), own.contains(&p.pid)));
     Ok((work, own.iter().filter(|pid| !quiet.contains(pid)).count()))
 }
 
@@ -1329,10 +1329,10 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
         if let Some(other) = (a.shared)(&h.path)? { return Err(format!("{other} lives in it too")); }
         let (settled, harness) = (Instant::now() + SETTLE, (a.harness)());
         loop {
-            let (work, own) = worker(a.proc_root, top, a.seat, &harness, a.when == When::Asked, clean)?;
+            let (work, own) = worker(a.proc_root, top, a.same_seat, &harness, a.when == When::Asked, clean)?;
             h.own.set(own);
-            let Some(why) = work else { return Ok(()) };
-            if a.when != When::Start || !why.contains(&format!(" of {})", a.seat)) || Instant::now() >= settled { return Err(why); }
+            let Some((why, is_own)) = work else { return Ok(()) };
+            if a.when != When::Start || !is_own || Instant::now() >= settled { return Err(why); }
             std::thread::sleep(LOCK_POLL);
         }
     };
@@ -1481,7 +1481,6 @@ mod back_tests {
         let _ = fs::remove_dir_all(&top);
     }
 
-    /// danger: stuck: live fleetd-front spawns 11 git/min in fleetd-seats/src/desk.rs:174; checking an
     /// already-current desk (waiting + dry refresh) must resolve refs/dirs/merge-base with 0 desk git spawns.
     #[test]
     fn desk_waiting_and_dry_refresh_when_current_spawn_zero_git() {
@@ -1506,6 +1505,7 @@ mod back_tests {
             settings: &settings,
             global_dir: &top,
             seat: "test-seat",
+            same_seat: &|n| n == "test-seat",
             record: &record,
             path: &top,
             proc_root: Path::new("/proc"),
@@ -1607,6 +1607,7 @@ mod back_tests {
                 settings: &self.settings,
                 global_dir: &self.global,
                 seat: "s1",
+                same_seat: &|n| n == "s1",
                 record: &self.record,
                 path: &self.home,
                 proc_root,
@@ -1647,7 +1648,7 @@ mod back_tests {
     fn old_staged_merge_with_mm_is_saved_with_both_parents_verified_and_moved() {
         let d = MiniDesk::new("old-merge", 5);
         let (head, side) = d.make_staged_merge(48 * 3600, 25 * 3600, true);
-        // Mirror fleet-demobc-codex's real desk: ORIG_HEAD + 4 MM entries + 2 intent-to-add (`git add -N`) entries.
+        // Mirror fleet-democc-codex's real desk: ORIG_HEAD + 4 MM entries + 2 intent-to-add (`git add -N`) entries.
         fs::write(d.git_dir.join("ORIG_HEAD"), format!("{head}\n")).unwrap();
         for n in 1..=3 {
             let f = format!("mm{n}.txt");
@@ -1870,7 +1871,7 @@ mod back_tests {
         let body = run(&d.home, &["log", "-1", "--format=%B", &branch]);
         assert!(body.contains(&format!("\n\n{}", custom_msg.trim_end())), "MERGE_MSG must be preserved verbatim locally:\n{body}");
 
-        // Adapted from @fleet-demobc-codex's desk-msg.patch: a fresh handwritten MERGE_MSG with MM edits never vanishes.
+        // Adapted from @fleet-democc-codex's desk-msg.patch: a fresh handwritten MERGE_MSG with MM edits never vanishes.
         let d2 = MiniDesk::new("unique-note", 5);
         d2.make_staged_merge(48 * 3600, 25 * 3600, true);
         let unique = "handwritten conflict rationale 12346-ABC";
@@ -1944,5 +1945,47 @@ mod back_tests {
         assert!(said_rel.line.contains("it stands on branch lane/x"), "{}", said_rel.line);
         let got_wait = waiting(&old_rel.settings, "s1", &old_rel.record, &old_rel.home, until).unwrap();
         assert!(got_wait.as_ref().is_some_and(|w| w.behind == 1 && w.why.as_deref() == Some("it stands on branch lane/x")), "25h-old desk must be reported by waiting() with branch reason: {got_wait:?}");
+    }
+
+    #[test]
+    fn renamed_seat_pre_rename_env_does_not_self_block_desk_refresh() {
+        let d = MiniDesk::new("renamed-worker", 5);
+        run(&d.home, &["checkout", "-q", "--detach"]);
+        let proc_root = d.root.join("proc");
+        let outside_script = d.root.join("asked.py");
+        fs::write(&outside_script, "# waiter\n").unwrap();
+        let script = outside_script.to_string_lossy().into_owned();
+        // Child python3 waiter (ppid=6002) under bash (pid=6002, ppid=6001) under harness (pid=6001), all carrying old name.
+        fake_proc(&proc_root, 6001, &d.home, "claude", &["claude"], "old-name", None);
+        fake_proc(&proc_root, 6002, &d.home, "bash", &["bash", "-c", "python3 asked.py"], "old-name", None);
+        fs::write(proc_root.join("6002/stat"), "6002 (bash) S 6001 6002 6002 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 10\n").unwrap();
+        fake_proc(&proc_root, 6003, &d.home, "python3", &["python3", "-I", &script], "old-name", None);
+        fs::write(proc_root.join("6003/stat"), "6003 (python3) S 6002 6002 6002 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 10\n").unwrap();
+
+        let harness = Harness { mains: vec![6001], helpers: vec![] };
+        // Without rename recognition (same_seat only matches current name), the old-name bash self-blocks.
+        let (blocked, _) = worker(&proc_root, &d.home, &|n| n == "new-name", &harness, false, true).unwrap();
+        assert!(blocked.as_ref().is_some_and(|(w, is_own)| w.contains("of old-name") && !is_own), "{blocked:?}");
+
+        // With rename recognition (same_seat matches current or prior name), Release is unblocked.
+        let same = |n: &str| n == "new-name" || n == "old-name";
+        let (clear, _) = worker(&proc_root, &d.home, &same, &harness, false, true).unwrap();
+        assert_eq!(clear, None, "renamed seat's own outside waiter must not block Release");
+
+        // An actual working command (cargo with an open file in the home, started well after the harness) of the
+        // renamed seat STILL blocks Release (with is_own=true), and is excused on Asked (manual fleet seat refresh).
+        let open_in_home = d.home.join("a.txt");
+        fake_proc(&proc_root, 6004, &d.home, "cargo", &["cargo", "test"], "old-name", Some((&open_in_home, true)));
+        fs::write(proc_root.join("6004/stat"), "6004 (cargo) S 6001 6004 6004 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 10000 0 0\n").unwrap();
+        let (rel_busy, _) = worker(&proc_root, &d.home, &same, &harness, false, true).unwrap();
+        assert!(rel_busy.as_ref().is_some_and(|(w, is_own)| w.contains("cargo of old-name") && *is_own), "{rel_busy:?}");
+        let (asked_ok, _) = worker(&proc_root, &d.home, &same, &harness, true, true).unwrap();
+        assert_eq!(asked_ok, None, "manual fleet seat refresh must excuse renamed seat's own process");
+
+        // A truly different seat's process still blocks both Release and Asked (with is_own=false).
+        fake_proc(&proc_root, 6005, &d.home, "python3", &["python3", "-I", &script], "other-seat", None);
+        fs::write(proc_root.join("6005/stat"), "6005 (python3) S 1 6005 6005 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 10000 0 0\n").unwrap();
+        let (other_asked, _) = worker(&proc_root, &d.home, &same, &harness, true, true).unwrap();
+        assert!(other_asked.as_ref().is_some_and(|(w, is_own)| w.contains("of other-seat") && !is_own), "{other_asked:?}");
     }
 }

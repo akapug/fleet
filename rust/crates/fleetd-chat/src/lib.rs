@@ -58,6 +58,7 @@ pub mod nativejoin;
 pub mod needs_act;
 pub mod owedasks;
 pub mod owner_cards;
+pub mod hiscomputers;
 pub mod owneraway;
 pub mod ownerclock;
 mod owedindex;
@@ -108,6 +109,7 @@ pub mod viewer;
 pub mod wait;
 pub mod wake;
 pub mod wordre;
+pub mod whereheis;
 pub mod whose;
 
 pub use ackop_cache::withdrawn as owner_words_withdrawn;

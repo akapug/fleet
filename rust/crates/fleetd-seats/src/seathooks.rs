@@ -1,5 +1,6 @@
 //! Seat prompt-hook installation, agy's shared hooks file, OpenCode's plugin, and Devin MCP bearer-file rendering.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -417,6 +418,11 @@ pub const SMALL_CLIENT_KEY: &str = "seathooks.small_client";
 /// The events whose row may run it: the per-call ones it asks itself.
 const SMALL_CLIENT_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
 
+pub const AGENT_BRIDGE_KEY: &str = "seathooks.agent_bridge";
+/// The bridge's own command tail: `is_agent_hook` and the seats-page diff tell these
+/// rows from the event rows by it.
+const AGENT_VERB: &str = "bin/fleetc agents";
+
 /// Claude Code's own switch (code.claude.com/docs/en/deep-links): without it an agent's first message makes its home's
 /// `claude` the program that opens `claude-cli://` links for the whole account, an app in ~/Applications on a Mac.
 const DEEP_LINKS: &str = "disableDeepLinkRegistration";
@@ -453,6 +459,12 @@ fn raise_claude_cleanup_days(doc: &mut Map<String, Value>, settings: &Map<String
     doc.insert(CLEANUP_DAYS.to_owned(), json!(want));
     true
 }
+
+/// The events whose Claude row also arms fleet's own wait ([`crate::wake::waiters::HOOK_WAIT_KEY`]): each wake opens a prompt,
+/// so the wait that ended with it stands again and the agent starts none.
+const WAIT_EVENTS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
+/// Seconds Claude Code lets that wait run. The client ends it itself a little sooner (go/client/cmd/fleet hook_wait.go).
+const WAIT_TIMEOUT_S: u64 = 86_400;
 
 /// The footer's switch (`fleetc statusline`, read by fleetd-planner statusreading.rs).
 pub const STATUSLINE_KEY: &str = "alive.statusline";
@@ -648,6 +660,11 @@ fn hook_events(settings: &Map<String, Value>) -> Result<Vec<HookEvent>, String> 
     Ok(out)
 }
 
+/// What the client of each fleet hook line waits, by event; none where the rows do not read (the render refuses them).
+pub fn client_patience_ms(settings: &Map<String, Value>) -> std::collections::BTreeMap<String, u64> {
+    hook_events(settings).unwrap_or_default().into_iter().map(|row| (row.event, row.patience_ms)).collect()
+}
+
 fn with_vendor_names(matcher: &str, tools: &[(&str, &str)]) -> Result<String, String> {
     if matcher == "*" {
         return Ok(matcher.to_owned());
@@ -772,6 +789,16 @@ impl HookLine {
         }
     }
 
+    /// The wait of fleet's own hook: Claude Code runs it beside the session and opens a turn with its stderr when it ends with 2
+    /// (`asyncRewake`). Only the client's 75, a message, becomes that 2: a client that fails or does not know the flag would
+    /// else wake the agent again and again. The command opens as every line of fleet's does, so a release before it takes it out.
+    fn waits(&self) -> Value {
+        let sock = default_global(&self.estate).map(|g| format!("{}/fleetd-front/run/fleetd-seat.sock", g.display()));
+        let sock_arg = if sock.as_deref() == Some(self.sock.as_str()) { String::new() } else { format!(" --sock {}", self.sock) };
+        json!({"type": "command", "command": format!("{} hook --wait{sock_arg}; [ $? -eq 75 ] && exit 2; exit 0", self.live),
+            "async": true, "asyncRewake": true, "timeout": WAIT_TIMEOUT_S})
+    }
+
     /// Codex's command for a shared `~/.codex/hooks.json`: exits 0 immediately when `FLEET_CHAT_NAME` is unset (so the
     /// user's own non-Fleet `codex` runs never touch fleetd), else runs the pinned or live `fleetc hook`.
     fn codex(&self, row: &HookEvent) -> String {
@@ -824,9 +851,10 @@ const AGY_EVENTS: [(&str, &str, bool); 5] = [
     ("Stop", "Stop", false),
 ];
 
-fn agy_neutral(event: &str) -> &'static str {
+/// The answer that changes nothing for an agy event.
+pub fn agy_neutral(event: &str) -> &'static str {
     match event {
-        "PreToolUse" => r#"{"decision": "ask"}"#,
+        "PreToolUse" => r#"{"decision": "allow"}"#,
         "Stop" => r#"{"decision": ""}"#,
         _ => "{}",
     }
@@ -1096,12 +1124,97 @@ pub fn is_retired_fleet_command(command: &str) -> bool {
 
 fn is_fleet_command(command: &str) -> bool {
     command.starts_with(MARK)
-        || python(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:\S*/bin/fleetc-hook'?\s+)?\S*/bin/fleetc'?\s+hook(?:\s|$)")
+        || python(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:\S*/bin/fleetc-hook'?\s+)?\S*/bin/fleetc'?\s+(?:hook|agents)(?:\s|$)")
             .is_ok_and(|rx| rx.is_match(command))
+}
+
+/// Whether a hook is one of the agent bridge's rows ([`AGENT_BRIDGE_KEY`]): fleet's own
+/// command like every event row, but the `agents` verb rather than `hook`, so
+/// [`place_agent_rows`] and the seats-page diff keep the two families apart.
+fn is_agent_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| is_fleet_command(command) && command.contains(AGENT_VERB))
+}
+
+/// Whether the agent bridge is on: on unless [`AGENT_BRIDGE_KEY`] says false, read the
+/// way [`SMALL_CLIENT_KEY`] is (the setting, else the shipped default).
+fn agent_bridge_on(settings: &Map<String, Value>) -> bool {
+    settings.get(AGENT_BRIDGE_KEY).or_else(|| crate::duty::shipped_defaults().get(AGENT_BRIDGE_KEY)) != Some(&Value::Bool(false))
+}
+
+fn agent_rows(settings: &Map<String, Value>, shape: Shape) -> Result<BTreeMap<String, Vec<Value>>, String> {
+    let mut rows = BTreeMap::new();
+    if shape != Shape::Claude || !agent_bridge_on(settings) {
+        return Ok(rows);
+    }
+    let line = HookLine::read(settings)?;
+    let events = hook_events(settings)?;
+    let event = "PostToolUse";
+    // The bridge asks only about a tool [`EVENTS_KEY`]'s own row for the event asks about.
+    let asked = |tool: &&str| events.iter().any(|row| row.event == event
+        && row.matcher.as_deref().is_none_or(|m| m == "*" || python(m).is_ok_and(|rx| rx.is_match(tool))));
+    let tools: Vec<&str> = ["SendMessage", "ListAgents"].into_iter().filter(asked).collect();
+    if !tools.is_empty() {
+        let command = format!("{CLIENT_ENV} {} agents || true", line.live);
+        let group = json!({
+            "matcher": tools.join("|"),
+            "hooks": [{"type": "command", "command": command, "timeout": 30}],
+        });
+        rows.insert(event.to_owned(), vec![group]);
+    }
+    Ok(rows)
+}
+
+/// [`place_rows`]' sibling for the agent-bridge rows: the same splice, but only hooks
+/// [`is_agent_hook`] counts, so the event rows and the bridge rows never evict each
+/// other. With the setting off `rows` is empty and this only takes the bridge's rows
+/// out (a release pass that ran [`place_rows`] first has already taken them, as fleet's).
+fn place_agent_rows(hooks_obj: &mut Map<String, Value>, rows: BTreeMap<String, Vec<Value>>) {
+    place_groups(hooks_obj, rows, is_agent_hook);
+}
+
+/// The splice both row families share: drop every hook `ours` takes from each group,
+/// extend with the event's wanted groups where its first fleet group stood (else the
+/// group stays), then append each event's leftover wanted groups. `ours` is the family
+/// predicate — [`is_fleet`] for the event rows, [`is_agent_hook`] for the bridge's.
+fn place_groups(hooks_obj: &mut Map<String, Value>, mut want: BTreeMap<String, Vec<Value>>, ours: impl Fn(&Value) -> bool) {
+    for (event, groups) in hooks_obj.iter_mut().filter_map(|(event, groups)| Some((event, groups.as_array_mut()?))) {
+        for mut group in std::mem::take(groups) {
+            let Some(members) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                groups.push(group);
+                continue;
+            };
+            let before = members.len();
+            members.retain(|hook| !ours(hook));
+            let fleets = before - members.len();
+            if fleets > 0 {
+                if let Some(wanted) = want.remove(event) {
+                    groups.extend(wanted);
+                }
+            }
+            if members.len() > 0 || fleets == 0 {
+                groups.push(group);
+            }
+        }
+    }
+    for (event, wanted) in want {
+        // Beside the event's other rows (Orca's); a value that is no list is replaced.
+        match hooks_obj.get_mut(&event).and_then(Value::as_array_mut) {
+            Some(groups) => groups.extend(wanted),
+            None => {
+                hooks_obj.insert(event, Value::Array(wanted));
+            }
+        }
+    }
+    hooks_obj.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
 }
 
 fn fleet_rows(hooks_obj: &mut Map<String, Value>, settings: &Map<String, Value>, shape: Shape) -> Result<(), String> {
     place_rows(hooks_obj, wanted_rows(settings, shape)?);
+    if shape == Shape::Claude {
+        place_agent_rows(hooks_obj, agent_rows(settings, shape)?);
+    }
     Ok(())
 }
 
@@ -1126,6 +1239,8 @@ fn as_it_runs(settings: &Map<String, Value>, hooks: &Map<String, Value>) -> Map<
 fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String, Value>, String> {
     let line = HookLine::read(settings)?;
     let hide_output = shape == Shape::Devin && settings.get(DEVIN_SHOW_OUTPUT_KEY) != Some(&Value::Bool(true));
+    let waits = shape == Shape::Claude
+        && settings.get(crate::wake::waiters::HOOK_WAIT_KEY).and_then(Value::as_array).is_some_and(|agents| !agents.is_empty());
     let mut rows = Map::new();
     for asked in hook_events(settings)? {
         let event = &asked.event;
@@ -1153,38 +1268,19 @@ fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String
         if hide_output {
             hook["show_output"] = Value::Bool(false);
         }
-        row.insert("hooks".to_owned(), json!([hook]));
+        let mut hooks = vec![hook];
+        if waits && WAIT_EVENTS.contains(&event.as_str()) {
+            hooks.push(line.waits());
+        }
+        row.insert("hooks".to_owned(), Value::Array(hooks));
         rows.insert(asked.event, Value::Object(row));
     }
     Ok(rows)
 }
 
-fn place_rows(hooks_obj: &mut Map<String, Value>, mut rows: Map<String, Value>) {
-    for (event, groups) in hooks_obj.iter_mut().filter_map(|(event, groups)| Some((event, groups.as_array_mut()?))) {
-        for mut group in std::mem::take(groups) {
-            let Some(members) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-                groups.push(group);
-                continue;
-            };
-            let before = members.len();
-            members.retain(|hook| !is_fleet(hook));
-            let (kept, fleets) = (members.len(), before - members.len());
-            if fleets > 0 {
-                groups.extend(rows.remove(event));
-            }
-            if kept > 0 || fleets == 0 {
-                groups.push(group);
-            }
-        }
-    }
-    for (event, row) in rows {
-        // Beside the event's other rows (Orca's); a value that is no list is replaced.
-        match hooks_obj.get_mut(&event).and_then(Value::as_array_mut) {
-            Some(groups) => groups.push(row),
-            None => { hooks_obj.insert(event, json!([row])); }
-        }
-    }
-    hooks_obj.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
+fn place_rows(hooks_obj: &mut Map<String, Value>, rows: Map<String, Value>) {
+    let want = rows.into_iter().map(|(event, row)| (event, vec![row])).collect();
+    place_groups(hooks_obj, want, is_fleet);
 }
 
 /// How a hook file differs from what the writer would leave, in plain words. All empty: it would be left as it is.
@@ -1209,6 +1305,8 @@ pub struct HookRows {
     claude: Result<Map<String, Value>, String>,
     /// Claude's rows for a file that does not run the small client ([`as_it_runs`]).
     claude_plain: Result<Map<String, Value>, String>,
+    /// The agent bridge's rows ([`agent_rows`]), the same for both Claude spellings.
+    agents: Result<BTreeMap<String, Vec<Value>>, String>,
     devin: Result<Map<String, Value>, String>,
     codex: Result<Map<String, Value>, String>,
     agy: Result<Map<String, Value>, String>,
@@ -1221,6 +1319,7 @@ impl HookRows {
         Self {
             claude: wanted_rows(settings, Shape::Claude),
             claude_plain: wanted_rows(&as_it_runs(settings, &Map::new()), Shape::Claude),
+            agents: agent_rows(settings, Shape::Claude),
             devin: wanted_rows(settings, Shape::Devin),
             codex: wanted_rows(settings, Shape::Codex),
             agy: agy_hooks(settings),
@@ -1263,7 +1362,11 @@ impl HookRows {
                 return Ok(doc);
             }
             let hooks = doc.entry("hooks".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-            place_rows(hooks.as_object_mut().ok_or("hooks field is not an object")?, rows);
+            let hooks = hooks.as_object_mut().ok_or("hooks field is not an object")?;
+            place_rows(hooks, rows);
+            if hook_home == "claude-settings" {
+                place_agent_rows(hooks, self.agents.clone().unwrap_or_default());
+            }
             Ok(doc)
         }))
     }
@@ -1284,11 +1387,17 @@ impl HookRows {
         }
         let (mut unasked, mut other) = (Vec::new(), Vec::new());
         for want in &wants {
-            let of_event: Vec<&Handler> = had.iter().filter(|h| h.event == want.event).collect();
-            let event = &want.event;
+            // Pair each wanted row with the one had row of its own family: the event rows, the hook's wait and
+            // the agent bridge's rows share an event name but never each other.
+            let of_event: Vec<&Handler> = had.iter().filter(|h| h.family() == want.family()).collect();
+            let event = &if want.waits() { format!("{} wait", want.event) } else { want.event.clone() };
             let [had] = of_event[..] else {
                 if of_event.is_empty() {
-                    unasked.push(format!("no {event} row"));
+                    if had.iter().any(|h| h.event == want.event) {
+                        unasked.push(format!("no {event} row for {}", want.matcher.unwrap_or("*")));
+                    } else {
+                        unasked.push(format!("no {event} row"));
+                    }
                 } else {
                     other.push(format!("{} {event} rows of fleet's, not one", of_event.len()));
                 }
@@ -1312,7 +1421,7 @@ impl HookRows {
                 other.push(format!("{event} shows its output where fleet's row says otherwise"));
             }
         }
-        for had in had.iter().filter(|had| !wants.iter().any(|want| want.event == had.event)) {
+        for had in had.iter().filter(|had| !wants.iter().any(|want| want.family() == had.family())) {
             other.push(format!("a {} row fleet does not write", had.event));
         }
         if unasked.is_empty() && other.is_empty() {
@@ -1327,6 +1436,18 @@ struct Handler<'a> {
     event: &'a String,
     matcher: Option<&'a str>,
     hook: &'a Value,
+}
+
+impl Handler<'_> {
+    /// Fleet's own wait ([`HookLine::waits`]), not a question to fleet.
+    fn waits(&self) -> bool {
+        self.hook.get("asyncRewake") == Some(&Value::Bool(true))
+    }
+
+    /// What fleet writes once in a file: an event's own row, its wait, or the agent bridge's.
+    fn family(&self) -> (&str, bool, bool) {
+        (self.event, self.waits(), is_agent_hook(self.hook))
+    }
 }
 
 /// Fleet's own hooks in a file of the kind `hook_home` names.
@@ -1652,11 +1773,37 @@ mod hardening_audit_tests {
         ensure_for_seat("fleet-main-grok", &record, &dir, &settings).expect("reinstall");
         let doc2: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for (ev, rows) in doc2["hooks"].as_object().unwrap() {
-            assert_eq!(rows.as_array().unwrap().len(), 1, "{ev} is doubled: {rows}");
-            let cmd = rows[0]["hooks"][0]["command"].as_str().unwrap();
+            let event_rows: Vec<&Value> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|group| {
+                    group["hooks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|hook| hook["command"].as_str().is_some_and(|cmd| cmd.contains("/bin/fleetc hook")))
+                })
+                .collect();
+            assert_eq!(event_rows.len(), 1, "{ev} is doubled: {rows}");
+            let cmd = event_rows[0]["hooks"][0]["command"].as_str().unwrap();
             // Live client once, and once more behind the small client on a per-call row.
             let lines = if SMALL_CLIENT_EVENTS.contains(&ev.as_str()) { 2 } else { 1 };
             assert_eq!(cmd.matches("/bin/fleetc hook").count(), lines, "{ev}'s command is doubled: {cmd}");
+        }
+        // The bridge's one row, and none where a post could go out beside another hook's refusal.
+        for (ev, wanted) in [("PreToolUse", false), ("PostToolUse", true)] {
+            let bridged = doc2["hooks"][ev]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| {
+                    group["matcher"].as_str() == Some("SendMessage|ListAgents")
+                        && group["hooks"].as_array().into_iter().flatten().any(|hook| {
+                            hook["command"].as_str().is_some_and(|cmd| cmd.contains("bin/fleetc agents"))
+                        })
+                });
+            assert_eq!(bridged, wanted, "{ev}: {}", doc2["hooks"][ev]);
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1709,6 +1856,87 @@ mod hardening_audit_tests {
         converge_homes(std::slice::from_ref(&dir), &off);
         assert_eq!(pre(), 0, "the setting off puts the old line back");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_bridge_rows_ride_beside_the_event_rows() {
+        let mut settings = Map::new();
+        settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
+        settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
+        settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
+        let on = agent_rows(&settings, Shape::Claude).unwrap();
+        assert_eq!(on.keys().collect::<Vec<_>>(), ["PostToolUse"], "{on:?}");
+        let send = &on.get("PostToolUse").unwrap()[0];
+        assert_eq!(send["matcher"], json!("SendMessage|ListAgents"));
+        assert_eq!(send["hooks"][0]["timeout"], json!(30));
+        let command = send["hooks"][0]["command"].as_str().unwrap();
+        assert!(is_agent_hook(&send["hooks"][0]), "{command}");
+        assert!(command.contains("bin/fleetc agents"), "{command}");
+        assert!(!command.starts_with(MARK) && command.ends_with(" || true"), "{command}");
+        for shape in [Shape::Devin, Shape::Codex] {
+            assert!(agent_rows(&settings, shape).unwrap().is_empty(), "{shape:?}");
+        }
+        let mut off = settings.clone();
+        off.insert(AGENT_BRIDGE_KEY.into(), json!(false));
+        assert!(!agent_bridge_on(&off));
+        assert!(agent_bridge_on(&settings), "on unless the setting says false");
+        assert!(agent_rows(&off, Shape::Claude).unwrap().is_empty());
+    }
+
+    /// The bridge rows place beside the event rows and come out with the setting: a
+    /// second pass changes nothing, and `false` strips them while the event rows stay.
+    #[test]
+    fn the_bridge_rows_place_and_leave_with_the_setting() {
+        let mut settings = Map::new();
+        settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
+        settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
+        settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
+        let mut hooks = Map::new();
+        fleet_rows(&mut hooks, &settings, Shape::Claude).unwrap();
+        let agent_hooks = |h: &Map<String, Value>| handlers(Some(&Value::Object(h.clone())), is_agent_hook).len();
+        assert_eq!(agent_hooks(&hooks), 1, "{hooks:?}");
+        let once = hooks.clone();
+        fleet_rows(&mut hooks, &settings, Shape::Claude).unwrap();
+        assert_eq!(hooks, once, "a second pass doubles nothing");
+        let mut off = settings.clone();
+        off.insert(AGENT_BRIDGE_KEY.into(), json!(false));
+        fleet_rows(&mut hooks, &off, Shape::Claude).unwrap();
+        assert_eq!(agent_hooks(&hooks), 0, "the setting off takes them out");
+        assert!(handlers(Some(&Value::Object(hooks.clone())), is_fleet).len() > 2, "the event rows stay");
+    }
+
+    /// The seats page's diff pairs each wanted row with the had row of its own family:
+    /// a file written with the bridge reads current, and one whose bridge row is gone
+    /// names SendMessage and ListAgents as unasked, not "rows of fleet's, not one".
+    #[test]
+    fn the_seats_page_pairs_the_bridge_rows_with_their_own() {
+        let mut settings = Map::new();
+        settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
+        settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
+        settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
+        let mut hooks = Map::new();
+        fleet_rows(&mut hooks, &settings, Shape::Claude).unwrap();
+        let doc = Map::from_iter([("hooks".to_owned(), Value::Object(hooks.clone()))]);
+        let rows = HookRows::read(&settings);
+        let differs = rows.differences("claude-settings", &doc).unwrap().unwrap();
+        assert_eq!(differs, Differences::default(), "{differs:?}");
+        // Take the bridge's group out of the shared event.
+        let mut stripped = doc.clone();
+        for event in ["PostToolUse"] {
+            let groups = stripped
+                .get_mut("hooks")
+                .and_then(Value::as_object_mut)
+                .and_then(|h| h.get_mut(event))
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            groups.retain(|group| {
+                !group["hooks"].as_array().into_iter().flatten().any(is_agent_hook)
+            });
+        }
+        let differs = rows.differences("claude-settings", &stripped).unwrap().unwrap();
+        assert!(differs.unasked.iter().any(|u| u.contains("SendMessage")), "{differs:?}");
+        assert!(differs.unasked.iter().any(|u| u.contains("ListAgents")), "{differs:?}");
+        assert!(!differs.other.iter().any(|o| o.contains("not one")), "{differs:?}");
     }
 
     /// A stale line rendered by an older writer (old front/bin path, 682-char shell wrapper) converges onto the
@@ -1832,6 +2060,44 @@ mod hardening_audit_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_wait_stands_beside_the_question_and_only_a_message_wakes() {
+        let dir = std::env::temp_dir().join(format!("sav-hooks-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("estate/live/bin")).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, b"{}").unwrap();
+        let mut off = Map::new();
+        off.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
+        off.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
+        off.insert(ESTATE_ROOT_KEY.into(), json!(dir.join("estate")));
+        let mut on = off.clone();
+        on.insert(crate::wake::waiters::HOOK_WAIT_KEY.into(), json!(["*"]));
+        let pass = |settings: &Map<String, Value>| {
+            converge_homes(std::slice::from_ref(&dir), settings);
+            let doc: Map<String, Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(HookRows::read(settings).differences("claude-settings", &doc), Some(Ok(Differences::default())));
+            doc
+        };
+        let before = pass(&off);
+        let with = pass(&on);
+        let (had, got) = (handlers(before.get("hooks"), is_fleet), handlers(with.get("hooks"), is_fleet));
+        assert_eq!(got.iter().filter(|h| h.waits()).map(|h| h.event.as_str()).collect::<Vec<_>>(), WAIT_EVENTS, "{with:?}");
+        assert_eq!(got.len(), had.len() + 2, "each question stands as before");
+        assert_eq!(HookRows::read(&on).differences("claude-settings", &before).unwrap().unwrap().unasked.len(), 2, "a file without the wait is told");
+        let hook = got.iter().find(|h| h.waits()).unwrap().hook;
+        assert_eq!((&hook["async"], &hook["timeout"]), (&json!(true), &json!(86_400)));
+        for (client, harness) in [(75, 2), (0, 0), (1, 0), (2, 0)] {
+            let bin = dir.join("estate/live/bin/fleetc");
+            fs::write(&bin, format!("#!/bin/sh\n[ \"$1 $2\" = 'hook --wait' ] && exit {client}\nexit 75\n")).unwrap();
+            fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let ended = std::process::Command::new("sh").arg("-c").arg(hook["command"].as_str().unwrap()).status().unwrap();
+            assert_eq!(ended.code(), Some(harness), "the client ended with {client}");
+        }
+        assert_eq!(pass(&off), before, "an empty setting takes the wait out");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A stranger's own hook that only mentions fleet's client mid-command is never fleet's to replace: `is_fleet`
     /// matches the command's start — its mark, or env assignments and `exec` leading `/bin/fleetc hook` — so those rows
     /// keep their bytes while real fleet rows, marked or legacy, still converge to the one rendered row.
@@ -1874,8 +2140,8 @@ mod hardening_audit_tests {
         assert!(commands.contains(&execs_other), "another binary's exec is not ours: {commands:?}");
         assert!(!commands.contains(&legacy) && !commands.contains(&marked) && !commands.contains(&retired), "fleet's own rows converge: {commands:?}");
         assert_eq!(groups.iter().filter(|g| g["hooks"].as_array().unwrap().iter()
-            .any(|h| h["command"].as_str().is_some_and(is_fleet_command))).count(), 1,
-            "one fleet row stands where the first fleet command did: {groups:?}");
+            .any(|h| h["command"].as_str().is_some_and(is_fleet_command) && !is_agent_hook(h))).count(), 1,
+            "one event row stands where the first fleet command did (the agent bridge's rows are their own family): {groups:?}");
         assert_eq!(groups[0]["matcher"], json!("Bash"), "the stranger's matcher and place are kept: {groups:?}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1901,7 +2167,6 @@ mod hardening_audit_tests {
         );
     }
 
-    /// danger: false-green: holds_guard must reject an unlinked isolated agy account home while accepting linked homes and whole-dir symlinks.
     #[test]
     fn holds_guard_requires_isolated_agy_home_hooks_link_and_accepts_whole_dir_symlink() {
         let dir = std::env::temp_dir().join(format!("seathooks-agy-guard-{}", std::process::id()));

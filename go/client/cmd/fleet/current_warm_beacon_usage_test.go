@@ -5,22 +5,22 @@ import (
 	"testing"
 )
 
-func TestChatWaitUsageTeachesTheWarmBeaconAndKeepsTheOneShotForVendors(t *testing.T) {
+func TestChatWaitUsageTeachesTheOneShotAndKeepsFollowAsOptIn(t *testing.T) {
 	usage := localUsage("fleet chat wait")
-	warm := "Monitor(command: \"fleet chat wait --seat S --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"
 	for _, want := range []string{
-		warm,
-		"nothing re-arms per row",
-		"arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)",
-		"beacons.arm_recipes",
-		"a vendor CLI) arms the one-shot: `fleet chat wait --seat S` as a Bash run_in_background task",
+		"`fleet chat wait --seat S` as a harness background task",
 		"re-arm once per wake",
+		"a Monitor on Claude Code",
+		"nothing in Fleet asks for it",
+		"follow_not_this_seats_beacon",
 	} {
 		if !strings.Contains(usage, want) {
 			t.Fatalf("fleet chat wait --help lacks %q:\n%s", want, usage)
 		}
 	}
-	if strings.Contains(usage, "the one-shot above is the beacon") {
-		t.Fatalf("fleet chat wait --help still calls the one-shot the beacon:\n%s", usage)
+	for _, gone := range []string{"timeout_ms", "a vendor CLI) arms the one-shot", "renew it", "beacons.arm_recipes", "beacons.lease_s"} {
+		if strings.Contains(usage, gone) {
+			t.Fatalf("fleet chat wait --help still teaches %q:\n%s", gone, usage)
+		}
 	}
 }

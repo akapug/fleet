@@ -117,16 +117,56 @@ pub enum Newline {
     Mixed,
 }
 
+/// Where a caller's `~/...` joins home; the copies differ only here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TildeJoin {
+    /// `Path::join`: a trailing `/` on home gives one slash, and a rest starting with `/` is absolute.
+    Path,
+    /// `"{home}/{rest}"` as text.
+    Slash,
+    /// `"{home trimmed of trailing /}/{rest}"`.
+    TrimSlash,
+}
+
+/// The corners where the `~` expansion copies differ: whether a bare `~` expands, and how home joins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TildeRules {
+    pub bare: bool,
+    pub join: TildeJoin,
+}
+
+/// `shlex`/`expand_path` reading: bare `~` expands; `Path::join`.
+pub const TILDE_PATH: TildeRules = TildeRules { bare: true, join: TildeJoin::Path };
+/// front unit_identity, chat owner_cards: bare `~` expands; `"{home}/{rest}"`.
+pub const TILDE_SLASH: TildeRules = TildeRules { bare: true, join: TildeJoin::Slash };
+/// console seats_readiness, front claudewrites: bare `~` expands; home trimmed of trailing `/`.
+pub const TILDE_TRIM_BARE: TildeRules = TildeRules { bare: true, join: TildeJoin::TrimSlash };
+/// seats host, notary witness, seats carry: bare `~` stays; `"{home}/{rest}"`.
+pub const TILDE_SLASH_NO_BARE: TildeRules = TildeRules { bare: false, join: TildeJoin::Slash };
+/// fab node_drain: bare `~` stays; `Path::join`.
+pub const TILDE_PATH_NO_BARE: TildeRules = TildeRules { bare: false, join: TildeJoin::Path };
+
+/// `~/...` against `home`, and `~` when `rules.bare`; anything else (and any `~name`) as written.
+pub fn tilde_path(word: &str, home: Option<&Path>, rules: TildeRules) -> PathBuf {
+    let Some(home) = home else { return PathBuf::from(word) };
+    if word == "~" {
+        return if rules.bare { home.to_path_buf() } else { PathBuf::from(word) };
+    }
+    let Some(rest) = word.strip_prefix("~/") else { return PathBuf::from(word) };
+    let text = home.to_string_lossy();
+    match rules.join {
+        TildeJoin::Path => home.join(rest),
+        TildeJoin::Slash => PathBuf::from(format!("{text}/{rest}")),
+        TildeJoin::TrimSlash => PathBuf::from(format!("{}/{rest}", text.trim_end_matches('/'))),
+    }
+}
+
 /// `configwrite.expand_path`: expand a configured path against the bound user's home, not the writer process's home.
 pub fn expand_path(word: &str, user_home: Option<&Path>) -> PathBuf {
     let home = user_home
         .map(Path::to_path_buf)
         .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
-    match home {
-        Some(home) if word == "~" => home,
-        Some(home) if word.starts_with("~/") => home.join(&word[2..]),
-        _ => PathBuf::from(word),
-    }
+    tilde_path(word, home.as_deref(), TILDE_PATH)
 }
 
 // ---------------------------------------------------------------------------------------------

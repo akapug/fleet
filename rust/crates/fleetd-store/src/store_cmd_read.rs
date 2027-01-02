@@ -3,13 +3,13 @@ use crate::events::receipts;
 use crate::store_cmd_argv::{project_flag, ParsedArgs};
 use fleetd_infra::shell::quote;
 use crate::store_model::{
-    expired, load_all_rows, recency, slug, split_gate, StoreEntry, STATUS_CANDIDATE, STATUS_LIVE,
-    STATUS_PROVISIONAL, TYPE_ORDER,
+    expired, load_all_rows, recency, scoped_roots, slug, split_gate, StoreEntry, StoreRoot,
+    STATUS_CANDIDATE, STATUS_LIVE, STATUS_PROVISIONAL, TYPE_ORDER,
 };
 use crate::store_retag::kw_list;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PREFIX_MIN: usize = 8;
 
@@ -55,6 +55,7 @@ pub(crate) fn decorated(value: &str, prefix: &str, suffix: &str) -> String {
     }
 }
 
+/// Normalize the short type names (`move:`, `term:`, `ref:`, `lex:`) before `split_gate`.
 pub(crate) fn parse_typed_id(eid: &str) -> (Option<&'static str>, String) {
     let trimmed = eid.trim();
     if let Some((head, rest)) = trimmed.split_once(':') {
@@ -62,7 +63,7 @@ pub(crate) fn parse_typed_id(eid: &str) -> (Option<&'static str>, String) {
         if !rest_t.is_empty() {
             let normalized = match head.trim().to_ascii_lowercase().as_str() {
                 "move" => Some(format!("heuristic:{rest_t}")),
-                "term" => Some(format!("lexicon:{rest_t}")),
+                "term" | "lex" => Some(format!("lexicon:{rest_t}")),
                 "ref" => Some(format!("reference:{rest_t}")),
                 _ => None,
             };
@@ -148,14 +149,31 @@ pub(crate) fn find_typed(
     None
 }
 
+/// The entry a write verb would change and the root it lives in, or the verb's own refusal.
+pub(crate) fn writable(
+    state_root: &Path,
+    eid: &str,
+    project: Option<&str>,
+    types_filter: Option<&[&str]>,
+    now: f64,
+) -> Result<(PathBuf, StoreRoot), String> {
+    let found = find_typed(state_root, eid, project, types_filter, now)
+        .ok_or_else(|| format!("'{eid}' not found"))?;
+    let root = scoped_roots(state_root, &BTreeMap::new(), project)
+        .into_iter()
+        .find(|r| r.name == found.source_root)
+        .ok_or_else(|| format!("'{eid}': root {} not in this lens", found.source_root))?;
+    Ok((found.path, root))
+}
+
 fn hooktext_from_store_id(eid: &str) -> Option<String> {
     let kind = eid.strip_prefix("hook:")?;
     let body = match kind {
         "inbox" => concat!(
-            "An addressed row is waiting. Handled? `fleet chat ack <id> <id>` clears them. Else act: `fleet chat read --id <id> ",
-            "--full` prints a cut row whole; `fleet chat read --caught-up` passes the whole set. A re-stop passes. ",
+            "Rows to you stand unread. Do what they ask: your reply ends an ask, `fleet chat ack <id> blocked --note WHY` says no, ",
+            "and a row that asks nothing needs no receipt. `fleet chat read --id <id> --full` prints a cut row whole; `fleet chat read --caught-up` passes the whole set. A re-stop passes. ",
             "`fleet chat read` delivers a row but does not act on it. `read --caught-up` moves your read positions to now, and ",
-            "an ask among them stays yours to ack. Ids past the first few are named on a `fleet chat read --id` line; `fleet chat pending` is only what you sent. With no live beacon ",
+            "an ask among them stays yours to answer. Ids past the first few are named on a `fleet chat read --id` line; `fleet chat pending` is only what you sent. With no live beacon ",
             "this blocks once per pending set, and a re-stop on the same rows passes; with a live beacon it blocks only on ",
             "rows the beacon will not wake you on. A row shown whole here counts as delivered once the answer has left; a ",
             "cut one still owes its read."
@@ -167,11 +185,10 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
             "Owing no dispatch work does not excuse it: the waiter is the answering machine for whatever arrives next (store ",
             "inbox-beacon-can-die-rearm). A row addressed to an unarmed seat waits unread until someone types into its pane; ",
             "dispatch work it holds stalls. Run the arm as a harness background task, not a detached shell or a redirect ",
-            "to /dev/null: the task's exit delivers the wake, and it has no time cap (a Monitor ends at the harness's 30-min ",
-            "cap). This blocks once per unchanged missing state."
+            "to /dev/null: the task's exit delivers the wake, and it has no time cap. This blocks once per unchanged missing state."
         ),
         "doorbell" => concat!(
-            "Under a Monitor (`--follow`) a ring brings every waiting row whole, in up to three events a second apart, a long one over lines ",
+            "Under a `--follow` wait a ring brings every waiting row whole, in up to three events a second apart, a long one over lines ",
             "that open with `| `, and `(+N waiting — …)` names a read only for the rows left out: a row shown whole needs no read. ",
             "Any other ring ends with `+N waiting, M new` and the pull command. Pull exactly those rows with ",
             "`fleet chat read --id <id> …` (the ids the ring prints), or the room command it prints for a row with no id. The ",
@@ -185,7 +202,7 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
         ),
         "owner-directives" => concat!(
             "An open directive is his own ask typed at this seat that no close line answers; it is said every prompt until ",
-            "one does, and a passive headline names its [slug] only when its state changed since the last headline, else . stands. ",
+            "one does. ",
             "Close it with what closed it: fleet chat ack <id> done --sha S|--task T|--reply TEXT (<id> is the full id, or a ",
             "prefix naming one row; fleet chat ack <id> reopen undoes a close by a second line). Name the work: fleet chat ack ",
             "<id> slug <word> renames it. Every prompt lists the open ones."
@@ -261,13 +278,15 @@ pub(crate) fn cmd_get(
         e.scope_label(),
         e.statement
     );
-    let fields: [(&str, &str); 13] = [
+    let fields: [(&str, &str); 15] = [
         ("gloss", &e.gloss),
         ("keywords", &e.keywords),
         ("gates", &e.gates),
         ("gate_probes", &e.gate_probes),
         ("source", e.source()),
         ("seen_on", e.seen_on()),
+        ("about", e.about()),
+        ("proof", e.proof()),
         ("domain", &e.display.domain),
         ("url", &e.display.reference_url),
         ("supersedes", &e.display.supersedes),

@@ -22,6 +22,66 @@ pub(crate) fn signed(text: &str, who: Option<&str>) -> String {
     who.map_or_else(|| text.to_owned(), |who| format!("{text} (asked from outside by {who})"))
 }
 
+/// What a remark writes on a row, and nothing else of it.
+const REMARK: [&str; 2] = ["comments", "comment_archives"];
+/// What a moved clock writes, the row's state and the tells it ends among them. A new wait (`waits_for`) is a change.
+const CLOCK: [&str; 8] = ["clock_move", "due", "recheck_s", "touched", "state", "told", "led", "paged"];
+/// What every write leaves on a row, whatever it was.
+const EVERY: [&str; 8] = ["at", "by", "ev", "note", "rev", "touched", "ts", outside::ASKED];
+/// What the program itself notes on a row: a commit of it landed, what it waited for began or came. A new wait changes `after` too.
+const NOTED: [&str; 3] = ["observed", "after_begun", "after_freed"];
+
+fn changed<'a>(before: &'a Row, after: &'a Row) -> impl Iterator<Item = &'a str> {
+    before.keys().chain(after.keys().filter(|k| !before.contains_key(*k))).map(String::as_str).filter(|k| before.get(*k) != after.get(*k))
+}
+
+/// Whether `after` holds nothing new but a remark or a moved clock (and `besides`). A comment that a program reads as
+/// what to do (a labelled line of a brief, `may-delete:`, a GO or an end of the row) is a next step and no remark.
+fn only_a_remark(before: &Row, after: &Row, besides: &[&str]) -> bool {
+    let clock = after.get("clock_move") != before.get("clock_move");
+    let said = after.get("comments").filter(|c| Some(*c) != before.get("comments")).and_then(Value::as_array).and_then(|c| c.last());
+    changed(before, after).all(|k| REMARK.contains(&k) || clock && CLOCK.contains(&k) || besides.contains(&k))
+        && !said.and_then(|c| c.get("text")).and_then(Value::as_str).is_some_and(|text| crate::brief::directs(text) && !ours(text, after))
+}
+
+fn ours(text: &str, row: &Row) -> bool {
+    outside::Asker::from_row(row).is_some_and(|asker| !asker.member) && !text.contains("(asked ")
+}
+
+/// A remark's own words with who asked behind them, a member too: the row no longer says it for them.
+pub(crate) fn remark(text: &str, asker: Option<&outside::Asker>) -> String {
+    match asker {
+        Some(member) if member.member => format!("{text} ({})", member.line(true)),
+        other => signed(text, other.map(|a| a.who.as_str())),
+    }
+}
+
+/// A write of a turn somebody outside called for.
+pub(crate) fn wrote(row: &mut Row, before: &Row, asker: &outside::Asker) {
+    if !only_a_remark(before, row, &["rev"]) { return mark(row, asker); }
+    if row.get("clock_move") == before.get("clock_move") { return; }
+    if let Some(because) = row.get_mut("clock_move").and_then(|moved| moved.get_mut("because")) {
+        *because = Value::from(remark(because.as_str().unwrap_or_default(), Some(asker)));
+    }
+}
+
+/// Whether the mark of a row came from a remark alone, by the row's own versions, oldest first: it was ours before, the
+/// write that brought the mark was a comment, and no write since did more than a remark does.
+fn by_a_remark(versions: &[Row]) -> bool {
+    let marked = |r: &Row| r.get(outside::ASKED).or_else(|| r.get(outside::LABEL)).is_some_and(|v| !v.is_null());
+    let Some(at) = versions.iter().position(marked).filter(|at| *at > 0) else { return false };
+    versions[at].get("ev").and_then(Value::as_str) == Some("comment")
+        && versions[at - 1..].windows(2).all(|two| only_a_remark(&two[0], &two[1], &[&EVERY[..], &NOTED[..]].concat()))
+}
+
+/// One of ours writes on a row in a turn nobody outside called for: a mark that a remark left there goes. A history
+/// that does not read keeps it.
+pub(crate) fn unstamp(row: &mut Row, record: &crate::record::Record) {
+    if !row.contains_key(outside::ASKED) { return; }
+    let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    if record.versions(id).is_ok_and(|versions| by_a_remark(&versions)) { row.remove(outside::ASKED); }
+}
+
 /// Persist who asked and from which room on `row` (one field: `asked_for`).
 /// A guest's mark stays a guest's (a member commenting never upgrades it); two members join their `let_in` lines so every line must stand.
 pub(crate) fn mark(row: &mut Row, asker: &outside::Asker) {

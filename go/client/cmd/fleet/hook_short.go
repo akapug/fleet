@@ -2,7 +2,11 @@ package main
 
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -157,6 +161,23 @@ func hookPinsCandidates(pinsFlag string) []string {
 		add(filepath.Join(global, "artifacts", "fleet", "front-seats"))
 	}
 	return out
+}
+
+// tellOrca lets the small client beside this one tell Orca that the answer ended the turn (rust/crates/fleetc-hook `tell_orca`
+// has the why and the rest of the conditions): most homes run this client as their hook.
+func tellOrca(payload []byte, answer string) {
+	var said struct {
+		Continue *bool `json:"continue"`
+	}
+	if os.Getenv("ORCA_PANE_KEY")+os.Getenv("ORCA_AGENT_PANE") == "" || json.Unmarshal([]byte(answer), &said) != nil || said.Continue == nil || *said.Continue {
+		return
+	}
+	tell := exec.Command(filepath.Join(filepath.Dir(ownExecutable()), "fleetc-hook"), "--turn-ended")
+	tell.Stdin = bytes.NewReader(payload)
+	tell.Env = append(os.Environ(), "ORCA_HOOK_AGENT_PID="+strconv.Itoa(os.Getppid()))
+	if err := tell.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "fleetc: Orca was not told that the turn ended:", err)
+	}
 }
 
 func ownExecutable() string {

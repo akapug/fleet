@@ -16,6 +16,7 @@ pub(crate) const AGAIN_KEY: &str = "again_of";
 pub(crate) const AGAIN_LINE: &str = "[fab.test.again] a part of what was asked: ";
 /// The word before cargo that asks for all of it.
 pub(crate) const WHOLE: &str = "FAB_WHOLE=1";
+pub(crate) const NO_TEST_RAN: &str = "[fab.test.again] NO TEST RAN: ";
 /// `fab.test.reds_first_max_age_min`: how old the run that answered the rest may be; 0: every ask runs whole.
 const DEFAULT_MAX_AGE_MIN: u64 = 240;
 /// `fab.test.unknown_name`: whether a name is looked for before the build.
@@ -278,10 +279,9 @@ fn plain_word(word: &str) -> bool {
     !word.is_empty() && !word.starts_with('-') && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:./,-".contains(&b))
 }
 
-/// The job that answered the rest, from the end of the log of one that ran a part.
 pub(crate) fn again_of(tail: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(tail);
-    text.lines().rev().find_map(|l| l.strip_prefix(AGAIN_LINE)?.split(' ').next().map(str::to_owned))
+    text.lines().rev().find_map(|l| [AGAIN_LINE, NO_TEST_RAN].into_iter().filter_map(|p| l.strip_prefix(p)).next()?.split(' ').next().map(str::to_owned))
 }
 
 /// Whether a seat asked for this job for itself: a class of its own (a landing, a gate, a push's tests, a keeper's run) is
@@ -442,13 +442,12 @@ impl Again {
         for run in &runs { script.push_str(&format!("\n({}) || r=$?", run.line())); }
         script.push_str("\nexit $r");
         let red: usize = self.red.iter().map(|r| r.names.len()).sum();
-        // No cargo runs, so no line of its own: a filter for `test result` was left with nothing.
-        let none = if runs.is_empty() {
-            let ran = self.ran.map_or_else(|| "all of it".to_owned(), |n| format!("{n} tests"));
-            format!("test result: ok. 0 run now: {} ran {ran} {} min ago, none of these red, and the same tree was asked for\n", self.from, self.minutes)
-        } else { String::new() };
-        Some((script, format!("{none}{AGAIN_LINE}{} answered all of it {} min ago. This ran the {red} tests red since, and those of and about the {} files changed since; the landing runs the rest behind main. All of it: {WHOLE} before cargo",
-            self.from, self.minutes, own.len())))
+        let ran = self.ran.map_or_else(|| "all of it".to_owned(), |n| format!("{n} tests"));
+        Some((script, if runs.is_empty() {
+            format!("{NO_TEST_RAN}{} answered all of it {} min ago ({ran}). This ran nothing: no test of it was red since, and no file it changed since holds one. All of it: {WHOLE} before cargo", self.from, self.minutes)
+        } else {
+            format!("{AGAIN_LINE}{} answered all of it {} min ago. This ran the {red} tests red since, and those of and about the {} files changed since; the landing runs the rest behind main. All of it: {WHOLE} before cargo", self.from, self.minutes, own.len())
+        }))
     }
 
     /// The tests of the changed files `own` and of the test files that name one: for a package and its target the filters, one
@@ -655,8 +654,13 @@ mod tests {
         let (script, none) = part(whole, 0, json!({}), &[green("j1")]).unwrap();
         assert_eq!(script, "r=0\nexit $r");
         // Nothing to run still says a result, and says whose.
-        assert!(none.starts_with("test result: ok. 0 run now: j1 ran 9 tests ") && !say.contains("test result"), "{none}");
+        assert!(none.starts_with(NO_TEST_RAN) && none.contains(" (9 tests)") && !say.contains("test result"), "{none}");
         assert_eq!(again_of(none.as_bytes()).as_deref(), Some("j1"));
+        // The last line the caller sees says no test ran, and again_of still reads the earlier job's id out of it.
+        let out = std::process::Command::new("bash").args(["-c", include_str!("failure_debug.sh"), "x", "", "5", "9999999999", &script, &none, "", "", "", "0", "0", "true"]).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
+        assert!(out.status.code() == Some(0) && !log.contains("the ask"), "{log}");
+        assert_eq!(log.lines().last(), Some(none.as_str()), "{log}");
         // The wrapper runs the part, is red when one of its runs is, and the end of the log names the run that answered the rest.
         let out = std::process::Command::new("bash").args(["-c", include_str!("failure_debug.sh"), "x", "", "5", "9999999999", "r=0\n(exit 101) || r=$?\n(echo ran) || r=$?\nexit $r", &say, "", "", "", "0", "0", "echo", "the ask"]).output().unwrap();
         let log = String::from_utf8_lossy(&out.stdout);
@@ -742,10 +746,12 @@ mod tests {
         // The patch restores trunk's bytes. An older ref selects those bytes directly.
         for (tree, trunk) in [(&trees[3], &trees[1]), (&trees[1], &trees[2])] {
             let (script, say) = repeat(tree, trunk, whole, green.clone()).expect("known test target");
-            assert!(script.contains("cargo test -p app --test alone") && !say.contains("0 run now"), "{script}: {say}");
+            // This case ran tests, so it keeps its own saying; the retired "0 run now" words are gone with the empty
+            // case's NO_TEST_RAN line, which this one must not say.
+            assert!(script.contains("cargo test -p app --test alone") && say.starts_with(AGAIN_LINE) && !say.contains(NO_TEST_RAN), "{script}: {say}");
         }
         let (_, say) = repeat(&trees[2], &trees[1], whole, green.clone()).unwrap();
-        assert!(say.contains("0 run now"));
+        assert!(say.starts_with(NO_TEST_RAN));
         for tree in ["", &"f".repeat(40), &trees[4], &trees[5]] {
             assert!(repeat(tree, tree, whole, green.clone()).is_none(), "{tree}");
         }
@@ -787,7 +793,7 @@ mod tests {
         // A cut log counts a part of what ran: that number is not said of all of it.
         let cut = job("j1", &["sh", "-c", "cargo test -p app | tail -3"], "SUCCEEDED", &trees[0], json!({ "tests_ran": 9 }));
         let (_, none) = again(rules(None).unwrap(), &ask, [cut].iter(), 60_000, &bare).and_then(|a| a.part()).expect("a part");
-        assert!(none.starts_with("test result: ok. 0 run now: j1 ran all of it "), "{none}");
+        assert!(none.starts_with(NO_TEST_RAN) && none.contains("(all of it)"), "{none}");
     }
 
     // danger: reached-people: a red hidden by a pipe answers a repeat and its tests are skipped; what stands on is the exit the shell gives, as fab starts it.

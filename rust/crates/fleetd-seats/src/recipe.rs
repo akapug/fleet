@@ -23,9 +23,6 @@ pub enum Lookup {
 
 impl Lookup {
 
-    /// Is this an unreadable read (UNKNOWN)?
-    pub fn is_unreadable(&self) -> bool { matches!(self, Lookup::Unreadable(_)) }
-
     /// The value, when the key read to one.
     pub fn value(&self) -> Option<&serde_json::Value> {
         match self {
@@ -888,58 +885,93 @@ fn is_escaped(text: &str, at: usize) -> bool {
     run % 2 == 1
 }
 
+/// How a backslash before a newline reads in [`split_words_rules`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Newline {
+    /// `shlex` line continuation: both characters go.
+    Drop,
+    /// The newline stays, outside quotes and inside double quotes.
+    Keep,
+    /// The newline stays outside quotes; inside double quotes the backslash and the newline both stay.
+    KeepRawInDouble,
+}
+
+/// The corners where the three callers of [`split_words_rules`] differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SplitRules {
+    /// true: any Unicode whitespace separates words; false: only space, tab, CR and LF.
+    pub unicode_space: bool,
+    pub newline: Newline,
+    /// A backslash as the last character outside quotes ends the word instead of being an `Err`.
+    pub trailing_backslash_ends_word: bool,
+}
+
+/// `shlex.split`, what [`split_words`] reads.
+pub const SHLEX: SplitRules = SplitRules { unicode_space: false, newline: Newline::Drop, trailing_backslash_ends_word: false };
+/// fleetd-front `unit_identity.rs` `shlex_split` (systemd `ExecStart=` lines).
+pub const UNIT_IDENTITY: SplitRules = SplitRules { unicode_space: true, newline: Newline::Keep, trailing_backslash_ends_word: true };
+/// fleetd-planner `key429/mod.rs` `shell_words` (a pi harness's `agent_cmd`).
+pub const KEY429_CMD: SplitRules = SplitRules { unicode_space: true, newline: Newline::KeepRawInDouble, trailing_backslash_ends_word: false };
+
 pub fn split_words(text: &str) -> Result<Vec<String>, String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if matches!(c, ' ' | '\t' | '\r' | '\n') {
-            if in_token {
+    split_words_rules(text, SHLEX)
+}
+
+/// [`split_words`]'s state machine with the corners [`UNIT_IDENTITY`] and [`KEY429_CMD`] read chosen by `rules`.
+pub fn split_words_rules(text: &str, rules: SplitRules) -> Result<Vec<String>, String> {
+    let cs: Vec<char> = text.chars().collect();
+    let (mut out, mut cur, mut token, mut i) = (Vec::new(), String::new(), false, 0);
+    let space = |c: char| if rules.unicode_space { c.is_whitespace() } else { matches!(c, ' ' | '\t' | '\r' | '\n') };
+    while i < cs.len() {
+        let c = cs[i];
+        if space(c) {
+            if token {
                 out.push(std::mem::take(&mut cur));
-                in_token = false;
+                token = false;
             }
             i += 1;
-            continue;
-        }
-        if c == '\\' {
-            if i + 1 < chars.len() {
-                let next = chars[i + 1];
-                if next == '\n' {
-                    i += 2;
+        } else if c == '\\' {
+            let Some(&next) = cs.get(i + 1) else {
+                if rules.trailing_backslash_ends_word {
+                    token = true;
+                    i += 1;
                     continue;
                 }
+                return Err("No escaped character".to_owned());
+            };
+            i += 2;
+            if next != '\n' {
+                token = true;
                 cur.push(next);
-                in_token = true;
-                i += 2;
-                continue;
+            } else if rules.newline != Newline::Drop {
+                token = true;
+                cur.push('\n');
             }
-            return Err("No escaped character".to_owned());
-        }
-        if c == '\'' {
+        } else if c == '\'' {
             let mut j = i + 1;
-            while j < chars.len() && chars[j] != '\'' {
-                cur.push(chars[j]);
+            while j < cs.len() && cs[j] != '\'' {
+                cur.push(cs[j]);
                 j += 1;
             }
-            if j >= chars.len() { return Err("No closing quotation".to_owned()); }
-            in_token = true;
+            if j == cs.len() {
+                return Err("No closing quotation".to_owned());
+            }
+            token = true;
             i = j + 1;
-            continue;
-        }
-        if c == '"' {
+        } else if c == '"' {
             let mut j = i + 1;
-            let mut closed = false;
-            while j < chars.len() {
-                if chars[j] == '"' {
-                    closed = true;
-                    break;
-                }
-                if chars[j] == '\\' && j + 1 < chars.len() {
-                    let next = chars[j + 1];
+            while j < cs.len() && cs[j] != '"' {
+                if cs[j] == '\\' && j + 1 < cs.len() {
+                    let next = cs[j + 1];
                     if next == '\n' {
+                        match rules.newline {
+                            Newline::Drop => {}
+                            Newline::Keep => cur.push('\n'),
+                            Newline::KeepRawInDouble => {
+                                cur.push('\\');
+                                cur.push('\n');
+                            }
+                        }
                         j += 2;
                         continue;
                     }
@@ -949,19 +981,23 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
                         continue;
                     }
                 }
-                cur.push(chars[j]);
+                cur.push(cs[j]);
                 j += 1;
             }
-            if !closed { return Err("No closing quotation".to_owned()); }
-            in_token = true;
+            if j == cs.len() {
+                return Err("No closing quotation".to_owned());
+            }
+            token = true;
             i = j + 1;
-            continue;
+        } else {
+            cur.push(c);
+            token = true;
+            i += 1;
         }
-        cur.push(c);
-        in_token = true;
-        i += 1;
     }
-    if in_token { out.push(cur); }
+    if token {
+        out.push(cur);
+    }
     Ok(out)
 }
 
@@ -1467,24 +1503,6 @@ pub struct BwrapRequest {
     pub proxy_dir: Option<String>,
     /// The user's home (a read-only bind).
     pub user_home: Option<String>,
-    /// The two lists of an agent whose project is walled off (duty/projectbox.rs); None: every other sandbox.
-    pub boxed: Option<Listed>,
-}
-
-/// `<state root>/run/seat/fleetd.sock`: where the front lays its socket a second time, in a folder with nothing else, for an
-/// agent whose project is walled off.
-pub const BOX_SOCKET: &str = "run/seat/fleetd.sock";
-
-/// What is laid in for such an agent where any other sandbox lays the owner's whole home, his socket's folder and the
-/// repository's git folder.
-#[derive(Debug, Clone, Default)]
-pub struct Listed {
-    /// Read only, where it is there.
-    pub read: Vec<String>,
-    /// Read only, and no start without it.
-    pub shut: Vec<String>,
-    /// Writable, and no start without it.
-    pub write: Vec<String>,
 }
 
 type MountSpec = (u8, &'static str, Option<String>);
@@ -1658,16 +1676,6 @@ impl ProtectedRoots {
         Ok(())
     }
 
-    /// A path of [`Listed`] may stand inside a protected root, and is refused where it, or what it leads to, would lay one in whole.
-    fn check_listed(&self, fs: &dyn Fs, path: &str) -> Result<(), SandboxUnavailable> {
-        for cand in path_forms(fs, path) {
-            if let Some(root) = self.disjoint.iter().chain(&self.no_contain).find(|root| path_contains(&cand, root)) {
-                return Err(SandboxUnavailable(format!("refusing sandbox mount {path}: equals or contains protected root {root}")));
-            }
-        }
-        Ok(())
-    }
-
     fn check_socket(&self, fs: &dyn Fs, norm_path: &str) -> Result<(), SandboxUnavailable> {
         let refuse = |why: String| Err(SandboxUnavailable(format!("refusing sandbox socket mount {norm_path}: {why}")));
         for cand in path_forms(fs, norm_path) {
@@ -1708,10 +1716,7 @@ pub fn try_build_bwrap_argv(
         "--tmpfs".into(),
         "/tmp".into(),
     ];
-    if req.boxed.is_some() { cmd.push("--unshare-net".into()); }
     for sys_path in SYSTEM_PATHS {
-        // The host resolver socket would still answer requests across the network namespace.
-        if req.boxed.is_some() && *sys_path == "/run/systemd/resolve" { continue; }
         if fs.is_link(sys_path) {
             cmd.push("--symlink".into());
             cmd.push(fs.read_link(sys_path));
@@ -1726,10 +1731,7 @@ pub fn try_build_bwrap_argv(
     let protected = ProtectedRoots::from_request(fs, req);
     let mut mounts: Mounts = Mounts::new();
     if let Some(home) = req.user_home.as_deref().and_then(norm) {
-        match req.boxed {
-            Some(_) => add_mount(&mut mounts, &home, "--tmpfs", STAGE_TMPFS, None),
-            None => add_mount(&mut mounts, &home, "--ro-bind-try", STAGE_RO, Some(&home)),
-        }
+        add_mount(&mut mounts, &home, "--ro-bind-try", STAGE_RO, Some(&home));
     }
     if let Some(global_dir) = req.home.global_dir.as_deref().and_then(norm) {
         add_mount(&mut mounts, &global_dir, "--tmpfs", STAGE_TMPFS, None);
@@ -1761,7 +1763,7 @@ pub fn try_build_bwrap_argv(
         protected.check_writable(fs, "worktree", &wt, &[])?;
         add_mount(&mut mounts, &wt, "--bind", STAGE_RW, Some(&wt));
         chdir_wt = Some(wt.clone());
-        let (git_rw, git_ro) = if req.boxed.is_some() { Default::default() } else { discover_git_mounts(fs, Some(&wt)) };
+        let (git_rw, git_ro) = discover_git_mounts(fs, Some(&wt));
         for hooks in &git_ro {
             if let Some(n) = norm(hooks) {
                 git_ro_paths.extend(path_forms(fs, &n));
@@ -1773,7 +1775,7 @@ pub fn try_build_bwrap_argv(
             add_mount(&mut mounts, meta, "--bind", STAGE_RW, Some(meta));
         }
     }
-    if let Some(config_home) = req.config_home.as_deref().filter(|_| req.boxed.is_none()).and_then(norm) {
+    if let Some(config_home) = req.config_home.as_deref().and_then(norm) {
         protected.check_writable(fs, "config_home", &config_home, &git_ro_paths)?;
         add_mount(&mut mounts, &config_home, "--bind", STAGE_RW, Some(&config_home));
     }
@@ -1786,16 +1788,6 @@ pub fn try_build_bwrap_argv(
                 }
             }
         }
-    }
-
-    if let Some(listed) = &req.boxed {
-        for (paths, flag, stage) in [(&listed.write, "--bind", STAGE_RW), (&listed.read, "--ro-bind-try", STAGE_RO), (&listed.shut, "--ro-bind", STAGE_RO)] {
-            for path in paths.iter().filter_map(|p| norm(p)) {
-                protected.check_listed(fs, &path)?;
-                add_mount(&mut mounts, &path, flag, stage, Some(&path));
-            }
-        }
-        return Ok(finish(cmd, mounts, req, chdir_wt));
     }
 
     let sock_path = req
@@ -1867,7 +1859,7 @@ pub fn wrap_start_argv(
     req_common: &BwrapRequest,
     socket_for: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<String>, SandboxUnavailable> {
-    let mode = if req_common.boxed.is_some() { "bwrap".to_owned() } else { sandbox_mode(settings)? };
+    let mode = sandbox_mode(settings)?;
     let Some(bwrap_exe) = resolve_bwrap(&mode, platform, which)? else {
         return Ok(argv.to_vec());
     };
@@ -2458,7 +2450,6 @@ pub fn paid_refusal(
 
 // -- a driven vendor seat's record rewrites (`driver.py`) ------------------------------------------
 
-pub const NEVER: &[&str] = &["none", "never", "-"];
 pub const AGY_LAUNCH: &str = "antigravity_launch";
 
 /// A state dir holding an exit.json and an empty queue names a driver that is gone. A queue absent or
@@ -2777,4 +2768,35 @@ pub fn with_cwd(
         );
     }
     (Some(fields), None)
+}
+
+
+#[cfg(test)]
+mod split_words_tests {
+    use super::*;
+
+    fn strings(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The four corners where the three callers of [`split_words_rules`] part: Unicode whitespace, a backslash
+    /// before a newline outside and inside double quotes, and a lone trailing backslash. Each row: input,
+    /// seats' `split_words`, front's `shlex_split` (with its unclosed-quote fallback), planner's `shell_words`.
+    #[test]
+    fn the_three_readings_keep_their_own_corners() {
+        let front = |s: &str| {
+            split_words_rules(s, UNIT_IDENTITY).unwrap_or_else(|_| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let rows: Vec<(&str, Result<Vec<String>, String>, Vec<String>, Option<Vec<String>>)> = vec![
+            ("a\u{a0}b", Ok(strings(&["a\u{a0}b"])), strings(&["a", "b"]), Some(strings(&["a", "b"]))),
+            ("a\\\nb", Ok(strings(&["ab"])), strings(&["a\nb"]), Some(strings(&["a\nb"]))),
+            ("\"a\\\nb\"", Ok(strings(&["ab"])), strings(&["a\nb"]), Some(strings(&["a\\\nb"]))),
+            ("a\\", Err("No escaped character".to_owned()), strings(&["a"]), None),
+        ];
+        for (s, seats, f, planner) in rows {
+            assert_eq!(split_words(s), seats, "seats {s:?}");
+            assert_eq!(front(s), f, "front {s:?}");
+            assert_eq!(split_words_rules(s, KEY429_CMD).ok(), planner, "planner {s:?}");
+        }
+    }
 }

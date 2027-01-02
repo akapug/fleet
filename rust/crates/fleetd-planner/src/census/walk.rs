@@ -1,5 +1,11 @@
 use super::census::*;
 
+pub(super) struct ShellOwnersOut {
+    pub(super) owners: BTreeMap<String, Option<PathBuf>>,
+    pub(super) unproven: Vec<String>,
+    pub(super) capped: usize,
+}
+
 impl Census {
     pub fn with_shared_walks(mut self) -> Census {
         self.shared_walks = true;
@@ -575,8 +581,8 @@ impl Census {
                 if read != Some(true) {
                     continue;
                 }
-                // The room's path whole, at its END: `fleet-demojc-glm-2` is a room of its own and must not be answered for
-                // `fleet-demojc-glm` by a prefix of its path, whatever the command words around it.
+                // The room's path whole, at its END: `fleet-demokc-glm-2` is a room of its own and must not be answered for
+                // `fleet-demokc-glm` by a prefix of its path, whatever the command words around it.
                 let room_path = Path::new(room);
                 let at_end = |text: &str| {
                     let got = Path::new(text);
@@ -1236,11 +1242,29 @@ impl Census {
         if live.is_empty() {
             return Ok(Some(BTreeMap::new()));
         }
-        let (owners, unproven) = self.shell_owners_for(sess, &live, now, deadline, k, Some(running))?;
-        if !unproven.is_empty() {
-            set(why, "shell-owners", "the shell owner search", &format!("{} live shell(s) whose starting transcript did not read whole", unproven.len()));
+        let found = self.shell_owners_for(sess, &live, now, deadline, k, Some(running))?;
+        if !found.unproven.is_empty() {
+            let how = if found.capped == 0 {
+                format!("{} live shell(s) whose starting transcript did not read whole", found.unproven.len())
+            } else if found.capped == found.unproven.len() {
+                format!(
+                    "{} live shell(s) cut by shell_search_max={} (more than {} overlapping transcripts)",
+                    found.unproven.len(),
+                    k.shell_search_max,
+                    k.shell_search_max
+                )
+            } else {
+                format!(
+                    "{} live shell(s) whose starting transcript did not read whole ({} cut by shell_search_max={})",
+                    found.unproven.len(),
+                    found.capped,
+                    k.shell_search_max
+                )
+            };
+            set(why, "shell-owners", "the shell owner search", &how);
             return Ok(None);
         }
+        let owners = found.owners;
         let mut out: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
         let mut skip: BTreeSet<PathBuf> = running.clone();
         let base = sess.join("subagents");
@@ -1274,14 +1298,14 @@ impl Census {
         deadline: Option<Instant>,
         k: &Knobs,
     ) -> Result<(BTreeMap<String, Option<PathBuf>>, Vec<String>), Unread> {
-        self.shell_owners_for(sess, live, now, deadline, k, None)
+        let out = self.shell_owners_for(sess, live, now, deadline, k, None)?;
+        Ok((out.owners, out.unproven))
     }
 
     /// Shell-owner resolution with optional `skip_running`: when `Some(running)` (used by `holders()`), transcripts
     /// already counted in `running` are not scanned (and `owners` is not poisoned as parent-owned while a running
     /// candidate was skipped, so a running subagent that finishes later while its shell stays live is attributed on
     /// the next recount), and `parent_started` is skipped when the finished-agent search is complete.
-    #[allow(clippy::type_complexity)]
     pub(super) fn shell_owners_for(
         &mut self,
         sess: &Path,
@@ -1290,8 +1314,8 @@ impl Census {
         deadline: Option<Instant>,
         k: &Knobs,
         skip_running: Option<&BTreeSet<PathBuf>>,
-    ) -> Result<(BTreeMap<String, Option<PathBuf>>, Vec<String>), Unread> {
-        let (mut owners, mut unproven) = (BTreeMap::new(), Vec::new());
+    ) -> Result<ShellOwnersOut, Unread> {
+        let (mut owners, mut unproven, mut capped) = (BTreeMap::new(), Vec::new(), 0usize);
         let mut listing: Option<Option<Vec<(PathBuf, f64, u64)>>> = None;
         for (shell, got) in live {
             let key = (sess.to_path_buf(), shell.clone());
@@ -1313,6 +1337,7 @@ impl Census {
                 let started = got.started;
                 let mut skipped_running: Vec<(PathBuf, u64)> = Vec::new();
                 let mut eligible: Vec<(PathBuf, f64, u64)> = Vec::new();
+                let mut over_cap = false;
                 for (path, m, len) in list.clone().unwrap_or_default() {
                     if m < started.unwrap_or(0.0) - OWNER_SLACK_S {
                         continue;
@@ -1321,12 +1346,32 @@ impl Census {
                         skipped_running.push((path, len));
                         continue;
                     }
+                    if over_cap {
+                        if skip_running.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some(se) = started {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(Unread("budget".into()));
+                        }
+                        if self.transcript_head_ts(&path).is_some_and(|ht| ht > se + OWNER_SLACK_S) {
+                            continue;
+                        }
+                    }
+                    if eligible.len() >= k.shell_search_max {
+                        over_cap = true;
+                        if skip_running.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
                     eligible.push((path, m, len));
                 }
                 let aged = started.is_some_and(|s| now - s >= YOUNG_S);
                 let candidate_bytes: u64 = eligible
                     .iter()
-                    .take(k.shell_search_max)
                     .map(|(_, _, len)| *len)
                     .chain(if aged { skipped_running.as_slice() } else { &[] }.iter().map(|(_, len)| *len))
                     .fold(0u64, u64::saturating_add);
@@ -1337,16 +1382,11 @@ impl Census {
                         owner = Some(PathBuf::new());
                     }
                 }
-                let mut complete = list.is_some() && eligible.len() <= k.shell_search_max;
+                let mut complete = list.is_some() && !over_cap;
                 if owner.is_none() {
-                    for (path, _, _) in eligible.iter().take(k.shell_search_max) {
+                    for (path, _, _) in &eligible {
                         if deadline.is_some_and(|d| Instant::now() >= d) {
                             return Err(Unread("budget".into()));
-                        }
-                        if let Some(se) = started {
-                            if self.transcript_head_ts(path).is_some_and(|ht| ht > se + OWNER_SLACK_S) {
-                                continue;
-                            }
                         }
                         match self.shell_started_since(path, u64::MAX, shell, started, k.shell_memo_max, deadline)? {
                             None => complete = false,
@@ -1395,11 +1435,14 @@ impl Census {
                     keep_within(&mut self.owners, k.shell_memo_max, key, PathBuf::new());
                 } else if !complete {
                     unproven.push(shell.clone());
+                    if over_cap {
+                        capped += 1;
+                    }
                 }
             }
             owners.insert(shell.clone(), owner);
         }
-        Ok((owners, unproven))
+        Ok(ShellOwnersOut { owners, unproven, capped })
     }
 
     /// Did the session's own transcript start this shell?

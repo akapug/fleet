@@ -355,7 +355,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// danger: stuck: workgc_pins any_pin reads multi-MB packed-refs whole and retire re-runs for-each-ref + rev-list on settled unchanged repos
     #[test]
     fn any_pin_binary_searches_and_retire_dry_hits_settled_cache() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

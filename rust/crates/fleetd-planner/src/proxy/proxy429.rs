@@ -653,22 +653,6 @@ fn measured_value(seat: &str, reached: i64, requests: i64, last_at: Option<f64>,
            "rate": rate_text(reached, requests), "source": format!("{LEDGER}, the window's own rows")})
 }
 
-/// One seat's reading: the rate with both its parts, or UNKNOWN naming why.
-pub fn read(state_root: &Path, seat: &str, now: f64, window_min: i64) -> Value {
-    let scan = match scan_window(state_root, now, window_min) {
-        Ok(s) => s,
-        Err(why) => return unknown_value(None, why, window_min),
-    };
-    let counts = scan.seats.get(seat);
-    let requests = counts.map_or(0, |c| c.requests);
-    if requests == 0 {
-        if let Some((_, false, status, reason)) = counts.and_then(|c| c.last_read.as_ref()) {
-            return unknown_value(Some(seat), proxy_unread_why(status, reason.as_deref()), scan.window_min);
-        }
-    }
-    measured_value(seat, counts.map_or(0, |c| c.reached), requests, counts.and_then(|c| c.last_at), &scan)
-}
-
 fn project_read_many(scan: &WindowScan, seats: &[String]) -> BTreeMap<String, Value> {
     seats.iter().map(|seat| {
         let counts = scan.seats.get(seat);
@@ -1636,7 +1620,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: capacity-probe (30-min window) misses SCAN_WINDOW_CACHE after capacity-board (3-min window)
     /// on stale multi-GB legacy proxy-usage.jsonl, re-bisecting the legacy file on every pass.
     #[cfg(target_os = "linux")]
     #[test]

@@ -9,6 +9,37 @@ use crate::kind_identity::{command_flag, family_of, is_assign, is_program, is_su
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::shell::basename;
 
+pub(crate) fn with_home_bins(path: std::ffi::OsString, home: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let Some(home) = home.filter(|h| !h.is_empty()).map(std::path::PathBuf::from) else { return path };
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    for rel in [".local/bin", ".elan/bin", ".cargo/bin"] {
+        let dir = home.join(rel);
+        if !dirs.contains(&dir) { dirs.push(dir); }
+    }
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
+/// Tools a small computer may well lack while one lent to it has them; the client's list (byname.go) holds the same.
+const TOOLS: [&str; 15] = ["cargo", "rustc", "go", "node", "npm", "npx", "pnpm", "yarn", "python", "python3", "pytest", "uv", "just", "make", "ruby"];
+
+/// The tool this command starts with, where no folder a job's PATH names on this computer holds it.
+pub(crate) fn tool_not_here<'a>(command: &'a [String], job_path: Option<&str>, workdir: Option<&str>) -> Option<&'a str> {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = command.first().map(String::as_str).filter(|w| TOOLS.contains(w))?;
+    let runs = |dir: std::path::PathBuf| dir.join(tool).metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    // Local execution adds login bins before it applies job overrides. An explicit PATH replaces them all.
+    let path = match job_path {
+        Some(path) => path.into(),
+        None => with_home_bins(std::env::var_os("PATH")?, std::env::var_os("HOME")),
+    };
+    for dir in std::env::split_paths(&path) {
+        // Relative entries (including an empty one) name the job's directory, not fabd's. A future checkout is unknown.
+        let dir = if dir.is_absolute() { dir } else { std::path::Path::new(workdir?).join(dir) };
+        if runs(dir) { return None; }
+    }
+    Some(tool)
+}
+
 const SHELLS: [&str; 7] = ["sh", "bash", "dash", "zsh", "ksh", "ash", "fish"];
 /// Words the shell reads a command after, and those that start none of their own.
 const OPENS: [&str; 10] = ["if", "while", "until", "do", "then", "else", "elif", "!", "{", "}"];
@@ -331,6 +362,13 @@ fn literal_subprocess(script: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_here_finds_tools_a_login_installed_after_fabd_started() {
+        let path = with_home_bins("/h/.local/bin:/usr/bin".into(), Some("/h".into()));
+        assert_eq!(path, "/h/.local/bin:/usr/bin:/h/.elan/bin:/h/.cargo/bin");
+        assert_eq!(with_home_bins("/usr/bin".into(), None), "/usr/bin");
+    }
 
     fn of(argv: &[&str]) -> Programs { Programs::of(&argv.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()) }
 

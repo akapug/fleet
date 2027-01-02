@@ -217,13 +217,6 @@ impl Exemption {
         format!("{} {}: {set}; {until}{notes}: {verdict}", self.key, self.word)
     }
 
-    pub fn to_json(&self) -> Value {
-        json!({
-            "key": self.key, "word": self.word, "seat": self.seat, "until": self.until, "red": self.is_red(),
-            "reds": self.reds, "notes": self.notes,
-            "set": self.set.as_ref().map(|s| json!({"ts": s.ts, "who": s.who, "why": s.why, "until": s.until})),
-        })
-    }
 }
 
 /// A seat word with an end near now: lapsed (its end passed within the lookback) or expiring (its end comes within the
@@ -696,7 +689,6 @@ mod setters_incremental_tests {
     use super::*;
     use std::io::Write as _;
 
-    /// danger: stuck: exemptions::setters re-reads the entire 10+ MB settings-changes.jsonl from byte 0 on every append, burning capacity-board read rate
     #[test]
     fn setters_appends_incrementally_without_rereading_whole_ledger() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

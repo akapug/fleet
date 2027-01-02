@@ -62,12 +62,6 @@ fn never_writes(_request: &Map<String, Value>) -> bool {
     false
 }
 
-/// `shared-ff` writes only with --apply; `utilization run` writes (its ring row and overflow state) unless
-/// --dry-run; `ship` writes only as `ship mode set` (fleetd_store::settings::shipmode::writes); `launch` as a start does
-/// (fleetd_seats::start_writes); `now` as `now capture` (crate::now::writes); `models` as a lifecycle, proposal or tree
-/// write (fleetd_store::settings::models::writes); `projects` as `add`, `state` or
-/// `repoint` with --apply and as `say NAME`; `who`, `fleet`, `tuning`, `costprobe`, `transcript`, `search`, `fixedtext`, `loop` and
-/// `claude-changes` never write.
 fn front_words_write(request: &Map<String, Value>) -> bool {
     let words: Vec<&str> = request
         .get("words")
@@ -79,14 +73,13 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"utilization") => words.get(1) == Some(&"run") && !words.contains(&"--dry-run"),
         Some(&"ship") => shipmode::writes(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>()),
         Some(&"launch") => fleetd_seats::start_writes(&words[1..]),
-        Some(&"now") => crate::now::writes(&words),
         Some(&"models") => fleetd_store::settings::models::writes(&words[1..]),
-        // `projects add|account|state|repoint|forget|restore|remove-clone|onboard` write only with --apply, `say` with a name; every
+        // `projects add|account|state|repoint|forget|restore|remove-clone|onboard` write only with --apply, `say` with a sentence; every
         // other word reads.
-        Some(&"projects") => words.contains(&"--apply") || (words.get(1) == Some(&"say") && words[2..].iter().any(|w| !w.starts_with("--"))),
+        Some(&"projects") => words.contains(&"--apply") || (words.get(1) == Some(&"say") && words[2..].iter().filter(|w| !w.starts_with("--")).count() > 1),
         Some(&"harness") => crate::harness::writes(&words[1..]),
         Some(&"fleet") => fleetd_seats::fleet::writes(&words[1..]),
-        Some(&"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
+        Some(&"now" | &"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
         _ => words.contains(&"--apply"),
     }
 }

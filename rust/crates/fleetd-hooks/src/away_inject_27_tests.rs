@@ -1,14 +1,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use fleetd_store::store_model::StoreEntry;
 use serde_json::{json, Map};
 
-use crate::away_ending::{clock_refusal, ending_directive, ending_short, headline_ending, stop_ending};
+use crate::away_ending::stop_ending;
 use crate::ghosttip::{self, normalize, settle_after, turn_line, what_next};
 use crate::heldwall::{step_wall, HeldStep, STATE_WALL_MS, STORE_WALL_MS};
 use crate::inject_format::{
@@ -17,7 +17,6 @@ use crate::inject_format::{
 };
 use crate::pinned::{order_by_prompt, pinned_admission, pinned_alarm, PinnedConfig, PinnedEntry, PinnedLane};
 use crate::pinnedlane::PinnedSource;
-use crate::prompt_lanes::{ending_lane, fill_clause, state_lane_with_fill, Arrival};
 
 fn scratch(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -65,76 +64,8 @@ fn sample_entry(id: &str, statement: &str, gloss: &str) -> StoreEntry {
 }
 
 // =========================================================================
-// 1-9. away.ending_* (8 keys) + away.midturn_owner_present (1 key)
+// 1. away.ending_mode, away.ending_refuses_idle_act, away.midturn_owner_present
 // =========================================================================
-
-#[test]
-fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
-    let mut settings = BTreeMap::from([
-        ("away.ending_mode".into(), json!("headline")),
-        ("away.ending_headline_format".into(), json!("<h:mm> // <change> | land N(P) | ACL<n>")),
-        ("away.ending_headline_legend".into(), json!("N = read 0-100, (P) = next-hour")),
-    ]);
-    let dir = ending_directive(&settings, None);
-    assert!(dir.contains("headline format: <h:mm> // <change> | land N(P) | ACL<n>"), "{dir}");
-    assert!(dir.contains("N = read 0-100, (P) = next-hour"), "{dir}");
-    assert!(dir.contains("ACL = your alignment confidence"), "{dir}");
-    assert!(dir.contains("TZ=America/Los_Angeles date"), "{dir}");
-
-    // ending_lane picks up configured headline format/legend too.
-    let lane = ending_lane(
-        Path::new("."),
-        &settings,
-        &BTreeMap::new(),
-        None,
-        Some("sess-hl"),
-        || Arrival::Passive,
-        || Ok(None),
-        || false,
-        1024,
-        false,
-    );
-    assert!(lane.block.as_deref().is_some_and(|b| b.contains("TZ=America/Los_Angeles")), "{lane:?}");
-
-    let short_with = ending_short(&settings, None);
-    assert!(short_with.contains("scores re-judged this turn"), "{short_with}");
-    settings.insert("away.ending_headline_legend".into(), json!(""));
-    let short_without = ending_short(&settings, None);
-    assert!(!short_without.contains("scores re-judged this turn"), "{short_without}");
-}
-
-#[test]
-fn away_ending_journal_clock_and_patterns_and_custom_drive_validation() {
-    // journal directive omits clock prefix (harness turn footer already shows time)
-    let s = BTreeMap::from([
-        ("away.ending_mode".into(), json!("journal")),
-    ]);
-    assert!(!ending_directive(&s, None).contains("<h:mma>/"));
-
-    // journal mode uses the shipped default pattern
-    assert!(headline_ending(&s, "4 // fixed bug / ACL90", None));
-    assert!(!headline_ending(&s, "not a journal line", None));
-
-    // custom mode uses the shipped default ".+" pattern
-    let custom = BTreeMap::from([("away.ending_mode".into(), json!("custom"))]);
-    assert!(headline_ending(&custom, "OK:done", None));
-
-    // time mode uses the shipped default r"\d{1,2}:\d{2}(am|pm)" pattern
-    let time_s = BTreeMap::from([("away.ending_mode".into(), json!("time"))]);
-    assert!(headline_ending(&time_s, "2:05pm", None));
-    assert!(!headline_ending(&time_s, "14:05", None));
-}
-
-#[test]
-fn away_ending_clock_skew_minutes_and_tz_refuse_stale_clock() {
-    let now_s = 1_797_530_400_i64;
-    let s = BTreeMap::from([
-        ("away.ending_mode".into(), json!("time")),
-    ]);
-    assert!(clock_refusal(&s, "10:02am", now_s).is_none());
-    let refused = clock_refusal(&s, "10:10am", now_s);
-    assert!(refused.as_deref().is_some_and(|r| r.contains("10 minutes apart")), "{refused:?}");
-}
 
 #[test]
 fn away_midturn_owner_present_toggles_stop_ending_refusal() {
@@ -174,11 +105,8 @@ fn away_midturn_owner_present_toggles_stop_ending_refusal() {
     payload.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
     payload.insert("last_assistant_message".into(), json!("Long multi-line prose reply\nwith details."));
 
-    let settings = BTreeMap::from([
-        ("away.ending_mode".into(), json!("headline")),
-        ("away.ending_enforced".into(), json!(true)),
-    ]);
-    let admitted = stop_ending(&dir, &settings, &BTreeMap::new(), &payload, None, 1_797_530_400);
+    let settings = BTreeMap::from([("away.ending_mode".into(), json!("marker"))]);
+    let admitted = stop_ending(&dir, &settings, &BTreeMap::new(), &payload, None);
     assert!(admitted.is_none(), "midturn owner message makes turn present: {admitted:?}");
 
     let turn = crate::settle::owner_provenance::StopTurn::read(&payload, &settings).expect("stop turn reads");
@@ -393,7 +321,7 @@ fn inject_cooldown_escape_pct_controls_refire_threshold() {
 }
 
 // =========================================================================
-// 23-27. inject.window_cap_ladder, fill_share, lean_keeps,
+// 23-27. inject.window_cap_ladder, lean_keeps,
 //        store_wall_ms, state_wall_ms
 // =========================================================================
 
@@ -405,40 +333,6 @@ fn inject_window_cap_ladder_picks_tier_or_keeps_flat() {
     assert_eq!(window_cap(&s, Some(180_000), 5500), 4500);
     assert_eq!(window_cap(&s, Some(66_000), 5500), 3000);
     assert_eq!(window_cap(&s, None, 5500), 5500, "unknown window keeps flat cap unchanged");
-}
-
-#[test]
-fn inject_fill_share_gates_state_line_context_clause() {
-    let dir = scratch("fill-share");
-    fs::create_dir_all(dir.join(".state")).unwrap();
-    fs::write(
-        dir.join(".state/autofold-fill.json"),
-        json!({"seat-x": {"window": 1_000_000, "trigger": 550_000}}).to_string(),
-    )
-    .unwrap();
-    let transcript = dir.join("t.jsonl");
-    let usage_row = json!({
-        "type": "assistant",
-        "message": {"usage": {"input_tokens": 500_000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
-    });
-    fs::write(&transcript, format!("{usage_row}\n")).unwrap();
-
-    // 500k / 1M = 0.5 >= shipped 0.4 -> emits fill clause into state line even without pulse.json.
-    let s = BTreeMap::new();
-    let clause = fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy()));
-    assert_eq!(clause.as_deref(), Some("context 500k of 1M, fold at 550k"));
-    let lane = state_lane_with_fill(&dir, 400, false, crate::facts::owed_by::OwedCounts::default(), clause.as_deref(), None, None);
-    assert_eq!(lane.line.as_deref(), Some("[fleet state] context 500k of 1M, fold at 550k"));
-
-    // 300k / 1M = 0.3 < shipped 0.4 -> suppresses the fill clause.
-    let low_usage = json!({
-        "type": "assistant",
-        "message": {"usage": {"input_tokens": 300_000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
-    });
-    fs::write(&transcript, format!("{low_usage}\n")).unwrap();
-    assert!(fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy())).is_none());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

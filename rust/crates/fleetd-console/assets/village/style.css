@@ -437,56 +437,8 @@
 .tick-who { color: var(--wheat); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
 .tick-tool { margin-left: auto; color: var(--paper); font-family: ui-monospace, monospace; font-size: 12px; opacity: 0.85; }
 
-/* ---- chat dock: talk to a live agent (bottom-center, above the village) ---- */
-#chat-toggle {
-  background: rgba(43,32,24,0.55); color: var(--paper);
-  border: 1px solid rgba(231,183,95,0.35); border-radius: 999px;
-  padding: 6px 14px; font: inherit; font-size: 13px; cursor: pointer; margin-left: 10px;
-}
-#chat-toggle:hover { border-color: var(--wheat); background: rgba(43,32,24,0.8); }
-#chat-dock {
-  position: absolute; left: 50%; transform: translateX(-50%); bottom: 18px;
-  width: 380px; max-width: 92%; max-height: 64%; z-index: 40;
-  display: flex; flex-direction: column;
-}
-#chat-dock .board-head { display: flex; justify-content: space-between; align-items: center; }
-#chat-who { font-weight: 600; }
-#chat-picker {
-  width: 100%; margin: 8px 0; background: rgba(43,32,24,0.6); color: var(--paper);
-  border: 1px solid rgba(231,183,95,0.3); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 13px;
-}
-#chat-log {
-  flex: 1; overflow-y: auto; min-height: 140px; max-height: 40vh;
-  display: flex; flex-direction: column; gap: 6px; padding: 4px 2px;
-}
-.chat-line { padding: 6px 10px; border-radius: 12px; font-size: 13px; line-height: 1.35; max-width: 85%; word-wrap: break-word; white-space: pre-wrap; }
-.chat-line.them { background: rgba(60,44,32,0.85); color: var(--paper); align-self: flex-start; border-bottom-left-radius: 3px; }
-.chat-line.me   { background: linear-gradient(180deg, var(--wheat), var(--amber)); color: var(--ink); align-self: flex-end; border-bottom-right-radius: 3px; }
-.chat-line.sys  { background: none; color: rgba(233,215,168,0.55); font-style: italic; font-size: 12px; align-self: center; padding: 2px; }
-#chat-form { display: flex; gap: 6px; margin-top: 8px; }
-#chat-input {
-  flex: 1; background: rgba(43,32,24,0.6); color: var(--paper);
-  border: 1px solid rgba(231,183,95,0.3); border-radius: 999px; padding: 7px 14px; font: inherit; font-size: 14px; outline: none;
-}
-#chat-input:focus { border-color: var(--wheat); }
-#chat-input:disabled { opacity: 0.5; }
-#chat-send {
-  background: linear-gradient(180deg, var(--wheat), var(--amber)); color: var(--ink);
-  border: none; border-radius: 999px; padding: 7px 14px; font-size: 15px; cursor: pointer; font-weight: 700;
-}
-
 /* HUD has pointer-events:none (orbit-drag passes through) — re-enable its interactive kids. */
-#search-box, #search-input, #chat-toggle, #land-toggle { pointer-events: auto; }
-
-/* push-to-talk mic in the chat dock */
-#chat-mic {
-  background: rgba(43,32,24,0.6); color: var(--paper);
-  border: 1px solid rgba(231,183,95,0.3); border-radius: 999px;
-  padding: 7px 12px; font-size: 15px; cursor: pointer; flex: 0 0 auto;
-}
-#chat-mic:hover { border-color: var(--wheat); }
-#chat-mic.rec { background: #b5532f; border-color: #e0744a; animation: micpulse 1s ease-in-out infinite; }
-@keyframes micpulse { 50% { opacity: 0.55; } }
+#search-box, #search-input, #land-toggle { pointer-events: auto; }
 
 /* ---- navigation guide (RPG controls; toggle with H) ---- */
 #nav-guide {

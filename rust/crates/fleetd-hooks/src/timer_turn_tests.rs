@@ -1,5 +1,5 @@
-//! `StopTurn::read` is private, so the readers are reached through their own code: `away_ending::stop_ending`
-//! (`missed_marker` stands on the same read), the `stop.turn_owner` fact, and `StopTurn::restartable` through the
+//! `StopTurn::read` is private, so the readers are reached through their own code: `away_ending::missed_silence`
+//! (`stop_ending` stands on the same read), the `stop.turn_owner` fact, and `StopTurn::restartable` through the
 //! PostToolUse chain (tests/restart_door_holds_new_helpers.rs).
 
 use std::collections::BTreeMap;
@@ -12,7 +12,6 @@ use crate::Event;
 use crate::Object;
 
 const SESSION: &str = "sess-timer-turn";
-const NOW: i64 = 1_797_530_400;
 
 /// The records of one of these turns: he types at 10:00 and is answered; at 10:30 the seat's timer opens another.
 fn rows(his: Value, timer: Value, answer: Value) -> Vec<Value> {
@@ -69,33 +68,28 @@ fn a_timer_turn_answers_as_a_machine_turn_not_as_his() {
     let dir = scratch("timer-turn");
     let (his, timer, answer) = (his_typed(), timer_prompt(false), assistant(prose()));
 
-    // 1. away_ending::stop_ending (and missed_marker beside it): the turn a timer opened is sent back for the ending.
+    // 1. away_ending::missed_silence (stop_ending stands on the same read): the turn a timer opened is a machine's —
+    // taught to end on the marker, it ended in prose, so the miss is heard; his own typed turn is unrestricted.
     let transcript = transcript_rows(&dir, SESSION, &rows(his.clone(), timer.clone(), answer.clone()));
     let mut payload: Object = Map::new();
     payload.insert("session_id".into(), json!(SESSION));
     payload.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
     payload.insert("last_assistant_message".into(), json!(prose()));
-    let settings = BTreeMap::from([
-        ("away.ending_mode".into(), json!("headline")),
-        ("away.ending_enforced".into(), json!(true)),
-        ("away.ending_max_chars".into(), json!(160)),
-    ]);
-    let ending = |payload: &Object| crate::away_ending::stop_ending(&dir, &settings, &BTreeMap::new(), payload, None, NOW);
-    let got = ending(&payload);
+    let settings = BTreeMap::from([("away.ending_mode".into(), json!("marker"))]);
     assert!(
-        got.as_deref().is_some_and(|r| r.contains("AWAY(ownerwords)")),
-        "the timer's turn passed as his: {got:?}"
+        crate::away_ending::missed_silence(&dir, &settings, &payload),
+        "the timer's turn ended off the marker and its miss went unheard"
     );
-    // A control on the other arm, on its own transcript: the turn his own typed prompt opened ends as today.
+    // A control on the other arm, on its own transcript: the turn his own typed prompt opened is never a machine's.
     let own_dir = scratch("timer-turn-own");
     transcript_rows(&own_dir, SESSION, &[his.clone(), answer.clone(), assistant(prose())]);
     let mut own_payload: Object = Map::new();
     own_payload.insert("session_id".into(), json!(SESSION));
     own_payload.insert("transcript_path".into(), json!(own_dir.join(format!("{SESSION}.jsonl")).to_string_lossy()));
-    own_payload.insert("last_assistant_message".into(), json!("ACL82 // timer turn ended with the headline"));
+    own_payload.insert("last_assistant_message".into(), json!(prose()));
     assert!(
-        crate::away_ending::stop_ending(&own_dir, &settings, &BTreeMap::new(), &own_payload, None, NOW).is_none(),
-        "his own typed turn is met with the marker"
+        !crate::away_ending::missed_silence(&own_dir, &settings, &own_payload),
+        "his own typed turn was read as a machine's"
     );
     let _ = std::fs::remove_dir_all(&own_dir);
 
@@ -154,6 +148,26 @@ fn a_timer_turn_answers_as_a_machine_turn_not_as_his() {
         !restartable(&[his.clone(), answer.clone()]),
         "his own typed turn is ended between two tool calls"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_turn_he_opened_ends_by_command_once_an_answer_stands_behind_his_last_words() {
+    let dir = scratch("turn-answered");
+    let typed = |origin: &str| json!({"type": "attachment", "sessionId": SESSION, "uuid": "d-1", "isSidechain": false, "timestamp": "2026-12-28T10:31:00.000Z",
+        "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": origin == "human", "origin": {"kind": origin}, "prompt": "synthetic words"}});
+    let back = json!({"type": "user", "sessionId": SESSION, "isMeta": true, "isSidechain": false, "promptId": his_typed()["promptId"], "timestamp": "2026-12-28T10:32:00.000Z",
+        "message": {"role": "user", "content": "Stop hook feedback:\n[synthetic goal]: not met"}});
+    let answer = || assistant("The lamp is on again; its cable was loose, and I put it back.");
+    let answered = |rows: &[Value]| {
+        let path = transcript_rows(&dir, SESSION, rows);
+        crate::settle::owner_provenance::StopTurn::read(json!({"session_id": SESSION, "transcript_path": path}).as_object().unwrap(), &BTreeMap::new()).unwrap().answered()
+    };
+    assert!(!answered(&[his_typed()]) && !answered(&[his_typed(), assistant("."), back.clone(), assistant("Looking now.")]), "his words stand open");
+    assert!(answered(&[his_typed(), answer(), back.clone(), assistant(".")]), "answered, then sent back by the goal");
+    assert!(answered(&[his_typed(), answer(), typed("peer")]), "a teammate's message in his turn asks for no words");
+    assert!(!answered(&[his_typed(), answer(), typed("human"), assistant(".")]), "his next words stand open");
+    assert!(answered(&[his_typed(), typed("human"), answer()]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

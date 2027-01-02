@@ -229,8 +229,8 @@ use super::tests::{knobs, temp_dir, PrefixFixture, plant_pid, mkfifo, bounded, r
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demojc-glm-2` is a room of its own. A helper
-    /// of `seat` whose open command names `fleet-demojc-glm-2`'s path is asked for the room `fleet-demojc-glm`: the room at the END of
+    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demokc-glm-2` is a room of its own. A helper
+    /// of `seat` whose open command names `fleet-demokc-glm-2`'s path is asked for the room `fleet-demokc-glm`: the room at the END of
     /// its path is the one answered, so the other room's pid is named as nobody's rather than as this helper's.
     #[test]
     fn a_room_of_its_own_is_not_named_as_a_shorter_room_it_starts_like() {
@@ -720,7 +720,7 @@ use super::tests::{knobs, temp_dir, PrefixFixture, plant_pid, mkfifo, bounded, r
         let _ = fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: a finished helper sent a SendMessage that never woke holds a seat's restart forever
+    // danger: reached-people: a finished helper sent a SendMessage that never woke holds a seat's restart forever
     #[test]
     fn a_finished_helper_sent_a_message_releases_restart_unless_under_grace_or_log_moved() {
         use fleetd_infra::time::{epoch_ts_f64, now_epoch, safe_system_time};
@@ -778,7 +778,6 @@ use super::tests::{knobs, temp_dir, PrefixFixture, plant_pid, mkfifo, bounded, r
         let _ = fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: a helper that no longer exists holds its seat's restart to the end of the door's bounds
     /// The read is the one a restart takes: the bound censuses over the transcript.
     #[test]
     fn a_restart_waits_only_for_a_helper_with_no_end_record_and_a_sign_of_life() {

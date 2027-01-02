@@ -1,5 +1,5 @@
 
-use fleetd_infra::time::{parse_date, Zone, UtcTimestamp};
+use fleetd_infra::time::{civil_from_days, days_from_civil, parse_date, Zone, UtcTimestamp};
 
 pub use fleetd_infra::time::now_epoch as now;
 
@@ -50,6 +50,13 @@ pub fn iso(epoch: f64) -> String {
     }
     UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0)
         .map_or_else(String::new, UtcTimestamp::format_utc_seconds)
+}
+
+pub fn year_ahead(epoch: f64) -> f64 {
+    let seconds = epoch.floor() as i64;
+    let (y, m, d) = civil_from_days(seconds.div_euclid(86_400));
+    let d = if (m, d) == (2, 29) { 28 } else { d };
+    (days_from_civil(y + 1, m, d) * 86_400 + seconds.rem_euclid(86_400)) as f64
 }
 
 pub fn named_in_zone(epoch: f64, zone: &Zone) -> String {

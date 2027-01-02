@@ -298,7 +298,13 @@ pub struct Count {
 /// nothing to read, so nobody can name that one. own: its commits, and that merge.
 pub fn finding_of<'a>(log: &'a [Entry], own: &[&Oid]) -> Option<(&'a str, &'a str)> {
     log.iter().rev().find_map(|e| match &e.event {
-        Event::ReadAfter { change, commits, by, fix, why, .. } if (fix.is_some() || !why.trim().is_empty()) && std::iter::once(change).chain(commits).any(|c| own.contains(&c)) => Some((by.as_str(), why.as_str())),
+        Event::ReadAfter { change, commits, by, family, fix, why, .. }
+            if (fix.is_some() || !why.trim().is_empty())
+                && !(fix.is_some() && family == crate::readers::UNKNOWN)
+                && std::iter::once(change).chain(commits).any(|c| own.contains(&c)) =>
+        {
+            Some((by.as_str(), why.as_str()))
+        }
         _ => None,
     })
 }

@@ -7,7 +7,7 @@ use fleetd_infra::pyjson::PyJson;
 use fleetd_infra::shell;
 use serde_json::{Map, Value};
 
-use super::record::{event_exit, response, Env};
+use super::record::{event_exit, response, Env, SHELL_DEPTH};
 use super::{read, write, LOCK_STEP, LOCK_WAIT};
 
 /// `fabbind._BIND_REFUSAL` / `REFUSED` / `NO_CHECKOUT`, verbatim: the client's words.
@@ -25,7 +25,7 @@ const CODE_KEYS: &[&str] = &["exitCode", "exit_code", "returncode", "code"];
 const SEEN_FILE: &str = "fabbind-seen.json";
 
 /// What one call says about the caller's binding: `Some(Some(line))` refused, `Some(None)` answered, None nothing.
-fn sighting(env: &Env<'_>, payload: &Map<String, Value>) -> Option<Option<String>> {
+fn sighting(_env: &Env<'_>, payload: &Map<String, Value>) -> Option<Option<String>> {
     if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
         return None;
     }
@@ -44,9 +44,8 @@ fn sighting(env: &Env<'_>, payload: &Map<String, Value>) -> Option<Option<String
     if command.contains(['<', '>', '!']) {
         return None;
     }
-    let depth = env.settings.get("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
     let cwd = payload.get("cwd").and_then(Value::as_str);
-    let read = shell::read(command, cwd, &BTreeMap::new(), depth);
+    let read = shell::read(command, cwd, &BTreeMap::new(), SHELL_DEPTH);
     let calls = &read.commands;
     let (last, before) = calls.split_last()?;
     if read.unread.is_some()

@@ -1,6 +1,42 @@
 use super::*;
 
 impl HooksDuty {
+    /// One staged answer's settlement, once the front has tried to write it.
+    fn settle_one(&self, token: &str, delivered: bool) {
+        let staged = {
+            let mut held = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+            held.iter().position(|entry| entry.0 == token).and_then(|at| held.remove(at))
+        };
+        let Some((_, settlement, seat, refused, afterfx_key, hint)) = staged else {
+            self.settle_journaled(token, delivered);
+            self.maybe_drain_afterfx();
+            return;
+        };
+        // What one response holds is settled by that response, before the logical call's once-only after-work.
+        crate::settle::answered(&self.record_env(), &settlement, delivered, self.config.fold_wait);
+        drop(hint); // The ledger is visible before another answer can reserve this hint.
+        if delivered {
+            // Delivery is known: the journal row is now the drain's to judge alongside this settle —
+            // `settle_delivered` claims the key's apply slot or waits out a drain already holding it.
+            if let Some(key) = &afterfx_key {
+                self.unstage_afterfx(key);
+            }
+            self.settle_delivered(&settlement, token, seat.as_deref(), refused.as_deref());
+        } else {
+            // KNOWN-undelivered: terminal `drop`, never replayed — only a crash's unknown delivery replays. The `drop` mark
+            // lands BEFORE the staged hold lifts, so a drain never sees the row open and unmarked.
+            let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
+            if self.journal_on() {
+                let _ = self.mark_afterfx(&self.journal_root(), &key, token, "drop", Some("answer never written"));
+            }
+            if let Some(key) = &afterfx_key {
+                self.unstage_afterfx(key);
+            }
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).settle_dropped += 1;
+        }
+        self.maybe_drain_afterfx();
+    }
+
     pub(super) fn agy_peer_env_and_seat(
         &self,
         payload: &Object,
@@ -301,7 +337,7 @@ impl HooksDuty {
                 );
                 // A window this verb cannot date is not a window. The failed read must reach the caller as a refusal,
                 // never as 0.0 (1970), which would put every ledger row outside the window and print an empty census
-                // as a measured zero; `friction::serve` refuses a nonpositive `now` too, as a second belt.
+                // as a measured zero; `friction::serve_with` refuses a nonpositive `now` too, as a second belt.
                 let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).ok_or_else(|| {
                     Refusal::with(crate::friction::CLOCK_UNAVAILABLE, "fleet friction: the clock did not read; nothing was measured")
                 })?;
@@ -598,38 +634,11 @@ impl Duty for HooksDuty {
     }
 
     fn settled(&self, token: &str, delivered: bool) {
-        let staged = {
-            let mut held = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-            held.iter().position(|entry| entry.0 == token).and_then(|at| held.remove(at))
-        };
-        let Some((_, settlement, seat, refused, afterfx_key, hint)) = staged else {
-            self.settle_journaled(token, delivered);
-            self.maybe_drain_afterfx();
-            return;
-        };
-        // What one response holds is settled by that response, before the logical call's once-only after-work.
-        crate::settle::answered(&self.record_env(), &settlement, delivered, self.config.fold_wait);
-        drop(hint); // The ledger is visible before another answer can reserve this hint.
-        if delivered {
-            // Delivery is known: the journal row is now the drain's to judge alongside this settle —
-            // `settle_delivered` claims the key's apply slot or waits out a drain already holding it.
-            if let Some(key) = &afterfx_key {
-                self.unstage_afterfx(key);
-            }
-            self.settle_delivered(&settlement, token, seat.as_deref(), refused.as_deref());
-        } else {
-            // KNOWN-undelivered: terminal `drop`, never replayed — only a crash's unknown delivery replays. The `drop` mark
-            // lands BEFORE the staged hold lifts, so a drain never sees the row open and unmarked.
-            let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
-            if self.journal_on() {
-                let _ = self.mark_afterfx(&self.journal_root(), &key, token, "drop", Some("answer never written"));
-            }
-            if let Some(key) = &afterfx_key {
-                self.unstage_afterfx(key);
-            }
-            self.stats.lock().unwrap_or_else(|e| e.into_inner()).settle_dropped += 1;
+        self.settle_one(token, delivered);
+        let stop = self.ends.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+        if let Some(stop) = stop {
+            self.settle_one(&stop, delivered);
         }
-        self.maybe_drain_afterfx();
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -657,6 +666,10 @@ impl Duty for HooksDuty {
         }
         self.after_pool.shutdown();
         self.afterfx_syncer.shutdown(Duration::from_secs(5));
+    }
+
+    fn serving(&self) {
+        crate::pa_hint::whose_red::warm(self.host.config());
     }
 
     fn warm(&self) -> bool {

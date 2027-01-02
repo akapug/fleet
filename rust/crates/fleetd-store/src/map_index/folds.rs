@@ -754,9 +754,11 @@ pub(super) struct RefStamp {
 pub(super) struct RepoHeld {
     pub(super) name: String,
     pub(super) tip: String,
+    pub(super) project: Option<String>,
     pub(super) stamp: RefStamp,
     pub(super) window: (u64, usize),
     pub(super) slots: Vec<(i64, usize)>,
+    pub(super) truncated: bool,
 }
 
 pub(super) struct CommitsState {
@@ -943,17 +945,17 @@ impl CommitsFold {
     }
 
     fn trim_repo(&self, held: &mut RepoHeld, cutoff: i64, cap: usize) {
-        if held.slots.len() <= cap
-            && held
-                .slots
-                .iter()
-                .map(|(t, _)| *t)
-                .min()
-                .is_none_or(|m| m >= cutoff)
-        {
+        let expired = held.slots.iter().any(|(t, _)| *t < cutoff);
+        if !expired && held.slots.len() <= cap {
             return;
         }
         held.slots.sort_by(|a, b| b.cmp(a));
+        let in_window = held.slots.iter().filter(|(t, _)| *t >= cutoff).count();
+        if in_window > cap {
+            held.truncated = true;
+        } else if expired {
+            held.truncated = false;
+        }
         let keep: Vec<(i64, usize)> = held
             .slots
             .iter()
@@ -1080,7 +1082,7 @@ impl CommitsFold {
     ) -> Option<String> {
         let window = (stamp.days_bits, stamp.cap);
         if let Some(h) = held_map.get_mut(common) {
-            if h.stamp == stamp && h.name == name {
+            if h.stamp == stamp && h.name == name && h.project == project {
                 self.trim_repo(h, cutoff, cap);
                 return None;
             }
@@ -1119,7 +1121,7 @@ impl CommitsFold {
         };
 
         if let Some(h) = held_map.get_mut(common) {
-            if h.tip == tip && h.name == name && h.window == window {
+            if h.tip == tip && h.name == name && h.project == project && h.window == window {
                 h.stamp = stamp;
                 self.trim_repo(h, cutoff, cap);
                 return None;
@@ -1128,7 +1130,7 @@ impl CommitsFold {
 
         let prev = held_map.get(common).cloned();
         let grow = match &prev {
-            Some(h) if h.name == name && h.window == window => {
+            Some(h) if h.name == name && h.project == project && h.window == window => {
                 let mb_args = vec![
                     "merge-base".to_string(),
                     "--is-ancestor".to_string(),
@@ -1143,12 +1145,13 @@ impl CommitsFold {
             (Some(h), true) => format!("{}..{}", h.tip, tip),
             _ => tip.clone(),
         };
+        let log_limit = cap.saturating_add(1);
         let log_args = vec![
             "log".to_string(),
             "--no-color".to_string(),
             format!("--since={cutoff}"),
             "-n".to_string(),
-            cap.to_string(),
+            log_limit.to_string(),
             "--format=%H%x00%ct%x00%B%x1e".to_string(),
             rev_spec,
             "--".to_string(),
@@ -1162,11 +1165,16 @@ impl CommitsFold {
         let mut fresh = RepoHeld {
             name: name.to_string(),
             tip,
+            project: project.clone(),
             stamp,
             window,
             slots: match (&prev, grow) {
                 (Some(h), true) => h.slots.clone(),
                 _ => Vec::new(),
+            },
+            truncated: match (&prev, grow) {
+                (Some(h), true) => h.truncated,
+                _ => false,
             },
         };
         for rec in out.split(|&b| b == 0x1e) {

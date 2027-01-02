@@ -81,7 +81,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "seats.integrator_seat", kind: Kind::Text { default: "" } },
     Spec { key: "box_weight.pane_slices", kind: Kind::Words { default: &["orca_ptys_*.slice=1"] } },
     Spec { key: "box_weight.tool_memory_high_mb", kind: Kind::Count { default: 2048, min: 0, max: 1_048_576 } },
-    Spec { key: "box_weight.tool_io_weight", kind: Kind::Count { default: 1, min: 0, max: 10_000 } },
     Spec { key: "bones.afteronly.page_seat", kind: Kind::Text { default: "" } },
     Spec { key: "incidents.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "bones.pressure.enabled", kind: Kind::Bool { default: true } },

@@ -1,0 +1,12 @@
+#!/bin/bash
+# search in what earlier agents said and did: cv
+set -euo pipefail
+check() { cv --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+command -v xz >/dev/null || { apt-get update -q && apt-get install -yq --no-install-recommends xz-utils; }
+from=${BOX_TOOL_VERSION:+download/v$BOX_TOOL_VERSION}
+s=$(mktemp /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/emberian/cv/releases/${from:-latest/download}/clustervision-installer.sh" -o "$s"
+CLUSTERVISION_INSTALL_DIR=/opt/cv INSTALLER_NO_MODIFY_PATH=1 sh "$s"
+ln -sf /opt/cv/bin/* /usr/local/bin/
+check

@@ -102,13 +102,7 @@ impl<'a> Ctx<'a> {
 }
 
 fn expand_tilde(path: &str, user_home: &str) -> String {
-    if path == "~" {
-        return user_home.to_string();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return format!("{}/{rest}", user_home.trim_end_matches('/'));
-    }
-    path.to_string()
+    fleetd_infra::fs::configwrite::tilde_path(path, Some(Path::new(user_home)), fleetd_infra::fs::configwrite::TILDE_TRIM_BARE).to_string_lossy().into_owned()
 }
 
 fn realpath_str(p: &Path) -> String {
@@ -1068,7 +1062,7 @@ const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::Setting("gcloop.trash_dir"),
         when: "cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest",
-        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then `rm -rf {path}/gcloop {path}/work-gc {path}/fleet-disk` and, once it is empty, `rmdir {path}`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
+        undo: "look through `gcloop`, `work-gc`, `fleet-disk` and `fleet-cache` in it, then `rm -rf {path}/gcloop {path}/work-gc {path}/fleet-disk {path}/fleet-cache` and, once it is empty, `rmdir {path}`; `fleet-cache` appears only once you declare `disk.trash_path`; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
         off: Some("gcloop.enabled"),
     },
     OutsideDef {
@@ -1100,6 +1094,36 @@ const OUTSIDE: &[OutsideDef] = &[
         when: "only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again",
         undo: "nothing: it is Grok's link",
         off: Some("incidents.effects_enabled"),
+    },
+    OutsideDef {
+        place: Place::At("~/.gemini/antigravity-cli/expert-packs"),
+        when: "an `fleet expert build` or `fleet expert rebuild` for an agy seat: the whole pack it keeps beside the ported conversation",
+        undo: "`rm -rf {path}`",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("~/.gemini/antigravity-cli/conversations/*.db"),
+        when: "an `fleet expert build` or `fleet expert rebuild` for an agy seat: the `.db` conversation it ports into agy's own store; the folder and agy's own conversations stay",
+        undo: "delete the `.db` files the agy experts' records name (`transcript` in `fleet expert list --json`)",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("<devin config home>/mcp_config.json"),
+        when: "a Devin seat starts or its hooks are rendered (`fleet seat rerender --hooks --apply`) while `seats.devin_mcp_servers` names servers",
+        undo: "under `mcpServers`, delete the entries whose `args` end `--header-file <name>.headers`; `rm {path}` only when the file holds nothing else",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("<devin config home>/<name>.headers"),
+        when: "a Devin seat starts or its hooks are rendered, one per server `seats.devin_mcp_servers` names",
+        undo: "delete each `<name>.headers` file beside `mcp_config.json`",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("~/.config/systemd/user/morph-proxy@<seat>.service.d/http1.conf"),
+        when: "a proxy seat's start or `fleet seat rerender`, for a family `proxy.http1_families` names",
+        undo: "`rm {path}`; taking the family out of `proxy.http1_families` removes it at the next rerender",
+        off: None,
     },
 ];
 

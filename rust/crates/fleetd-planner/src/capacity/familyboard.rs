@@ -28,8 +28,7 @@ fn py(v: &Value) -> String {
     match v { Value::Null => "None".into(), Value::String(s) => s.clone(), Value::Bool(b) => if *b { "True".into() } else { "False".into() }, other => other.to_string() }
 }
 
-/// Python's `%g` of a percent.
-fn g(x: f64) -> String { if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") } }
+use fleetd_infra::pyjson::num_word as g;
 fn str_list(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
 
 pub fn cap_value(limit: &Limit) -> Value {

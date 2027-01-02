@@ -753,8 +753,14 @@ fn own_word(
     }
     let tomorrow = crate::clock::utc_date_after(call.now, 1);
     match until.as_deref() {
-        // Only a YYYY-MM-DD word is compared; anything else is refused below as no calendar day.
-        Some(day) if day.len() == tomorrow.len() && day > tomorrow.as_str() => {
+        // Validate YYYY-MM-DD before comparing against tomorrow so non-dates (even 10 bytes like "not-a-date") refuse as no calendar day.
+        Some(day) if inputs.clock.day_end(day).is_none() => {
+            return Err(CliAnswer::refuse(
+                2,
+                format!("fleet capacity set: REFUSED; nothing written: --until {day:?} is no YYYY-MM-DD calendar day"),
+            ))
+        }
+        Some(day) if day > tomorrow.as_str() => {
             return refuse(format!(
                 "a seat's own word stands at most until {tomorrow} (tomorrow, UTC); {day} is later"
             ))

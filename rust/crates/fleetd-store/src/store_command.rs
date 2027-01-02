@@ -42,7 +42,7 @@ const SESSION_OPEN_DETAIL: &str = "session.open needs the session.open capabilit
 /// shipped defaults judge the caller's ids and capability count.
 const ID_MAX_BYTES: usize = 256;
 const MAX_JSON_ITEMS: usize = 4096;
-const STDIN_WINDOW: &str = "argv.stdin_body_window_ms";
+const STDIN_WINDOW_MS: i64 = 200;
 const READ_BUDGET: &str = "chat.read_budget_bytes";
 const MISS_KIN_WORDS_DEFAULT: usize = 5;
 
@@ -196,12 +196,6 @@ impl ResolveDuty {
         Ok(Some(selected))
     }
 
-    /// The operator bindings this duty reads `registry.read` against (a snapshot): the estate's one row after
-    /// [`with_estate_binding`], or whatever `with_operator_bindings` loaded.
-    pub fn bindings(&self) -> &[registry_bindings::Binding] {
-        &self.bindings
-    }
-
     /// Synchronously pre-warm the store JIT lanes (global + populated sibling project stores)
     /// before the front binds its listening socket. Safe on an empty home.
     pub fn warm_now(&self) -> store_jit::WarmReport {
@@ -317,12 +311,7 @@ impl ResolveDuty {
     }
 
     fn options(&self) -> Result<Value, Refusal> {
-        let value = self
-            .settings
-            .resolve(STDIN_WINDOW, None, wall_time()?)
-            .map_err(|_| Refusal::new("internal_error"))?
-            .value;
-        Ok(json!({"stdin_window_ms": value}))
+        Ok(json!({"stdin_window_ms": STDIN_WINDOW_MS}))
     }
 
     fn int_setting(&self, key: &str, fallback: usize, now: f64) -> usize {

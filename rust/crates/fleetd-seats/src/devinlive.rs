@@ -885,7 +885,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // danger: false-green: resuming a helper that reported success can repeat finished work.
     #[test]
     fn a_report_quoting_the_limit_is_not_a_limit_end() {
         let con = Connection::open_in_memory().unwrap();

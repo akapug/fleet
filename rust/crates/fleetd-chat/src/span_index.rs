@@ -1,6 +1,6 @@
 //! Bounded, purely in-memory, incremental per-room byte-span index for `fleetd-chat`.
 //!
-//! Eliminates repeated full-file `read_room_all` / oversized `rows::read_checked` scans on
+//! Eliminates repeated full-file `read_room_all` / oversized `rows::read_checked_render` scans on
 //! hot write/lookup/poll paths (`post::commit_row`, `post::reply`, `ackop::tell_asker`,
 //! `delivery::consume`, `duty_ops::op_rows`,
 //! `read::list_rooms`, and `postop::Poster::{commit, echo}`).
@@ -11,7 +11,7 @@
 //!   path and reads only bytes appended after `len`. Truncation, atomic rename/rotation,
 //!   in-place overwrite, or unlink immediately invalidates and rebuilds cleanly from byte 0.
 //! - Unterminated trailing lines are evaluated per-call via a lightweight `TailOverlay` without
-//!   advancing the cached `len`, matching `crate::rows::read_checked`.
+//!   advancing the cached `len`, matching `crate::rows::read_checked_render`.
 
 use crate::error::{ChatError, Result};
 use crate::store::ChatStore;
@@ -1100,7 +1100,7 @@ pub(crate) enum IdResolve {
 }
 
 /// Resolve an exact row id or unique `>=4`-char prefix in `path` using the incremental span index
-/// without parsing the whole room via `rows::read_checked`.
+/// without parsing the whole room via `rows::read_checked_render`.
 pub(crate) fn resolve_id_or_prefix_path(path: &Path, id: &str) -> Result<IdResolve> {
     if id.is_empty() {
         return Ok(IdResolve::NotFound);
@@ -1148,7 +1148,7 @@ pub(crate) fn resolve_id_or_prefix_path(path: &Path, id: &str) -> Result<IdResol
 /// Look up the target row for `post::owner_react` (last row whose id equals or starts with `row_id`)
 /// and its current toggle state (`on`) by reading only the target span and `h.react_ords` spans.
 /// Returns `Ok(None)` when the room contains non-`ChatRow` raw objects so the caller can fall back
-/// to `rows::read_checked`.
+/// to `rows::read_checked_render`.
 pub(crate) fn owner_react_target_and_state_path(
     path: &Path,
     row_id: &str,
@@ -1360,7 +1360,7 @@ pub(crate) fn first_occurrences_by_ids_path(
 
 /// Compute `doorbell::pull_start` (`--after <prev>` / `--since <k>`) from the incremental span index.
 /// Returns `Ok(None)` if the room contains non-`ChatRow` raw JSON objects so the caller falls back
-/// to `rows::read_checked` for exact ordinal parity.
+/// to `rows::read_checked_render` for exact ordinal parity.
 pub(crate) fn pull_start_for_ids_path(
     path: &Path,
     ids: &BTreeSet<String>,
@@ -1563,7 +1563,7 @@ fn short_prefix_id(row: &crate::render::Row, is_react: bool) -> String {
 }
 
 /// Resolve a `--reply-to` reference (`postop::Poster::resolve_ref`) via the incremental span index.
-/// Returns `Ok(None)` when the room requires the `rows::read_checked` fallback (duplicate IDs or
+/// Returns `Ok(None)` when the room requires the `rows::read_checked_render` fallback (duplicate IDs or
 /// non-`ChatRow` raw objects); returns `Ok(Some(row_opt))` when resolved authoritatively.
 pub(crate) fn resolve_reply_ref_path(
     path: &Path,
@@ -1648,7 +1648,7 @@ pub(crate) struct SingleRowView {
 }
 
 /// Fetch one row + sparse prefix + parent quote + reply count for `readop::read_row`.
-/// Returns `Ok(None)` when the room needs the `rows::read_checked` fallback.
+/// Returns `Ok(None)` when the room needs the `rows::read_checked_render` fallback.
 pub(crate) fn read_single_row_for_display_path(
     path: &Path,
     id: &str,
@@ -1722,7 +1722,7 @@ pub(crate) struct RoomWindowView {
 }
 
 /// Compute a room read window via `span_index` + bounded `pread`s of only the selected rows and
-/// their reply parents. Returns `Ok(None)` when the room needs the `rows::read_checked` fallback.
+/// their reply parents. Returns `Ok(None)` when the room needs the `rows::read_checked_render` fallback.
 pub(crate) fn read_window_for_display_path(
     path: &Path,
     q: &WindowQuery<'_>,

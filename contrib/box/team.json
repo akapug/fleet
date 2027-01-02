@@ -1,0 +1,17 @@
+{
+  "members": [
+    {
+      "role": "lead"
+    },
+    {
+      "role": "builder",
+      "area": "src | the program and its tests",
+      "width": 2
+    },
+    {
+      "role": "reviewer",
+      "area": "| reads a change before it goes in",
+      "stands_in": 1
+    }
+  ]
+}

@@ -226,7 +226,7 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "fleetc-hook"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-infra",
  "serde_json",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-actuators"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-bones"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-infra",
  "serde",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-chat"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-console"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-fab"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-fab",
  "fleetd-infra",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front-tests"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-gates"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-hooks"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-housekeeping"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-infra"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64ct",
  "blake3",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-land"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-infra",
  "fleetd-seats",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-line"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-chat",
  "fleetd-infra",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-planner"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-release"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-room"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-seats"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-source-checks"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "regex-lite",
  "serde",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-store"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64ct",
  "fleetd-infra",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-tasks"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -746,9 +746,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.41"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
  "ring",
@@ -769,9 +769,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -780,9 +780,9 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "semver"
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 dependencies = [
  "itoa",
  "memchr",

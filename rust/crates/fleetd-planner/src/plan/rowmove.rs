@@ -98,17 +98,7 @@ pub struct Waited {
 pub struct Look {
     pub moved: Vec<String>,
     pub waited: Vec<Waited>,
-    /// Rows a seat with a spare place was judged for and not given, each with the class of reason. A row its holder
-    /// will start itself is not one.
-    pub refused: BTreeMap<String, String>,
-}
-
-/// A refusal's reason without what differs from row to row, so that equal reasons count as one.
-fn class_of(why: &str) -> String {
-    if why.starts_with("live lane") {
-        return "a live lane of its number".to_owned();
-    }
-    why.split([':', '(']).next().unwrap_or(why).trim().to_owned()
+    pub refused: BTreeSet<String>,
 }
 
 pub(crate) fn read_waited(doc: &Value) -> Vec<Waited> {
@@ -607,17 +597,7 @@ pub struct Doors<'a> {
     pub move_rows: usize,
 }
 
-/// One look: at most `d.move_rows` rows to the first named seat that needs one. Returns the ids moved.
-pub fn look(d: &Doors<'_>, s: &Settings, seats: &[SeatRoom], rows: &[Value], moves: &mut Moves, now: f64) -> Vec<String> {
-    look_report(d, s, seats, rows, moves, now).moved
-}
-
-/// One look: at most `d.move_rows` rows to the first named seat that needs one, returning both the moved ids and
-/// every donor row that waited on `runnext.move_settle_s` or a live lane of its number (each also logged by the pass).
-pub fn look_report(d: &Doors<'_>, s: &Settings, seats: &[SeatRoom], rows: &[Value], moves: &mut Moves, now: f64) -> Look {
-    look_report_with(d, s, seats, rows, moves, now, None, None)
-}
-
+/// One look: at most `d.move_rows` rows to the first named seat that needs one, returning both the moved ids and every donor row that waited on `runnext.move_settle_s` or a live lane of its number (each also logged by the pass).
 #[allow(clippy::too_many_arguments)]
 pub fn look_report_with(
     d: &Doors<'_>,
@@ -648,7 +628,7 @@ pub(crate) fn look_at(
 ) -> Look {
     lanefill::with_pass_scope(|| {
     let mut every_moved: Vec<String> = Vec::new();
-    let mut refused_rows: BTreeMap<String, String> = BTreeMap::new();
+    let mut refused_rows: BTreeSet<String> = BTreeSet::new();
     let record_of = |name: &str| register.and_then(|r| r.get(name)).and_then(|x| x.record.as_ref());
     let most = d.move_rows;
     let open: BTreeSet<&str> = rows.iter().map(row_id).collect();
@@ -762,18 +742,6 @@ pub(crate) fn look_at(
             }
         }
         let clear_rows = judged.iter().filter(|j| j.why.is_none()).count();
-        for j in &judged {
-            let why = match &j.why {
-                Some(why) if why.ends_with("has a free lane for it") => continue,
-                Some(why) => class_of(why),
-                None if fits(j) => continue,
-                None => clear
-                    .tier_brief_stop_move(j.row, to.family.as_deref())
-                    .map(|w| class_of(&w))
-                    .unwrap_or_else(|| "outside the taker's walls, or moved before".to_owned()),
-            };
-            refused_rows.insert(row_id(j.row).to_owned(), why);
-        }
         let mut picked: Vec<Judged<'_>> = judged.into_iter().filter(fits).collect();
         // Rows of its own area first; within each half the rank stands.
         picked.sort_by_key(|j| !walls.own(j.row));
@@ -811,7 +779,7 @@ pub(crate) fn look_at(
                 }
                 Err(why) => {
                     refused += 1;
-                    refused_rows.insert(id.clone(), class_of(&why));
+                    refused_rows.insert(id.clone());
                     eprintln!("planlead: {id} stays with {}: {why}", holder(&j.from));
                 }
             }
@@ -1030,7 +998,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// danger: stuck: rowmove::look_at called Doors::fill O(takers * donors) times and rebuilt Clear::of
     /// on every taker without lanefill::with_pass_scope, causing ~1.0 GB plan-lead-tick read spikes.
     #[test]
     fn look_report_samples_each_seat_once_and_reuses_clear_across_takers() {
@@ -1122,10 +1089,10 @@ mod tests {
         let doors = Doors { root: &dir, fill: &fill, hand: &hand, move_rows: MOVE_ROWS_DEFAULT };
         let mut moves = Moves::new();
 
-        // Warm process-wide shipped defaults once so rchar measures only this look_report pass.
+        // Warm process-wide shipped defaults once so rchar measures only this look_report_with pass.
         let _ = Clear::of(&dir, &s);
         let mark = fleetd_infra::proc::thread_read_mark();
-        let look = look_report(&doors, &s, &seats, &rows, &mut moves, now);
+        let look = look_report_with(&doors, &s, &seats, &rows, &mut moves, now, None, None);
         let rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
         let calls = fill_calls.load(Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1133,12 +1100,12 @@ mod tests {
         assert!(look.moved.is_empty(), "every row is held by a live standing lane: {:?}", look.moved);
         assert!(
             calls <= seats.len(),
-            "look_report must sample each seat via Doors::fill at most once (<= {}), called {calls} times",
+            "look_report_with must sample each seat via Doors::fill at most once (<= {}), called {calls} times",
             seats.len(),
         );
         assert!(
             rchar < 256 * 1024,
-            "look_report across 6 takers must reuse Clear and pass-scoped reads (< 256 KiB, read {rchar} B)",
+            "look_report_with across 6 takers must reuse Clear and pass-scoped reads (< 256 KiB, read {rchar} B)",
         );
     }
 }

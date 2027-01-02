@@ -237,8 +237,17 @@ impl Trees for SharedTrees<'_> {
 
 enum SlotState {
     Pending,
+    /// A parent's last repeat waits for the first job's box, not for the trial.
+    After(usize),
+    Elsewhere(String),
     InFlight,
     Done,
+}
+
+impl SlotState {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::Elsewhere(_))
+    }
 }
 
 enum ConcreteMsg {
@@ -416,7 +425,7 @@ impl State {
     /// Something waits that may start now. A look holds no search back, and no search holds it back; as many looks again as
     /// there are search places run at the most.
     fn can_start(&self, places: usize) -> bool {
-        let pending = |look: bool| self.concrete.values().any(|r| (r.priority == Priority::MainFirst) == look && r.slots.iter().any(|s| matches!(s.state, SlotState::Pending)));
+        let pending = |look: bool| self.concrete.values().any(|r| (r.priority == Priority::MainFirst) == look && r.slots.iter().any(|s| s.state.pending()));
         let search = self.in_flight.saturating_sub(self.looking + self.cancelling) < places
             && (!self.bisect_solo.is_empty() || !self.bisect.is_empty() || pending(false));
         search || self.looking < places && pending(true)
@@ -588,6 +597,11 @@ impl<'a> HuntBroker<'a> {
         held(&self.state).off.remove(test);
     }
 
+    /// Clears a test's closed mark once its active hunt has ended, so post-hunt confirmation work is not aborted by a stale close.
+    pub(super) fn reopen(&self, test: &TestId) {
+        held(&self.state).closed.remove(test);
+    }
+
     /// The caller decided early or a concurrent look called it off. Stop jobs serving no other request or probe.
     pub(super) fn abort_concrete(&self, req_id: u64) {
         let mut st = held(&self.state);
@@ -608,7 +622,7 @@ impl<'a> HuntBroker<'a> {
     fn give_back(st: &mut State) {
         let State { concrete, bisect, bisect_solo, closed, off, thinking, .. } = st;
         let done = |t: &TestId| closed.contains(t) || off.contains(t);
-        let waits = |s: &ConcreteSlot| matches!(s.state, SlotState::Pending) && check_test(&s.ask.check).is_some_and(done);
+        let waits = |s: &ConcreteSlot| (s.state.pending() || matches!(s.state, SlotState::After(_))) && check_test(&s.ask.check).is_some_and(done);
         let ids: Vec<u64> = concrete.iter().filter(|(_, r)| r.priority != Priority::MainFirst && r.slots.iter().all(waits)).map(|(&id, _)| id).collect();
         for req in ids.iter().filter_map(|id| concrete.remove(id)) {
             *thinking += 1;
@@ -703,7 +717,7 @@ impl<'a> HuntBroker<'a> {
             return Vec::new();
         }
         let collected: Mutex<Vec<Option<Proof>>> = Mutex::new(vec![None; asks.len()]);
-        let ok = self.run_concrete_each(asks, not_on, priority, solo, gate, &|batch| {
+        let ok = self.run_concrete_each(asks, not_on, priority, solo, gate, &BTreeMap::new(), &|batch| {
             let mut out = held(&collected);
             for (idx, proof) in batch {
                 if let Some(slot) = out.get_mut(idx) {
@@ -729,6 +743,7 @@ impl<'a> HuntBroker<'a> {
     /// waiting for all commits in `asks` to finish. If `said` returns `false`, remaining pending and in-flight jobs
     /// belonging only to this request are called off immediately and this returns `true`. Returns `false` if the
     /// broker stopped, the red closed, or an external `call_off`/gate aborted the request.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_concrete_each(
         &self,
         asks: &[Ask],
@@ -736,6 +751,7 @@ impl<'a> HuntBroker<'a> {
         priority: Priority,
         solo: bool,
         gate: Option<&Mutex<(bool, Option<u64>)>>,
+        split: &BTreeMap<usize, usize>,
         said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync),
     ) -> bool {
         if asks.is_empty() {
@@ -757,7 +773,14 @@ impl<'a> HuntBroker<'a> {
             let slots = asks
                 .iter()
                 .cloned()
-                .map(|ask| ConcreteSlot { ask, state: SlotState::Pending, solo, retried_solo: false })
+                .enumerate()
+                .map(|(i, ask)| {
+                    let state = match split.get(&i) {
+                        Some(&first) if solo && first < i && asks[first] == ask => SlotState::After(first),
+                        _ => SlotState::Pending,
+                    };
+                    ConcreteSlot { ask, state, solo, retried_solo: false }
+                })
                 .collect();
             st.concrete.insert(id, ConcreteReq { priority, not_on: not_on.clone(), slots, stream: tx });
             st.thinking = st.thinking.saturating_sub(1);
@@ -1059,7 +1082,17 @@ impl<'a> HuntBroker<'a> {
             // Publish under the same lock as SlotState::Done: the last worker must not send Done ahead of
             // another worker's batch. The channel is unbounded; only its receiver runs the caller's callback.
             for (req_id, batch) in concrete_batches {
-                let Some(req) = st.concrete.get(&req_id) else { continue };
+                let Some(req) = st.concrete.get_mut(&req_id) else { continue };
+                for slot in &mut req.slots {
+                    if let SlotState::After(first) = slot.state {
+                        if let Some((_, p)) = batch.iter().find(|(i, _)| *i == first) {
+                            slot.state = match crate::take_out::box_of(&p.runner) {
+                                Some(on) => SlotState::Elsewhere(on.to_owned()),
+                                None => SlotState::Pending,
+                            };
+                        }
+                    }
+                }
                 let _ = req.stream.send(ConcreteMsg::Batch(batch));
                 if req.slots.iter().all(|s| matches!(s.state, SlotState::Done)) {
                     let _ = req.stream.send(ConcreteMsg::Done);
@@ -1145,7 +1178,7 @@ fn pick_next_job(st: &mut State, looks_only: bool, looks_full: bool) -> Option<H
     let waits = |r: &ConcreteReq| !(looks_full && r.priority == Priority::MainFirst);
     for (&req_id, req) in st.concrete.iter().filter(|(_, r)| waits(r)) {
         for slot in &req.slots {
-            if !matches!(slot.state, SlotState::Pending) {
+            if !slot.state.pending() {
                 continue;
             }
             let c = slot.ask.place.commit.clone();
@@ -1211,7 +1244,7 @@ fn pick_next_job(st: &mut State, looks_only: bool, looks_full: bool) -> Option<H
             if !waits(req) || !can_join(&commit, &not_on, &req.not_on, mf) {
                 continue;
             }
-            if req.slots.iter().any(|s| matches!(s.state, SlotState::Pending) && !is_solo_slot(s, &st.solo_tests) && s.ask.place.commit == commit) {
+            if req.slots.iter().any(|s| s.state.pending() && !is_solo_slot(s, &st.solo_tests) && s.ask.place.commit == commit) {
                 if mf {
                     is_main_first = true;
                 }
@@ -1301,7 +1334,7 @@ fn pick_next_job(st: &mut State, looks_only: bool, looks_full: bool) -> Option<H
                         continue;
                     }
                     for (slot_idx, slot) in req.slots.iter_mut().enumerate() {
-                        if matches!(slot.state, SlotState::Pending) && !is_solo_slot(slot, solo_tests) && slot.ask.place.commit == commit {
+                        if slot.state.pending() && !is_solo_slot(slot, solo_tests) && slot.ask.place.commit == commit {
                             slot.state = SlotState::InFlight;
                             let claim = Claim::Concrete { req_id, slot_idx };
                             let twin = (0..looks).find(|&i| priority == Priority::Normal && asks[i].check == slot.ask.check && asks[i].place == slot.ask.place && !twins.iter().any(|(_, at)| *at == i));
@@ -1382,15 +1415,18 @@ fn pick_next_job(st: &mut State, looks_only: bool, looks_full: bool) -> Option<H
             let State { concrete, solo_tests, in_flight, looking, in_flight_commits, .. } = st;
             let req = concrete.get_mut(&req_id)?;
             let look = req.priority == Priority::MainFirst;
-            let not_on = req.not_on.clone();
+            let mut not_on = req.not_on.clone();
             let mut asks = Vec::new();
             let mut claims = Vec::new();
             for (slot_idx, slot) in req.slots.iter_mut().enumerate() {
-                if matches!(slot.state, SlotState::Pending)
+                if slot.state.pending()
                     && is_solo_slot(slot, solo_tests)
                     && slot.ask.place.commit == commit
                     && slot.ask.check == check
                 {
+                    if let SlotState::Elsewhere(on) = &slot.state {
+                        not_on.insert(on.clone());
+                    }
                     slot.state = SlotState::InFlight;
                     asks.push(slot.ask.clone());
                     claims.push(Claim::Concrete { req_id, slot_idx });
@@ -1545,7 +1581,25 @@ impl Run for BatchedRun<'_> {
         self.run_mode(asks, not_on, true)
     }
 
+    fn one_place(&self) -> bool {
+        self.engine.shop.one_place()
+    }
+
+    fn words(&self, proof: &Proof) -> Option<String> {
+        self.engine.shop.words(proof)
+    }
+
     fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        self.stream(asks, not_on, solo, &BTreeMap::new(), said);
+    }
+
+    fn run_parents(&self, asks: &[Ask], split: &BTreeMap<usize, usize>, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        self.stream(asks, &BTreeSet::new(), true, split, said);
+    }
+}
+
+impl BatchedRun<'_> {
+    fn stream(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, split: &BTreeMap<usize, usize>, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
         if self.spec.is_some_and(SpecGate::is_cancelled) {
             return;
         }
@@ -1581,7 +1635,7 @@ impl Run for BatchedRun<'_> {
         }
         if !left.is_empty() {
             let gate = spec_round.map(|s| &s.req_gate);
-            let _ = self.broker.run_concrete_each(&left, not_on, Priority::Normal, solo, gate, &|batch| {
+            let _ = self.broker.run_concrete_each(&left, not_on, Priority::Normal, solo, gate, split, &|batch| {
                 let mapped: Vec<(usize, Proof)> = batch.into_iter().map(|(k, p)| (left_idx[k], p)).collect();
                 said(mapped)
             });
@@ -1589,14 +1643,6 @@ impl Run for BatchedRun<'_> {
         if let Some(spec) = spec_round {
             let _ = self.participant.away(|| spec.wait_confirmed());
         }
-    }
-
-    fn one_place(&self) -> bool {
-        self.engine.shop.one_place()
-    }
-
-    fn words(&self, proof: &Proof) -> Option<String> {
-        self.engine.shop.words(proof)
     }
 }
 
@@ -1768,7 +1814,6 @@ mod tests {
         TestId::try_from(["pkg", "suite", name].map(String::from)).unwrap()
     }
 
-    /// danger: false-green: what was taken back of one change in part answers for the whole change, and the guilty one stays
     #[test]
     fn a_change_taken_back_in_part_is_not_the_change_taken_back() {
         /// Without a landing: the place its parent names.
@@ -1953,7 +1998,7 @@ mod tests {
         assert!(jobs.iter().any(|(names, len)| *len == 2 && names.len() == 1 && names.contains(&Check::Test(test("proof_t")))));
     }
 
-    /// danger: false-green: a follower already asked in a head-job is asked a second time, gets NotAnswered, and is quarantined.
+    /// danger: reached-people: a follower already asked in a head-job is asked a second time, gets NotAnswered, and is quarantined.
     #[test]
     fn pick_next_job_does_not_duplicate_follower_already_in_job() {
         let mut st = State::default();
@@ -2011,7 +2056,7 @@ mod tests {
         assert_eq!(sent, 3);
     }
 
-    /// danger: stuck: one cause turns hundreds of tests red, and each of them waits for a hunt of its own
+    /// danger: reached-people: one cause turns hundreds of tests red, and each of them waits for a hunt of its own
     #[test]
     fn reds_of_one_head_that_say_the_same_are_one_hunt_and_another_red_is_its_own() {
         let log = |said: &str, name: &str| format!("thread '{name}' panicked at tests/front.rs:9:5:\n{said}\n\ntest result: FAILED.\n");

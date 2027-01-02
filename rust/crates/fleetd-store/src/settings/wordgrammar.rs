@@ -6,8 +6,8 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 22] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "dont_ask_tools", "project_pages", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates", "owner_turn_pass_kind", "foreign_turn_kind", "same_address",
+pub(crate) const GRAMMARS: [&str; 23] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "dont_ask_tools", "project_pages", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates", "owner_turn_pass_kind", "foreign_turn_kind", "same_address", "test_by_name",
 ];
 
 pub const OWNER_TURN_PASS_KINDS: [&str; 8] = [
@@ -120,6 +120,7 @@ fn form(grammar: &str) -> &'static str {
         "owner_turn_pass_kind" => "one of: cost, file, git, landing, delete, login, public, money",
         "foreign_turn_kind" => "one of: read, write, git, test, chat, tasks, fleet, helpers",
         "same_address" => fleetd_infra::same_address::FORM,
+        "test_by_name" => "<ending of a file>=<command with {files}>, several as a JSON list (e.g. '[\"_spec.rb=bundle exec rspec {files}\"]')",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -387,6 +388,12 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
         "project_pages" => fleetd_infra::startmode::project_page_error(word),
         "same_address" => fleetd_infra::same_address::word_error(word),
         "lend_projects" => lend_projects_why(word),
+        "test_by_name" => match word.split_once('=') {
+            Some((end, _)) if end.is_empty() || end.contains(char::is_whitespace) => Some(format!("{} is no ending of a file", r(end))),
+            Some((_, command)) if command.contains("{files}") => None,
+            Some(_) => Some("its command does not say {files}, so it cannot run the files asked".to_string()),
+            None => Some("the word gives no command".to_string()),
+        },
         "door_b_lead_model_roof" => door_b_lead_model_roof_why(word),
         "door_b_timed_bounds" => door_b_timed_bounds_why(word),
         "door_b_card_gates" => door_b_card_gates_why(word),
@@ -613,6 +620,23 @@ mod launch_env {
         }
         for bad in ["beta", "beta=gemini", "beta=gemini:two", "beta=gemini:-1", "=gemini:1", "beta=:1"] {
             assert!(super::refused_word("lend_projects", bad).is_some(), "should refuse {bad}");
+        }
+    }
+
+    // danger: refusal: a by-name command that cannot run the file asked ends green with nothing run.
+    #[test]
+    fn a_by_name_command_is_kept_whole_or_refused() {
+        let shipped = super::val::loads_strict(include_str!("shipped_fab.json")).unwrap();
+        let entry = shipped.get("keys").and_then(|keys| keys.get("test.by_name")).unwrap().clone();
+        let spaced = matches!(entry.get("spaced"), Some(super::Value::Bool(true)));
+        let typed = |value: &str| super::super::cli::parse_cli_value_marked("words", value, false, spaced);
+        let said = |value: &str| super::refusal("test.by_name", Some(&entry), &super::Value::Array(vec![]), &typed(value));
+        for ok in ["_spec.rb=set -e; docker run x bundle exec rspec {files}", r#"["_spec.rb=a {files}", ".test.tsx=b, c=1 {files} at {sha}"]"#] {
+            assert_eq!(said(ok), None, "{ok}");
+        }
+        for (bad, why) in [("_spec.rb=set", "{files}"), ("_spec.rb", "no command"), ("=a {files}", "no ending"), ("-e; docker=x {files}", "no ending")] {
+            let said = said(bad).expect(bad);
+            assert!(said.contains(why) && said.contains("JSON list"), "{bad}: {said}");
         }
     }
 

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::git::Repo;
 use super::{hooks, install};
+use fleetd_infra::fs::realpath_lossy as canon;
 use fleetd_infra::guardhooks;
 
 const USAGE: &str = "usage: fleetd commit-guard regressions [--repo DIR]... [--repos-from FILE] [--registered]";
@@ -69,19 +70,19 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
     // The guard record, canonicalized the way its links' targets compare: a recorded repository is expected to be
     // guarded even after its hooks are gone, which no file scan can see.
     let recorded: BTreeSet<PathBuf> = guardhooks::recorded(estate)
-        .map(|rows| rows.iter().map(|r| install::canon(r)).collect())
+        .map(|rows| rows.iter().map(|r| canon(r)).collect())
         .unwrap_or_default();
-    let unconditional: BTreeSet<PathBuf> = named.iter().map(|p| install::canon(p)).collect();
+    let unconditional: BTreeSet<PathBuf> = named.iter().map(|p| canon(p)).collect();
     let mut todo: BTreeSet<PathBuf> = unconditional.clone();
     let (mut quiet, mut gone) = (0usize, 0usize);
     for path in &candidates {
-        if unconditional.contains(&install::canon(path)) {
+        if unconditional.contains(&canon(path)) {
             continue;
         }
         if guardhooks::no_repository(path) {
             gone += 1;
         } else if expected(path, &recorded) {
-            todo.insert(install::canon(path));
+            todo.insert(canon(path));
         } else {
             quiet += 1;
         }
@@ -116,7 +117,7 @@ fn process_env(key: &str) -> Option<String> {
 /// or carrying guard-generation files under the venues a guard can sit in. File reads only — this runs over every
 /// registered project before any git call is spent.
 fn expected(path: &Path, recorded: &BTreeSet<PathBuf>) -> bool {
-    recorded.contains(&install::canon(path)) || guard_artifacts(path)
+    recorded.contains(&canon(path)) || guard_artifacts(path)
 }
 
 fn guard_generation(text: &str) -> bool {

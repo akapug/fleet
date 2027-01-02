@@ -1,4 +1,4 @@
-// The Voice page's one button to talk, calls from the phone's own calling app behind it. Asked for by console_voice.js on the
+// The Voice page's one button to talk, calls from the phone's own calling app behind it, and Call in an agent's own chat. Asked for by console_voice.js on the
 // voice's own lane. Asked again at each press and when the page comes back into view; while it is in view, also every 3 s as
 // long as a call is up or one was just asked for, and on no other timer. Calls are set up in Settings (console_places.js).
 const D=document;
@@ -29,35 +29,44 @@ export const unsure=(s,now)=>{try{const k="fleet.calls.asked",l=localStorage,las
 // One call's proof, "T.SIGNATURE": for this address, good once.
 export const proof=async(k,address,t=Date.now())=>t+"."+b64(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},k,new TextEncoder().encode("fleet-call|"+address+"|"+t)));
 // The address becomes a link only when it holds nothing but an address, so it can carry nothing into the intent: form.
-export function dial(s,word,c,k){
+// `whom`: the agent the call is for, told to the console beside it, so that the link says nothing of it; else the voice.
+export function dial(s,word,c,k,whom=""){
   if(!(s.state==="on"&&!s.down&&/^sip:[\w.@:;=-]+$/.test(s.address)))return null;
-  if(!android())return link(word,s.address,c);
-  const to="intent:"+s.address.slice(4)+"#Intent;scheme=sip;action=android.intent.action.CALL;"+(k?"package=net.fleet.call;":"");
-  const a=link(word,to+"end",c);
+  const to=android()?"intent:"+s.address.slice(4)+"#Intent;scheme=sip;action=android.intent.action.CALL;"+(k?"package=net.fleet.call;":""):"";
+  const a=link(word,to?to+"end":s.address,c);
+  // The console hears whom the call is for before the call can come in; a line that hangs holds the call up for a second.
   // The press signs with the key as it is then (another tab may have set up anew or reset), then follows the link itself.
   // The link alone carries no proof: our app then waits for a tap. After a reset the link names no app.
-  if(k)a.addEventListener("click",async e=>{
-    e.preventDefault();const now=await held();let signed="";
-    try{if(now)signed="S.net.fleet.call.proof="+await proof(now,s.address)+";"}catch{}
-    location.href=(now?to:to.replace("package=net.fleet.call;",""))+signed+"end";
+  a.addEventListener("click",async e=>{
+    e.preventDefault();
+    const told=Promise.race([ask("call-for",D.body.dataset.key,{seat:whom}).catch(e=>e.no),new Promise(late=>setTimeout(late,1000))]);
+    let go=a.href;
+    if(k&&to){
+      const now=await held();let signed="";
+      try{if(now)signed="S.net.fleet.call.proof="+await proof(now,s.address)+";"}catch{}
+      go=(now?to:to.replace("package=net.fleet.call;",""))+signed+"end";
+    }
+    // Dialled all the same, his words for that agent would go to the voice.
+    if(await told===true&&whom)return a.textContent="No call can go to "+whom+" now.";
+    location.href=go;
   });
   return a;
 }
-let signer=null,asked=0,busy=false,up=0,ending=0,waitTo=0,timer,shown,drawn="",clock,ticker,lined;
-export async function ask(action,key=D.body.dataset.key){
+let to="",signer=null,asked=0,busy=false,up=0,ending=0,waitTo=0,timer,shown,drawn="",clock,ticker,lined;
+export async function ask(action,key=D.body.dataset.key,say={}){
   let r;
   try{
-    r=await fetch("/api/window/"+action,{method:"POST",mode:"same-origin",redirect:"error",
-      headers:{"Content-Type":"application/json","X-Fleet-Page":key||""},body:"{}"});
+    r=await fetch("/api/window/"+action,{method:"POST",mode:"same-origin",redirect:"error",keepalive:true,
+      headers:{"Content-Type":"application/json","X-Fleet-Page":key||""},body:JSON.stringify(say)});
   }catch{
     throw Error("No answer from fleet. Check your connection, then try again.");
   }
-  if(!r.ok)throw Error(r.status===403&&action==="call-on"?"Press this on the phone that will call.":"That did not work. Reload the page and try again.");
+  if(!r.ok)throw Object.assign(Error(r.status===403&&action==="call-on"?"Press this on the phone that will call.":"That did not work. Reload the page and try again."),{no:r.status===403});
   return r.json().catch(()=>{throw Error("No answer from fleet. Check your connection, then try again.")});
 }
 function box(){
   const form=D.querySelector("form.post[data-write='dm']");if(!form)return null;
-  let b=D.getElementById("calls");if(!b){b=el("section","","vcalls");b.id="calls";b.setAttribute("aria-label","Calls from this phone");form.after(b)}
+  let b=D.getElementById("calls");if(!b){b=el("section","",to?"vto":"vcalls");b.id="calls";b.setAttribute("aria-label","Calls from this phone");form.after(b)}
   return b;
 }
 // Talking in this page is the composer's microphone, which console_voice.css hides where this box stands.
@@ -74,15 +83,20 @@ function again(){
 // microphone in this page. Under it one small line: the other way to talk, or the way to where calls are set up.
 function paint(b,s){
   // The same answer redraws nothing.
-  const since=s.up_since||0,open=!!signer&&unsure(s),key=JSON.stringify([s,since===ending,!!signer,open]);if(b===shown&&key===drawn)return;
+  const since=s.up_since||0,open=!!signer&&unsure(s),key=JSON.stringify([s,since===ending,!!signer,open,to]);if(b===shown&&key===drawn)return;
   shown=b;drawn=key;clock=null;
   const settings=word=>link(word,"/settings?back="+location.pathname+"#calls","vway");
   if(since){
-    const end=el("button",since===ending?"Ending ...":"End call","vnow vend");end.type="button";end.disabled=since===ending;
+    if(to&&D.querySelector(".oncall"))return b.replaceChildren();
+    const end=el("button",since===ending?"Ending ...":"End call",to?"vway":"vnow vend");end.type="button";end.disabled=since===ending;
     end.onclick=async()=>{const was=[...end.childNodes];end.disabled=true;ending=up;end.textContent="Ending ...";
       if(!await draw("call-end")){ending=0;end.disabled=false;end.replaceChildren(...was)}};
     if(since!==ending){clock=D.createTextNode("");end.append(clock);tick()}
     return b.replaceChildren(end);
+  }
+  if(to){
+    const call=dial(s,"Call "+to,"vway",signer,to);if(!call)return b.replaceChildren();
+    call.onclick=()=>{waitTo=Date.now()+60000;again()};return b.replaceChildren(call);
   }
   const main=android(),call=dial(s,main?"Call":"or call from this phone's calling app",main?"vnow":"vway",signer);
   if(call&&main){call.onclick=()=>{waitTo=Date.now()+60000;again()};return b.replaceChildren(call,talk("or talk in this page","vway"),...open?[settings("No call yet? See the set-up")]:[])}
@@ -95,7 +109,9 @@ function paint(b,s){
 const KEEP="fleet.calls";
 const keep=s=>{try{localStorage.setItem(KEEP,JSON.stringify(s.up_since?{...s,up_since:null}:s))}catch{}};
 const kept=()=>{try{return JSON.parse(localStorage.getItem(KEEP))}catch{return null}};
-export async function draw(action="call"){
+// In an agent's own chat (`whom`) the box is one line, Call and its name, and stands only where a call can be made.
+export async function draw(action="call",whom=to){
+  to=whom;
   const b=box();if(!b||busy&&action==="call")return true;
   // Read at each look: a set-up or a reset made in another tab shows by itself.
   signer=await held();

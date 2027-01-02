@@ -496,14 +496,6 @@ impl Liveness {
         }
     }
 
-    /// The reason beside the fact.
-    pub fn why(&self) -> &str {
-        match self {
-            Liveness::Running { why }
-            | Liveness::NotRunning { why }
-            | Liveness::Unknown { why } => why,
-        }
-    }
 }
 
 /// The pane's liveness as a host answered it: live, proven gone, or a host that would not answer.

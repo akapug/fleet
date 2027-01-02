@@ -46,11 +46,12 @@ const HELP: &str = "  help
   chat ack ID...      mark rows sent to this seat as handled
   chat ack ID reply ROW | chat ack ID task TASK
                       close an [ACT] row with its evidence: your own row in the project room, or a task of the project
-  task list | task show ID [--comments] | task claim ID
+  task list | task show ID [--comments | --whole] | task claim ID
   task comment ID     stdin
   task add DUE TITLE  what is to be done on stdin: a new task of the project; DUE is a date (2026-01-31) or a time from now (3d, 12h)
   task close ID SHA CRITERION
                       closes your own task row: SHA is the commit on the trunk that proves it, then the words of what done was
+                      a criterion met by posts in the room stands as met-by chat:ROW CRITERION, which the project's lead confirms
   task update ID due DUE | task update ID priority P1..P3 | task update ID criterion
                       stdin: why the date moves, or what done is
                       task update ID due DUE --waits-for TEXT: a date past its priority's limit stands only with
@@ -116,6 +117,9 @@ chat ack ID reply ROW or chat ack ID task TASK.
 ";
 const MAX_CALL: usize = 8192;
 const MAX_TEXT: usize = 16000;
+/// The most characters a task's own text holds (fleetd-tasks settings FIELD_MAX), and how a cut one ends.
+const ACT_MAX: usize = 600;
+const ACT_MORE: &str = " ... (whole text: first comment)";
 /// The most characters one lesson handed in by a member may hold.
 const LESSON_MAX: usize = 2000;
 const LIMIT: Duration = Duration::from_secs(60);
@@ -525,15 +529,36 @@ impl Gate {
             ["chat", "post", "--reply-to", id] | ["chat", "reply", id] => return self.reply(id, stdin),
             _ => {}
         }
-        let run = self.argv(&said, stdin)?;
-        let (code, out, err) = self.run(&run)?;
+        let mut run = self.argv(&said, stdin)?;
+        // A task's text holds 600 characters. A longer one goes whole into the task's first comment, so nobody has to cut
+        // it.
+        let whole = match (said.as_slice(), run.argv.iter().position(|w| w == "--act")) {
+            (["task", "add", ..], Some(at)) if run.argv[at + 1].chars().count() > ACT_MAX => {
+                let cut: String = run.argv[at + 1].chars().take(ACT_MAX - ACT_MORE.chars().count()).collect();
+                Some(std::mem::replace(&mut run.argv[at + 1], cut + ACT_MORE))
+            }
+            _ => None,
+        };
+        let (mut code, mut out, mut err) = self.run(&run)?;
+        if let (0, Some(whole)) = (code, whole) {
+            let said = format!("{out}\n{err}");
+            let id = said.lines().find_map(|line| line.strip_prefix("filed: ")).and_then(|rest| rest.split_whitespace().next()).filter(|id| task_id(id));
+            let Some(id) = id else {
+                return Err("the task is filed, but its whole text did not go with it: no number came back; task list shows it, task comment takes the text".into());
+            };
+            let (commented, more, why) = self.run(&run_of(&["fab", "task", "comment", id, &whole]))?;
+            if commented != 0 {
+                return Err(format!("{id} is filed, but its whole text did not go with it; do not file it again: task comment {id} takes the text"));
+            }
+            (code, out, err) = (commented, out + &more, err + &why);
+        }
         if code != 0 && said.starts_with(&["chat", "ack"]) {
             // Fleet's words may name another seat or room, or verbs this key has not.
             return Ok(Reply { err: NO_ACK.into(), ..Reply::said(code, String::new()) });
         }
         if code != 0 {
             match said.as_slice() {
-                ["task", "show", ..] | ["task", "list"] | ["task", "close", ..] | ["task", "comment", ..] | ["task", "update", ..] => {
+                ["task", "show", ..] | ["task", "list"] | ["task", "add", ..] | ["task", "close", ..] | ["task", "comment", ..] | ["task", "update", ..] => {
                     // The task book's own words stand; they speak only of the rows this project has.
                 }
                 ["task", "claim", task] => {
@@ -692,19 +717,25 @@ impl Gate {
             ["task", "list"] => run(&["fab", "task", "list", "--project", &self.project]),
             ["task", "show", task] => run(&["fab", "task", "show", self.own_or_owned_task(task)?]),
             ["task", "show", task, "--comments"] => run(&["fab", "task", "show", self.own_or_owned_task(task)?, "--comments"]),
+            ["task", "show", task, "--whole"] => run(&["fab", "task", "show", self.own_or_owned_task(task)?, "--whole"]),
             ["task", "claim", task] => run(&["fab", "task", "claim", self.own_task(task)?]),
             ["task", "close", task, sha, words @ ..] if !words.is_empty() => {
                 let row = self.own_or_owned_task_row(task)?;
                 if !row.as_object().is_some_and(|map| crate::record::row_belongs_to(&self.global, map, &self.seat)) {
                     return Err(format!("{task} is not this seat's row to close (its owner is {})", row["owner"].as_str().unwrap_or("none")));
                 }
-                if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("a close names the commit on the trunk that proves it: its sha, 7 to 40 hex characters".into());
-                }
                 if words.iter().any(|w| w.starts_with('-')) {
                     return Err("a close reason does not start with -".into());
                 }
-                let reason = format!("{sha} {}", words.join(" "));
+                let proof: &str = sha;
+                let reason = if proof == "met-by" {
+                    format!("met-by {}", words.join(" "))
+                } else {
+                    if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("a close names the commit on the trunk that proves it: its sha, 7 to 40 hex characters; a criterion met by posts in the room stands as met-by chat:ROW".into());
+                    }
+                    format!("{sha} {}", words.join(" "))
+                };
                 run(&["fab", "task", "close", task, &reason])
             }
             ["task", "comment", task] => {
@@ -803,8 +834,19 @@ impl Gate {
         std::iter::once(&row["dm"]).chain(to).chain(seats).filter_map(Value::as_str).any(|name| name.eq_ignore_ascii_case(&self.seat))
     }
 
-    /// What this seat may look in: its room, its own messages, and other rooms for a row addressed to it. Another seat's
-    /// messages are never opened: a row there that only names this seat is not this seat's to read.
+    fn pair(&self) -> Option<PathBuf> {
+        let lead = self.lead.clone().or_else(|| crate::duty::project_lead(&self.global, &self.project).ok().flatten())?;
+        if lead.eq_ignore_ascii_case(&self.seat) {
+            return None;
+        }
+        let room = fleetd_infra::pair_room::room_for(&lead, &self.seat);
+        let path = self.chat.join(format!("{room}.jsonl"));
+        path.is_file().then_some(path)
+    }
+
+    /// What this seat may look in: its room, its own messages, the pair room with its lead, and other rooms for a row
+    /// addressed to it. Another seat's messages are never opened: a row there that only names this seat is not this
+    /// seat's to read.
     fn files(&self) -> Vec<(PathBuf, bool, bool)> {
         let mut rooms: Vec<(PathBuf, bool, bool)> = fleetd_infra::fs::regular_files(&self.chat).unwrap_or_default().into_iter().filter_map(|path| {
             let room = path.file_name()?.to_str()?.strip_suffix(".jsonl").filter(|r| plain(r))?.to_owned();
@@ -817,6 +859,7 @@ impl Gate {
             lane == own || fleetd_infra::text::person_lane(&format!("dm-{lane}")).is_some_and(|(agent, _)| agent[3..] == own)
         });
         rooms.extend(lanes.map(|path| (path, false, true)));
+        rooms.extend(self.pair().map(|path| (path, false, true)));
         rooms
     }
 
@@ -866,7 +909,6 @@ fn calls_of_the_door(inbox: &str) -> String {
         }
         match line.split_once("answer it: fleet chat ") {
             Some((before, _)) => format!("{before}answer it: fleet chat reply {id}, with the text on stdin\n"),
-            None if line.contains("next: fleet chat ack ") => line.replacen(" done", "", 1),
             None => line.to_owned(),
         }
     }).collect()

@@ -641,16 +641,7 @@ pub fn secs(at: SystemTime) -> f64 {
         .as_secs_f64()
 }
 
-pub fn clock_hm(at: Option<f64>) -> String {
-    match at {
-        Some(t) if t >= 0.0 => fleetd_infra::time::UtcTimestamp::from_unix_parts(t as i64, 0)
-            .map_or_else(
-                || "?".into(),
-                |ts| format!("{}Z", &ts.format_utc_seconds()[11..16]),
-            ),
-        _ => "?".into(),
-    }
-}
+pub use fleetd_infra::time::clock_hm;
 
 /// The remedies the ledger registers (`timer:kernel:remedy:<name>`), with their body's duty.
 pub fn registered_remedies(regs: &[crate::registry::Registration]) -> HashMap<String, Option<u8>> {

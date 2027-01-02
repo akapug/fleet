@@ -399,25 +399,6 @@ pub fn prepare(state_root: &Path) -> Result<PathBuf, String> {
     Ok(run.join(SOCKET_REL[1]))
 }
 
-/// Lay `socket` a second time, in a folder that holds nothing else ([`fleetd_seats::recipe::BOX_SOCKET`]): `run/` itself also
-/// holds the web tokens, and an agent whose project is walled off is given this folder in its place. Asked after every
-/// bind, for a new socket is a new file; a running agent's box holds the folder, so it finds the new one there.
-pub fn lay_box_socket(state_root: &Path, socket: &Path) -> Result<(), String> {
-    let second = state_root.join(fleetd_seats::recipe::BOX_SOCKET);
-    let fail = |e: io::Error| format!("{}: {e}", second.display());
-    let dir = second.parent().unwrap_or(state_root);
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(fail(e)),
-        _ => check_private(dir)?,
-    }
-    let fresh = second.with_extension("new");
-    let _ = fs::remove_file(&fresh);
-    fs::hard_link(socket, &fresh).and_then(|()| fs::rename(&fresh, &second)).map_err(fail)?;
-    // A rename onto the same file does nothing, and leaves the first name.
-    let _ = fs::remove_file(&fresh);
-    Ok(())
-}
-
 /// A listener the service manager passed for exactly this path, or None when none was passed. The activation words are
 /// taken out of the environment either way, so nothing this process starts inherits them.
 #[allow(clippy::disallowed_methods, reason = "the front's own start words (activation, handover gate and release), taken out of its environment at start so no child it starts inherits them")]

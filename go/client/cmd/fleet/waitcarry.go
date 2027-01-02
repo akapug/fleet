@@ -20,7 +20,7 @@ import (
 // to the new front is the ask.
 //
 // The estate is the truth, never fleetd's word alone: the wait carries only onto the release its own front-seats/<seat>
-// link names, or, with no pin, the one `front` selects, and only when that is the release fleetd named.
+// link names, or, with no pin, the one `front` (`live` where there is none) selects, and only when that is the release fleetd named.
 
 // chatWaitRelease is the release this client runs from, by its directory name under an estate's releases/, or "" when it
 // runs from no estate (a build run where it was made). fleetd answers `moved` only to a wait that names one.
@@ -42,6 +42,9 @@ func carryBinary(release string, seats []string, to string) (string, string) {
 	root := filepath.Dir(filepath.Dir(release))
 	global, _ := envhome.GlobalDir()
 	link, what := filepath.Join(root, "front"), "front"
+	if _, err := os.Readlink(link); errors.Is(err, os.ErrNotExist) {
+		link, what = filepath.Join(root, "live"), "live"
+	}
 	for _, rawSeat := range seats {
 		candidates := []string{rawSeat}
 		if resolved := ownkey.CurrentName(global, rawSeat); resolved != rawSeat {
@@ -70,7 +73,7 @@ func carryBinary(release string, seats []string, to string) (string, string) {
 	}
 	raw, err := os.Readlink(link)
 	if err != nil {
-		return "", "no pin for this seat and no front under " + root
+		return "", "no pin for this seat and no front or live under " + root
 	}
 	named := filepath.Clean(filepath.Join(filepath.Dir(link), raw))
 	if filepath.Dir(named) != filepath.Join(root, "releases") {

@@ -327,7 +327,9 @@ pub fn run_provider_process(argv: &[String], node: &str, timeout_s: u64) -> Resu
     let got = fleetd_infra::child::capped(&mut cmd, None, Duration::from_secs(timeout_s), POWER_PROVIDER_MAX_BYTES)
         .map_err(|e| PowerUnsafe::new(format!("power provider spawn failed: {e}")))?;
     let status = got.status.ok_or_else(|| PowerUnsafe::new(format!("power provider timed out after {timeout_s}s")))?;
-    Ok(ProviderOutput { exit_code: status.code().unwrap_or(-1), stdout: got.out_text() })
+    // A provider that refuses says why on stderr; its answer on stdout is read only after exit 0.
+    let stdout = if status.success() || got.err_text().trim().is_empty() { got.out_text() } else { got.err_text() };
+    Ok(ProviderOutput { exit_code: status.code().unwrap_or(-1), stdout })
 }
 
 /// Node power custody adapter bound to an authenticated principal and explicit executor config.
@@ -522,8 +524,6 @@ impl HoldStore {
         std::fs::create_dir_all(dir).map_err(|e| FabError::internal(format!("create hold store dir failed: {e}")))?;
         Ok(Self { state_path: dir.join("node_holds.json"), lock_path: dir.join("node_holds.lock") })
     }
-
-    pub fn state_path(&self) -> &Path { &self.state_path }
 
     fn lock(&self) -> Result<LockGuard, FabError> {
         let deadline = Instant::now() + Duration::from_millis(DEFAULT_LOCK_WAIT_MS);
@@ -1012,7 +1012,7 @@ pub fn wait_up<T: PowerTransport + ?Sized>(
         if let Ok(out) = transport.ssh_exec(node, BOOT_SH) {
             if out.exit_code == 0 && !out.stdout.trim().is_empty() { say(format!("fab: {node} is UP")); return Ok(()); }
         }
-        if i + 1 < tries && !sleep(Duration::from_secs(poll)) { return Err(format!("{node}: the wait for it was cut short (fabd stopping)")); }
+        if i + 1 < tries && !sleep(Duration::from_secs(poll)) { return Err(format!("{node}: fabd is being restarted, so it stopped waiting; the wake stands. Ask again in a minute")); }
     }
     Err(format!("{why} ({}s)", policy.wake_wait_s))
 }
@@ -1023,7 +1023,18 @@ pub fn wake_node<T: PowerTransport + ?Sized>(
 ) -> Result<(), String> {
     let sent = transport.run_provider(wake_argv(binding, node)?, node, policy.ssh_timeout_s)
         .map_err(|e| format!("{node}: power.wake is UNKNOWN: {}", e.message))?;
-    if sent.exit_code != 0 { return Err(format!("{node}: power.wake refused (rc {})", sent.exit_code)); }
-    say(format!("fab: {node} power.wake sent"));
+    if sent.exit_code == 0 {
+        say(format!("fab: {node} power.wake sent"));
+    } else {
+        // A wake sent before (by a fabd that has restarted since, or by hand) leaves the machine on, and its switch refuses a second one.
+        let on = binding.and_then(|b| nonempty_argv(b.status.as_deref()))
+            .and_then(|argv| transport.run_provider(argv, node, policy.ssh_timeout_s).ok())
+            .is_some_and(|s| s.exit_code == 0 && s.stdout.trim() == "on");
+        if !on {
+            let why: String = sent.stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason").trim().chars().take(200).collect();
+            return Err(format!("{node}: power.wake refused (rc {}): {why}", sent.exit_code));
+        }
+        say(format!("fab: {node} is switched on already; waiting for it to answer"));
+    }
     wait_up(node, policy, transport, sleep, say, &format!("{node} took power.wake but ssh never came up"))
 }

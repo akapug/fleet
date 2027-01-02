@@ -284,7 +284,7 @@ fn lead_words_stays_within_budget_including_headers() {
     assert!(got.contains("are left out here:"), "omitted older messages must be noted: {got}");
 }
 
-/// danger: stuck: answered() reading the entire start-history.jsonl on every helper spawn burns front read I/O
+/// danger: reached-people: answered() reading the entire start-history.jsonl on every helper spawn burns front read I/O
 #[test]
 fn answered_uses_incremental_cache_without_rereading_ledger() {
     let host = host("answered-cache");
@@ -321,7 +321,6 @@ fn answered_uses_incremental_cache_without_rereading_ledger() {
     assert!(append_delta < 16 * 1024, "append scan must read only tail delta (< 16 KiB), read {append_delta} B");
 }
 
-/// danger: stuck: start-history reads 512 KiB tails (or decompresses full .zst archives) for every cv hit before scoring the head brief, burning 13.5 MB/call
 #[test]
 fn start_history_skips_tail_reads_for_nonmatching_candidates() {
     let host = host("lazy-tail");

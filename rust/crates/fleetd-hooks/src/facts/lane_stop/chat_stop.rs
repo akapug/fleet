@@ -190,13 +190,20 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
         return Ok(json!({ "status": "ok", "hold": null, "reason": null,
             "young": format!("[fleet stop-guard] {} new for you ({}{more}): `fleet chat read` when you next work.", rows.len(), ids.join(" ")) }));
     }
-    const STOP_GUARD_ROW_CHARS: usize = 160;
-    const STOP_GUARD_MAX_ROWS: usize = 3;
-    let (most, width) = (STOP_GUARD_MAX_ROWS, STOP_GUARD_ROW_CHARS);
-    let mut lines = Vec::new();
+    // A row printed here whole is delivered by it, so nobody fetches it or writes a receipt for it: of about 1,600 receipts in
+    // twelve hours (1-1) some 870 were for rows that asked nothing. Past the width or the room here it is cut and names its read.
+    const ROW_CHARS: usize = 1500;
+    const CUT_CHARS: usize = 160;
+    const ALL_CHARS: usize = 6000;
+    const MAX_ROWS: usize = 10;
+    let (mut lines, mut left) = (Vec::new(), ALL_CHARS);
     let mut whole: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (room, row) in rows.iter().take(most) {
-        let (line, shown) = inbox_row_line(room, row, now, width);
+    for (room, row) in rows.iter().take(MAX_ROWS) {
+        let (mut line, mut shown) = inbox_row_line(room, row, now, ROW_CHARS);
+        if !shown || line.chars().count() > left { (line, shown) = inbox_row_line(room, row, now, CUT_CHARS); }
+        let size = line.chars().count();
+        if size > left { break; }
+        left -= size;
         if shown {
             whole.entry(room.clone()).or_default().insert(rid(row));
         }
@@ -205,11 +212,25 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     let short = |row: &Map<String, Value>| rid(row).chars().take(8).collect::<String>();
     let mut hold = String::new();
     if !rows.is_empty() {
-        let shown: Vec<String> = rows.iter().take(most).map(|(_, r)| short(r)).collect();
+        let most = lines.len();
         let rest: Vec<String> = rows.iter().skip(most).map(|(_, r)| short(r)).collect();
         let more = if rest.is_empty() { String::new() } else { format!("; +{} more: `fleet chat read --id {}`", rest.len(), rest.join(",")) };
-        hold = format!("Unread for you ({}) -> act on {}, or `fleet chat ack {}`{more}\n{}",
-            rows.len(), if rows.len() == 1 { "it" } else { "each" }, shown.join(" "), lines.join("\n"));
+        let foreign_shown: Vec<(String, String)> = rows.iter().take(most)
+            .filter_map(|(_, r)| read.foreign.get(&rid(r)).map(|label| (short(r), label.clone())))
+            .collect();
+        if foreign_shown.is_empty() {
+            hold = format!("Unread for you ({}){WAY_ON}{more}\n{}", rows.len(), lines.join("\n"));
+        } else {
+            let way_on = if foreign_shown.len() == most { "" } else { WAY_ON };
+            let apart = foreign_shown.iter()
+                .map(|(id, label)| {
+                    let whom = if label.is_empty() { "the room" } else { label.as_str() };
+                    format!("   {id}: the owner's words to {whom}, not yours to ack: read them, `fleet chat read --caught-up` passes them")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            hold = format!("Unread for you ({}){way_on}{more}\n{}\n{apart}", rows.len(), lines.join("\n"));
+        }
     }
     if !read.unread.is_empty() {
         if !hold.is_empty() {
@@ -219,6 +240,9 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     }
     Ok(json!({ "status": "ok", "hold": hold, "reason": null, "latch": inbox_latch_args(&latch, &ids, &seat, session, &whole) }))
 }
+
+/// What the hold asks for. Your reply, or a later row to the sender, ends an ask (`fleetd_chat::pending`).
+const WAY_ON: &str = ": do what they ask; your reply ends an ask, and a row that asks nothing needs no answer and no receipt";
 
 /// Maximum age (seconds) of a pending inbox row before Stop holds instead of noting it.
 const INBOX_NOTE_MAX_AGE_S: f64 = 300.0;
@@ -257,9 +281,9 @@ fn inbox_latch_args(latch: &Path, ids: &[String], seat: &str, session: Option<&s
     json!({ "path": latch.display().to_string(), "ids": ids, "seat": seat, "session": session, "whole": whole })
 }
 
-/// The chat store a Stop's guard reads.
+/// The chat store a Stop's guard reads: the front's own, whose state root holds the register and what a wait showed.
 fn stop_store(ctx: &LiveFactContext) -> fleetd_chat::store::ChatStore {
-    fleetd_chat::store::ChatStore::new(ctx.chat_dir(), ctx.global_dir.clone())
+    fleetd_chat::store::ChatStore::new(ctx.chat_dir(), ctx.front_state_root()).with_settings_root(&ctx.global_dir)
 }
 
 fn stop_room(ctx: &LiveFactContext) -> String {
@@ -435,24 +459,12 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
     let names = record.map(fleetd_seats::recipe::arm_names).unwrap_or_default();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let arm = fleetd_seats::wake::waiters::beacon_arm(&names, &stamped, &|k| ctx.settings.get(k).cloned());
-    let quiet_bg = arm
-        .warm
-        .then(|| {
-            crate::settle::owner_provenance::StopTurn::read(&ctx.payload, &ctx.settings)
-                .and_then(|turn| turn.prompt())
-                .and_then(|prompt| crate::settle::prompt::beacon_timeout_rows(&prompt))
-                .and_then(|rows| arm.quiet_command(rows))
-        })
-        .flatten();
-    let hold = if let Some(cmd) = quiet_bg {
-        format!(
-            "No beacon armed: quiet Monitor timeout — run in background `{cmd}` (Bash with run_in_background: true; in a REPL, `.timeout(3000)`), not the Monitor. It waits with no timeout until a row comes{gone}"
-        )
-    } else if arm.warm {
-        format!("No beacon armed: arm one: {}{gone}", arm.first())
-    } else {
-        format!("No beacon armed: run in background `{}`. It stays up through your working turns and exits only to wake you idle, so arm it once per wake{gone}", arm.command)
-    };
+    if arm.by_hook {
+        return Ok(stop_ok());
+    }
+    let hold = format!(
+        "No beacon armed: run in background `{}`. It stays up through your working turns and exits only to wake you idle, so arm it once per wake{gone}", arm.command
+    );
     let mut out = json!({
         "status": "ok",
         "hold": hold,
@@ -508,12 +520,8 @@ fn newest_arm(global_dir: &Path, seat: &str) -> Option<Arm> {
     best.map(|(_, arm)| arm)
 }
 
-/// Whether this Stop is a run the seat started inside its own session, not the seat's enrolled session: an `agy
-/// --print` helper inherits FLEET_CHAT_NAME, so it was held for the seat's beacon and the seat's rows. Four facts
-/// say so together: the Stop's session is not the one the seat's record holds; the record's session process is
-/// alive under the start it was recorded with; and the nearest process above this hook that runs the same program
-/// as that session is another process. A fold, a `/clear` or a resume keeps the recorded process or ends it, so a
-/// seat whose record lags its new session still owes its waiter; a record or a tree that does not read says no.
+/// Whether this Stop is a run the seat started inside its own session, not the seat's enrolled session
+/// ([`fleetd_seats::nested::nested_run`]). A record that does not read says no.
 fn nested_run(ctx: &LiveFactContext, seat: &str) -> bool {
     if !fleetd_seats::record::valid_name(seat) {
         return false;
@@ -521,33 +529,6 @@ fn nested_run(ctx: &LiveFactContext, seat: &str) -> bool {
     let Some(record) = crate::facts::seat::read_json_cached(&ctx.front_state_root().join("seats").join(format!("{seat}.json"))).ok().flatten() else {
         return false;
     };
-    let text = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let (Some(sid), Some(enrolled)) = (ctx.session_id(), text("session")) else { return false };
-    let Some(pid) = record.get("session_pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) else { return false };
-    let born = fleetd_infra::proc::process_starttime(pid).map(|at| format!("proc:{at}"));
-    if sid == enrolled || born.is_none() || born.as_deref() != text("session_pid_identity") {
-        return false;
-    }
-    let Some((program, _)) = fleetd_infra::proc::process_comm_and_ppid(pid) else { return false };
-    runs_under_another(ctx.caller_pid.and_then(|p| u32::try_from(p).ok()), pid, &program, fleetd_infra::proc::process_comm_and_ppid)
+    let (Some(record), Some(session)) = (record.as_object(), ctx.session_id()) else { return false };
+    fleetd_seats::nested::nested_run(record, session, ctx.caller_pid.and_then(|p| u32::try_from(p).ok()))
 }
-
-/// Whether the nearest process from `from` up that runs `program` is one other than `session`. No such process, or a tree
-/// that stops reading first: false.
-pub(super) fn runs_under_another(from: Option<u32>, session: u32, program: &str, parent: impl Fn(u32) -> Option<(String, u32)>) -> bool {
-    let mut at = from.unwrap_or(0);
-    for _ in 0..NESTED_LINEAGE_MAX {
-        if at <= 1 {
-            return false;
-        }
-        let Some((comm, up)) = parent(at) else { return false };
-        if at == session || comm == program {
-            return at != session;
-        }
-        at = up;
-    }
-    false
-}
-
-/// How far up `nested_run` reads: a hook runs a few shells under its own harness.
-const NESTED_LINEAGE_MAX: usize = 16;

@@ -216,6 +216,20 @@ impl<H: Home> Line<'_, H> {
         Some(new)
     }
 
+    fn line_answers(&self, book: &mut Cards) -> bool {
+        use fleetd_infra::outside::{site_allows, SitePart, OWNER_WRITES_THERE};
+        let pair = self.join.pair(&self.ours.project);
+        let proof = self.site_proof(&self.ours.project);
+        let (people, admins) = self.store.settings().try_snapshot().ok().and_then(|said| {
+            let held: Vec<String> = serde_json::from_value(crate::site_words(&said, OWNER_WRITES_THERE)?).ok()?;
+            let no = held.contains(&format!("{pair} answers no"));
+            let admins = site_allows(SitePart::Answer, &pair, proof.as_deref(), &|key| crate::site_words(&said, key));
+            Some((said.flag(PEOPLE_ANSWER) && !no, admins))
+        }).unwrap_or_default();
+        book.set_line_answers(people, admins.then(|| self.project_here()));
+        people || admins
+    }
+
     /// Everything that is due of his cards: the presses that came, then what waits here as it is to stand there.
     pub(crate) fn cards(&mut self, now: i64) -> Result<(), String> {
         let due = now - self.desk.at >= EVERY_S || self.state.cards.pressed.iter().any(|p| p.not_before <= now);
@@ -223,15 +237,15 @@ impl<H: Home> Line<'_, H> {
             return Ok(());
         }
         self.desk.at = now;
-        let (may, people) = (self.said_yes(LOOK_KEY, &self.ours.project), self.yes.as_ref().is_some_and(|said| said.flag(PEOPLE_ANSWER)));
-        if !may && !people && self.state.cards.none() {
+        let may = self.said_yes(LOOK_KEY, &self.ours.project);
+        let mut book = self.desk.book.take().unwrap_or_else(|| Cards::new(self.store.fleet_global().join(DECISIONS_LEDGER), Bounds::default()));
+        if !self.line_answers(&mut book) && !may && self.state.cards.none() {
+            self.desk.book = Some(book);
             return Ok(());
         }
-        let mut book = self.desk.book.take().unwrap_or_else(|| Cards::new(self.store.fleet_global().join(DECISIONS_LEDGER), Bounds::default()));
         book.set_owner_names(needs_act::owner_names(&self.store.settings()));
-        if let Some(said) = &self.yes { book.set_people_answer(said); }
         let done = match book.book.read() {
-            Ok(()) => self.presses(&mut book, may, now).and_then(|()| self.stand(&book, now)),
+            Ok(()) => self.presses(&mut book, may, now).and_then(|()| self.stand(&mut book, now)),
             // What waits is not known, so nothing there changes.
             Err(why) => { eprintln!("fleetd room line {}: the owner's cards do not read: {why}", self.join.name); Ok(()) }
         };
@@ -298,6 +312,7 @@ impl<H: Home> Line<'_, H> {
         if who.is_none() && !his.is_some_and(|his| again.is_some_and(|again| again.typed_by(his))) {
             return nothing(if theirs { "The room does not show this press as a member's any more." } else { "The room does not show this press as his any more." });
         }
+        if theirs && !self.line_answers(book) { return nothing("This project may no longer answer here."); }
         // Before anything is written, so that a refusal after it is only ever that the asker was not told.
         let seed = fleetd_chat::agreement::load_machine_seed(&self.store).map_err(|e| e.to_string())?.ok_or("this Fleet has no machine key yet")?;
         let home = self.join.host();
@@ -346,7 +361,7 @@ impl<H: Home> Line<'_, H> {
     }
 
     /// Makes what stands there what waits here.
-    fn stand(&mut self, book: &Cards, now: i64) -> Result<(), String> {
+    fn stand(&mut self, book: &mut Cards, now: i64) -> Result<(), String> {
         let Some(mut want) = self.wanted(book) else { return Ok(()) };
         let sent = &self.state.cards.sent;
         let same = want.iter().all(|w| sent.iter().any(|s| s.id == w.id && s.over == 0 && w.is(s))) && sent.iter().all(|s| s.over > 0 || want.iter().any(|w| w.id == s.id));
@@ -354,6 +369,7 @@ impl<H: Home> Line<'_, H> {
             // Who reads a room may have changed since the home last said so.
             if !self.look(now) { return Ok(()); }
             self.desk.rooms = now;
+            self.line_answers(book);
             let Some(anew) = self.wanted(book) else { return Ok(()) };
             want = anew;
         }

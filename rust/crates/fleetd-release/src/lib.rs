@@ -35,7 +35,7 @@ pub mod route_units;
 pub(crate) mod source;
 pub mod units;
 
-pub use duty::{release_writes, serve_release_argv, ReleaseDuty};
+pub use duty::{release_writes, ReleaseDuty};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

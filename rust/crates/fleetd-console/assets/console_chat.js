@@ -163,137 +163,32 @@ const voice=()=>$(".room[data-voice]")&&import("/console_voice.js");
 const boxed=()=>{if($("form[data-seat],[data-pic]")||kp("fleet.pics."+lp)||/\[image /.test(tx()?.value))import("/console_box.js");};
 const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();ls();wr();voice();wide();boxed();};
 on("swapped",rd);
+const MINE="form.post,"+["create-dm","create-room","create-meld"].map(a=>"[data-"+a+"]").join(",");
 let wrOn;
-function wr(){
-const key=ds(D.body).key;
-if(!key||wrOn)return;
+const wr=()=>{
+if(!ds(D.body).key||wrOn)return;
 wrOn=1;
-// Only a restored draft (undefined) can inherit its saved reply target. Cancel sets rp to null.
-let rp,ak="",ac=[],aci=0,told,ans;
-// Unanswered words keep their key for one hour. The next press after that gets its own key.
-const dk="fleet.draft."+lp,uk="fleet.once."+lp,LOST="no answer from the console";
-if(tx())tx().value||=kp(dk)||"";
-const keep=()=>tx()&&kp(dk,[...[...fl].filter(a=>!a.done).map(a=>ds(a).words),tx().value].filter(Boolean).join("\n"));
-for(const k of["visibilitychange","pagehide"])addEventListener(k,keep,true);
-const send=async(path,body)=>{
-  try{
-    const r=await fetch("/api/owner/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()},body:JSON.stringify(body)});
-    const a=await r.json();
-    told=a.note?a.said+" "+a.note:a.said;ans=a;return a.code=="unknown"?LOST:a.error||"";
-  }catch{return LOST;}
+// His words stand before the module comes, and stand as he types: a restored draft is read back FIRST, so the save
+// below writes the words and not an empty box over them. The module saves them when it has them, and this saves them
+// when it never does, so a reload (or a Send with no half to catch it) brings them back.
+if(tx())tx().value||=kp("fleet.draft."+lp)||"";
+// Once the module is there it saves: words sent and not answered yet stand beside the box in the draft, never under it.
+const keepNow=()=>tx()&&(window.fleetChatWrite?.keep?.(),window.fleetChatWrite?.keep||kp("fleet.draft."+lp,tx().value));
+on("input",keepNow);
+window.fleetChatWrite={D,$,all,el,on,cap,ds,cl,no,R,A,RA,pn,rm,tx,kp,L,lp,wd,fl,down,pull};
+// One that does not arrive leaves his presses held and says so: Send with no half to send it would reload the page.
+import("/console_write.js").catch(()=>{const s=$("#said");if(s)s.textContent="The writing half did not arrive. Reload the page.";});
 };
-const say=(why,fine)=>{const s=$("#said");if(s){s.textContent=why||fine||"";s.className=why?"said bad":"said";}};
-const sr=row=>{
-  const t=tx(),seed=rp?"@"+rp.who+" ":"";
-  if(seed&&t.value.startsWith(seed))t.value=t.value.slice(seed.length);
-  rp=row&&{id:ds(row).id,who:wd($(".meta b",row)),text:wd($(".txt",row))};
-  const n=ds(pn());
-  // Not a name he may not call: the answer to an agent he cannot ask stands under its message and wakes it not.
-  if(rp&&!t.value.includes("@"+rp.who)&&(!n.only||n.names.split(" ").includes(rp.who)))t.value="@"+rp.who+" "+t.value;
-  $(".replying")?.remove();
-  if(!rp)return;
-  const p=el("p","replying","Replying to "+rp.who+": "+rp.text.slice(0,80)+" "),x=el("button","","✕");
-  x.title="Cancel (Esc)";x.onclick=()=>{sr(null);t.focus();};
-  p.append(x);t.form.before(p);
-};
-// The one react bar: the room's reactions and Reply, moved to whichever message is pointed at or tapped.
-const bar=el("span","reacts"),rx=async(row,e)=>{const w=await send("react",{room:ds(rm()).room,id:ds(row).id,emoji:e});say(w);if(!w)pull();};
-const sb=row=>{
-  const r=ds(rm());
-  if(!row||!r||bar.parentNode==row.firstChild)return;
-  const xs=(r.reacts+(r.dm?"":" Reply")).split(" ").filter(e=>e);
-  if(!xs.length)return;
-  bar.replaceChildren(...xs.map(e=>Object.assign(el("button","react",e),{title:e=="Reply"?e+" to this message":"React "+e})));
-  row.firstChild.append(bar);
-};
-// Never by a finger: the bar would come under it, and the tap would press a reaction.
-on("pointerover",ev=>ev.pointerType=="mouse"&&sb(cl(ev.target,RA)));
-on("click",ev=>{
-  const t=ev.target,p=cl(t,".rx-pill");
-  if(p){const r=cl(p,A);if(r&&rm())rx(r,ds(p).emoji);return;}
-  if(!cl(t,"button")&&cl(t,".meta"))sb(cl(t,RA));
-});
-bar.onclick=ev=>{
-  const e=wd(cl(ev.target,"button")),row=cl(bar,"article");
-  if(e=="Reply"){sr(row);tx().focus();}
-  else if(e)rx(row,e);
-};
-const tok=t=>{
-  const s=t.selectionStart,m=/(^|\s)@([\w.-]*)$/.exec(t.value.slice(0,s));
-  return m&&{frag:m[2].toLowerCase(),start:s-m[2].length,end:s};
-};
-function drawAc(t){
-  const k=t&&tok(t);
-  ac=k?ds(pn()).names.split(" ").filter(n=>n&&n.toLowerCase().startsWith(k.frag)).slice(0,8):[];
-  $(".ac")?.remove();
-  if(!ac.length)return;
-  aci=Math.min(aci,ac.length-1);
-  const box=el("div","ac");
-  box.append(...ac.map((n,i)=>Object.assign(el("div",i==aci?"on":"","@"+n),{onpointerdown:e=>{no(e);pk(t,i);}})));
-  t.form.before(box);
-}
-const pk=(t,i)=>{const k=tok(t);if(k)t.setRangeText(ac[i]+" ",k.start,k.end,"end");drawAc();};
-on("input",ev=>{if(ev.target==tx()){aci=0;drawAc(tx());}});
-// Words he quotes from a room's message (console_box.js) also reply to it.
-on("fleet:quote",ev=>{if(ev.detail&&rm()&&!ds(rm()).dm)sr(ev.detail);});
+// A press on one of his forms before the module has it: Enter would drop a line into his words and Send would submit
+// the page anew, which reloads it and takes them. Held till the module has the form, and only where it was asked for:
+// where nobody can write there is none coming, and his press is as it was. WHICH form is kept, so the module makes
+// that press good and no other (console_write.js); an empty box is his and is not held.
+const mine=ev=>{const f=cl(ev.target,MINE);return f&&!window.fleetChatWrite?.done&&f===tx()?.form&&!tx().value.trim()?null:f;};
+on("submit",ev=>{if(!wrOn)return;const f=mine(ev);if(f){no(ev);window.fleetChatWrite.held=f;}});
 on("keydown",ev=>{
-  const t=tx(),k=ev.key,n=ac.length;
-  if(ev.target!=t)return;
-  const step={ArrowDown:1,ArrowUp:n-1}[k];
-  if(n&&step){aci=(aci+step)%n;drawAc(t);}
-  else if(n&&(k=="Enter"||k=="Tab"))pk(t,aci);
-  else if(k=="Escape"){if(n)drawAc();else sr(null);}
-  else if(k=="Enter"&&!ev.shiftKey&&!ev.isComposing)t.form.requestSubmit();
-  else return;
-  no(ev);
+if(ev.key!="Enter"||ev.shiftKey||ev.isComposing||ev.target!=tx())return;
+if(!wrOn||window.fleetChatWrite?.done)return;
+no(ev);window.fleetChatWrite.held=tx().form;
 });
-on("submit",async ev=>{
-  const f=ev.target,m=ds(f),p=m.createRoom||m.createMeld||m.createDm;
-  if(p){
-    no(ev);
-    const x=new FormData(f),e=await send(p,p[0]=="m"?{seats:x.getAll("seat"),topic:x.get("topic")}:Object.fromEntries(x));
-    if(e)return $(".said",f).textContent=e;
-    if(ans.note)sessionStorage.said=told;
-    location="/chat/"+ans.room;
-    return
-  }
-  const t=tx(),words=t?.value.trim(),was=rp;
-  if(t?.form!=f)return;
-  no(ev);
-  if(!words)return;
-  const a=el("article","mine pending");
-  a.append(el("div","meta","sending…"),el("div","txt",words.replace(/\[image [^\]]*\/chat-images\/[^\]]*\]/g,"[picture]")));ds(a).words=words;fl.add(a);$(R).append(a);down();
-  let u;
-  try{u=JSON.parse(kp(uk))}catch{}
-  const once=sendKey(u?.[0]===words&&(was===undefined||was?.id==u[1])?u[2]:null),to=once===u?.[2]?u[1]:was?.id;
-  const mine=JSON.stringify([words,to,once]),{seat}=m;
-  kp(uk,mine);t.value="";keep();sr(rp=null);drawAc();say("");
-  const why=await send(seat?"dm":to?"reply":"chat",{room:ds(rm())?.room,seat,to,text:words,once});
-  if(!why){if(kp(uk)==mine)kp(uk,"");a.done=1;keep();if(win||ans?.context||ans?.note)say("",told);return pull();}
-  fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;keep();D.dispatchEvent(new Event("fleet:back"));
-  say(why==LOST?"No answer. Check the room before sending again.":"Not sent: "+why);pull();
-});
-const seen=async ev=>{
-  const d=ds(rm()),at=d?.unread&&d.room+"@"+d.unread;
-  if(win||!at||!ev.isTrusted||D.hidden||!D.hasFocus()||at===ak)return;
-  ak=at;
-  if(await send("chat/read",{room:d.room,rows:+d.unread}))ak="";
-  else{delete d.unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
-};
-for(const k of["click","keydown","wheel","touchmove"])on(k,seen,cap);
-// task/357: one press for the tab he has open — the whole tab as seen up to the drawing of this page, then the list
-// draws again so the counts are gone without a reload. A word that comes after the drawing stays new.
-on("click",async ev=>{
-  const b=cl(ev.target,"[data-markall]");
-  if(!b||!ev.isTrusted)return;
-  no(ev);
-  const why=await send("chat/read",{tab:ds(b).tab,drawn:+ds(b).drawn});
-  if(why)return say("Not marked as seen: "+why);
-  b.remove();
-  $(R)?await pull():L.reload();
-});
-// What the page before this one was told of the message that opened this room.
-if(sessionStorage.said){say("",sessionStorage.said);delete sessionStorage.said;}
-}
 rd();
 })();

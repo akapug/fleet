@@ -112,6 +112,8 @@ impl Run for Main {
         if self.slow_commits.contains(at) {
             let until = Instant::now() + Duration::from_secs(2);
             while Instant::now() < until {
+                // Read before the log: the answer stands there before the call comes, never between these two looks.
+                let called = off.load(Ordering::SeqCst);
                 if self.log.after(0, usize::MAX).unwrap().iter().any(|e| {
                     matches!(
                         &e.event,
@@ -120,7 +122,7 @@ impl Run for Main {
                 }) {
                     self.fast_logged_before_slow_ended.store(true, Ordering::SeqCst);
                 }
-                if off.load(Ordering::SeqCst) {
+                if called {
                     self.called_off.fetch_add(1, Ordering::SeqCst);
                     // Return a synthetic Failed proof to verify a called-off job is NEVER logged as an answer or red.
                     return asks
@@ -141,7 +143,9 @@ impl Run for Main {
             .enumerate()
             .map(|(i, a)| {
                 let job = format!("job{}", self.jobs.fetch_add(1, Ordering::SeqCst));
-                self.proof(a, boxes[i % boxes.len()], job, if red { Answer::Failed } else { Answer::Passed })
+                let packed = *at == oid(0) && self.slow_commits.contains(&oid(WITHOUT_BAD));
+                let runner = if packed { boxes[0] } else { boxes[i % boxes.len()] };
+                self.proof(a, runner, if packed { format!("packed-{runner}") } else { job }, if red { Answer::Failed } else { Answer::Passed })
             })
             .collect()
     }
@@ -194,7 +198,7 @@ impl Enter for Main {
     }
 }
 
-/// danger: stuck: a slow neighbour in the opening round holds back already-deciding answers and is never called off;
+/// danger: reached-people: a slow neighbour in the opening round holds back already-deciding answers and is never called off;
 /// danger: revert: a job called off is logged as an answer or red.
 #[test]
 fn a_deciding_answer_in_a_hunting_round_proceeds_and_calls_off_the_slow_neighbour() {
@@ -324,7 +328,6 @@ fn red_again_ignores_failures_on_other_commits_or_same_runner() {
     assert_eq!(main.jobs.load(Ordering::SeqCst), 1, "must run a second-box job");
 }
 
-/// danger: false-green: a transient NotAnswered on before_it makes confirm abort ask_stream early and skip ask_again retries.
 #[test]
 fn confirm_retries_transient_not_answered_instead_of_early_abort() {
     let mut conf = test_conf();
@@ -458,6 +461,117 @@ fn hunted(main: &Main, run: &InOrder<'_>, lands: usize, named: bool) -> crate::t
     crate::take_out::Blame { set, run, has: &|_, _| Ok(true), trees: main, reach: main, enter: main, log: &main.log, time: main, going: &going }.hunt(&red).unwrap()
 }
 
+/// danger: revert: repeats packed into one broker job must be confirmed on another box before cancelling the trial.
+#[test]
+fn own_heads_packed_parent_reaches_another_box_before_the_trial() {
+    let mut conf = test_conf();
+    (conf.out.own_heads, conf.out.green_runs, conf.out.red_runs, conf.out.cure_runs) = (true, 3, 2, 5);
+    let mut main = plain_main(1, true, 1);
+    main.slow_commits.insert(oid(WITHOUT_BAD));
+    main.log.append(3, Event::Listed { place: place(1), reads: vec![(tid(), None)], guards: vec![], gone: vec![] }).unwrap();
+    let engine = Engine { conf, enter: &main, follow: &|| Ok(()), shop: &main, types: &main, types_wall_ms: 60_000, lints: false, trees: &main, reach: &main, log: &main.log, time: &main, over: &|| false, say: &|_| {} };
+    let board = Board::default();
+    let broker = HuntBroker::new(&engine, &board, 4);
+    let part = broker.register(1).pop().unwrap();
+    let trees = SharedTrees::new(&main);
+    let mark = |n: usize| crate::clocks::Mark { head: n as u64, commit: oid(n), at_ms: n as u64 };
+    let red = Red { old_words: None, test: tid(), last_green: Some(mark(0)), first_red: mark(1), between: vec![land(1, FILE, None)] };
+    std::thread::scope(|s| {
+        s.spawn(|| broker.dispatch_loop(s));
+        let res = engine.hunt(&HuntCtx { board: &board, broker: &broker, trees: &trees }, &part, &red, None);
+        drop(part);
+        broker.stop();
+        res
+    }).unwrap();
+    let rows = main.log.after(0, usize::MAX).unwrap();
+    let boxes: BTreeSet<_> = rows.iter().filter_map(|e| match &e.event {
+        Event::Answered(p) if p.place.commit == oid(0) && p.answer == Answer::Passed => Some(p.runner.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(boxes, BTreeSet::from(["b1", "b2"]));
+    assert_eq!(*held(&main.out), ["c1"]);
+    assert_eq!(main.timed_out.load(Ordering::SeqCst), 0);
+    assert!(!rows.iter().any(|e| matches!(&e.event, Event::Answered(p) if p.place.commit == oid(WITHOUT_BAD))));
+}
+
+/// danger: revert: a missing or wavering head, or a later cure, must never replace a passing trial tree.
+#[test]
+fn own_heads_must_prove_one_break_before_the_trial_answers() {
+    struct Last<'a> { run: InOrder<'a>, fault: &'static str }
+    impl Run for Last<'_> {
+        fn run(&self, asks: &[Ask]) -> Vec<Proof> { self.run.run(asks) }
+        fn words(&self, p: &Proof) -> Option<String> {
+            if self.fault == "no words" && p.place.commit == oid(2) { return None; }
+            if self.fault == "different" && p.place.commit == oid(2) {
+                return self.run.words(p).map(|s| s.replace("one_copy.rs:41: rust/one_copy.rs: duplicate helper", "missing configuration"));
+            }
+            self.run.words(p)
+        }
+        fn run_each(&self, asks: &[Ask], _: &BTreeSet<String>, _: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+            let mut answers: Vec<_> = self.run(asks).into_iter().enumerate().collect();
+            // The last landing answers first. A contrary middle head arrives just before the trial.
+            answers.sort_by_key(|(_, p)| (p.place.commit == oid(WITHOUT_BAD), p.place.commit == oid(2)));
+            if self.fault == "trial first" { answers.reverse(); }
+            let mut greens = 0;
+            for (i, mut p) in answers {
+                if p.place.commit == oid(0) {
+                    greens += 1;
+                    match self.fault {
+                        "four" if greens == 5 => p.answer = Answer::Failed,
+                        "box" => { p.runner = "rooms:b1".into(); p.job = "packed".into(); }
+                        "job" => p.job = "same".into(),
+                        _ => {}
+                    }
+                }
+                if self.fault == "missing" && p.place.commit == oid(2) { p.answer = Answer::NotAnswered("not built".into()); }
+                if !said(vec![(i, p)]) { break; }
+            }
+        }
+    }
+    for (fault, lands, fast) in [("one", 1, true), ("several", 3, true), ("off", 1, false), ("four", 1, false),
+        ("box", 1, false), ("job", 1, false), ("newer", 4, true), ("later green", 4, false), ("cure", 2, false), ("two", 3, false),
+        ("missing", 3, false), ("different", 3, false), ("no words", 3, false), ("trial first", 1, false)] {
+        let mut main = plain_main(1, true, lands);
+        if matches!(fault, "later green" | "two") { main.guarded = Some(2); }
+        let run = Last { run: in_order(&main, false, None), fault };
+        let mut set = test_conf().out;
+        assert!(!set.own_heads);
+        set.own_heads = fault != "off";
+        (set.red_runs, set.green_runs, set.cure_runs, set.each_at_once) = (2, 3, 5, 4);
+        // Name only c1 and sample the intermediate head c2. There is no second
+        // candidate here, unlike the two-break case with every landing a suspect.
+        let first = if matches!(fault, "later green" | "newer") {
+            set.each_at_once = 0;
+            set.commits_a_round = 3;
+            let ask = Ask { check: Check::Test(tid()), place: place(3), why: For::Blame, change: None, wall_ms: 1 };
+            main.log.append(6, Event::Answered(main.proof(&ask, "b0", "red_at_three".into(), Answer::Failed))).unwrap();
+            3
+        } else { lands };
+        let mark = |n: usize| crate::clocks::Mark { head: n as u64, commit: oid(n), at_ms: n as u64 };
+        let between = (1..=first).map(|n| {
+            let path = if n == 1 || fault == "cure" { FILE.to_owned() } else { format!("p{n}") };
+            land(n, &path, None)
+        }).collect();
+        let red = Red { old_words: None, test: tid(), last_green: Some(mark(0)), first_red: mark(first), between };
+        let going = Default::default();
+        let hunt = crate::take_out::Blame { set, run: &run, has: &|_, _| Ok(true), trees: &main, reach: &main, enter: &main, log: &main.log, time: &main, going: &going }.hunt(&red).unwrap();
+        if fast {
+            assert_eq!(hunt.proofs.iter().filter(|p| p.place.commit == oid(0) && p.answer == Answer::Passed).count(), 5);
+        }
+        if fault == "later green" {
+            assert!(hunt.proofs.iter().any(|p| p.place.commit == oid(2) && p.answer == Answer::Passed));
+        }
+        let early = !held(&main.out).is_empty() && !hunt.proofs.iter().any(|p| p.place.commit == oid(WITHOUT_BAD));
+        assert_eq!(early, fast, "{fault}: {:?}", hunt.end);
+        let rows = main.log.after(0, usize::MAX).unwrap();
+        let by_heads = rows.iter().any(|e| matches!(&e.event, Event::Hunted { end: Ending::TookOut, why: Some(w), .. } if w == crate::take_out::BY_HEADS));
+        assert_eq!(by_heads, fast, "wrong proof in log for {fault}");
+        if fast || matches!(fault, "off" | "four" | "cure" | "box" | "job" | "trial first") {
+            assert_eq!(*held(&main.out), ["c1"], "trial must still work: {fault}");
+        }
+    }
+}
+
 /// danger: revert: one red on the head before the change is in hand, its other runs are called off, and the change goes.
 #[test]
 fn a_red_before_the_change_in_hand_holds_the_take_out_until_all_answered() {
@@ -474,7 +588,7 @@ fn a_red_on_the_last_green_in_hand_holds_a_named_take_out_until_all_answered() {
     assert_eq!((held(&main.out).clone(), end), (vec![], crate::take_out::End::NoChange));
 }
 
-/// danger: stuck: in a multi-commit round one with no answer counted as answered, and it was never asked again.
+/// danger: reached-people: in a multi-commit round one with no answer counted as answered, and it was never asked again.
 #[test]
 fn a_bisect_run_nobody_answered_is_asked_again() {
     let main = plain_main(2, false, 8);
@@ -512,4 +626,89 @@ fn a_late_red_after_a_pass_prevents_both_single_and_named_take_outs() {
             assert_eq!((held(&main.out).clone(), end), (vec![], expected));
         }
     }
+}
+
+struct ScriptedRun<'a> {
+    answers: Mutex<std::collections::VecDeque<(Answer, &'static str)>>,
+    calls: Mutex<Vec<(Oid, BTreeSet<String>, bool)>>,
+    board: &'a Board,
+    jobs: AtomicU64,
+}
+impl Run for ScriptedRun<'_> {
+    fn run(&self, asks: &[Ask]) -> Vec<Proof> { self.run_but(asks, &BTreeSet::new()) }
+    fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> { self.run_until(asks, not_on, &AtomicBool::new(false)) }
+    fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
+        let active = matches!(held(&self.board.hunts).get(&tid()), Some(Hunted::Now(_)));
+        // An ask that names no box to avoid is the one made ahead. It can start after its hunt has ended, and takes no scripted answer.
+        let (answer, runner) = if asks[0].place.commit == oid(3) && !not_on.is_empty() {
+            held(&self.answers).pop_front().unwrap_or((Answer::Passed, "b9"))
+        } else if asks[0].place.commit == oid(3) {
+            (Answer::Failed, "b9")
+        } else {
+            (Answer::Passed, "b9")
+        };
+        held(&self.calls).push((asks[0].place.commit.clone(), not_on.clone(), active));
+        asks.iter().map(|a| Proof { check: a.check.clone(), place: a.place.clone(), answer: answer.clone(), inputs: None, runner: runner.into(), job: format!("sj{}", self.jobs.fetch_add(1, Ordering::SeqCst)), started_ms: NOW, ended_ms: NOW, core_ms: 1, tests_ms: 0 }).collect()
+    }
+}
+impl Shop for ScriptedRun<'_> {
+    fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> { Ok(vec![Listed { test: tid(), reads: None, danger: false, door: false }]) }
+}
+
+fn run_shaky_case(tag: &str, speculate: bool, answers: Vec<(Answer, &'static str)>, second_pass: bool) -> (crate::answered::State, Vec<(Oid, BTreeSet<String>, bool)>, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("fleetd-land-18425-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("log.jsonl");
+    let (calls, said_out) = {
+        let log = Rows::open(&log_path).unwrap();
+        let mut conf = test_conf();
+        (conf.behind.reruns, conf.hunts_at_once) = (1, if speculate { 2 } else { 1 });
+        let main = Main { log: Rows::default(), bad: 99, guarded: None, slow_commits: BTreeSet::new(), named: false, called_off: AtomicUsize::new(0), timed_out: AtomicUsize::new(0), fast_logged_before_slow_ended: AtomicBool::new(false), not_answered_once: None, jobs: AtomicU64::new(0), out: Mutex::default() };
+        log.append(NOW - 30, Event::Landed(land(0, "base", None))).unwrap();
+        log.append(NOW - 20, Event::Landed(land(3, "a", None))).unwrap();
+        log.append(NOW - 15, Event::Listed { place: place(3), reads: vec![(tid(), None)], guards: vec![], gone: vec![] }).unwrap();
+        let since = log.append(NOW - 10, Event::Answered(Proof { check: Check::Test(tid()), place: place(3), answer: Answer::Failed, inputs: None, runner: "b0".into(), job: "first_red".into(), started_ms: NOW - 10, ended_ms: NOW - 10, core_ms: 1, tests_ms: 0 })).unwrap();
+        let (board, said) = (Board::default(), Mutex::new(Vec::new()));
+        let shop = ScriptedRun { answers: Mutex::new(answers.into()), calls: Mutex::new(Vec::new()), board: &board, jobs: AtomicU64::new(0) };
+        let say = |s: &str| held(&said).push(s.to_owned());
+        let engine = Engine { conf, enter: &main, follow: &|| Ok(()), shop: &shop, types: &main, types_wall_ms: 60_000, lints: false, trees: &main, reach: &main, log: &log, time: &main, over: &|| false, say: &say };
+        let (broker, trees) = (HuntBroker::new(&engine, &board, 2), SharedTrees::new(&main));
+        let mark = |n: usize| crate::clocks::Mark { head: n as u64, commit: oid(n), at_ms: NOW - 10 };
+        let red = Red { old_words: None, test: tid(), last_green: Some(mark(0)), first_red: mark(3), between: vec![land(3, "a", None)] };
+        let last = LastRed { head: 3, place: place(3), times: 1, runners: BTreeSet::from(["b0".to_owned()]), seq: since };
+        std::thread::scope(|s| {
+            s.spawn(|| broker.dispatch_loop(s));
+            for _ in 0..if second_pass { 2 } else { 1 } {
+                held(&board.hunts).insert(tid(), Hunted::Now(None));
+                let part = broker.register(1).pop().unwrap();
+                engine.one_hunt(&HuntCtx { board: &board, broker: &broker, trees: &trees }, part, &red, &last, 1, since, None, None);
+            }
+            broker.stop();
+        });
+        let out = (held(&shop.calls).clone(), held(&said).clone());
+        out
+    };
+    let project: crate::kinds::Project = serde_json::from_value(serde_json::json!({"name":"p","url":"p","trunk":"main","secrets":[],"types":[],"test":[],"proof":"","tests":[],"parts":[],"dangers":{},"door_core_ms":0,"chosen_core_ms":0})).unwrap();
+    let state = crate::answered::one(&log_path, &project, Some(&oid(3)), &|_| None, NOW).state;
+    let _ = std::fs::remove_dir_all(&dir);
+    (state, calls, said_out)
+}
+
+// danger: release: a shaky test passing red_again once leaves its main commit red forever in heads --at, blocking every deploy and release.
+#[test]
+fn shaky_red_again_brings_second_green_for_heads_at() {
+    for (tag, spec) in [("rgg-plain", false), ("rgg-spec", true)] {
+        let (state, calls, _) = run_shaky_case(tag, spec, vec![(Answer::Passed, "b1"), (Answer::Passed, "b2")], false);
+        assert_eq!(state, crate::answered::State::Green, "{tag}: red, green, green must make heads --at green");
+        let after: Vec<_> = calls.iter().filter(|(c, not_on, active)| *c == oid(3) && !not_on.is_empty() && !active).collect();
+        assert_eq!(after.len(), 1, "{tag}: {calls:?}");
+        assert!(after[0].1.contains("b1"), "{tag}: must avoid b1: {calls:?}");
+    }
+    let (state, calls, _) = run_shaky_case("rgr", false, vec![(Answer::Passed, "b1"), (Answer::Failed, "b2")], false);
+    assert_eq!((state, calls.iter().filter(|(c, not_on, a)| *c == oid(3) && !not_on.is_empty() && !a).count()), (crate::answered::State::Red, 1));
+    let (state, calls, _) = run_shaky_case("rr", false, vec![(Answer::Failed, "b1"), (Answer::Passed, "b2")], false);
+    assert_eq!((state, calls.iter().filter(|(c, not_on, a)| *c == oid(3) && !not_on.is_empty() && !a).count()), (crate::answered::State::Red, 0));
+    let (state, calls, lines) = run_shaky_case("rgna", false, vec![(Answer::Passed, "b1"), (Answer::NotAnswered("box lost".into()), "b2"), (Answer::Passed, "b3")], true);
+    assert_eq!((state, calls.iter().filter(|(c, not_on, a)| *c == oid(3) && !not_on.is_empty() && !a).count(), lines.is_empty()), (crate::answered::State::Red, 1, true));
 }

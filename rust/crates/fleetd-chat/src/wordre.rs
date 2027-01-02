@@ -245,9 +245,6 @@ impl AskWords {
         !first.is_empty() && self.verb(&first.to_lowercase()) && !rest.starts_with("READ CLEAN")
     }
 
-    pub fn verbs(&self) -> &[String] {
-        &self.verbs
-    }
 }
 
 #[cfg(test)]
@@ -297,6 +294,6 @@ mod tests {
         );
         assert!(ask.verb("land") && ask.verb("do"));
         assert!(!ask.verb("don't"));
-        assert_eq!(ask.verbs(), ["land".to_string(), "do".to_string()]);
+        assert_eq!(ask.verbs, ["land".to_string(), "do".to_string()]);
     }
 }

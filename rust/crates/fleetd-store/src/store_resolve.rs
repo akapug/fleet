@@ -885,11 +885,6 @@ impl Lane {
             + self.withdrawn.iter().map(|(_, p)| p.heap_bytes()).sum::<usize>()
     }
 
-    /// Heap bytes owned by this lane (candidates, probe indexes, df map, and withdrawn entries).
-    pub fn heap_bytes(&self) -> usize {
-        let mut seen = HashSet::new();
-        self.shared_heap_bytes(&mut seen)
-    }
 }
 
 /// `_df_map(entries)`: probe -> document frequency over the candidate set — own probes count once

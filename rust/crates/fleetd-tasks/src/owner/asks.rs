@@ -41,7 +41,8 @@ pub(crate) fn command<'a>(
     };
     let mut rest = rest.to_vec();
     match verb.as_str() {
-        "add" => {
+        "add" | "try" => {
+            let trying = verb == "try";
             let source = pop_valued(&mut rest, "--source");
             let needs = pop_valued(&mut rest, "--needs");
             let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -107,7 +108,7 @@ pub(crate) fn command<'a>(
             }
             // What he already said is read here, by the fleet, so no seat has to think of it. A match never holds the ask.
             let mut before = None;
-            if askedbefore::enabled(&asker.global) {
+            if !trying && askedbefore::enabled(&asker.global) {
                 match askedbefore::look(asker, &format!("{text}\n{needs}\n{}", plain[0].1), None) {
                     Found::Said { lines, ids } => {
                         say.err(&format!("fleet asks: what the owner said before that may be on this; if it answers the ask, close the ask:\n{lines}"));
@@ -129,16 +130,16 @@ pub(crate) fn command<'a>(
             .map(|view| Card { view, needs: needs.clone() });
             let seat = seat.map(str::to_owned);
             let file = move |q: &mut Queues, read: Read| {
+                if trying {
+                    return tried(say, read);
+                }
                 let unread = match read {
-                    Read::Remark(what) => {
-                        say.err(&format!("fleet asks: {what}"));
-                        None
-                    }
+                    Read::Remark(what) => return say.fail(2, &format!("fleet asks: SENT BACK, nothing is filed: {what}\nRead new words first, filing nothing: fleet asks try <the same words as add>")),
                     Read::Unread(why) => {
                         say.err(&format!("fleet asks: the card was not read back ({why}); it is filed all the same, marked {NOT_READ_BACK_KEY}"));
                         Some(why)
                     }
-                    Read::Off | Read::Said => None,
+                    Read::Off | Read::Said(_) => None,
                 };
                 if let Some((title, context)) = &yes_or_no {
                     let to = seat.clone().or_else(|| source.clone()).unwrap_or_default();
@@ -274,6 +275,18 @@ pub(crate) fn command<'a>(
     }
 }
 
+/// What `fleet asks try` prints of the read: it holds no queue, so it can file nothing.
+fn tried(mut say: Say, read: Read) -> Say {
+    match read {
+        Read::Said(said) => say.out(&format!("a newcomer said it back:\n{said}")),
+        Read::Remark(what) => say.out(&what),
+        Read::Unread(why) => return say.fail(1, &format!("fleet asks: the card was not read back ({why}); nothing is filed")),
+        Read::Off => return say.fail(1, "fleet asks: nothing was read: an ask with no --do is not read, nor is any while asks.read_back_s is 0; nothing is filed"),
+    }
+    say.out("nothing is filed: this was a try");
+    say
+}
+
 /// Do the words ask him to answer yes or no?
 fn asks_yes_or_no(words: &str) -> bool {
     let words = words.to_lowercase().replace('-', " ");
@@ -384,7 +397,7 @@ pub(super) fn signin_notice(q: &mut Queues, since: Option<u64>, say: &dyn Fn(&st
     q.asks.read()?;
     let Some(mut now) = q.asks.rows.get(s(&row, "id")).filter(|r| !r.contains_key("told")).cloned() else { return Ok(()) };
     now.insert("told".into(), Value::from(true));
-    if q.asks.append(&now) { Ok(()) } else { Err("the sign-in ask did not keep that its row went out".into()) }
+    q.asks.append(&now).map_err(|why| format!("the sign-in ask did not keep that its row went out: {why}"))
 }
 
 /// The ask that stands for the episode begun at `since`, filed if none does. Looked for and filed under the ledger's lock.
@@ -402,7 +415,8 @@ fn signin_card(q: &mut Queues, since: u64) -> Result<Row, String> {
     let row = new_ask("GitHub does not take the hub's sign-in: pushes and landings wait for it.", Some(source.clone()),
         "your sign-in at GitHub", Some("owner-input"), card.map(|(k, v)| (k, Value::from(v))).to_vec())
         .map_err(|e| match e { Add::Unwritable(why) | Add::Refused(why) => why })?;
-    if q.asks.append(&row) { Ok(row) } else { Err("the sign-in ask could not be written, or not read back".into()) }
+    q.asks.append(&row)?;
+    Ok(row)
 }
 
 fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> Result<(String, Row), Halt> {
@@ -424,9 +438,7 @@ fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> 
     row.insert(field.into(), Value::from(value));
     row.insert("status".into(), Value::from(status));
     row.insert("last_updated".into(), Value::from(now_ts()));
-    if !q.asks.append(&row) {
-        return Err(unwritable("the row could not be written, or not read back"));
-    }
+    q.asks.append(&row).map_err(|why| unwritable(&why))?;
     Ok((old_status, row))
 }
 

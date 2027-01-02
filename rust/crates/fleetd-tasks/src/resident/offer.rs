@@ -311,9 +311,6 @@ impl Rules {
         }) {
             return Some("it waits on another item".to_owned());
         }
-        if let Some(hold) = crate::brief::no_cure_hold(self.global.as_deref(), row) {
-            return Some(hold.why());
-        }
         if is_upkeep(row) && self.global.as_deref().is_some_and(|g| crate::health::quiet(g, crate::verbs::tagged_project(row).unwrap_or(""), now)) {
             return Some("it is upkeep, and nothing else is left of its project".to_owned());
         }
@@ -781,19 +778,18 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demonc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demopc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demopc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demopc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: offer::Rules::standing_lane_why re-reads .claims.json and rebuilds StandingLaneCache on every row (12.4 GB spike in plan-lead-tick)
     #[test]
     fn why_not_offer_reuses_grants_and_lane_cache_across_rows() {
         let dir = std::env::temp_dir().join(format!("g5-offer-reuse-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
@@ -811,7 +807,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demonc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demopc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -821,8 +817,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demonc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demopc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demopc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);
@@ -837,7 +833,7 @@ mod tests {
         assert!(delta < 64 * 1024, "100 repeat why_not_offer calls on one Rules must reuse cached grants and StandingLaneCache (< 64 KiB, got {delta} B)");
     }
 
-    // danger: stuck: Rules::standing_lane_why re-read .claims.json and rebuilt StandingLaneCache (calling
+    // danger: revert: Rules::standing_lane_why re-read .claims.json and rebuilt StandingLaneCache (calling
     // seat_living_helper_rows + reading transcripts) on EVERY row in plan-lead-tick, causing 115s / 12.4 GB reads.
     #[cfg(target_os = "linux")]
     #[test]
@@ -924,7 +920,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: StandingLaneCache::living passes claude_census=None so Rules::why_not_offer in plan-lead-tick
     /// cold-reads every ended Claude subagent transcript without finished:true (~705 MiB/pass on live hub).
     #[cfg(target_os = "linux")]
     #[test]

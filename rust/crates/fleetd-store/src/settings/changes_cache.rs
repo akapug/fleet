@@ -900,7 +900,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: live 6 MB settings-changes.jsonl overflows 12 MiB changes_cache via duplicate raw JSON rows in change_rows_by_key, making every settings write and read stream the ledger twice
     #[test]
     fn large_six_mib_changes_ledger_stays_cached_and_preserves_py_eq_swings() {
         let dir = std::env::temp_dir().join(format!("g5-changes-cache-6mb-{}", std::process::id()));
@@ -957,7 +956,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: live 10+ MB settings-changes.jsonl overflows 12 MiB changes_cache and swings::changes_of streams the entire ledger from byte 0 on every settings write
     #[test]
     fn large_ten_mib_keyed_projects_ledger_stays_cached_with_lazy_json_and_swings() {
         let dir = std::env::temp_dir().join(format!("g5-changes-cache-10mb-{}", std::process::id()));

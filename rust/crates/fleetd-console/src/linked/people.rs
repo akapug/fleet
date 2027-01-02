@@ -124,10 +124,11 @@ impl Linked {
     #[must_use]
     pub fn with_own_home(self, own_home: OwnHome) -> Self { Self { own_home, ..self } }
 
-    /// Another clock, for a test.
+    /// Another clock, for a test. A name of its own: live.rs calls a `with_clock` in every build, and the save-time check
+    /// would then compile the library and its tests one after the other.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn with_clock(mut self, clock: Clock) -> Self { self.clock = clock; self }
+    pub fn with_test_clock(mut self, clock: Clock) -> Self { self.clock = clock; self }
 
     /// The projects let in, read anew at each question. A setting that does not read lets nobody in and ends nobody.
     fn let_in(&self) -> Result<Vec<LetIn>, Unanswered> {

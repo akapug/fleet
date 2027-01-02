@@ -720,8 +720,8 @@ fn drawn<'m>(modes: &'m BTreeMap<String, Mode>, want: &str, project: Option<&str
 }
 
 
-/// The mode `seat` runs in now, the most constrained of the pools it draws, and why the pool is out of quota when that mode is one that spends nothing (WALLED, EMPTY, RESERVED).
-pub fn seat_mode(modes: &BTreeMap<String, Mode>, family: &str, project: Option<&str>, seat: &str, s: &Settings) -> Option<(String, Option<String>)> {
+/// The most constrained mode row among the pools `seat` of `family` draws, or None when no mode row reads its family.
+pub fn seat_mode_drawn<'m>(modes: &'m BTreeMap<String, Mode>, family: &str, project: Option<&str>, seat: &str, s: &Settings) -> Option<std::borrow::Cow<'m, Mode>> {
     let table = table(s);
     let rank = |row: &Mode| match row.mode.as_str() {
         m if LOUD.contains(&m) => 0,
@@ -729,7 +729,13 @@ pub fn seat_mode(modes: &BTreeMap<String, Mode>, family: &str, project: Option<&
         m if row_of(&table, m).is_some_and(|r| r.share < 1.0 || r.pace == "zero") => 2,
         _ => 3,
     };
-    let row = drawn(modes, &family_word(family, s), project, seat, s).into_iter().min_by_key(|row| rank(row))?;
+    drawn(modes, &family_word(family, s), project, seat, s).into_iter().min_by_key(|row| rank(row))
+}
+
+
+/// The mode `seat` runs in now, the most constrained of the pools it draws, and why the pool is out of quota when that mode is one that spends nothing (WALLED, EMPTY, RESERVED).
+pub fn seat_mode(modes: &BTreeMap<String, Mode>, family: &str, project: Option<&str>, seat: &str, s: &Settings) -> Option<(String, Option<String>)> {
+    let row = seat_mode_drawn(modes, family, project, seat, s)?;
     let spent = LOUD.contains(&row.mode.as_str()).then(|| format!("{} is {} ({})", row.family, row.mode, row.why));
     Some((row.mode.clone(), spent))
 }

@@ -158,7 +158,6 @@ impl ProductionRuleHost {
         }
 
         if event == Event::UserPromptSubmit { self.outside_turn_begins(call); }
-        if event == Event::PostToolUse { self.outside_left_running(call); }
 
         // 1.7. The harmless pre-judge rewrite (a supported `git grep | wc -l` -> `pa grep | wc -l`):
         //      rewritten BEFORE the hosted batch so every rung still judges the rewritten command (zero relaxation).
@@ -183,7 +182,14 @@ impl ProductionRuleHost {
         let payload = eval_base.payload();
         let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         let no_post = event == Event::PreToolUse && crate::adapters::sends_no_post_tool_use(call.adapter());
-        let seam = self.config.chat.as_ref().filter(|_| no_post || matches!(event, Event::PostToolUse | Event::PostToolUseFailure));
+        let agy_async = event == Event::PreToolUse && call.adapter() == Some("agy")
+            && normalized_tool == Some("Bash")
+            && payload.get("tool_input").and_then(|args| args.get("WaitMsBeforeAsync")).is_some_and(Value::is_number)
+            && text("conversationId").is_some_and(|id| Some(id) == text("session_id"))
+            // The census marks an agy child on the Call, not in PreToolUse's payload (duty/policy.rs).
+            && call.helper().is_none()
+            && !["agentId", "isSidechain"].iter().any(|k| payload.get(*k).is_some_and(crate::facts::truthy));
+        let seam = self.config.chat.as_ref().filter(|_| no_post || agy_async || matches!(event, Event::PostToolUse | Event::PostToolUseFailure));
         let seat = seam.and_then(|seam| {
             crate::facts::seat::seat_of(scalars.seat.as_deref(), environ, text("session_id"), &self.config.state_root, seam.0.chat_dir(), &self.config.global_dir, self.config.front_state_root())
         });
@@ -202,6 +208,8 @@ impl ProductionRuleHost {
         let helper_to = helper_agent.or_else(|| {
             payload.get("agent_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
         });
+        let owner_opened = seam.is_some()
+            && crate::owner_turn_pass::owner_opened_turn_record_id(payload, environ, &self.config.global_dir, &live_pass).is_some();
         let boundary = crate::chatdelivery::Boundary {
             seat: seat.as_deref(),
             harness: text("session_id"),
@@ -219,6 +227,7 @@ impl ProductionRuleHost {
             helper_agent,
             helper_to,
             tasks: self.config.tasks.get(),
+            owner_opened,
         };
         // The host calls this for every answer, even one it then rejects. Capture the first explicit stop
         // before any Stop-specific downgrade; a batch failure or a late commit is not itself a worker stop.
@@ -333,8 +342,6 @@ impl ProductionRuleHost {
             refusal_max_chars: self.config.effective_refusal_max_chars(),
             capacity_rungs: self.config.effective_capacity_rungs(),
             bypass_prefix: self.config.effective_bypass_prefix(),
-            whole_hook_coverage: true,
-            apply_capacity_mutating_exceptions: true,
             deferral: self.config.deferral_policy(),
             prior_art_sweep: self.config.effective_prior_art_sweep(),
             brief_lines_hold: self.config.brief_lines_hold(),
@@ -559,8 +566,8 @@ impl ProductionRuleHost {
                             Some(&chat_dir),
                             usize::MAX,
                         );
-                        let bg_notice = self.filter_posture_notice(call, prompt, bg_notice, false, &mut rendered);
-                        // The notice rides in its own room: out of `judgment.notes` before the budget sees them.
+                        let bg_notice = self.filter_posture_notice(call, bg_notice, false, &mut rendered);
+                        // The line rides in its own room: out of `judgment.notes` before the budget sees them.
                         if let Some(ref notice) = bg_notice {
                             judgment.notes.retain(|n| n != notice);
                         }
@@ -575,12 +582,9 @@ impl ProductionRuleHost {
                         if held > 0 {
                             rendered.withheld_budget.push(format!("bg_result_budget:{held}"));
                         }
-                        if rendered.ending.is_none() && bg_notice.is_some() && rendered.posture_notice.is_some() {
-                            rendered.ending = rendered.ending_short.take();
-                        }
                         judgment.notes.extend(ask);
                         judgment.notes.extend(rendered.ending.clone());
-                        // The owner notice rides last and whole, ahead of every lane and past every budget.
+                        // The posture line rides last and whole, ahead of every lane and past every budget.
                         if let Some(notice) = bg_notice {
                             judgment.notes.insert(0, notice);
                         }
@@ -852,13 +856,13 @@ impl ProductionRuleHost {
                 let settings = self.live_settings();
                 let allowed = matches!(judgment.verdict, Verdict::Allow { .. });
                 let away_refuse = if allowed {
-                    crate::away_ending::stop_ending(
+                    crate::away_ending::stop_ending_in(
                         &self.config.global_dir,
                         &settings,
                         environ,
                         call.payload(),
                         seat.as_deref(),
-                        now,
+                        || fleetd_chat::store::resolve_chat_store(&self.config.global_dir, Some((&self.call_chat_dir(environ), self.config.front_state_root()))),
                     )
                 } else {
                     None
@@ -889,9 +893,10 @@ impl ProductionRuleHost {
                         let session = call.payload().get("session_id").and_then(Value::as_str).unwrap_or("");
                         let home = self.config.environ.get("HOME").map(String::as_str);
                         let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
-                        let heard = || matches!(crate::settle::prompt::heard_ending(&seen_dir, session), Ok(Some(pair)) if pair[0] == "passive");
+                        let heard = || matches!(crate::settle::prompt::heard_ending(&seen_dir, session), Ok(Some(pair)) if pair[0] == crate::prompt_lanes::SILENT);
                         if !self.is_stamped_machine(call)
-                            && crate::away_ending::missed_marker(&self.config.global_dir, &settings, call.payload(), seat.as_deref(), now as f64, heard)
+                            && heard()
+                            && crate::away_ending::missed_silence(&self.config.global_dir, &settings, call.payload())
                         {
                             crate::settle::prompt::forget_ending(&seen_dir, session);
                         }
@@ -1052,12 +1057,13 @@ impl ProductionRuleHost {
             // opened, or typed into, goes on.
             if event == Event::PostToolUse && helper_agent.is_none() && call.payload().get("agent_id").is_none() {
                 use crate::settle::owner_provenance::StopTurn;
-                stop_halt = self.judged_seat(call)
-                    .and_then(|seat| fleetd_seats::relaunchqueue::ends_turn(&self.config.front_state_root().join("seats"), &seat))
-                    .filter(|_| {
-                        let settings = self.live_settings();
-                        StopTurn::read(call.payload(), &settings).is_some_and(|t| t.restartable(&self.config.global_dir, &settings))
-                    });
+                stop_halt = self.judged_seat(call).and_then(|seat| {
+                    let halt = fleetd_seats::relaunchqueue::ends_turn(&self.config.front_state_root().join("seats"), &seat)?;
+                    let settings = self.live_settings();
+                    let turn = StopTurn::read(call.payload(), &settings)?;
+                    let store = || fleetd_chat::store::resolve_chat_store(&self.config.global_dir, Some((&self.call_chat_dir(environ), self.config.front_state_root())));
+                    (turn.restartable(&self.config.global_dir, &settings) && turn.unanswered_chat(&seat, store).is_none()).then_some(halt)
+                });
             }
             if event == Event::PreToolUse {
                 if let Some(note) = self.grep_hint(call, &compose_opts.pa, composer_rewrite.is_some()) {

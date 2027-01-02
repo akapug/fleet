@@ -761,7 +761,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: stack-hub runs stall::sample every 30 s and re-read + JSON-decoded the ~600 KiB receipt uncached (~166 MB/3h)
+    /// danger: reached-people: stack-hub runs stall::sample every 30 s and re-read + JSON-decoded the ~600 KiB receipt uncached (~166 MB/3h)
     #[cfg(target_os = "linux")]
     #[test]
     fn stall_sample_caches_settled_receipt_and_invalidates_edits() {

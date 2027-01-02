@@ -1,30 +1,17 @@
 
 use fleetd_infra::filecache::{FileStamp, StatCache};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const SWITCH_CACHE_MAX: usize = 256;
 const LEDGER_CACHE_MAX: usize = 16;
 
-type SwitchRecordVal = (String, Vec<String>);
 type FrontWindows = Vec<(f64, f64)>;
 type UnansweredRows = Arc<Vec<(f64, Map<String, Value>)>>;
 
-static SWITCH_RECORD_CACHE: OnceLock<Mutex<StatCache<PathBuf, SwitchRecordVal>>> = OnceLock::new();
-static SWITCH_TARGET_CACHE: OnceLock<Mutex<StatCache<PathBuf, Vec<String>>>> = OnceLock::new();
 static REFUSED_ROWS_CACHE: OnceLock<Mutex<StatCache<PathBuf, Vec<PyJson>>>> = OnceLock::new();
 static FRONT_WINDOWS_CACHE: OnceLock<Mutex<StatCache<PathBuf, FrontWindows>>> = OnceLock::new();
 static UNANSWERED_FILE_CACHE: OnceLock<Mutex<StatCache<PathBuf, UnansweredRows>>> = OnceLock::new();
-
-fn switch_record_cache() -> &'static Mutex<StatCache<PathBuf, SwitchRecordVal>> {
-    SWITCH_RECORD_CACHE.get_or_init(|| Mutex::new(StatCache::new(SWITCH_CACHE_MAX)))
-}
-
-fn switch_target_cache() -> &'static Mutex<StatCache<PathBuf, Vec<String>>> {
-    SWITCH_TARGET_CACHE.get_or_init(|| Mutex::new(StatCache::new(SWITCH_CACHE_MAX)))
-}
 
 fn refused_rows_cache() -> &'static Mutex<StatCache<PathBuf, Vec<PyJson>>> {
     REFUSED_ROWS_CACHE.get_or_init(|| Mutex::new(StatCache::new(LEDGER_CACHE_MAX)))
@@ -71,13 +58,13 @@ use fleetd_infra::time::{civil_from_days, strict_ts_epoch, Zone};
 use serde_json::{json, Map, Value};
 
 /// The verbs this duty answers on `cli.run` (ledger rows `invocation:routes:fleet hooks` and
-/// `invocation:routes:fleet friction`); `friction` answers through [`crate::friction::serve`].
+/// `invocation:routes:fleet friction`); `friction` answers through [`crate::friction::serve_with`].
 pub const VERBS: &[&str] = &["hooks", "friction"];
 
 pub const UNANSWERED: &str = "hooks-unanswered.jsonl";
 
 pub const USAGE: &str = "usage: fleet hooks [status] [--json] | latency [--json] | unanswered [--hours H] [--json]
-  status      who answers each hook event, fleetd's counters, and which switched settings files still run the legacy hook wrapper
+  status      who answers each hook event and fleetd's counters
   latency     calls and mean wall and CPU ms per event, since this fleetd started
   unanswered  the client's NO ANSWER rows per event and reason, over the last H hours (default 24)";
 
@@ -105,14 +92,9 @@ const FRONT_BEFORE_S: f64 = 5.0;
 const FRONT_AFTER_S: f64 = 120.0;
 /// How much of the release journal's tail is read for the flip windows.
 const JOURNAL_TAIL_BYTES: u64 = 4 << 20;
-/// Maximum bytes read from a switched seat's settings file.
-const SWITCHED_MAX_BYTES: u64 = 4 << 20;
 /// The kinds of NO ANSWER row, the one classification every reader counts by.
 pub const KINDS: [&str; 5] = ["own", "correlated", "front", "seatless", "cli"];
 const REFUSED_SHOWN: usize = 50;
-const EARLY_HOOK: &str = "/bin/fleet-hook";
-
-type Switched = (String, Vec<String>, Option<Vec<String>>);
 
 /// The setting naming the door's artifact root, relative to the global dir.
 pub const ARTIFACT_ROOT_KEY: &str = "seats.artifact_root";
@@ -131,7 +113,7 @@ pub struct Places {
     pub state_root: PathBuf,
     /// The fleet's global dir: the settings refusals beneath it.
     pub global_dir: PathBuf,
-    /// The door's artifact root ([`artifact_root`]): its switch records and release journal.
+    /// The door's artifact root ([`artifact_root`]): its release journal.
     pub artifacts: PathBuf,
 }
 
@@ -258,19 +240,13 @@ fn count(stats: &Value, key: &str) -> u64 {
 }
 
 fn status(places: &Places, front: &Front, as_json: bool) -> CliAnswer {
-    let files = switched_files(&places.artifacts);
     let refused_flat = refused_rows(&places.global_dir);
     if as_json {
-        let switched: Vec<Value> = files
-            .iter()
-            .map(|(path, seats, early)| json!({"path": path, "seats": seats, "early_events": early}))
-            .collect();
         let refused_flat: Vec<Value> = refused_flat.iter().map(redacted).map(|row| val::to_serde(&row)).collect();
         return json_answer(&json!({
             "fleetd": front.served,
             "old_release": {},
             "stats": front.stats,
-            "switched": switched,
             "refused_flat": refused_flat,
         }));
     }
@@ -312,26 +288,6 @@ fn status(places: &Places, front: &Front, as_json: bool) -> CliAnswer {
             leaked("leaked_bytes"),
             leaked("leaked_blocks")
         ));
-    }
-    let still: Vec<&Switched> =
-        files.iter().filter(|(_, _, g)| g.as_ref().is_some_and(|g| !g.is_empty())).collect();
-    let unread: Vec<&String> = files.iter().filter(|(_, _, g)| g.is_none()).map(|(p, _, _)| p).collect();
-    let seats: std::collections::BTreeSet<&String> = files.iter().flat_map(|(_, s, _)| s).collect();
-    lines.push(format!(
-        "switched settings files: {}, serving {} seat(s); {}",
-        files.len(),
-        seats.len(),
-        if still.is_empty() && unread.is_empty() {
-            "none runs the legacy hook wrapper".to_owned()
-        } else {
-            format!("{} still run the legacy hook wrapper", still.len())
-        }
-    ));
-    for (path, _, events) in &still {
-        lines.push(format!("  {path}: {}", events.as_deref().unwrap_or_default().join(", ")));
-    }
-    for path in unread {
-        lines.push(format!("  {path}: unreadable"));
     }
     if !refused_flat.is_empty() {
         lines.push(format!(
@@ -411,78 +367,6 @@ fn state_tail(path: &Path) -> Option<String> {
     let (raw, cut) = fleetd_infra::fs::read_no_follow(path, JOURNAL_TAIL_BYTES, true).ok()?;
     let start = if cut { raw.iter().position(|b| *b == b'\n').map_or(raw.len(), |i| i + 1) } else { 0 };
     Some(String::from_utf8_lossy(&raw[start..]).into_owned())
-}
-
-fn read_switch_record(where_: &Path) -> Option<(String, Vec<String>)> {
-    read_settled_cached(switch_record_cache(), where_, None, || {
-        let (bytes, post_stamp) = state_whole_stamped(where_)?;
-        let record = serde_json::from_slice::<Value>(&bytes).ok()?;
-        let path = record.get("path").and_then(Value::as_str)?.to_owned();
-        let seats: Vec<String> = record
-            .get("seats")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(|s| s.as_str().map(str::to_owned).unwrap_or_else(|| s.to_string())).collect())
-            .unwrap_or_default();
-        Some(((path, seats), Some(post_stamp)))
-    })
-}
-
-fn read_switch_target(path: &str) -> Option<Vec<String>> {
-    let target = fleetd_infra::fs::shared_target(Path::new(path)).ok()?;
-    read_settled_cached(switch_target_cache(), &target, Some(SWITCHED_MAX_BYTES), || {
-        let (b, _) = fleetd_infra::fs::read_no_follow(&target, SWITCHED_MAX_BYTES, false).ok()?;
-        let post_stamp = FileStamp::of_file(&target);
-        let doc = serde_json::from_slice::<Value>(&b).ok()?;
-        let hooks = doc.as_object()?.get("hooks").cloned().unwrap_or(Value::Null);
-        let events = match hooks.as_object() {
-            None if hooks.is_null() => Vec::new(),
-            None => return None,
-            Some(hooks) => {
-                let mut events: Vec<String> = hooks
-                    .iter()
-                    .filter(|(_, groups)| {
-                        groups.as_array().is_some_and(|groups| {
-                            groups.iter().filter_map(Value::as_object).any(|group| {
-                                group.get("hooks").and_then(Value::as_array).is_some_and(|hooks| {
-                                    hooks.iter().filter_map(Value::as_object).any(|hook| {
-                                        hook.get("command").and_then(Value::as_str).is_some_and(runs_early)
-                                    })
-                                })
-                            })
-                        })
-                    })
-                    .map(|(event, _)| event.clone())
-                    .collect();
-                events.sort();
-                events
-            }
-        };
-        Some((events, post_stamp))
-    })
-}
-
-fn switched_files(artifacts: &Path) -> Vec<Switched> {
-    let Ok(dir) = fs::read_dir(artifacts.join("seat-moves").join("hooks")) else {
-        return Vec::new();
-    };
-    let mut records: Vec<PathBuf> =
-        dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-    records.sort();
-    let mut out = Vec::new();
-    for where_ in records {
-        let Some((path, seats)) = read_switch_record(&where_) else {
-            continue;
-        };
-        let early = read_switch_target(&path);
-        out.push((path, seats, early));
-    }
-    out
-}
-
-fn runs_early(command: &str) -> bool {
-    command.match_indices(EARLY_HOOK).any(|(at, _)| {
-        command[at + EARLY_HOOK.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
-    })
 }
 
 fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
@@ -772,24 +656,13 @@ mod tests {
         assert_eq!(fleetd_infra::json::py_float_text(" 2 "), Some(2.0));
         assert_eq!(fleetd_infra::json::py_float_text("x"), None);
     }
-
-    #[test]
-    fn early_wrapper_is_named_only_whole() {
-        assert!(runs_early("/home/x/bin/fleet-hook PreToolUse"));
-        assert!(runs_early("/home/x/bin/fleet-hook"));
-        assert!(!runs_early("/home/x/bin/fleet-hooks"));
-        assert!(!runs_early("/home/x/bin/fleet-hook-v2"));
-    }
 }
 
 #[cfg(test)]
 mod hardening_w3_tests {
     use super::*;
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::symlink;
-    use std::process::Command;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
     use std::time::Duration;
 
     fn fresh_dir(tag: &str) -> PathBuf {
@@ -799,53 +672,6 @@ mod hardening_w3_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn switched_files_does_not_block_on_fifo_and_follows_regular_symlink() {
-        let dir = fresh_dir("fifo");
-        let hooks_dir = dir.join("seat-moves").join("hooks");
-        fs::create_dir_all(&hooks_dir).unwrap();
-
-        let fifo = dir.join("settings-fifo.json");
-        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let rec_fifo = json!({"path": fifo.to_string_lossy(), "seats": ["alpha"]}).to_string();
-        fs::write(hooks_dir.join("01-fifo.json"), rec_fifo).unwrap();
-
-        let real_settings = dir.join("real-settings.json");
-        let settings_doc = json!({
-            "hooks": {
-                "PreToolUse": [{"hooks": [{"command": "/home/x/bin/fleet-hook PreToolUse"}]}]
-            }
-        })
-        .to_string();
-        fs::write(&real_settings, settings_doc).unwrap();
-        let link_settings = dir.join("link-settings.json");
-        symlink(&real_settings, &link_settings).unwrap();
-        let rec_link = json!({"path": link_settings.to_string_lossy(), "seats": ["beta"]}).to_string();
-        fs::write(hooks_dir.join("02-link.json"), rec_link).unwrap();
-
-        let (tx, rx) = mpsc::channel();
-        let artifacts = dir.clone();
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(switched_files(&artifacts));
-        });
-        let got = match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(rows) => {
-                let _ = handle.join();
-                rows
-            }
-            Err(_) => {
-                let _ = OpenOptions::new().write(true).open(&fifo);
-                let _ = handle.join();
-                let _ = fs::remove_dir_all(&dir);
-                panic!("switched_files blocked on FIFO");
-            }
-        };
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].2, None, "FIFO settings path must report unreadable");
-        assert_eq!(got[1].2, Some(vec!["PreToolUse".to_owned()]));
     }
 
     #[test]
@@ -864,33 +690,11 @@ mod hardening_w3_tests {
         let global_dir = dir.join("global");
         let state_root = dir.join("state");
         let artifacts = dir.join("artifacts");
-        let hooks_dir = artifacts.join("seat-moves").join("hooks");
         fs::create_dir_all(global_dir.join(".state")).unwrap();
         fs::create_dir_all(&state_root).unwrap();
-        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
 
-        // Write 30 switch records (~300 KiB) + 30 settings targets (~300 KiB) + refused ledger (~150 KiB).
-        let mut target_zero = PathBuf::new();
-        for idx in 0..30 {
-            let settings_path = dir.join(format!("settings-{idx:02}.json"));
-            if idx == 0 {
-                target_zero = settings_path.clone();
-            }
-            let pad = "a".repeat(10_000);
-            let sdoc = json!({
-                "pad": pad,
-                "hooks": {
-                    "PreToolUse": [{"hooks": [{"command": "/usr/local/bin/fleetc hook PreToolUse"}]}]
-                }
-            });
-            fs::write(&settings_path, serde_json::to_vec(&sdoc).unwrap()).unwrap();
-            let rec = json!({
-                "path": settings_path.to_string_lossy(),
-                "seats": [format!("seat-{idx:02}")],
-                "pad": "b".repeat(10_000),
-            });
-            fs::write(hooks_dir.join(format!("{idx:02}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
-        }
+        // Write the refused ledger (~150 KiB), the release journal tail and the NO ANSWER rows the caches hold.
         let write_row = |f: &mut fs::File, row: &Value| {
             serde_json::to_writer(&mut *f, row).unwrap();
             writeln!(f).unwrap();
@@ -954,30 +758,19 @@ mod hardening_w3_tests {
             );
         }
 
-        // Updating a settings file must immediately invalidate its cached wrapper events.
-        let legacy_doc = json!({
-            "hooks": {
-                "Stop": [{"hooks": [{"command": "/home/x/bin/fleet-hook Stop"}]}]
-            }
-        });
-        fs::write(&target_zero, serde_json::to_vec(&legacy_doc).unwrap()).unwrap();
-        let updated = serve(&places, &front_fn, &["status".into()], now);
-        assert!(
-            updated.lines.iter().any(|l| l.contains("1 still run the legacy hook wrapper"))
-                && updated.lines.iter().any(|l| l.contains("Stop")),
-            "settings change must invalidate cached wrapper events: {:?}",
-            updated.lines
-        );
-
-        // Replacing a switch record with a symlink must fail closed (skipped, never stale cached row).
-        let decoy = dir.join("decoy.json");
-        fs::write(&decoy, serde_json::to_vec(&json!({"path": "/tmp/x", "seats": ["decoy"]})).unwrap()).unwrap();
-        let rec0 = hooks_dir.join("00.json");
-        fs::remove_file(&rec0).unwrap();
-        symlink(&decoy, &rec0).unwrap();
-        let after_link = serve(&places, &front_fn, &status_args, now);
-        let doc_link: Value = serde_json::from_str(&after_link.lines.join("\n")).unwrap();
-        assert_eq!(doc_link["switched"].as_array().unwrap().len(), 29);
+        // Appending to a cached ledger must immediately invalidate its cached rows.
+        {
+            let mut uf = fs::OpenOptions::new().append(true).open(state_root.join(UNANSWERED)).unwrap();
+            write_row(&mut uf, &json!({
+                "ts": 1_796_493_606_000.0,
+                "event": "Stop",
+                "seat": "beta",
+                "why": "deadline",
+            }));
+        }
+        let grew = serve(&places, &front_fn, &unans_args, now);
+        let doc_grew: Value = serde_json::from_str(&grew.lines.join("\n")).unwrap();
+        assert_eq!(doc_grew["rows"].as_array().unwrap().len(), 2, "a new NO ANSWER row must be read at once");
 
         let _ = fs::remove_dir_all(&dir);
     }

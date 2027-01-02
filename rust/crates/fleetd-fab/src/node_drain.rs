@@ -427,10 +427,8 @@ pub fn marker_line(h: &NodeHold) -> String {
 
 /// `~/x` under HOME; any other path as written.
 pub fn expand_home(dir: &str) -> PathBuf {
-    match (dir.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(dir),
-    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    fleetd_infra::fs::tilde_path(dir, home.as_deref(), fleetd_infra::fs::TILDE_PATH_NO_BARE)
 }
 
 /// Make `dir`'s markers say `want`: write each wanted line (the custody record is the authority while its hold is in

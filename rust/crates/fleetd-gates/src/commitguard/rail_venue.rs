@@ -3,6 +3,7 @@
 //! id or process start time no longer match, is no gate. Exit 0 or 1.
 
 use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, shared_target};
+use fleetd_infra::fs::realpath_lossy as realpath;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,10 +62,6 @@ fn integration_in_progress(git_dir: &Path) -> Option<&'static str> {
 fn estate_size(repo: &Repo) -> Option<usize> {
     let o = repo.git(&["worktree", "list", "--porcelain"]);
     o.ok().then(|| o.text().lines().filter(|l| l.starts_with("worktree ")).count())
-}
-
-fn realpath(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// The room a linked worktree's admin dir says it serves (the parent of its gitdir back-pointer), or why it cannot say.

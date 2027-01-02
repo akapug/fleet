@@ -359,8 +359,8 @@ fn extract_owner_named_in_text(text: &str, global_dir: &Path, out: &mut Vec<Stri
 pub(crate) fn extract_owner_named_skills(global_dir: &Path, words: &[super::owners::OwnerWord]) -> Vec<String> {
     let mut out = Vec::new();
     let newest_first = words.len() >= 2 && words[0].ts > words[words.len() - 1].ts;
-    // What he said by phone he typed nowhere: it names no skill.
-    let words = words.iter().filter(|w| w.family != super::lineage::BY_PHONE);
+    // What he said by phone he typed nowhere, and what is not proven his he may not have typed: neither names a skill.
+    let words = words.iter().filter(|w| ![super::lineage::BY_PHONE, super::owners::UNPROVEN].contains(&w.family.as_str()));
     if newest_first {
         for w in words {
             extract_owner_named_in_text(&w.text, global_dir, &mut out);
@@ -1295,7 +1295,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: compaction-block reads 16 MiB unconditionally in skills::scan_claude_transcript on every
     /// compaction even when the last two compact_boundary markers fit inside 1 MiB.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1358,7 +1357,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: expanding progressive read_tail windows re-read the same trailing bytes (1+4+5 MiB) and evict TailCache.
+    // danger: revert: expanding progressive read_tail windows re-read the same trailing bytes (1+4+5 MiB) and evict TailCache.
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_claude_transcript_streams_without_rereading_or_evicting_tail_cache() {
@@ -1401,7 +1400,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: compaction-block re-reads up to 16 MiB in skills::scan_claude_transcript and scan_agy_transcript
     /// on repeated or append-only compactions of the same growing transcript (156 MiB / 10 calls on live hub).
     #[cfg(target_os = "linux")]
     #[test]

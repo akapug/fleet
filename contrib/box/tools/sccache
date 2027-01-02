@@ -1,0 +1,17 @@
+#!/bin/bash
+# a compiler cache for builds: sccache, from the maker's own release, no compiler comes with it
+set -euo pipefail
+check() { sccache --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+case "$(uname -m)" in x86_64) ;; *) echo "sccache: no build for $(uname -m); only x86_64 is offered" >&2; exit 1;; esac
+tag=$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/mozilla/sccache/releases/latest | sed 's#.*/tag/##')
+n="sccache-${tag}-x86_64-unknown-linux-musl"
+s=$(mktemp /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/mozilla/sccache/releases/download/${tag}/${n}.tar.gz" -o "$s"
+curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/mozilla/sccache/releases/download/${tag}/${n}.tar.gz.sha256" -o "$s.sha256"
+echo "$(cat "$s.sha256")  $s" | sha256sum -c --quiet
+d=$(mktemp -d /tmp/box-tool.XXXXXX)
+tar -xzf "$s" -C "$d"
+install -m755 "$d/$n/sccache" /usr/local/bin/sccache
+rm -rf "$d" "$s" "$s.sha256"
+check

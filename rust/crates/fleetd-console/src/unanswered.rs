@@ -466,7 +466,6 @@ pub fn unanswered_at(global: &Path, now: f64) -> Value {
 mod never_written_tests {
     use super::*;
 
-    /// danger: false-green: a ledger that was written and is gone, or does not read, is never a quiet hour.
     #[test]
     fn a_ledger_never_written_counts_none_and_a_lost_one_is_still_told() {
         let dir = std::env::temp_dir().join(format!("fleetd-unanswered-never-{}", std::process::id()));

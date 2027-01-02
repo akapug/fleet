@@ -141,7 +141,7 @@ impl Enter for Main {
     }
 }
 
-/// danger: stuck: every take-out waits for a build of the newest head before its search asks anything.
+/// danger: reached-people: every take-out waits for a build of the newest head before its search asks anything.
 #[test]
 fn the_look_at_main_is_asked_beside_the_first_round_and_calls_it_off_where_the_red_is_cured() {
     let (main, end) = Main::hunt(false, 3);
@@ -152,7 +152,7 @@ fn the_look_at_main_is_asked_beside_the_first_round_and_calls_it_off_where_the_r
     assert_eq!((held(&main.out).clone(), end, main.off.load(Ordering::SeqCst)), (Vec::new(), Ending::Cured, 1));
 }
 
-/// danger: stuck: a look that compiles for six minutes holds a place, and the round it goes beside waits for that place.
+/// danger: reached-people: a look that compiles for six minutes holds a place, and the round it goes beside waits for that place.
 #[test]
 fn a_look_at_main_takes_no_search_place() {
     let (main, end) = Main::hunt(false, 1);

@@ -1303,24 +1303,6 @@ pub fn faces_line(rows: &BTreeMap<String, FaceRow>, names: &[&str], mark_helper:
     text
 }
 
-pub fn shown(settings: &dyn Settings, surface: &str) -> bool {
-    let key = if surface.starts_with("face.") {
-        surface.to_owned()
-    } else {
-        format!("face.show_{surface}")
-    };
-    match settings.read(&key).unqualified() {
-        Some(value) => match value {
-            serde_json::Value::Bool(flag) => *flag,
-            serde_json::Value::Null => false,
-            serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-            serde_json::Value::String(s) => !s.is_empty(),
-            _ => true,
-        },
-        None => true,
-    }
-}
-
 /// The face the display surfaces show for `name`, or `None`.
 pub fn worn_for_display(read: FacesRead, name: &str) -> Option<String> {
     match read {

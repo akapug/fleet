@@ -1113,6 +1113,7 @@ function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | 
       const where = add.path.dynamic || add.path.glob ? "" : " into " + add.path.text;
       return {
         kind: "refuse",
+        name: "forced-room",
         reason: "`git worktree add` with -f or -B" + where + " can take or move a branch another room holds, and drop its " +
           "commits. Add it without the force, under a branch name of its own; " + claim,
       };
@@ -1248,6 +1249,7 @@ function roomsTaken(facts: Facts, host: Host): Verdict | null {
   const rooms = roomsNamed(facts, host);
   return rooms === null ? null : {
     kind: "refuse",
+    name: "rooms",
     reason:
       "This would take away rooms in " + rooms + " that nobody has read: every work folder there may hold an agent's unsaved work, " +
       "and the homes of agents stand among them (12-30, 3:14 PM PT: a script took 1,117 folders and the rooms of 22 agents in 58 " +
@@ -1338,13 +1340,13 @@ function remoteAddress(facts: Facts, host: Host, sharedTop: (at: string) => stri
         : "";
       return {
         kind: "refuse",
+        name: "address",
         reason:
           "`git " + call.verb + "` would change a remote's address in " + top + "/.git/config, which every work folder of " + top +
           " shares: the next push from any of them would go there (12-30: for nine minutes fleet's origin was another " +
           "repository's address, one push away from private code in the wrong place). Work on another repository in ITS " +
           "checkout: `fab work claim LANE --repo /path/of/that/repository`. A turned address of THIS checkout is put back by " +
-          "`fab work repair-remote`, which reads the record that holds the address it had and writes it back without taking " +
-          "an address from the caller." + cdClause,
+          "fleet-demokd-expert, not by any command: `fleet dm fleet-demokd-expert -- <what happened>`." + cdClause,
       };
     }
   }

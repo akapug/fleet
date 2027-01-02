@@ -48,12 +48,6 @@ pub(crate) const CURSOR_LAG_S: f64 = 86_400.0;
 /// The slack a cursor reads back past itself: the cursor is the hub's clock, a file's mtime the node's.
 pub(crate) const CURSOR_SKEW_S: f64 = 120.0;
 
-/// The one-way short name of a credential (sha256's first eight hex).
-#[allow(dead_code)]
-pub(crate) fn cred(secret: &str) -> String {
-    cred_of(secret)
-}
-
 // -- the sources ----------------------------------------------------------------------------------------------------------
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Source {
@@ -164,28 +158,7 @@ fn pi_provider(models: &Path) -> Result<Value, String> {
 }
 
 fn shell_words(cmd: &str) -> Option<Vec<String>> {
-    let (mut out, mut cur, mut any) = (Vec::new(), String::new(), false);
-    let mut chars = cmd.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => { any = true; loop { match chars.next()? { '\'' => break, x => cur.push(x) } } }
-            '"' => {
-                any = true;
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => { let x = chars.next()?; if !matches!(x, '"' | '\\' | '$' | '`') { cur.push('\\'); } cur.push(x); }
-                        x => cur.push(x),
-                    }
-                }
-            }
-            '\\' => { any = true; cur.push(chars.next()?); }
-            c if c.is_whitespace() => { if any { out.push(std::mem::take(&mut cur)); any = false; } }
-            c => { any = true; cur.push(c); }
-        }
-    }
-    if any { out.push(cur); }
-    Some(out)
+    fleetd_seats::recipe::split_words_rules(cmd, fleetd_seats::recipe::KEY429_CMD).ok()
 }
 
 fn env_ref(key: &str) -> Option<&str> {
@@ -702,12 +675,6 @@ fn kinds(row: &mut Row, events: &[Event], creds: &[String]) {
     row.overload_models = models;
     row.overload_first = first;
     row.overload_last = last;
-}
-
-#[allow(dead_code)]
-pub(crate) fn rates(found: &Found, now: f64, window_min: i64, tail_bytes: u64, journal: Option<&mut dyn Journal>,
-             nodes: Option<&mut dyn Nodes>, held: Option<&BTreeMap<String, Held>>) -> Rows {
-    Reader::default().rates(found, now, window_min, tail_bytes, journal, nodes, held)
 }
 
 fn follow_lines(path: &Path, off: &mut u64, size: u64, mut each: impl FnMut(&[u8])) -> Result<(), String> {

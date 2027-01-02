@@ -69,6 +69,27 @@ impl Voice {
     }
 }
 
+/// Evidence for a fresh check, not permission. The signed body lives only in Item::asked,
+/// so changing the queued words invalidates the mark and forgetting them leaves no copy.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Inbound {
+    pub seat: String,
+    pub event: Shown,
+}
+
+impl Inbound {
+    fn of(event: &Shown, work: &str, seat: &str) -> Box<Self> {
+        let mut proof = event.clone();
+        proof.body = None;
+        proof.rest.clear();
+        proof.look = None;
+        proof.cards.clear();
+        proof.work.retain(|w| matches!(w, WorkItem::Queued { id, .. } if id == work)
+            || matches!(w, WorkItem::Closed { id, .. } if Some(id) == event.work_id.as_ref()));
+        Box::new(Self { seat: seat.into(), event: proof })
+    }
+}
+
 /// One piece of work: a question to one of our agents, until its answer has been written down to go out.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -89,6 +110,9 @@ pub struct Item {
     pub root: String,
     /// The machine the question came from, when that machine's mark on it is good (`roommark`); else empty.
     pub machine: String,
+    /// Only for work received after an implicit SELF move.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) inbound: Option<Box<Inbound>>,
     #[serde(flatten)]
     pub voice: Voice,
     /// It is what came of the agent's own question, and names nobody.
@@ -103,9 +127,17 @@ pub struct Item {
     /// `PROJECT/WORK` as they were when its row was first named, where the line has followed its room since; else empty.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub keyed: String,
+    /// Only this already handed row can finish under the owner-only list made by the SELF move.
+    /// Neither a different wording nor a new question gets that row and its original work key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keeper_reply: Option<(String, String)>,
     /// It is a message in a thread that names nobody, and the home's rule took it to speak to this agent because he spoke
     /// last in that thread. It is not a question for him: it may be read and left with an ack and no words.
     pub unnamed: bool,
+    /// Discord's Reply button supplied the mention. Unlike an unnamed thread turn, this still expects an
+    /// answer unless the agent explicitly finishes this row; never borrow an answer to an earlier row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub discord_reply: bool,
     /// The second it was asked, as the home says, or came to us.
     pub since: i64,
     /// The home has said that it is ours.
@@ -122,6 +154,10 @@ pub struct Item {
     pub quiet: bool,
     /// Its row waits for its turn, and that hangs on his home's word: the second of its last clear yes (`waiting`).
     pub let_in: Option<i64>,
+    /// Its row says that the owner of this Fleet typed it there himself; what that is worth hangs on his home's word once the row
+    /// has opened a turn (`waiting`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub typed_there: bool,
     /// Tries that did not become a row, and no try before this second.
     pub tries: u32,
     pub not_before: i64,
@@ -139,7 +175,7 @@ impl Item {
         if self.asked == words {
             return self;
         }
-        Item { asked: words.into(), machine, voice, before: self.row.or(self.before), wording: self.wording + 1, row: None, at: 0, read: 0, tries: 0, not_before: 0, ..self }
+        Item { inbound: None, discord_reply: false, asked: words.into(), machine, voice, before: self.row.or(self.before), wording: self.wording + 1, row: None, at: 0, read: 0, tries: 0, not_before: 0, ..self }
     }
 
     /// The owner's own row, that may ask several agents, and not one of ours for this agent alone.
@@ -264,6 +300,10 @@ pub struct State {
     /// The project that our key opened there last: that home's id for it, and its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opens: Option<(String, String)>,
+    /// Whose key that home says ours is: the account of the person who made it, as it said last, and the mark of the key it said it
+    /// of ([`crate::Home::key_mark`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<(String, String)>,
     /// What the home calls us, as it said last.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub me: String,
@@ -292,6 +332,9 @@ pub struct State {
     /// Whom an @ calls there, as the home showed it last, for [`crate::say`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: Calls,
+    /// Last roster's own agent ids and local seats, even when a closed keeper no longer lists the project.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub seats: BTreeMap<String, String>,
     /// Of those rooms the ones that not everybody reads, and who does: nobody where the home has put one away.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub closed: BTreeMap<String, Vec<String>>,
@@ -315,7 +358,7 @@ impl State {
     /// EVERY event that comes in passes here, and leaves what it asks of `ours`: the one place where a row of another
     /// computer enters. `seen` is what its mark says; words that were changed on the way reach no agent. -> whether it
     /// left something.
-    pub fn keep(&mut self, event: &Shown, seen: &Seen, ours: &Ours, now: i64) -> bool {
+    pub fn keep(&mut self, event: &Shown, seen: &Seen, ours: &Ours, now: i64, inbound: &BTreeSet<String>) -> bool {
         let mut kept = false;
         // Its writer ended this piece of work, by the word of its mark.
         let ended = event.work_id.as_ref().filter(|over| event.work.iter().any(|w| matches!(w, WorkItem::Closed { id, .. } if id == *over)));
@@ -368,6 +411,10 @@ impl State {
                             no_seat = true;
                             Err("its Fleet has no agent of that name in this project")
                         }
+                        // A message can call several of our agents. A refusal for one must
+                        // not withdraw the same message from a different, permitted seat.
+                        Seen::Unaltered { .. } if !inbound.is_empty() && !inbound.contains(agent_id) =>
+                            Err("its writer may not call this agent in this room"),
                         Seen::Unaltered { machine, .. } => Ok(machine.clone()),
                         Seen::Unknown => Ok(String::new()),
                     };
@@ -379,7 +426,12 @@ impl State {
                         && event.root.as_ref().is_some_and(|root| !root.is_empty())
                         && event.mentions.as_ref().is_some_and(|named| !named.iter().any(|id| id == agent_id))
                         && !called(&ours.calls, &strip_code_spans(said)).iter().any(|id| id == agent_id);
-                    let item = Item { machine: machine.clone().unwrap_or_default(), back, unnamed: speaks, ..item };
+                    // A linked person's Discord Reply routes to the author even outside a thread. Only the
+                    // gateway's single mention can be implicit; a typed address still asks for words.
+                    let discord_reply = item.voice.first && item.voice.member && item.voice.typed && item.voice.via == "discord"
+                        && !item.answers.is_empty() && named && event.mentions.as_ref().is_some_and(|m| m.len() == 1)
+                        && !said.trim().is_empty() && !strip_code_spans(said).contains('@');
+                    let item = Item { machine: machine.clone().unwrap_or_default(), back, unnamed: speaks, discord_reply, ..item };
                     if let Err(why) = machine {
                         if !(is_closing && (event.kind == Kind::Work || (no_seat && !named))) {
                             self.owe(item.says(wire::closed(&item.work, why)));
@@ -397,10 +449,13 @@ impl State {
                         let unnamed = old.unnamed && !called(&ours.calls, &strip_code_spans(said)).iter().any(|id| id == agent_id);
                         let old = old.in_words(&item.asked, item.machine, item.voice.clone());
                         // Its row has the name of its own piece of work.
-                        item = Item { work: item.work, keyed: item.keyed, since: item.since, sort: item.sort, by: item.by, voice: item.voice, ours: false, wording: 0, unnamed, ..old };
+                        item = Item { inbound: None, work: item.work, keyed: item.keyed, since: item.since, sort: item.sort, by: item.by, voice: item.voice, ours: false, wording: 0, unnamed, ..old };
                     } else if let Some(at) = self.owed.iter().position(|o| o.agent == item.agent && o.from.is_some() && o.post.said.reply_to.as_ref() == Some(&item.event)) {
                         // The old words are answered, and that did not get there in time.
                         item = Item { changed: false, before: self.owed.remove(at).and_then(|o| o.from).map(|from| from.row), ..item };
+                    }
+                    if inbound.contains(agent_id) && item.wording == 0 && item.row.is_none() && item.keyed.is_empty() {
+                        item.inbound = ours.seats.get(agent_id).map(|seat| Inbound::of(event, id, seat));
                     }
                     // Who asks more than an agent gets at once is told that this one waits. An agent is not told: it cannot stop.
                     let before = self.items.iter().filter(|i| i.agent == item.agent && i.asker == item.asker && (i.row.is_none() || now - i.at < LATE_S)).count();
@@ -456,7 +511,7 @@ impl State {
     pub fn wait_again(&mut self, work: &str) {
         let Some(item) = self.items.iter_mut().find(|i| i.work == work) else { return };
         let row = item.row.take();
-        *item = Item { at: 0, read: 0, let_in: None, wording: item.wording + 1, not_before: 0, ..item.clone() };
+        *item = Item { at: 0, read: 0, let_in: None, typed_there: false, wording: item.wording + 1, not_before: 0, ..item.clone() };
         let (gone, stood) = std::mem::take(&mut self.stood).into_iter().partition(|s| Some(&s.row) == row.as_ref());
         self.stood = stood;
         for row in gone { self.to_change(row, &[]); }
@@ -528,7 +583,7 @@ impl State {
     /// The same, after the words of `rows` or a word of ours: what the agent writes to the question later goes out as well.
     pub fn answered(&mut self, work: &str, rows: Vec<String>, now: i64) {
         if let Some(item) = self.items.iter().find(|i| i.work == work) {
-            self.answered.push_back(Answered { item: Item { asked: String::new(), ..item.clone() }, rows, at: now });
+            self.answered.push_back(Answered { item: Item { asked: String::new(), inbound: None, ..item.clone() }, rows, at: now });
         }
         while self.answered.len() > REMEMBERED {
             self.answered.pop_front();
@@ -626,15 +681,35 @@ pub fn left_out(global: &Path, name: &str) -> Vec<String> {
 /// The project that the key of this line opened at its home: its id there as that home writes it, and its name there as it may
 /// stand in a sentence of ours. None: the line has not reached this address yet, or it was another one that it reached.
 pub fn opened(global: &Path, join: &Join) -> Option<(String, String)> {
+    let (id, name) = opened_state(global, join)?.opens?;
+    Some((id, crate::rows::plain(&name)))
+}
+
+fn opened_state(global: &Path, join: &Join) -> Option<State> {
     // Until the move is complete the vault and the state may name different homes.
     if global.join(".state/room-line").join(format!("{}.moving.json", join.name)).try_exists().unwrap_or(true) { return None; }
-    let state = written(global, &join.name).filter(|state| state.home == join.url)?;
-    state.opens.filter(|(id, _)| !id.is_empty()).map(|(id, name)| (id, crate::rows::plain(&name)))
+    written(global, &join.name).filter(|s| s.home == join.url && s.opens.as_ref().is_some_and(|(id, _)| !id.is_empty()))
+}
+
+/// The full candidate to check against [`crate::OWNER_WRITES_THERE`], not consent, and the project name to show.
+/// Take the home, project and maker from one snapshot even if the key changes while the page is being read.
+pub fn writes_as(global: &Path, join: &Join) -> Option<(String, String)> {
+    let state = opened_state(global, join)?;
+    let (project, name) = state.opens?;
+    let (who, key) = state.made_by?;
+    Some((join.writes_there(&project, &who, &key)?, crate::rows::plain(&name)))
 }
 
 /// The owner's cards that stand at the home of this line now, by their ids here, as the line wrote it down last.
 pub fn standing_cards(global: &Path, join: &Join) -> BTreeMap<String, crate::Stands> {
     written(global, &join.name).filter(|state| state.home == join.url).map(|state| state.cards.standing()).unwrap_or_default()
+}
+
+/// The computers the keeper of the line's old home vouched for when it moved, by their names there. None: this line did not
+/// move to the home it has now, into `project`, so what that home says of old names counts for nothing.
+pub fn vouched(global: &Path, join: &Join, project: &str) -> Option<BTreeMap<String, String>> {
+    let came = written(global, &join.name).filter(|state| state.home == join.url)?.came?;
+    (!came.from.is_empty() && came.from != join.url && came.new_project == project).then_some(came.computers)
 }
 
 pub(crate) fn written(global: &Path, name: &str) -> Option<State> {

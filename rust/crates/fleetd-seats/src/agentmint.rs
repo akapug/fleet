@@ -412,12 +412,14 @@ pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face:
         })
         .map_err(|why| {
             let not = format!("agentmint: {seat}'s face is not mirrored to {agent}");
-            if why.ends_with(": kaomoji_immutable") {
+            // The service says the word alone or with its reason behind it ("scope_globs_denied: method ...").
+            let said = |word: &str| why.contains(&format!(": {word}"));
+            if said("kaomoji_immutable") {
                 Unsent::ForGood(format!("{not}: {agent} keeps the first face it was given there (kaomoji_immutable), so {seat} wears {face} in fleet alone and it is not sent again"))
-            } else if why.ends_with(": kaomoji_taken") {
+            } else if said("kaomoji_taken") {
                 Unsent::ForGood(format!("{not}: another agent there wears {face}; the agent keeps it in fleet, or picks another with `fleet seat face` (kaomoji_taken); {seat} wears {face} in fleet alone and it is not sent again"))
-            } else if why.ends_with(": scope_globs_denied") {
-                Unsent::ForGood(format!("{not}: the seat's key lacks the right {why} (scope_globs_denied); it is not sent again, so claim it again once the key holds the right"))
+            } else if said("scope_globs_denied") {
+                Unsent::ForGood(format!("{not}: the seat's key lacks the right ({why}); it is not sent again, so claim it again once the key holds the right"))
             } else {
                 Unsent::ForNow(format!("{not}: {why}"))
             }

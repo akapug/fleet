@@ -1050,7 +1050,7 @@ mod tests {
         }
     }
 
-    // danger: stuck: an offer nobody took is marked escalated and no lead ever hears of it.
+    // danger: reached-people: an offer nobody took is marked escalated and no lead ever hears of it.
     #[test]
     fn an_escalation_with_no_lead_named_pages_the_lead_named_later_once() {
         let (tried, landed) = (Arc::new(Mutex::new(0usize)), Arc::new(Mutex::new(Vec::<String>::new())));
@@ -1405,7 +1405,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: idle-lane offers refilling a seat keep its queued fresh start from ever draining to idle
     #[test]
     fn a_seat_draining_for_its_fresh_start_gets_no_idle_lane_offer_until_started_or_bound_elapses() {
         use fleetd_seats::relaunchqueue as queue;
@@ -1456,7 +1455,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: unsettled follow.jsonl with unchanged length falls through can_append and re-reads 8 MiB per lane-capacity call
     #[cfg(target_os = "linux")]
     #[test]
     fn unsettled_same_len_follow_uses_probe_instead_of_full_tail_reread() {

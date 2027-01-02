@@ -206,7 +206,10 @@ fn told_of<'a>(
     )
 }
 
-/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed, or a member's weekly reset moved later while its old date is still ahead — the week began anew) is said ONCE, to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
+/// The refill page's bucket, in seconds: one page per family per six hours of the pass's clock.
+const REFILL_PAGE_S: f64 = 21_600.0;
+
+/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed, or a member's weekly reset moved later while its old date is still ahead — the week began anew) is said once per six hours to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
 fn refill_page(m: &Mode) -> Option<(String, String)> {
     let said: Vec<&str> = m.events.iter().filter(|e| e.0 == "windfall").map(|e| e.1.as_str()).collect();
     if said.is_empty() {
@@ -214,7 +217,7 @@ fn refill_page(m: &Mode) -> Option<(String, String)> {
     }
     let lanes = m.lanes.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
     let by = if m.auto { "worked out from the new number".to_owned() } else { format!("still the hand word's: {}", m.why) };
-    Some((format!("capacity-refill/{}@{}", m.family, m.at as i64),
+    Some((format!("capacity-refill/{}@{}", m.family, (m.at / REFILL_PAGE_S) as i64),
           format!("[ACT] [capacity refill {}] {}. Mode {}, lanes {lanes}, {by}.", m.family, said.join("; "), m.mode)))
 }
 
@@ -770,7 +773,7 @@ mod perf_16001_tests {
         }
         put_json(&root.join("registry.json"), &json!({"projects": projs}));
         put_json(&root.join("registry-authored.json"), &json!({"projects": auth}));
-        let mut cfg = json!({"capacity.provider_families": ["anthropic=claude", "codex=codex", "gemini-agy=antigravity"], "subagent_cap.by_family": ["work-claude=4"], "stopguard.slots_memo_s": 1800, "capacity.api_credit_budgets": ["fleet-astra-demovb=200/cycle@15,reserve=8"], "planner.usage_record": root.join(".cache/fleet/usage-reader.json").display().to_string(), "_padding": "s".repeat(168_000)});
+        let mut cfg = json!({"capacity.provider_families": ["anthropic=claude", "codex=codex", "gemini-agy=antigravity"], "subagent_cap.by_family": ["work-claude=4"], "stopguard.slots_memo_s": 1800, "capacity.api_credit_budgets": ["fleet-astra-demowb=200/cycle@15,reserve=8"], "planner.usage_record": root.join(".cache/fleet/usage-reader.json").display().to_string(), "_padding": "s".repeat(168_000)});
         put_json(&root.join("settings.json"), &cfg);
         let pad = "x".repeat(1500);
         put_jsonl(&root.join("settings-changes.jsonl"), &(0..600).map(|i| json!({"ts": "2026-12-20T00:00:00Z", "key": format!("other.{i}"), "pad": &pad})).collect::<Vec<_>>());
@@ -952,7 +955,7 @@ mod agy_pool_tests {
 
     #[test]
     fn antigravity_two_pools_notify_only_own_pool_and_never_duplicate() {
-        let seats = [("fleet-demonc", "gemini-agy", Some("gemini-4-neon-high")), ("demobb-opus", "gemini-agy", Some("claude-opus-5-5-medium")), ("lead-claude", "claude", None)];
+        let seats = [("fleet-demopc", "gemini-agy", Some("gemini-4-neon-high")), ("demobb-opus", "gemini-agy", Some("claude-opus-5-5-medium")), ("lead-claude", "claude", None)];
         let claude = |now| json!({"name": "claude max pool", "family": "anthropic", "scope": "shared", "state": "AHEAD", "quota_known": true,
                                   "remaining_pct": 160.0, "capacity_pct": 400.0, "actual_pct_per_h": 1.0, "ts": now - 20.0, "next_reset_at": now + 72.0 * 3600.0,
                                   "reset_walk": {"known": true, "dry_at": null, "through": now + 72.0 * 3600.0, "break_even_pct_per_h": 2.0}});
@@ -977,10 +980,10 @@ mod agy_pool_tests {
             agy_pool("claude and gpt models pool", "claude and gpt models", "detail", r.now + 600.0, 0.0, 0.0, None, 101.6), claude(r.now + 600.0)]));
         assert_eq!((m2.len(), m2[0].0.as_str()), (1, "demobb-opus"), "{m2:?}");
         assert!(m2[0].1.contains("SIP -> EMPTY") && m2[0].1.contains("0% left") && !m2[0].1.contains("lasts to its reset"), "{}", m2[0].1);
-        // Flip ONLY gemini MIDDLE -> SIP: only fleet-demonc gets ONE row.
+        // Flip ONLY gemini MIDDLE -> SIP: only fleet-demopc gets ONE row.
         let m3 = r.step(600.0, &seats, json!([agy_pool("gemini models pool", "gemini models", "shared", r.now + 600.0, 30.0, 5.0, Some(6.0), 139.4),
             agy_pool("claude and gpt models pool", "claude and gpt models", "detail", r.now + 600.0, 0.0, 0.0, None, 101.4), claude(r.now + 600.0)]));
-        assert_eq!((m3.len(), m3[0].0.as_str()), (1, "fleet-demonc"), "{m3:?}");
+        assert_eq!((m3.len(), m3[0].0.as_str()), (1, "fleet-demopc"), "{m3:?}");
         assert!(m3[0].1.starts_with("[capacity mode antigravity] MIDDLE -> SIP") && m3[0].1.contains("30% left"), "{}", m3[0].1);
         // Flip ONLY claude-and-gpt EMPTY -> MIDDLE (refill).
         let m4 = r.step(600.0, &seats, json!([agy_pool("gemini models pool", "gemini models", "shared", r.now + 600.0, 29.0, 5.0, Some(5.8), 139.2),
@@ -991,7 +994,7 @@ mod agy_pool_tests {
 
     #[test]
     fn antigravity_unread_unknown_model_and_legacy_reload() {
-        let seats = [("fleet-demonc", "gemini-agy", Some("gemini-4-neon-high")), ("demobb-opus", "gemini-agy", Some("claude-opus-5-5-medium")), ("agy-mystery", "gemini-agy", Some("unclassified-x"))];
+        let seats = [("fleet-demopc", "gemini-agy", Some("gemini-4-neon-high")), ("demobb-opus", "gemini-agy", Some("claude-opus-5-5-medium")), ("agy-mystery", "gemini-agy", Some("unclassified-x"))];
         // 1. Unread pool prints UNKNOWN, never 0%; unknown-model seat gets no wrong-pool spam, falls back safely on primary.
         let mut r = Rig::new("unread-unk", &seats, &[settled_ledger(Some(both_middle_bp()))]);
         assert!(r.step(0.0, &seats, json!([agy_pool("gemini models pool", "gemini models", "shared", T0, 72.0, 0.6, None, 140.0),
@@ -1002,7 +1005,7 @@ mod agy_pool_tests {
         assert!(u[0].1.contains("MIDDLE -> UNKNOWN") && u[0].1.contains("UNKNOWN left") && !u[0].1.contains("0% left"), "{}", u[0].1);
         let g = r.step(600.0, &seats, json!([agy_pool("gemini models pool", "gemini models", "shared", r.now + 600.0, 30.0, 5.0, Some(6.0), 139.6),
             unread_pool("claude and gpt models pool", "claude and gpt models", "detail", r.now + 600.0)]));
-        assert_eq!(g.iter().map(|m| m.0.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["agy-mystery", "fleet-demonc"]), "{g:?}");
+        assert_eq!(g.iter().map(|m| m.0.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["agy-mystery", "fleet-demopc"]), "{g:?}");
         // 2. Legacy ledger without `by_pool` and legacy `by_pool` without `since`: zero spam on boot/restart, notifies on real flip.
         let s2 = &seats[..2];
         let mut r_a = Rig::new("legacy-a", s2, &[settled_ledger(None)]);
@@ -1023,13 +1026,43 @@ mod agy_pool_tests {
         let mut r_m = Rig::new("missing-detail", s2, &[settled_ledger(None)]);
         assert!(r_m.step(0.0, s2, json!([agy_pool("gemini models pool", "gemini models", "shared", T0, 72.0, 0.4, None, 140.0)])).is_empty());
         let mm = r_m.step(600.0, s2, json!([agy_pool("gemini models pool", "gemini models", "shared", r_m.now + 600.0, 30.0, 5.0, Some(6.0), 139.8)]));
-        assert_eq!(mm.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["fleet-demonc"], "{mm:?}");
+        assert_eq!(mm.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["fleet-demopc"], "{mm:?}");
         // 4. Non-mode top-level ledger change on boot (e.g. `kinds` changed) is NOT silenced as settled.
         let mut kinds_changed = settled_ledger(Some(both_middle_bp()));
         kinds_changed["kinds"] = json!(["old"]);
         let mut r_k = Rig::new("boot-kinds", s2, &[kinds_changed]);
         let bk = r_k.step(0.0, s2, json!([agy_pool("gemini models pool", "gemini models", "shared", T0, 72.0, 0.4, None, 140.0),
             agy_pool("claude and gpt models pool", "claude and gpt models", "detail", T0, 80.0, 0.5, None, 102.0)]));
-        assert_eq!(bk.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["fleet-demonc"], "{bk:?}");
+        assert_eq!(bk.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["fleet-demopc"], "{bk:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn two_refills_inside_six_hours_share_a_page_and_a_later_one_gets_another() {
+    let mode = |at: f64, said: &str| Mode {
+        family: "claude".into(), pool: "claude max pool".into(), weekly_group: None, unspent: vec![],
+        mode: "MIDDLE".into(), why: String::new(), auto: true, lanes: Some(3), lanes_why: String::new(), used: None,
+        members: vec![], project: None, not_projects: vec![], held: false, pending: None, since: at, at,
+        read_pct: None, promised_pct: 0.0, promised_notes: vec![], aged_drawn_pct: 0.0, aged_drawn_why: None,
+        events: vec![("windfall".to_owned(), said.to_owned())], applied: Map::new(), state: Value::Null, lead_model: None,
+        until: None, pools: vec!["claude max pool".into()], states: Map::new(), basis: String::new(), pace: None,
+        window_lanes: None, per_lane: None, free_share: None, reading: None, source: None, read_at: None,
+        burn_pct_h: None, capacity_pct: None, dry_at: None, dry_known: false, reset_at: None, by_pool: BTreeMap::new(),
+        unproven: vec![], paces: vec![], pool_view: None, pending_since: None, lanes_since: None, lanes_asking: None,
+        lanes_asking_since: None, waste: None, loop_test: None,
+    };
+    let t0: f64 = 1_792_800_000.0; // a six-hour bucket's first second
+    let t1: f64 = t0 + 3600.0; // a second account's week beginning anew, inside the same bucket
+    let t2: f64 = t0 + REFILL_PAGE_S + 60.0; // a refill past the window: the next bucket
+
+    let a = refill_page(&mode(t0, "acct-a@ began anew: next refill was X, is Y")).expect("a page");
+    let b = refill_page(&mode(t1, "acct-b@ began anew: next refill was X, is Y")).expect("a page");
+    assert_eq!(a.0, b.0, "two accounts began anew within six hours: one page, not one per account: {:?} vs {:?}", a.0, b.0);
+    assert_ne!(a.1, b.1, "the two accounts' words differ, as the 12-31 passes' did");
+    assert!(a.0.starts_with("capacity-refill/claude@"), "{}", a.0);
+    assert!(a.1.starts_with("[ACT] [capacity refill claude]"), "{}", a.1);
+
+    let c = refill_page(&mode(t2, "acct-a@ began anew: next refill was X, is Y")).expect("a page");
+    assert_ne!(c.0, a.0, "a refill past the six-hour window is a new page: {} vs {}", c.0, a.0);
 }

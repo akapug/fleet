@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+// A project's team in one file, to set up the same team on another computer.
+//   box-team write PROJECT >team.json      the file, from a running project
+//   box-team apply FILE PROJECT FOLDER     the agents, their places and their first start; what is there already stays as it is
+//   box-team place FILE PROJECT FOLDER     the same without a start
+// The file is {"members": [...]}, in the words of "fleet team PROJECT --json" and of an agent's own record. Only role is needed:
+//   role       lead, builder, reviewer, checker or expert
+//   program, family, model    left out, or not on this computer: what this computer has
+//   area       "folders | one line", what it looks after
+//   width      how many helpers it may run at once
+//   stands_in  1 answers first for the lead while it is out, 2 after it
+//   with_rights  true gives it the rights its role brings here (the setting seats.role_grants)
+//   seat, room   left out: Fleet's own names, PROJECT-FAMILY (a second Claude agent PROJECT-ROLE-claude), and the project's room
+// Never in it: sign-ins, accounts, computers, names of people, what somebody said.
+const {execFileSync, spawnSync} = require("child_process"), fs = require("fs"), path = require("path");
+const ROLES = ["lead", "builder", "reviewer", "checker", "expert"], WIDTH = "subagent_cap.by_family";
+const WORDS = {role: "string", family: "string", program: "string", model: "string", area: "string", room: "string", seat: "string",
+  width: "number", stands_in: "number", with_rights: "boolean"};
+const stop = (why) => { console.error("box-team: " + why); process.exit(1); };
+const fleet = (...a) => {
+  try { return execFileSync("fleet", a, {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26}); }
+  catch (e) { stop(`fleet ${a.slice(0, 3).join(" ")}: ${(e.stderr || e.stdout || e.message).trim()}`); }
+};
+const json = (...a) => { const said = fleet(...a, "--json"); try { return JSON.parse(said); } catch { stop(`fleet ${a.join(" ")} --json is not readable`); } };
+const agents = () => new Map(json("seat", "list", "--all").seats.map((s) => [s.seat, s]));
+const widths = () => json("settings", "get", WIDTH).value;
+// A team knows no experts: that word stands in the agent's own record, which is where its rights come from.
+const place = (role) => role === "expert" ? "builder" : role;
+// An agent whose program has no sign-in opens a window and answers nobody: it is left out until somebody has signed in. All Claude
+// Code agents share one sign-in, in the folder Fleet names for it. Of a program not named here nobody knows, and it is started.
+const signIn = (program) => {
+  const home = json("settings", "get", "accounts.fleet_home_path").value.replace("{fleet}", process.env.HOME + "/.fleet"), env = {CLAUDE_CONFIG_DIR: home};
+  const [name, ask, how] = {claude: ["Claude Code", ["auth", "status"], `CLAUDE_CONFIG_DIR=${home} claude auth login`], codex: ["Codex", ["login", "status"], "codex login"]}[program] ?? [];
+  if (!name) return "";
+  try { execFileSync(program, ask, {env: {...process.env, ...env}, stdio: "ignore", timeout: 60000}); return ""; }
+  catch { return `waits, for ${name} is not signed in here. Sign in once with:  ${how}  and run this again`; }
+};
+
+function write(project) {
+  const here = agents(), cap = widths(), out = [], left = [];
+  for (const m of json("team", project).members) {
+    const s = here.get(m.seat);
+    if (!s || s.state === "Archived") { left.push(m.seat); continue; }   // a person, or an agent that is gone
+    const [folders, line] = [(s.realm ?? "").split("|")[0], (s.realm ?? "").split("|").slice(1).join("|")]
+      .map((t) => t.split(/\s+/).filter((w) => !/^[("'`]*[~/]/.test(w)).join(" ").trim());   // no path of this computer
+    const width = cap.map((w) => w.match(/^([^=]+)=(\d+)/)).find((w) => w?.[1] === m.seat)?.[2];
+    // Claude Code on another maker's model is Claude Code; "vendor-cli" says only that nobody knows the program.
+    const program = s.program?.startsWith("claude-") ? "claude" : s.program === "vendor-cli" ? undefined : s.program;
+    out.push({role: s.role === "expert" ? "expert" : m.role, family: m.family, program, model: s.model || undefined, area: line ? `${folders} | ${line}`.trim() : folders || undefined, width: width && +width, stands_in: m.stands_in});
+  }
+  console.log(`{"members": [\n  ${out.map((m) => JSON.stringify(m)).join(",\n  ")}\n]}`);
+  console.error(`${out.length} agents. Left out, for they are no agents here: ${left.length}. Read each "area" before you give the file away.`);
+}
+
+function apply(file, project, folder, start = true) {
+  let members;
+  try { ({members} = JSON.parse(fs.readFileSync(file, "utf8"))); } catch (e) { stop(`${file}: ${e.message}`); }
+  if (!Array.isArray(members) || !members.length) stop(`${file} has no list "members"`);
+  for (const [i, m] of members.entries()) {
+    for (const [k, v] of Object.entries(m)) if (WORDS[k] !== typeof v) stop(`${file}, member ${i + 1}: ${k} ${WORDS[k] ? "is not a " + WORDS[k] : "is no word of this file"}`);
+    if (!ROLES.includes(m.role)) stop(`${file}, member ${i + 1}: the role is one of ${ROLES.join(", ")}`);
+  }
+  if (members.filter((m) => m.role === "lead").length > 1) stop(`${file} names more than one lead`);
+
+  // In the box: OpenCode with the model server it was started with.
+  let own;
+  try { own = {program: "opencode", family: process.env.BOX_FAMILY || "qwen", model: JSON.parse(fs.readFileSync(process.env.HOME + "/.fleet/_global/box-model.json")).model.slice(6)}; } catch {}
+  const has = (p) => process.env.PATH.split(":").some((d) => fs.existsSync(path.join(d, p)));
+  // Fleet keeps a team only for a project it knows. Asked before the first agent, so that nothing half made is left.
+  if (/no such project/.test((({stdout, stderr}) => stdout + stderr)(spawnSync("fleet", ["team", project, "--json"], {encoding: "utf8"})))) {
+    console.log(`${project} is new to Fleet. It is entered now, and its tests are tried once: that can take some minutes.`);
+    fleet("projects", "add", path.resolve(folder), "--name", project, "--apply");
+  }
+  // The same for its tests, where Fab is set up: without this an agent's first "fab test" is refused.
+  const fab = process.env.FAB_HOME || process.env.HOME + "/.fab";
+  if (fs.existsSync(fab + "/fabd") && !fs.existsSync(path.join(fab, project)))
+    try { execFileSync("fab", ["init-local", "--project", project, "--yes"], {cwd: folder, stdio: ["ignore", "pipe", "pipe"], timeout: 120000}); }
+    catch (e) { console.error(`box-team: the tests of ${project} do not run yet (fab init-local): ${String(e.stderr || e.message).trim()}`); }
+  const count = {}, before = agents(), team = [], signed = {}, waits = [];
+  for (const m of members) {
+    let program = m.program ?? (m.family && m.family !== own?.family ? m.family : own?.program ?? ["claude", "codex", "opencode"].find(has)), family = m.family ?? program, model = m.model, note = "";
+    if (!program) stop("no agent program is on this computer: install Claude Code, Codex or OpenCode, or name another one with the word program in " + file);
+    if (own && (program === own.program || !has(program))) {
+      if (program !== own.program) note = ` (${program} is not on this computer)`;
+      else if (model && model !== own.model) note = ` (${model} is not what the model server here has)`;
+      ({program, family, model} = own);
+    }
+    // Fleet refuses a second Claude agent that is only numbered: it is named by what it does, PROJECT-builder-claude.
+    const nth = (key) => count[key] = (count[key] ?? 0) + 1, n = nth(family), k = n > 1 && family === "claude" ? nth("claude as " + m.role) : 0;
+    const seat = m.seat ?? (k ? `${project}-${m.role}${k > 1 ? k : ""}-claude` : `${project}-${family}${n > 1 ? "-" + n : ""}`);
+    const rights = m.with_rights ? ["--with-rights"] : [], was = before.get(seat);
+    const no = !was || was.never_started ? signed[program] ??= signIn(program) : "";
+    if (no) { waits.push(`${seat}: ${m.role}, ${no}`); continue; }
+    // An agent of another maker's program keeps its name here. Fleet adds a name only for the maker it ends with, so it is
+    // added for that one first and then once more for the program it has here.
+    const add = (family, ...more) => fleet("seat", "add", seat, "--cli", program, "--family", family, ...(program === own?.program ? ["--harness", "vendor-cli"] : []),
+      ...(program === "claude" ? ["--approve-start"] : []),   // else Claude Code asks whether it may trust the folder, and Fleet starts nothing
+      "--project", project, "--cwd", folder, "--room", m.room ?? project, "--role", m.role, ...rights, ...more);
+    const renamed = m.seat && m.family && m.family !== family, name = model ? ["--model", model] : [];
+    if (!was && renamed) add(m.family);
+    if (!was) add(family, ...name, ...(renamed ? ["--replace"] : []));
+    if (was && was.role !== m.role) fleet("seat", "set", seat, "--role", m.role, ...rights);
+    if (m.area && was?.realm !== m.area) fleet("seat", "set", seat, "--area", m.area);
+    team.push({...m, seat, family, fresh: !was || was.never_started, says: `${seat}: ${m.role}, ${program}${model ? " with " + model : ""}${note}`});
+  }
+
+  // One change of the team, so it never has two leads or none.
+  const now = json("team", project), at = (seat) => now.members.find((m) => m.seat === seat), change = [];
+  const lead = now.members.find((m) => m.role === "lead")?.seat, wanted = team.find((m) => m.role === "lead")?.seat;
+  if (wanted && lead && lead !== wanted && !team.some((m) => m.seat === lead)) change.push(...(before.has(lead) ? ["--role", lead + ":builder"] : ["--remove", lead]));
+  for (const m of team) {
+    if (!at(m.seat)) change.push("--add", `${m.seat}:${place(m.role)}:${m.family}`);
+    else if (at(m.seat).role !== place(m.role)) change.push("--role", `${m.seat}:${place(m.role)}`);
+  }
+  const names = (list) => list.filter((m) => m.stands_in).sort((a, b) => a.stands_in - b.stands_in).map((m) => m.seat).join(",");
+  if (names(team) && names(team) !== names(now.members)) change.push("--stand-ins", names(team));
+  if (change.length) fleet("team", "set", project, "--expect", String(now.v ?? 0), ...change, "--reason", "a team from a file", "--apply");
+
+  for (const m of team.filter((m) => m.width !== undefined)) {
+    const word = `${m.seat}=${m.width}`, old = widths().filter((w) => w.startsWith(m.seat + "="));
+    if (!old.includes(word)) fleet("settings", "set", WIDTH, "--add", word, ...old.flatMap((w) => ["--drop", w]), "--because", "a team from a file");
+  }
+  // In a box opened from a pack, an agent goes on in its old session in place of a first start.
+  const resumed = (seat) => { try { execFileSync("box-pack", ["resume", seat], {stdio: ["ignore", "ignore", "inherit"]}); return true; } catch { return false; } };
+  for (const m of team) {
+    // A first turn is short, for whoever asks meanwhile waits for its end. A new room holds only what is asked now; a shared one
+    // may hold old talk, and Fleet itself brings what is new there.
+    const first = process.env.BOX_ROOM_URL ? "Nothing is asked of you yet, so run nothing now and answer with the one word ready."
+      : `Read it once now with fleet chat read --room ${m.room ?? project}, answer there what begins with @${m.seat}, and stop. If Fleet asks you for a face, claim one now. That the room is empty or not there yet is right; say nothing of it.`;
+    if (start && m.fresh && !resumed(m.seat)) fleet("seat", "spawn", m.seat, "--first-turn", `You are ${m.seat}, ${m.role === "lead" ? "the lead" : "an agent"} of the project ${project}. Its room is #${m.room ?? project}: people and agents write to you there. ${first} Later, when a line here says that a room has a message for you, read it with the command it names; only one that begins with @${m.seat} is yours, leave the others to their agent. Run the project's tests with fab test -- COMMAND, never directly: a test that takes all the memory then dies alone. Do what it asks and answer it there: with the command the message names, else with fleet chat post --room ${m.room ?? project} 'your answer'.${m.role === "lead" ? " A person reads this window and writes to you here. When they wish for something, your first words, before any tool, are one sentence: what they will see; and nothing of it goes onto the main branch before they say keep. When you have read, say to them exactly this line and nothing else: \"I am ready. Tell me in your own words what you would like.\"" : ""}`);
+    console.log(m.says);
+  }
+  for (const w of waits) console.log(w);
+}
+
+const [verb, ...rest] = process.argv.slice(2);
+if (verb === "write" && rest.length === 1) write(...rest);
+else if (["apply", "place"].includes(verb) && rest.length === 3) apply(...rest, verb === "apply");
+else stop("write PROJECT, or apply (or place) FILE PROJECT FOLDER");

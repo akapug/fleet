@@ -1,7 +1,7 @@
 
 use super::rise::{MinuteSample, Rise, RisePage, RiseSettings};
 use super::{fmt_g, LayerState, StackItem};
-use fleetd_infra::proc_events::ProcEvent;
+use crate::proc_events::ProcEvent;
 use fleetd_infra::glob::fnmatch_case;
 use crate::settings::value;
 use serde::{Deserialize, Serialize};
@@ -1623,9 +1623,9 @@ pub trait ForkEvents {
 }
 
 #[cfg(target_os = "linux")]
-impl ForkEvents for fleetd_infra::proc_events::ForkStream {
+impl ForkEvents for crate::proc_events::ForkStream {
     fn drain(&mut self, out: &mut Vec<ProcEvent>) -> Result<u64, String> {
-        fleetd_infra::proc_events::ForkStream::drain(self, out).map_err(|e| e.to_string())
+        crate::proc_events::ForkStream::drain(self, out).map_err(|e| e.to_string())
     }
 }
 
@@ -1652,7 +1652,7 @@ pub fn attribute(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock) ->
         if let Err(why) = require_initial_pid_namespace(std::fs::read_link(proc.join("self/ns/pid"))) {
             return Slice::Unread { why, cpu_ms: None };
         }
-        match fleetd_infra::proc_events::ForkStream::open(STREAM_RCVBUF) {
+        match crate::proc_events::ForkStream::open(STREAM_RCVBUF) {
             Ok(mut stream) => attribute_stream(s, proc, clock, &mut stream),
             Err(e) => sample_ids(s, proc, clock, Some(format!("the kernel's fork stream did not open: {e}"))),
         }

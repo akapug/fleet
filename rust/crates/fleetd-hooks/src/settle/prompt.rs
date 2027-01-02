@@ -114,20 +114,6 @@ fn envelopes(prompt: &str) -> (Vec<&str>, &str) {
     (bodies, rest)
 }
 
-/// How many rows the seat's inbox Monitor brought before the timeout this prompt reports; None for any other prompt, and
-/// for a watch whose command wrote to stderr (the harness says it may have failed, which is no quiet window).
-pub(crate) fn beacon_timeout_rows(prompt: &str) -> Option<usize> {
-    let summary = format!("<summary>Monitor event: \"{}\"</summary>", fleetd_seats::wake::waiters::BEACON_DESCRIPTION);
-    envelopes(prompt).0.into_iter().filter(|body| body.contains(&summary)).find_map(|body| {
-        let said = body.split_once("<event>[Monitor expired after ")?.1.split_once(" with ")?.1;
-        let (count, rest) = said.split_once(' ')?;
-        if !rest.starts_with("event") || rest.contains("wrote to stderr") {
-            return None;
-        }
-        if count == "no" { Some(0) } else { count.parse().ok() }
-    })
-}
-
 fn native_handback(prompt: &str) -> bool {
     if !is_notice(prompt) {
         return false;
@@ -641,10 +627,8 @@ struct SeenState {
     who: Option<String>,
     subs: Vec<String>,
     posture: Option<Map<String, Value>>,
-    /// The standing owner posture notice (`owner-notice`) this context last heard (digest, turn).
+    /// The `[fleet posture]` line this context last heard (digest, turn): the team's wish, whose text is the line's.
     posture_notice: Option<(String, i64)>,
-    /// Of the turns since `posture_notice`'s turn, how many were machine notices.
-    posture_notice_notices: i64,
     /// The open owner directives this context last heard (their digest) and the turn that said them.
     directives: Option<(String, i64)>,
     state_owes: Option<String>,
@@ -674,7 +658,6 @@ impl SeenState {
             subs: Vec::new(),
             posture: None,
             posture_notice: None,
-            posture_notice_notices: 0,
             directives: None,
             state_owes: None,
             fleet_phase: None,
@@ -716,6 +699,13 @@ fn load_epoch(seen_dir: &Path, slug: &str) -> Option<(String, String)> {
     let source = doc.get("source")?.as_str()?.to_string();
     let vouch = doc.get("vouch")?.as_str()?;
     EPOCH_VOUCHES.contains(&vouch).then(|| (source, vouch.to_string()))
+}
+
+/// The marker is atomically replaced at a context boundary, even for consecutive folds with identical source/vouch.
+pub(crate) fn context_stamp(seen_dir: &Path, session: &str) -> String {
+    let slug = fleetd_infra::text::pk_slug(session, 60);
+    FileStamp::of_file(&seen_dir.join(format!("{slug}.json.epoch")))
+        .map_or_else(|| "absent".to_owned(), |stamp| format!("{:?}", stamp.identity()))
 }
 
 fn lock(path: &Path) -> Option<LockGuard> {
@@ -807,7 +797,6 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         subs: strings(d.get("subs")),
         posture,
         posture_notice: said_at(d.get("posture_notice")),
-        posture_notice_notices: count_field(&d, "posture_notice_notices"),
         directives: said_at(d.get("directives")),
         state_owes: text(d.get("state_owes")),
         fleet_phase,
@@ -1136,7 +1125,7 @@ pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Valu
     Ok(d.get("posture").and_then(|p| p.get("ending")).filter(|v| ending_pair(v)).cloned())
 }
 
-/// Drop the `ending` pair, so the next passive prompt says the ending whole again.
+/// Drop the `ending` pair, so the next prompt says how turns end again.
 pub(crate) fn forget_ending(seen_dir: &Path, session: &str) {
     let mut seen = seen_load(seen_dir, session);
     if seen.posture.as_mut().and_then(|p| p.remove("ending")).is_some() {
@@ -1158,38 +1147,13 @@ pub(crate) fn heard_state_owes(seen_dir: &Path, session: &str) -> Option<String>
     text(d.get("state_owes")).filter(|d| !d.is_empty())
 }
 
-/// The digest of what this context last heard in the owner notice's place; None at a context's start.
+/// The digest of the `[fleet posture]` line this context last heard; None at a context's start.
 pub(crate) fn posture_notice_digest(seen_dir: &Path, session: &str) -> Option<String> {
     let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
     if session.is_empty() || crate::sessionstart::reset_pending(&path) {
         return None;
     }
     said_at(read_doc(&path)?.get("posture_notice")).map(|(digest, _)| digest)
-}
-
-pub(crate) fn heard_posture_notice(
-    seen_dir: &Path,
-    session: &str,
-    digest: &str,
-    cadence: Cadence,
-    notice: bool,
-) -> bool {
-    if session.is_empty() {
-        return false;
-    }
-    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
-    if crate::sessionstart::reset_pending(&path) {
-        return false;
-    }
-    let Some(Value::Object(d)) = read_doc(&path) else { return false };
-    let (Some((heard_digest, at)), Some(turn)) = (
-        said_at(d.get("posture_notice")),
-        d.get("turn").and_then(Value::as_i64).filter(|t| *t >= 0),
-    ) else {
-        return false;
-    };
-    let since_notices = count_field(&d, "posture_notice_notices");
-    cadence_is_fresh(&heard_digest, digest, turn, Some(at), since_notices, cadence, notice)
 }
 
 /// Whether this context heard `said` (the open directives, crate::facts::ownerwords::directives_in) fewer than `every`
@@ -1255,11 +1219,13 @@ pub(crate) fn seen_reflex(seen_dir: &Path, session: &str) -> BTreeSet<String> {
 }
 
 fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
-    seen_save_with_reset(seen_dir, session, seen, ts, false);
+    seen_save_with_reset(seen_dir, session, seen, ts, false, None);
 }
 
 // writes: fleet's own
-fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str, clear_reset: bool) {
+fn seen_save_with_reset(
+    seen_dir: &Path, session: &str, seen: &SeenState, ts: &str, clear_reset: bool, expected_context: Option<&str>,
+) {
     let lines: Map<String, Value> = seen
         .lines
         .iter()
@@ -1290,9 +1256,6 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
     if let Some(ref d) = seen.state_owes {
         out["state_owes"] = json!(d);
     }
-    if seen.posture_notice_notices > 0 {
-        out["posture_notice_notices"] = json!(seen.posture_notice_notices);
-    }
     if let Some(t) = seen.pinned_turn {
         out["pinned_turn"] = json!(t);
     }
@@ -1322,6 +1285,11 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
         let Some(held) = lock(&seen_dir.join(format!("{slug}.json.lock"))) else {
             return;
         };
+        // Compare under the reset lock, not just when loading the ledger: a second
+        // compaction can intervene between loading and saving a successful reply.
+        if expected_context.is_some_and(|stamp| stamp != context_stamp(seen_dir, session)) {
+            return;
+        }
         // Only a caller that intentionally skipped `seen_load` after resetting context
         // (`record_agy_wake(..., reset_seen = true)`) clears a pending `.json.reset` here.
         // Ordinary saves keep `.json.reset` intact so a slow pre-compact writer cannot
@@ -1481,6 +1449,7 @@ pub struct Rendered {
     pub state: usize,
     pub jit: usize,
     pub pinned_block: Option<String>,
+    pub(crate) context_stamp: Option<String>,
     pub pinned_checkpoint: Option<i64>,
     pub pinned_step: Option<i64>,
     pub words: BTreeMap<String, String>,
@@ -1498,16 +1467,14 @@ pub struct Rendered {
     pub withheld_static: Vec<String>,
     pub in_context: usize,
     pub posture_ending: Option<Value>,
-    /// The passive ending as this answer says it, for the background budget to leave alone (never settled).
+    /// The line on how turns end as this answer says it, for the background budget to leave alone (never settled).
     pub(crate) ending: Option<String>,
-    /// A quiet seat's ending in short, said when this answer carries the owner's notice and no `ending` (never settled).
-    pub(crate) ending_short: Option<String>,
-    /// The digest of the owner posture notice (`owner-notice`) this answer says, settled once the answer has left.
+    /// The digest of the `[fleet posture]` line this answer says, settled once the answer has left.
     pub(crate) posture_notice: Option<String>,
     /// The digest of the open owner directives this answer says, written into the seen file once the answer has left.
     pub(crate) directives: Option<String>,
     pub(crate) state_owes: Option<String>,
-    /// Characters the passive-ending posture line ran past the 200-char budget, if any (never truncates).
+    /// Characters the line on how turns end ran past the 200-char budget, if any (never truncates).
     pub posture_over_budget: Option<usize>,
     /// The owner's unread words this prompt says, and the moves that mark them shown.
     pub his: Option<(String, Vec<Value>)>,
@@ -1545,6 +1512,7 @@ impl Rendered {
                     "state": self.state,
                     "jit": self.jit,
                     "pinned_block": self.pinned_block,
+                    "context_stamp": self.context_stamp,
                     "pinned_checkpoint": self.pinned_checkpoint,
                     "pinned_step": self.pinned_step,
                     "words": self.words,
@@ -1605,6 +1573,7 @@ impl Rendered {
             state: n("state"),
             jit: n("jit"),
             pinned_block: text(r.get("pinned_block")),
+            context_stamp: text(r.get("context_stamp")),
             pinned_checkpoint: r.get("pinned_checkpoint").and_then(Value::as_i64).filter(|t| *t > 0),
             pinned_step: r.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0),
             words: r
@@ -1629,7 +1598,6 @@ impl Rendered {
             his: None,
             room_bundle: None,
             ending: None,
-            ending_short: None,
             posture_notice: text(r.get("posture_notice")),
             directives: text(r.get("directives")),
             state_owes: text(r.get("state_owes")),
@@ -1909,7 +1877,7 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     } else {
         let flat = arrival_cap(arrival.kind);
         if matches!(arrival.kind, TYPED | PEER | AGENT_MSG | HANDBACK) && flat > 0 {
-            crate::inject_format::seat_prose_budget(env.global_dir, env.settings, words, rendered.seat.as_deref())
+            crate::inject_format::seat_prose_budget(env.settings, words, rendered.seat.as_deref())
                 .map_or(flat, |n| i64::try_from(n).unwrap_or(i64::MAX))
         } else {
             flat
@@ -2023,9 +1991,6 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         }
         if let Some(digest) = rendered.posture_notice.clone() {
             seen.posture_notice = Some((digest, turn));
-            seen.posture_notice_notices = 0;
-        } else if seen.posture_notice.is_some() && super::owner_provenance::opens_a_machine_envelope(prompt) {
-            seen.posture_notice_notices = seen.posture_notice_notices.saturating_add(1);
         }
         if let Some(digest) = rendered.directives.clone() {
             seen.directives = Some((digest, turn));
@@ -2033,7 +1998,7 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         if let Some(digest) = rendered.state_owes.clone() {
             seen.state_owes = (!digest.is_empty()).then_some(digest);
         }
-        seen_save(&seen_dir, session, &seen, &ts);
+        seen_save_with_reset(&seen_dir, session, &seen, &ts, false, rendered.context_stamp.as_deref());
     }
     // 2a. Ghost-tip pilot follow-up, predictions, tip and trace (written only after answer left).
     if let Some(gt) = rendered.ghost_tip.as_ref() {
@@ -2102,14 +2067,16 @@ pub(crate) struct AgyWakeRecord<'a> {
 
 /// Effect carrying the pinned-rule digest delivered during a helper/subagent `SessionStart`.
 pub(crate) fn session_pinned_effect(session: &str, digest: &str) -> Option<ValidatedEffect> {
+    session_pinned_effect_at(session, digest, None)
+}
+
+pub(crate) fn session_pinned_effect_at(session: &str, digest: &str, stamp: Option<String>) -> Option<ValidatedEffect> {
     if session.is_empty() || digest.is_empty() {
         return None;
     }
-    ValidatedEffect::from_value(&json!({
-        "op": SESSION_PINNED_AFTER,
-        "args": { "session": session, "digest": digest },
-    }))
-    .ok()
+    let mut args = json!({ "session": session, "digest": digest });
+    if let Some(stamp) = stamp { args["context_stamp"] = Value::String(stamp); }
+    ValidatedEffect::from_value(&json!({"op": SESSION_PINNED_AFTER, "args": args})).ok()
 }
 
 /// Persist the pinned-rule digest delivered at a helper/subagent `SessionStart` into `<global>/.state/inject-seen/<slug>.json`
@@ -2129,7 +2096,8 @@ pub(crate) fn record_session_pinned(env: &Env<'_>, effect: &ValidatedEffect) {
     seen.pinned_turn = Some(seen.turn);
     seen.pinned_notices = 0;
     seen.pinned_step = seen.pinned_step.or(Some(0));
-    seen_save_with_reset(&seen_dir, session, &seen, &now_iso(), false);
+    let stamp = effect.args.get("context_stamp").and_then(Value::as_str);
+    seen_save_with_reset(&seen_dir, session, &seen, &now_iso(), false, stamp);
 }
 
 fn wake_row(rec: &AgyWakeRecord<'_>, text: &str, fired: &[String], in_context: Option<usize>, withheld: Option<&[String]>) {
@@ -2168,7 +2136,7 @@ pub(crate) fn record_agy_wake(rec: &AgyWakeRecord<'_>, digest: &str, checkpoint:
             if let Some(cp) = latest_checkpoint.filter(|t| *t > 0) { seen.pinned_checkpoint = Some(cp); }
             if let Some(step) = latest_step.filter(|t| *t >= 0) { seen.pinned_step = Some(step); }
         }
-        seen_save_with_reset(&seen_dir, rec.session, &seen, &ts, reset_seen);
+        seen_save_with_reset(&seen_dir, rec.session, &seen, &ts, reset_seen, None);
     }
 }
 
@@ -2216,8 +2184,7 @@ pub(crate) fn postcompact_reset(env: &Env<'_>, s: &Settlement) {
         }
         return;
     }
-    let _ = crate::sessionstart::forget_seen_only(env.global_dir, env.settings, env.home, session);
-    crate::sessionstart::promote_postcompact_epoch(env.global_dir, env.settings, env.home, session);
+    crate::sessionstart::reset_postcompact(env.global_dir, env.settings, env.home, session);
 }
 
 #[cfg(test)]

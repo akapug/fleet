@@ -185,7 +185,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
     let census_rows = call.sources.rows.as_ref().map(|rows| rows());
     let seats_of = census_rows.as_ref().map(|rows| account_seats(rows).0);
     // The same judge and gate the health sweep uses (usageread::judged_in_use / seated_accounts), never a second rule
-    // here: a census that did not read whole, or usageread.alarm_unused_accounts on, prints no UNUSED.
+    // here: a census that did not read whole prints no UNUSED.
     let seated = census_rows.as_ref().and_then(crate::usageread::seated_accounts);
     let judged: BTreeMap<String, String> = record.as_ref().map(|record| {
         crate::usageread::judged_in_use(&s, Some(record), &BTreeMap::new(), seated.as_ref(), call.now)

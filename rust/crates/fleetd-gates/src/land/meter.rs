@@ -5,20 +5,21 @@
 //! landproj --status` reads.
 
 use super::git::{self, is_oid, Repo};
-use super::ports::{Filing, TaskDoor};
+use super::ports::{Filing, RoomPost, TaskDoor};
+use super::proof_check::{self, ProofOutcome};
 use super::shared::{
     announce_exit, cached_override_doc, checkout_root, now, over, project_identity, project_root, shell_quote,
     stat_no_follow, state_dir_path, trunk_of, Answer, RC_USAGE,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use fleetd_infra::tail::StatKey;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::release_estate::expand;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-type ReleaseFollowCache = (Option<StatKey>, Option<StatKey>, PathBuf, PathBuf);
+type ReleaseFollowCache = (Option<FileStamp>, Option<FileStamp>, PathBuf, PathBuf);
 
 /// The resident land meter: folds trunk task citations, dead-seat sweeps, and the release-lag band,
 /// keeping its state (`land-meter.json`) and published report (`land-meter-report.json`) under the project's state dir.
@@ -26,6 +27,7 @@ pub struct Meter {
     fleet_home: PathBuf,
     fab_home: PathBuf,
     tasks: Option<Arc<dyn TaskDoor>>,
+    room_post: Option<Arc<dyn RoomPost>>,
     repos: Mutex<HashMap<PathBuf, Arc<Repo>>>,
     /// One land meter pass at a time: its state file has one writer, this service.
     meter_turn: Mutex<()>,
@@ -35,6 +37,8 @@ pub struct Meter {
     /// Stat-keyed memo of the two `release.follow.*` paths (`follow`, `followed`) so `release_records`
     /// avoids cloning `Catalog::shipped_fleet()` and re-reading both `settings.json` files every pass.
     release_follow: Mutex<Option<ReleaseFollowCache>>,
+    /// Pluggable executor for post-land store proof checks (tests inject a deterministic closure).
+    proof_runner: Option<Arc<dyn Fn(&[String], &Path) -> ProofOutcome + Send + Sync>>,
 }
 
 impl Meter {
@@ -43,15 +47,33 @@ impl Meter {
             fleet_home: fleet_home.to_owned(),
             fab_home: fab_home.to_owned(),
             tasks: None,
+            room_post: None,
             repos: Mutex::new(HashMap::new()),
             meter_turn: Mutex::new(()),
             last_dead_sweep: Mutex::new(None),
             release_follow: Mutex::new(None),
+            proof_runner: None,
         }
     }
 
     pub(crate) fn set_tasks(&mut self, tasks: Arc<dyn TaskDoor>) {
         self.tasks = Some(tasks);
+    }
+
+    pub(crate) fn set_room_post(&mut self, room_post: Arc<dyn RoomPost>) {
+        self.room_post = Some(room_post);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proof_runner(&mut self, runner: Arc<dyn Fn(&[String], &Path) -> ProofOutcome + Send + Sync>) {
+        self.proof_runner = Some(runner);
+    }
+
+    fn run_proof(&self, argv: &[String], repo_dir: &Path) -> ProofOutcome {
+        match &self.proof_runner {
+            Some(runner) => runner(argv, repo_dir),
+            None => proof_check::run_proof_argv(argv, repo_dir, proof_check::PROOF_TIMEOUT),
+        }
     }
 
     fn tasks(&self) -> Option<&Arc<dyn TaskDoor>> {
@@ -70,8 +92,38 @@ impl Meter {
 
 /// Commits one pass reads past the trunk cursor; a longer run is read newest first up to this many and the rest is said.
 const CITES_MAX_COMMITS: usize = 500;
+/// The most a landing's observation takes of its commit's subject.
+const SUBJECT_MAX_CHARS: usize = 120;
 /// The meter's own state key for the trunk cursor (`land-meter.json`).
 const CITES_KEY: &str = "trunk_cites";
+/// The meter's own state key for the post-land proof-check cursor (`land-meter.json`).
+const PROOF_CURSOR_KEY: &str = "proof_check_cursor";
+/// The meter's own state key for bounded pending/retrying post-land proof checks (`land-meter.json`).
+const PROOF_PENDING_KEY: &str = "proof_check_pending";
+/// Maximum pending proof checks kept in `land-meter.json`.
+const MAX_PROOF_PENDING: usize = 64;
+/// Maximum attempts for a transiently skipped proof check before dropping it loudly.
+const MAX_PROOF_RETRIES: u64 = 3;
+/// How long after a proof's first red it is asked once more, on the newest main, before its rule goes. A red on
+/// main is as a rule the landing's fault, and the engine takes that landing out: nine of ten within 20 minutes, the
+/// slowest in 46. The rule was right then.
+const PROOF_SETTLE_S: u64 = 3600;
+/// Maximum touched paths collected from one trunk diff for store proof checks.
+const MAX_TOUCHED_PATHS: usize = 2000;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingProof {
+    #[serde(rename = "type")]
+    entry_type: String,
+    id: String,
+    path: String,
+    /// The landing that touched the path. It names the proof; the proof itself runs on the newest main.
+    head: String,
+    attempts: u64,
+    /// When the proof first failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_at: Option<u64>,
+}
 /// Minimum spacing between automatic dead-seat sweeps on the 2-minute resident clock pass (`meter_pass_clock`):
 /// the sweep walks `/proc` and reads seat verdicts for every open-task owner, and is documented as the daily sweep.
 /// Explicit `fleet land meter` CLI calls still sweep on demand, and so does the first clock pass after any seat's rest
@@ -258,7 +310,11 @@ impl Meter {
                 continue;
             }
             let words = if revert { fleetd_tasks::REVERT_WORDS } else { " and its message names " };
-            let evidence = format!("trunk: commit {sha} reached {remote}/{branch}{words}{id}");
+            // What landed, in the words of its author: the landing's own merge commit says only the name of the lane.
+            let said_by = |own: bool| commits.iter().find(|(at, m)| if own { *at == sha } else { !m.starts_with("land lane/") && task_tokens(m).contains(&id) });
+            let subject = said_by(revert).or_else(|| said_by(true)).and_then(|(_, m)| m.lines().next()).unwrap_or_default();
+            let subject: String = subject.chars().take(SUBJECT_MAX_CHARS).collect();
+            let evidence = format!("trunk: commit {sha} reached {remote}/{branch}{words}{id}: {subject}");
             match door.observed(&id, &evidence, false, Some(where_)) {
                 Ok(()) => observed.push(json!({"task": id, "sha": sha})),
                 Err(why) => refused.push(json!({"task": id, "sha": sha, "why": why})),
@@ -267,6 +323,249 @@ impl Meter {
         said.insert("observed".into(), json!(observed));
         said.insert("passed".into(), json!(passed));
         said.insert("refused".into(), json!(refused));
+        said
+    }
+
+    fn notify_proof_notice(&self, root: &Path, project: Option<&str>, key: &str, text: &str) {
+        let Some(door) = self.room_post.as_ref() else { return };
+        let room = super::lead::room_of(&self.fleet_home, &self.fab_home, root)
+            .ok()
+            .or_else(|| project.map(str::to_owned));
+        if let Some(room) = room {
+            let _ = door.post(&room, text, key);
+        }
+    }
+
+    /// Post-land proof catcher: when a landed commit touches a file cited in a live store rule's `about:` field,
+    /// queue matching rules in `land-meter.json`, re-run up to `MAX_PROOFS_PER_PASS` allowlisted `proof:` commands
+    /// per pass, retry transient skips up to `MAX_PROOF_RETRIES`, and retire non-owner rules whose proof fails twice,
+    /// `PROOF_SETTLE_S` apart.
+    fn proof_checks(
+        &self,
+        where_: &Path,
+        root: &Path,
+        state: &mut Map<String, Value>,
+        resolved_head: Option<(&str, &str, &str)>,
+        conf: &MeterSettings,
+        at: f64,
+    ) -> Map<String, Value> {
+        let mut said = Map::new();
+        let (remote, branch, head) = match resolved_head {
+            Some((r, b, h)) if is_oid(h) => (r.to_owned(), b.to_owned(), h.to_owned()),
+            _ => {
+                let (remote, branch) = match trunk_of(where_) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        said.insert("why".into(), json!(why));
+                        return said;
+                    }
+                };
+                let trunk = format!("refs/remotes/{remote}/{branch}");
+                let r = git::run(where_, &["rev-parse", "--verify", "-q", &trunk], Duration::from_secs(conf.git_probe_s), &[]);
+                let head = git::py_strip(&r.out).to_owned();
+                if !r.ok() || !is_oid(&head) {
+                    said.insert("why".into(), json!(format!("{trunk} does not read in {}", where_.display())));
+                    return said;
+                }
+                (remote, branch, head)
+            }
+        };
+        let trunk = format!("refs/remotes/{remote}/{branch}");
+        let mut pending: Vec<PendingProof> = state
+            .get(PROOF_PENDING_KEY)
+            .and_then(|v| serde_json::from_value::<Vec<PendingProof>>(v.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| is_oid(&p.head) && !p.entry_type.is_empty() && !p.id.is_empty())
+            .take(MAX_PROOF_PENDING)
+            .collect();
+        let kept = state.get(PROOF_CURSOR_KEY).and_then(Value::as_str).filter(|c| is_oid(c)).map(str::to_owned);
+        let fill_empty = |said: &mut Map<String, Value>, cursor: &str, pending_len: usize| {
+            said.insert("cursor".into(), json!(cursor));
+            said.insert("checked".into(), json!(0));
+            said.insert("pending".into(), json!(pending_len));
+            said.insert("passed".into(), json!([]));
+            said.insert("retired".into(), json!([]));
+            said.insert("flagged_owner".into(), json!([]));
+            said.insert("skipped".into(), json!([]));
+        };
+        let Some(cursor) = kept else {
+            state.insert(PROOF_CURSOR_KEY.into(), json!(head));
+            fill_empty(&mut said, &head, pending.len());
+            return said;
+        };
+        let repo_dir = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
+        let state_root = self.fleet_home.join("_global");
+        let project = fleetd_store::ProjectLens::new(&state_root).project_for_cwd(&root.to_string_lossy());
+        let (mut passed, mut retired, mut flagged_owner, mut skipped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut known_rules: HashMap<(String, String), fleetd_store::TouchedPathRule> = HashMap::new();
+        if cursor != head {
+            match git::ancestor(where_, &cursor, &head, Duration::from_secs(conf.git_probe_s), &[]) {
+                Ok(true) => {}
+                Ok(false) => {
+                    state.insert(PROOF_CURSOR_KEY.into(), json!(head));
+                    fill_empty(&mut said, &head, pending.len());
+                    said.insert("why".into(), json!(format!("cursor {} is not under {trunk}; restarted at head", &cursor[..12])));
+                    return said;
+                }
+                Err(ran) => {
+                    fill_empty(&mut said, &cursor, pending.len());
+                    said.insert("why".into(), json!(format!("ancestry of {trunk} did not read: {}", git::py_strip(&ran.err))));
+                    return said;
+                }
+            }
+            let range = format!("{cursor}..{head}");
+            let diff = git::run(&repo_dir, &["diff", "--name-only", "--no-renames", &range], Duration::from_secs(conf.git_read_s), &[]);
+            if !diff.ok() {
+                fill_empty(&mut said, &cursor, pending.len());
+                said.insert("why".into(), json!(format!("git diff --name-only {range} failed: {}", git::py_strip(&diff.err))));
+                return said;
+            }
+            let touched: Vec<String> = diff
+                .out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(MAX_TOUCHED_PATHS)
+                .map(str::to_owned)
+                .collect();
+            let rules = fleetd_store::rules_for_touched_paths(&state_root, project.as_deref(), &touched, at);
+            for rule in rules {
+                if let Some(existing) = pending.iter_mut().find(|p| p.entry_type == rule.entry_type && p.id == rule.id) {
+                    existing.head = head.clone();
+                    existing.path = rule.matched_path.clone();
+                    existing.attempts = 0;
+                } else if pending.len() < MAX_PROOF_PENDING {
+                    pending.push(PendingProof {
+                        entry_type: rule.entry_type.clone(),
+                        id: rule.id.clone(),
+                        path: rule.matched_path.clone(),
+                        head: head.clone(),
+                        attempts: 0,
+                        failed_at: None,
+                    });
+                } else {
+                    skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": "pending proof queue full"}));
+                }
+                known_rules.insert((rule.entry_type.clone(), rule.id.clone()), rule);
+            }
+            state.insert(PROOF_CURSOR_KEY.into(), json!(head));
+        }
+        if pending.is_empty() {
+            state.remove(PROOF_PENDING_KEY);
+            fill_empty(&mut said, &head, 0);
+            if !skipped.is_empty() {
+                said.insert("skipped".into(), json!(skipped));
+            }
+            return said;
+        }
+        let missing_ids: Vec<(&str, &str)> = pending
+            .iter()
+            .filter(|p| !known_rules.contains_key(&(p.entry_type.clone(), p.id.clone())))
+            .map(|p| (p.entry_type.as_str(), p.id.as_str()))
+            .collect();
+        for rule in fleetd_store::proof_rules_by_ids(&state_root, project.as_deref(), &missing_ids, at) {
+            known_rules.insert((rule.entry_type.clone(), rule.id.clone()), rule);
+        }
+        let mut checked = 0usize;
+        let mut deferred: Vec<PendingProof> = Vec::new();
+        while checked < proof_check::MAX_PROOFS_PER_PASS && !pending.is_empty() {
+            let mut item = pending.remove(0);
+            if item.failed_at.is_some_and(|first| (at as u64) < first + PROOF_SETTLE_S) {
+                deferred.push(item);
+                continue;
+            }
+            let Some(rule) = known_rules.get(&(item.entry_type.clone(), item.id.clone())) else {
+                continue;
+            };
+            let argv = match proof_check::parse_safe_proof_argv(&rule.proof, &repo_dir, &head) {
+                Ok(argv) => argv,
+                Err(why) => {
+                    skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": why}));
+                    continue;
+                }
+            };
+            checked += 1;
+            let item_short = &item.head[..item.head.len().min(12)];
+            match self.run_proof(&argv, &repo_dir) {
+                ProofOutcome::Passed => {
+                    passed.push(json!({"id": rule.id, "type": rule.entry_type, "path": item.path}));
+                }
+                ProofOutcome::Skipped(why) => {
+                    item.attempts += 1;
+                    if item.attempts < MAX_PROOF_RETRIES {
+                        skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": why, "attempts": item.attempts, "retrying": true}));
+                        deferred.push(item);
+                    } else {
+                        skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": format!("dropped after {} attempts: {why}", item.attempts), "attempts": item.attempts}));
+                    }
+                }
+                ProofOutcome::Failed(summary) if item.failed_at.is_none() => {
+                    item.failed_at = Some(at as u64);
+                    skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": format!("failed on {}, asked once more on the newest main in {} min: {summary}", &head[..12], PROOF_SETTLE_S / 60), "retrying": true}));
+                    deferred.push(item);
+                }
+                ProofOutcome::Failed(summary) => {
+                    let clean: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let flag_owner = |flagged: &mut Vec<Value>| {
+                        flagged.push(json!({"id": rule.id, "type": rule.entry_type, "path": item.path, "why": summary}));
+                        let key = format!("proof-owner-flag/{}/{}/{}", rule.entry_type, rule.id, item_short);
+                        let text = format!(
+                            "proof check flagged owner rule {}:{} after landing {} ({}): {} (not auto-retired)",
+                            rule.entry_type, rule.id, item_short, item.path, clean
+                        );
+                        self.notify_proof_notice(root, project.as_deref(), &key, &text);
+                    };
+                    if rule.owner_sourced {
+                        flag_owner(&mut flagged_owner);
+                    } else {
+                        match fleetd_store::retire_failed_proof(
+                            &state_root,
+                            &rule.entry_type,
+                            &rule.id,
+                            project.as_deref(),
+                            "land-meter",
+                            item_short,
+                            &summary,
+                            at,
+                        ) {
+                            Ok(Some(way_back)) => {
+                                retired.push(json!({"id": rule.id, "type": rule.entry_type, "path": item.path, "why": summary, "way_back": way_back}));
+                                let key = format!("proof-retire/{}/{}/{}", rule.entry_type, rule.id, item_short);
+                                let text = format!(
+                                    "proof check retired {}:{} after landing {} ({}): {}; restore: {}",
+                                    rule.entry_type, rule.id, item_short, item.path, clean, way_back
+                                );
+                                self.notify_proof_notice(root, project.as_deref(), &key, &text);
+                            }
+                            Ok(None) => flag_owner(&mut flagged_owner),
+                            Err(why) => {
+                                item.attempts += 1;
+                                if item.attempts < MAX_PROOF_RETRIES {
+                                    skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": format!("retire failed: {why}"), "attempts": item.attempts, "retrying": true}));
+                                    deferred.push(item);
+                                } else {
+                                    skipped.push(json!({"id": rule.id, "type": rule.entry_type, "why": format!("retire failed after {} attempts: {why}", item.attempts), "attempts": item.attempts}));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pending.extend(deferred);
+        if pending.is_empty() {
+            state.remove(PROOF_PENDING_KEY);
+        } else {
+            state.insert(PROOF_PENDING_KEY.into(), json!(pending));
+        }
+        said.insert("cursor".into(), json!(head));
+        said.insert("checked".into(), json!(checked));
+        said.insert("pending".into(), json!(pending.len()));
+        said.insert("passed".into(), json!(passed));
+        said.insert("retired".into(), json!(retired));
+        said.insert("flagged_owner".into(), json!(flagged_owner));
+        said.insert("skipped".into(), json!(skipped));
         said
     }
 }
@@ -451,11 +750,11 @@ fn keep_state(dir: &Path, path: &Path, state: &Map<String, Value>) -> Result<(),
 /// Records followed at once; past it the oldest-named is dropped and read afresh when next asked.
 const FOLLOWED_MAX: usize = 64;
 
-/// Parsed meter state (`land-meter.json`) cached by `(path, StatKey)` so unchanged passes read 0 bytes from disk.
-type StateCacheEntry = (StatKey, Map<String, Value>);
+/// Parsed meter state (`land-meter.json`) cached by `(path, FileStamp)` so unchanged passes read 0 bytes from disk.
+type StateCacheEntry = (FileStamp, Map<String, Value>);
 static STATE_CACHE: Mutex<BTreeMap<PathBuf, StateCacheEntry>> = Mutex::new(BTreeMap::new());
-/// Parsed release-lag reading from `follow-state.json` cached by `(path, StatKey)` so unchanged passes read 0 bytes.
-type FollowLagCacheEntry = (StatKey, Result<Arc<FollowLag>, String>);
+/// Parsed release-lag reading from `follow-state.json` cached by `(path, FileStamp)` so unchanged passes read 0 bytes.
+type FollowLagCacheEntry = (FileStamp, Result<Arc<FollowLag>, String>);
 static FOLLOW_STATE_CACHE: Mutex<BTreeMap<PathBuf, FollowLagCacheEntry>> = Mutex::new(BTreeMap::new());
 
 #[derive(Default)]
@@ -486,12 +785,7 @@ fn day_of(at: f64) -> i64 {
     (at / DAY).floor() as i64
 }
 
-fn clock_day_hm(at: f64) -> String {
-    let secs = at.floor() as i64;
-    let (_, m, d) = fleetd_infra::time::civil_from_days(secs.div_euclid(86400));
-    let rest = secs.rem_euclid(86400);
-    format!("{m:02}-{d:02} {:02}:{:02}Z", rest / 3600, rest % 3600 / 60)
-}
+use fleetd_infra::time::clock_day_hm;
 
 fn value_said(value: Option<f64>, unit: &str) -> String {
     match value {
@@ -660,6 +954,7 @@ impl Meter {
             }
         }
         let cites = self.trunk_cites(where_, &mut state, resolved_ref, &conf);
+        let proof_checks = self.proof_checks(where_, &root, &mut state, resolved_ref, &conf, at);
         let others = if clock_pass { self.cites_of_the_others(where_, &conf) } else { Map::new() };
         // ledger follow-on (2): the daily dead-seat sweep, run through the task door after the cites (it reads the
         // record; the cites read git).
@@ -698,6 +993,7 @@ impl Meter {
         out.insert("band".into(), Value::Object(band.into_iter().map(|(k, v)| (k, Value::Object(v))).collect()));
         out.insert("band_steps".into(), json!(steps));
         out.insert("trunk_cites".into(), Value::Object(cites));
+        out.insert("proof_checks".into(), Value::Object(proof_checks));
         if clock_pass {
             out.insert("trunk_cites_by_project".into(), Value::Object(others));
         }
@@ -1004,7 +1300,7 @@ fn band_rows(state: &Map<String, Value>, stage: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn cache_state(path: &Path, key: StatKey, state: Map<String, Value>) {
+fn cache_state(path: &Path, key: FileStamp, state: Map<String, Value>) {
     let mut cache = STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if !cache.contains_key(path) {
         while cache.len() >= FOLLOWED_MAX {
@@ -1017,7 +1313,7 @@ fn cache_state(path: &Path, key: StatKey, state: Map<String, Value>) {
 
 /// The meter's own state, or a fresh one and why the kept one did not read (a state that does not read
 /// is started over, never the pass's failure). A latch of a version this meter does not know is dropped with it.
-/// Cached in memory by `(path, StatKey)` so unchanged passes read 0 bytes from disk.
+/// Cached in memory by `(path, FileStamp)` so unchanged passes read 0 bytes from disk.
 fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
     let fresh = || {
         let mut m = Map::new();
@@ -1055,7 +1351,7 @@ fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
             Ok(Value::Object(mut m)) if fleetd_infra::json::py_eq_int(m.get("v"), STATE_VERSION) => {
                 m.entry("band_rows").or_insert_with(|| json!({}));
                 m.entry("latches").or_insert_with(|| json!({}));
-                m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | "archived_latches" | CITES_KEY | "trunk_obs_daily"));
+                m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | "archived_latches" | CITES_KEY | PROOF_CURSOR_KEY | PROOF_PENDING_KEY | "trunk_obs_daily"));
                 match stat_no_follow(path) {
                     Ok(Some(after)) if after == key => cache_state(path, key, m.clone()),
                     _ => {

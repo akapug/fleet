@@ -1,7 +1,8 @@
 
 use crate::decisions::DecisionStore;
 use crate::owner_writes::{e400, trim_s, WriteRes};
-use crate::owner_writes_b2::{ask_seat_verb, said_refused, set_aside_word, valid_name_word};
+use crate::owner_writes_shared::{ask_seat_verb, said_refused};
+use crate::owner_writes_b2::{set_aside_word, valid_name_word};
 use crate::pages_b2::qenc;
 use crate::press::{form, END};
 use crate::render::esc;

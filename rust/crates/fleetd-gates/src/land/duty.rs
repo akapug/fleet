@@ -354,6 +354,7 @@ impl LandDuty {
 
     /// The service posting red-cap asks to the resolved active project lead's room through duty 9 (land::ports).
     pub fn with_room_post(mut self, room_post: Arc<dyn RoomPost>) -> LandDuty {
+        self.meter.set_room_post(Arc::clone(&room_post));
         self.room_post = Some(room_post);
         self
     }

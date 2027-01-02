@@ -1,0 +1,17 @@
+#!/bin/bash
+# mesh networking for agents: tailscale. It needs a sign-in of its own, which nobody does here
+set -euo pipefail
+check() { tailscale version | sed -n 's/^  long version: //p'; }
+[ "${1:-}" != --check ] || { check; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "tailscale: this tool is for x86_64; this is $(uname -m)" >&2; exit 1; }
+j='https://pkgs.tailscale.com/stable/?mode=json'
+f=$(curl --proto '=https' --tlsv1.2 -fsSL "$j" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).Tarballs.amd64))')
+case $f in tailscale_*.tgz) ;; *) { echo "tailscale: no amd64 archive in $j" >&2; exit 1; } ;; esac
+d=$(mktemp -d /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL "https://pkgs.tailscale.com/stable/$f" -o "$d/$f"
+curl --proto '=https' -fsSL "https://pkgs.tailscale.com/stable/$f.sha256" -o "$d/$f.sha256"
+echo "$(cat "$d/$f.sha256")  $d/$f" | sha256sum -c - >/dev/null
+tar -xzf "$d/$f" -C "$d"
+install -m 755 "$d/${f%.tgz}/tailscale" "$d/${f%.tgz}/tailscaled" /usr/local/bin/
+rm -rf "$d"
+check

@@ -28,7 +28,7 @@ use super::{no_ceiling, persist_step, step_anchor};
         assert_eq!(persist_step(Some(2), (10, t0), Some(2)), Some((4, t0)));
     }
 
-    /// danger: stuck: uncached hookless_claims re-reads the claims ledger on every capacity-board run
+    /// danger: revert: uncached hookless_claims re-reads the claims ledger on every capacity-board run
     #[test]
     fn hookless_claims_caches_settled_claims_book() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

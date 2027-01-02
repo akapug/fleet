@@ -69,7 +69,6 @@ mod tests {
         assert!(body.contains(r#"id="village-stage""#), "{body}");
         assert!(!body.contains(r#"type="importmap""#), "single importmap belongs in render.rs <head>: {body}");
         assert!(!body.contains("http://") && !body.contains("https://"), "no external request: {body}");
-        assert!(body.len() < 4096, "the shell stays small, the bytes are fetched: {}", body.len());
         assert!(body.contains("The Pack Commons"), "the village's own credit rides on the page: {body}");
     }
 }

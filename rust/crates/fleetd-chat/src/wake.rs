@@ -493,6 +493,12 @@ pub fn delivery_line(
     render_delivery(row, where_, seat, names, settings).0
 }
 
+/// What a line says before and after the words of a row; the doorbell, which cuts the words by its own measure, keeps both.
+pub(crate) fn asked_outside(who: &str) -> String { format!("(asked from outside by {who}) ") }
+pub(crate) fn back_note(row: &crate::render::Row) -> String {
+    crate::render::way_back(row).map(|way| format!(" [{way}]")).unwrap_or_default()
+}
+
 /// Return the rendered line and whether its body was shown whole, not inferred from marker text.
 pub(crate) fn render_delivery(
     row: &crate::render::Row,
@@ -517,7 +523,7 @@ pub(crate) fn render_delivery_to(
     let header = speaker_header_to(row, settings, names);
     let proven_owner = header.starts_with(crate::names::OWNER_HEADER);
     // What a person said to this agent alone names the way back, or the answer looks for one and ends in a room.
-    let back = crate::render::way_back(row).map(|way| format!(" [{way}]")).unwrap_or_default();
+    let back = back_note(row);
     let cap = if proven_owner {
         owner_row_bytes(settings)
     } else {
@@ -554,7 +560,7 @@ pub(crate) fn render_delivery_to(
     // from behind it, to the bracket.
     let his = crate::ownerclock::OwnerClock::of(settings).beside(&ts);
     let id = rid.filter(|r| !r.is_empty()).map_or(String::new(), |r| format!(" {}", crate::ackop::short_id(r)));
-    let asked = fleetd_infra::outside::label(row).map(|who| format!("(asked from outside by {who}) ")).unwrap_or_default();
+    let asked = fleetd_infra::outside::label(row).map(|who| asked_outside(&who)).unwrap_or_default();
     (format!("[fleet chat{where_}{id} \u{2192} {seat} {his}@{ts}] {from}: {header}{asked}{shown}{back}{}", crate::render::shared_note(row)), !cut)
 }
 
@@ -621,6 +627,37 @@ fn wrap_row(line: &str, width: usize, force: bool) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// How a ring begins that the wait of fleet's own hook writes into the inbox of its Claude Code session (hook_wait.go knows
+/// its prompt by it). Who speaks and how to answer, the session's start says once ([`fleetd_seats::seatwords::HOOK_WAITS`]).
+pub(crate) fn inbox_lead(seat: &str) -> String { format!("{INBOX_LEAD}{seat}]") }
+const INBOX_LEAD: &str = "[fleet chat inbox \u{2192} ";
+/// The frame that wait puts around a ring in the inbox (hook_wait.go hookInboxOpen and hookInboxClose).
+const INBOX_OPEN: &str = "<cross-session-message from-name=\"Fleet\">\n";
+const INBOX_CLOSE: &str = "</cross-session-message>";
+
+/// What opens a turn when the wait of fleet's own hook rang, in the shape of a Monitor's event, which every reader of a wake
+/// knows; None for any other prompt. A line of Fleet's own that came that way (`wait/hand.rs`) is that line alone, as when it is
+/// typed. Through the session's inbox the prompt is the ring as it was written, and the transcript holds it between two sentences of Claude Code. A wait that ended with 2 (`fleetc hook --wait`) opens the turn with a
+/// notice whose summary is "Stop hook feedback" and no event, and behind it a reminder that holds the line (2.1.358).
+pub fn hook_wake(prompt: &str) -> Option<String> {
+    const END: &str = "</system-reminder>";
+    let event = |said: &str| if said.starts_with("[from ") { said.to_owned() } else { format!("<task-notification>\n<summary>Monitor event: \"{}\"</summary>\n<event>{said}</event>\n</task-notification>", fleetd_seats::wake::waiters::BEACON_DESCRIPTION) };
+    let bare = prompt.strip_prefix("Another Claude session sent a message:\n").unwrap_or(prompt);
+    let bare = bare.strip_prefix(INBOX_OPEN).unwrap_or(bare);
+    if let Some((_, said)) = bare.strip_prefix(INBOX_LEAD).and_then(|rest| rest.split_once('\n')) {
+        let said = said.split_once("\n\nThis came from another Claude session").map_or(said, |(said, _)| said).trim();
+        return Some(event(said.strip_suffix(INBOX_CLOSE).unwrap_or(said).trim_end()));
+    }
+    let rest = prompt.trim_start().strip_prefix("<task-notification>")?.trim_start().strip_prefix("<summary>Stop hook feedback</summary>")?
+        .trim_start().strip_prefix("</task-notification>")?.trim_start().strip_prefix("<system-reminder>")?;
+    let (said, behind) = rest.find("\n<task-notification>").map_or((rest, ""), |at| rest.split_at(at));
+    let said = said.trim_end().strip_suffix(END)?;
+    let (head, said) = said.split_once("\": ")?;
+    let said = said.trim();
+    let said = said.strip_prefix(INBOX_LEAD).and_then(|rest| rest.split_once('\n')).map_or(said, |(_, rest)| rest.trim());
+    (head.contains(" hook blocking error from command \"") && (said.starts_with("[fleet chat") || said.starts_with("[from "))).then(|| event(said) + behind)
+}
+
 /// The rows of a ring's text, each on one line again: [`event_ring`] read back.
 pub fn ring_rows(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -661,6 +698,46 @@ pub fn ring_room(line: &str) -> Option<&str> {
         Some((room, _)) => room.strip_prefix('#').unwrap_or(room),
         None => "main",
     })
+}
+
+/// A silent Stop may need an answer to a chat delivery even though the harness marked the envelope as a peer.
+/// Only the actual row in this seat's lane or the named room decides, never the speaker label or a quoted header.
+/// This is not proof of typing or permission. A reply already sent in chat counts, a read cursor does not.
+pub fn unanswered_owner_line(store: &ChatStore, seat: &str, line: &str) -> Option<String> {
+    let (head, said) = line.strip_prefix("[fleet chat ")?.split_once("] ")?;
+    let (before, to) = head.split_once(" → ")?;
+    if to.split_whitespace().next()? != seat { return None; }
+    let (sender, _) = said.split_once(": ")?;
+    let settings = store.settings();
+    if !crate::needs_act::owner_names(&settings).iter().any(|name| name.eq_ignore_ascii_case(sender)) { return None; }
+    let short = before.split_whitespace().next_back()?;
+    if short.len() != 8 || !short.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let room = match ring_room(line)? {
+        "dm" => dm_room(seat),
+        key if !key.starts_with(DM_PREFIX) && slug(key) == key => key.to_owned(),
+        _ => return None,
+    };
+    let matches = |row: &Map<String, Value>| {
+        row.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with(short))
+            && row.get("from").and_then(Value::as_str) == Some(sender)
+            && row.get("ts").and_then(Value::as_str).is_some_and(|ts| to.ends_with(&format!("@{ts}")))
+    };
+    let enough = |rows: &[TailRow], _: u64| rows.iter().any(|(r, _)| r.as_ref().is_some_and(matches));
+    let (tail, _) = tail_rows(store, &room, store.scan_cap_bytes, Some(&enough)).ok()?;
+    let mut rows = tail.iter().filter_map(|(r, _)| r.as_ref());
+    let ask = rows.find(|r| matches(r))?;
+    let names = crate::deliverable::seat_names(seat, &crate::delivery::seat_scope(store, seat));
+    if !crate::needs_act::addresses(&settings, ask, &names) || crate::render::truthy(ask.get("react")) { return None; }
+    if !crate::needs_act::owner_message(ask, &settings) && crate::ownerproof::card_header(&settings, ask, &names).is_none() {
+        return None;
+    }
+    let id = ask.get("id")?.as_str()?;
+    let answered = rows.any(|r| {
+        if !r.get("from").and_then(Value::as_str).is_some_and(|who| crate::names::names_match(who, &names)) { return false; }
+        let (ids, named) = crate::pending::answer_of(r);
+        ids.contains(id) || named.iter().any(|name| name.eq_ignore_ascii_case(sender))
+    });
+    (!answered).then(|| id.to_owned())
 }
 
 /// How much of a row a ring shows. `Split`: its first lines, the others come with the next event.
@@ -830,7 +907,7 @@ pub fn furthest(store: &ChatStore, room: &str, names: &[String]) -> Option<Map<S
     let (dev, ino, ct) = (st.dev(), st.ino(), ctime_ns(&st));
     // Only scan the room log for a boot restore marker if a cursor actually stands on another (dev, ino)
     // with no recorded cut (reboot tmpfs remount); eager `mark()` read entire multi-MB room logs on every
-    // cold `carried_position` / `carried_quiet` check even when the cursor matched the current file.
+    // cold `carried_position` check even when the cursor matched the current file.
     let (mut m, mut best): (Option<Option<Mark>>, Option<Map<String, Value>>) = (None, None);
     let bump = |best: &mut Option<Map<String, Value>>, off: i64, cand: Map<String, Value>| {
         if best.as_ref().is_none_or(|b| off > map_i64(b, "off").unwrap_or(-1)) { *best = Some(cand); }
@@ -912,27 +989,12 @@ pub fn born_after_join(store: &ChatStore, room: &str, seat: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// carrying a position into a room (wake.carried_position, carried_quiet, init_cursor)
+// carrying a position into a room (wake.carried_position, init_cursor)
 // ---------------------------------------------------------------------------
 
 pub fn carried_position(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> Option<Map<String, Value>> {
     let files = seat_files(store, room, seat, session, None);
     furthest(store, room, &files)
-}
-
-pub fn carried_quiet(store: &ChatStore, room: &str, files: &[String]) -> bool {
-    let at = if files.is_empty() {
-        None
-    } else {
-        furthest(store, room, files)
-    };
-    match at {
-        Some(at) => match crate::delivery::window(store, room, &Value::Object(clean(&at)), None) {
-            Ok(w) => w.is_none(),
-            Err(_) => false,
-        },
-        None => false,
-    }
 }
 
 pub fn init_cursor(
@@ -1179,13 +1241,6 @@ impl RoomWatch {
         true
     }
 
-    pub fn stop(&self) {
-        self.shared.watched.store(false, Ordering::SeqCst);
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.ring();
-        self.join_thread();
-    }
-
     pub fn drain(&self) {
         if !self.watched() { return; }
         let want = self.shared.drain_req.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1318,6 +1373,28 @@ mod tests {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
     use crate::render::Row;
     use crate::store::ChatStore;
+
+    #[test]
+    fn the_notice_of_fleets_own_wait_reads_as_a_wake() {
+        let notice = |said: &str| format!("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"SessionStart:startup\": {said}\n</system-reminder>");
+        let row = "[fleet chat dm 0123abcd \u{2192} neon @2027-01-01T12:00:00Z] bob: (a peer seat, not the owner) \"quoted\": yes?";
+        let wake = hook_wake(&notice(row)).expect("a wake");
+        assert_eq!(wake, format!("<task-notification>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>{row}</event>\n</task-notification>"));
+        assert!(hook_wake(&format!("{}\n{}", notice(row), wake)).is_some_and(|both| both.ends_with(&format!("\n{wake}"))), "what stands behind it is kept");
+        let inbox = format!("{}\n{row}", inbox_lead("neon"));
+        assert_eq!(hook_wake(&inbox).as_deref(), Some(wake.as_str()), "through the inbox");
+        assert_eq!(hook_wake(&notice(&inbox)).as_deref(), Some(wake.as_str()), "inbox ring fallen back to stderr");
+        assert_eq!(hook_wake(&format!("Another Claude session sent a message:\n{inbox}\n\nThis came from another Claude session \u{2014} not typed by your user.")), Some(wake.clone()), "as the transcript holds it");
+        let framed = format!("<cross-session-message from-name=\"Fleet\">\n{inbox}\n</cross-session-message>");
+        assert_eq!(hook_wake(&framed).as_deref(), Some(wake.as_str()), "the frame Claude Code shows as one line");
+        assert_eq!(hook_wake(&format!("Another Claude session sent a message:\n{framed}\n\nThis came from another Claude session \u{2014} not typed by your user.")), Some(wake.clone()), "the frame as the transcript holds it");
+        let line = "[from seat-events] start your open assignment task/7: the words";
+        let handed = format!("{}\n{line}", inbox_lead("neon"));
+        for came in [handed.clone(), notice(&handed), notice(line), framed.replace(row, line), format!("Another Claude session sent a message:\n{handed}\n\nThis came from another Claude session \u{2014} not typed by your user.")] {
+            assert_eq!(hook_wake(&came).as_deref(), Some(line), "{came}");
+        }
+        for other in [notice("lint failed"), row.to_owned(), wake] { assert_eq!(hook_wake(&other), None, "{other}"); }
+    }
 
     // danger: reached-people: every message is delivered twice
     #[test]
@@ -1861,36 +1938,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- carried_quiet ----
-
-    #[test]
-    fn carried_quiet_is_true_only_when_the_furthest_stands_at_the_end() {
-        let (dir, store) = temp_store("carried-quiet");
-        write_room(&store, "r", &[json!({"id":"a1","ts":"2026-12-03T01:00:00Z","from":"x","text":"a"})]);
-        use std::os::unix::fs::MetadataExt;
-        let st = fs::metadata(store.room_path("r")).unwrap();
-        fs::create_dir_all(crate::cursor::cursor_dir(&store)).unwrap();
-        let name = "r.cursor.seat-b-at";
-        // A cursor past the end: window from there is None (nothing owed) -> carried_quiet true.
-        fs::write(
-            crate::cursor::cursor_dir(&store).join(name),
-            serde_json::to_vec(&json!({"dev":st.dev(),"ino":st.ino(),"off":st.len(),"rid":"a1","active":true,"base":0})).unwrap(),
-        )
-        .unwrap();
-        assert!(carried_quiet(&store, "r", &[name.to_string()]), "the position stands at the end");
-        // A cursor before the end (off 0 on a non-empty room): window is Some -> not quiet.
-        let name2 = "r.cursor.seat-b-before";
-        fs::write(
-            crate::cursor::cursor_dir(&store).join(name2),
-            serde_json::to_vec(&json!({"dev":st.dev(),"ino":st.ino(),"off":0,"rid":null,"active":true,"base":0})).unwrap(),
-        )
-        .unwrap();
-        assert!(!carried_quiet(&store, "r", &[name2.to_string()]), "there is a row past it");
-        // No files at all -> not quiet (nothing proven).
-        assert!(!carried_quiet(&store, "r", &[]));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     // ---- RoomWatch: refused text and the watch lifecycle ----
 
     #[test]
@@ -1975,9 +2022,7 @@ mod tests {
             "the dm room is prefixed: {:?}",
             sink.rooms()
         );
-        watch.stop();
-        assert!(!watch.watched());
-        // Dropping must not panic (the thread has already joined in stop).
+        // Drop sets stop, rings and joins the thread, so nothing is left behind.
         drop(watch);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2007,9 +2052,8 @@ mod tests {
             "{:?}",
             sink.rooms()
         );
-        watch.stop();
+        drop(watch);
         assert_eq!(sink.lost.load(Ordering::SeqCst), 0, "a stop is not a lost watch");
-        assert_eq!(watch.watch_why(), None, "a stop names no failure");
         let _ = fs::remove_dir_all(&dir);
     }
 

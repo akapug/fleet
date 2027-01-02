@@ -296,10 +296,6 @@ impl BackingStore {
         self.fab_capacity.as_ref().and_then(|r| (r.0)(argv))
     }
 
-    pub(crate) fn read_signing_seats_if_bound(&self) -> Option<Value> {
-        self.signing_seats.as_ref().map(|_| self.read_signing_seats())
-    }
-
     pub(crate) fn read_signing_entry_if_bound(&self, seat: &str, seq: u64) -> Option<Value> {
         self.signing_entry.as_ref().map(|r| (r.0)(seat, seq))
     }
@@ -320,22 +316,7 @@ impl BackingStore {
         match held {
             Some((true, doc)) => doc,
             Some((false, doc)) => {
-                // Clear the flag however the refresh ends, so a panicking reader never freezes the held doc stale.
-                if !self.signing_seats_refreshing.swap(true, Ordering::SeqCst) {
-                    let (reader, cache, flag) = (Arc::clone(&reader.0), Arc::clone(&self.signing_seats_cache), Arc::clone(&self.signing_seats_refreshing));
-                    let spawned = std::thread::Builder::new().name("signing-seats-refresh".into()).spawn(move || {
-                        struct Clear(Arc<AtomicBool>);
-                        impl Drop for Clear {
-                            fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
-                        }
-                        let _clear = Clear(flag);
-                        let fresh = fleetd_infra::dutyio::fold("signing-seats-refresh", || reader());
-                        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), fresh));
-                    });
-                    if spawned.is_err() {
-                        self.signing_seats_refreshing.store(false, Ordering::SeqCst);
-                    }
-                }
+                self.kick_signing_seats_refresh(reader);
                 doc
             }
             None => {
@@ -347,6 +328,69 @@ impl BackingStore {
                 *self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), doc.clone()));
                 doc
             }
+        }
+    }
+
+    /// Whether a seat notary reader is bound at all.
+    pub(crate) fn signing_seats_bound(&self) -> bool {
+        self.signing_seats.is_some()
+    }
+
+    /// The held seat notary doc at any age, fresh or stale, without the wait: one background refresh is kicked when it is stale or absent, and `None` comes back only while nothing is held yet.
+    pub(crate) fn held_signing_seats(&self) -> Option<Value> {
+        let reader = self.signing_seats.as_ref()?;
+        if self.limits.signing_seats_ttl_ms == 0 {
+            return Some((reader.0)());
+        }
+        let max_age = std::time::Duration::from_millis(self.limits.signing_seats_ttl_ms);
+        let held = self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(at, doc)| (at.elapsed() < max_age, doc.clone()));
+        match held {
+            Some((fresh, doc)) => {
+                if !fresh {
+                    self.kick_signing_seats_refresh(reader);
+                }
+                Some(doc)
+            }
+            None => {
+                self.kick_signing_seats_refresh(reader);
+                None
+            }
+        }
+    }
+
+    /// One background refresh of the seat notary doc, however stale or absent the held one is.
+    fn kick_signing_seats_refresh(&self, reader: &SigningSeatsReader) {
+        // Clear the flag however the refresh ends, so a panicking reader never freezes the held doc stale.
+        if self.signing_seats_refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ttl_ms = self.limits.signing_seats_ttl_ms;
+        let (reader, cache, flag, cold) = (
+            Arc::clone(&reader.0),
+            Arc::clone(&self.signing_seats_cache),
+            Arc::clone(&self.signing_seats_refreshing),
+            Arc::clone(&self.signing_seats_cold_lock),
+        );
+        let spawned = std::thread::Builder::new().name("signing-seats-refresh".into()).spawn(move || {
+            struct Clear(Arc<AtomicBool>);
+            impl Drop for Clear {
+                fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+            }
+            let _clear = Clear(flag);
+            let _flight = cold.lock().unwrap_or_else(|e| e.into_inner());
+            let warm = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(at, _)| std::time::Duration::from_millis(ttl_ms) > at.elapsed());
+            if warm {
+                return;
+            }
+            let fresh = fleetd_infra::dutyio::fold("signing-seats-refresh", || reader());
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), fresh));
+        });
+        if spawned.is_err() {
+            self.signing_seats_refreshing.store(false, Ordering::SeqCst);
         }
     }
 
@@ -410,7 +454,13 @@ impl BackingStore {
                 true,
                 "read through the console's bound readers (home_work), never a file of its own",
             )),
-            SourceKind::DecisionQueue => self.read_decisions(),
+            // On You counts his cards by their last row, which only the console's bound store holds (crate::decisions).
+            SourceKind::DecisionQueue => PageData::unknown(SourceReport::unknown(
+                page.key,
+                &self.root,
+                true,
+                "read through the console's bound store of cards (crate::decisions), never a file of its own",
+            )),
             SourceKind::Activity => PageData::unknown(SourceReport::unknown(
                 page.key,
                 &self.root,
@@ -520,71 +570,6 @@ impl BackingStore {
         }
     }
 
-    fn read_decisions(&self) -> PageData {
-        let cards_path = self.global("owner-decisions.jsonl");
-        let asks_path = self.global("owner-asks.jsonl");
-        let cards = read_jsonl_tail::<DecisionCard>(
-            &cards_path,
-            self.limits.max_log_read_bytes,
-            self.limits.max_log_rows,
-        );
-        let asks = read_jsonl_tail::<OwnerAsk>(
-            &asks_path,
-            self.limits.max_log_read_bytes,
-            self.limits.max_log_rows,
-        );
-        let mut reports = Vec::new();
-        let mut facts = Map::new();
-        match cards {
-            Ok((rows, bytes)) => {
-                reports.push(SourceReport::ready("owner decision ledger", &cards_path, true, bytes));
-                let open = rows
-                    .iter()
-                    .filter(|row| row.status.as_deref() == Some("open"))
-                    .count();
-                let undelivered = rows.iter().filter(|row| row.delivered_ref.is_null()).count();
-                facts.insert(
-                    "decisions".into(),
-                    serde_json::to_value(rows).unwrap_or(Value::Null),
-                );
-                facts.insert(
-                    "counts".into(),
-                    serde_json::json!({"open": open, "undelivered": undelivered}),
-                );
-            }
-            Err(why) => {
-                reports.push(SourceReport::unknown(
-                    "owner decision ledger",
-                    &cards_path,
-                    true,
-                    why.to_string(),
-                ));
-                facts.insert("decisions".into(), Value::Null);
-            }
-        }
-        match asks {
-            Ok((rows, bytes)) => {
-                reports.push(SourceReport::ready("owner ask ledger", &asks_path, true, bytes));
-                facts.insert(
-                    "asks".into(),
-                    serde_json::to_value(rows).unwrap_or(Value::Null),
-                );
-            }
-            Err(why) => {
-                reports.push(SourceReport::unknown(
-                    "owner ask ledger",
-                    &asks_path,
-                    true,
-                    why.to_string(),
-                ));
-                facts.insert("asks".into(), Value::Null);
-            }
-        }
-        facts.insert("write".into(), Value::Bool(true));
-        facts.insert("answers".into(), serde_json::json!([]));
-        PageData::ready(reports, facts)
-    }
-
     fn read_seats(&self) -> PageData {
         self.read_seats_stated(None)
     }
@@ -688,6 +673,24 @@ impl BackingStore {
                 // Landed reads; a seat with no decided ticket carries no field.
                 let lands = crate::land_share::read_shares(self);
                 let teams = books.as_ref().map(|(global, _, _)| team_projects(global)).unwrap_or_default();
+                if let Some(global) = books.as_ref().map(|(global, _, _)| *global).or(self.global_root.as_deref()) {
+                    let mut homes: Vec<PathBuf> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for (i, (_, map)) in named.iter().enumerate() {
+                        let dead = walked.as_ref().and_then(|w| w.states.get(i)).is_some_and(|(state, _)| {
+                            ["gone", "archived", "retired"].into_iter().any(|d| state.eq_ignore_ascii_case(d))
+                        });
+                        if dead {
+                            continue;
+                        }
+                        if let Some(path) = map.get("worktree").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                            if seen.insert(path.to_owned()) {
+                                homes.push(PathBuf::from(path));
+                            }
+                        }
+                    }
+                    fleetd_seats::seathome::warm_all(Some(global), &homes);
+                }
                 let mut rows = Vec::with_capacity(named.len());
                 for (i, (seat, map)) in named.iter().enumerate() {
                     let mut row = match serde_json::from_value::<SeatRecord>(Value::Object(map.clone())) {
@@ -1008,44 +1011,6 @@ pub struct SeatRecord {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DecisionCard {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub ts: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub asker: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub verdict: Value,
-    #[serde(default)]
-    pub delivered_ref: Value,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OwnerAsk {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub ts: Option<String>,
-    #[serde(default)]
-    pub ask: Option<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub done_ref: Value,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
-
 /// A state file opened for reading without following a symlink at its last component, and only when it is a regular
 /// file: a planted link or a FIFO is an unreadable source, never another file's bytes or a hung read.
 pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
@@ -1063,10 +1028,10 @@ pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
 const FILE_CACHE_MAX_ENTRIES: usize = 4096;
 const FILE_CACHE_MAX_BYTES: usize = 64 << 20;
 /// One entry may fill up to 4 MiB. It was a flat 2 MiB: the owner's record reader
-/// (`decisions.rs::read_owner_words`, `console.decisions_read_bytes` 4 MiB shipped) reads a 4 MiB tail of a 6.9 MB
-/// `owner-words.jsonl` on every `/on-you` and `/home` draw, and the 2 MiB ceiling silently dropped the insert so
-/// every draw re-read the 4 MiB from disk. Keeping it pinned at 4 MiB even when `FILE_CACHE_MAX_BYTES` rises to 64
-/// MiB preserves `seats_readiness`'s > 4.5 MiB packed-refs exclusion.
+/// (`decisions.rs::read_owner_words`) reads a 4 MiB tail of a 6.9 MB `owner-words.jsonl` on every `/on-you` and
+/// `/home` draw, and the 2 MiB ceiling silently dropped the insert so every draw re-read the 4 MiB from disk.
+/// Keeping it pinned at 4 MiB even when `FILE_CACHE_MAX_BYTES` rises to 64 MiB preserves `seats_readiness`'s > 4.5
+/// MiB packed-refs exclusion.
 const FILE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
 const FILE_CACHE_TAIL_PROBE_BYTES: usize = 64;
 
@@ -1430,10 +1395,17 @@ pub(crate) fn read_cached_append_tail_bytes(path: &Path, max_bytes: usize) -> Re
     Ok((arc, start))
 }
 
-pub(crate) fn read_json_document(path: &Path, max_bytes: usize) -> Result<(Value, u64), ReadError> {
+/// The one bounded JSON file read: the stat-keyed cached bytes and the serde parse every
+/// `read_json_*` caller shares. [`read_json_document`] keeps the byte count;
+/// [`read_json_document_bytes`] keeps the bytes for callers that digest or rewrite them.
+pub(crate) fn read_json_document_bytes(path: &Path, max_bytes: usize) -> Result<(Value, Arc<[u8]>), ReadError> {
     let bytes = read_cached_bounded_bytes(path, max_bytes)?;
     let value = serde_json::from_slice(&bytes).map_err(|err| ReadError::Shape(err.to_string()))?;
-    Ok((value, bytes.len() as u64))
+    Ok((value, bytes))
+}
+
+pub(crate) fn read_json_document(path: &Path, max_bytes: usize) -> Result<(Value, u64), ReadError> {
+    read_json_document_bytes(path, max_bytes).map(|(value, bytes)| (value, bytes.len() as u64))
 }
 
 /// Claim book projected by seat name. Unreadable is not the same as unclaimed.
@@ -1588,10 +1560,21 @@ pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> Result<(String
 /// Each team member's project, by its name in small letters; None for one two teams list, and empty where no team reads.
 fn team_projects(global: &Path) -> std::collections::HashMap<String, Option<String>> {
     let mut of = std::collections::HashMap::new();
-    let Some(file) = fleetd_infra::fs::read_regular(&fleetd_seats::team::authored_path(global)).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else { return of };
-    for (key, project) in file["projects"].as_object().into_iter().flatten() {
-        for seat in project["team"]["members"].as_array().into_iter().flatten().filter_map(|m| m["seat"].as_str()) {
-            of.entry(seat.to_ascii_lowercase()).and_modify(|held: &mut Option<String>| if held.as_deref() != Some(key.as_str()) { *held = None }).or_insert_with(|| Some(key.clone()));
+    let doc = |path: &Path| read_json_document(path, 8 << 20).ok().map(|(v, _)| v);
+    let read = || Some((
+        doc(&fleetd_seats::team::authored_path(global))?,
+        fleetd_seats::team::home_policy(global).ok()?,
+        doc(&fleetd_infra::fs::shared_target(&global.join("registry.json")).ok()?)?,
+    ));
+    let Some((authored, policy, registry)) = read() else { return of };
+    let Some(authored) = authored.as_object() else { return of };
+    for (key, rec) in registry["projects"].as_object().into_iter().flatten() {
+        let at = rec.get("path").and_then(Value::as_str).unwrap_or("");
+        let Ok(Some(team)) = fleetd_seats::team::team_in(authored, key, at, &policy) else { continue };
+        for seat in team.members.iter().filter_map(|m| m["seat"].as_str()) {
+            of.entry(seat.to_ascii_lowercase())
+                .and_modify(|held: &mut Option<String>| if held.as_deref() != Some(key.as_str()) { *held = None })
+                .or_insert_with(|| Some(key.clone()));
         }
     }
     of
@@ -1982,11 +1965,11 @@ mod p3_read_rate_tests {
     }
 
     /// Gate 2 resident read rate, console `/on-you` and `/`: `read_owner_words` reads the owner's record through
-    /// `read_cached_append_tail_bytes` with the live `console.decisions_read_bytes` (4 MiB shipped), and the 6.9 MB
-    /// `owner-words.jsonl` makes that a 4 MiB tail. The file cache's per-item ceiling was 2 MiB, so the insert was
-    /// silently dropped and the whole 4 MiB tail was re-read on EVERY console draw that touched `/on-you` or `/home`
-    /// (measured 4.19 MB a draw by syscall sampling). A settled tail of 4 MiB must be held like any other stat-keyed
-    /// entry: the second read reads a stamp, not the file (a few KB of racy probe, never the 4 MiB).
+    /// `read_cached_append_tail_bytes` with a 4 MiB tail, and the 6.9 MB `owner-words.jsonl` makes that a 4 MiB tail.
+    /// The file cache's per-item ceiling was 2 MiB, so the insert was silently dropped and the whole 4 MiB tail was
+    /// re-read on EVERY console draw that touched `/on-you` or `/home` (measured 4.19 MB a draw by syscall sampling). A
+    /// settled tail of 4 MiB must be held like any other stat-keyed entry: the second read reads a stamp, not the file
+    /// (a few KB of racy probe, never the 4 MiB).
     #[test]
     fn a_settled_tail_past_two_mib_is_held_by_the_file_cache_not_reread_every_draw() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -2223,7 +2206,6 @@ mod p3_read_rate_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // danger: stuck: concurrent cold read_signing_seats_if_bound callers stampede signing_seats_doc (7x 58 MiB = 403 MiB on startup)
     #[test]
     fn read_signing_seats_singleflights_concurrent_cold_callers() {
         use std::sync::atomic::AtomicUsize;
@@ -2250,13 +2232,13 @@ mod p3_read_rate_tests {
         }));
 
         let s1 = store.clone();
-        let h1 = std::thread::spawn(move || s1.read_signing_seats_if_bound().expect("bound signing reader"));
+        let h1 = std::thread::spawn(move || s1.read_signing_seats());
         entered_rx.recv_timeout(Duration::from_secs(30)).expect("first cold caller enters reader");
 
         let (t2_done_tx, t2_done_rx) = mpsc::channel();
         let s2 = store.clone();
         let h2 = std::thread::spawn(move || {
-            let doc = s2.read_signing_seats_if_bound().expect("bound signing reader");
+            let doc = s2.read_signing_seats();
             let _ = t2_done_tx.send(());
             doc
         });
@@ -2271,12 +2253,65 @@ mod p3_read_rate_tests {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "2 concurrent cold read_signing_seats_if_bound callers ran reader {} times (expected 1)",
+            "2 concurrent cold read_signing_seats callers ran reader {} times (expected 1)",
             calls.load(Ordering::SeqCst)
         );
         assert_eq!(d1["state"], "ok");
         assert_eq!(d1["call"], 1);
         assert_eq!(d2["call"], 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn team_projects_resolves_registered_standing_teams_and_stamped_keys() {
+        let root = std::env::temp_dir().join(format!("fleet-team-projects-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let live_a = "/srv/alpha-live";
+        let old_a = "/srv/alpha-old";
+        let live_b = "/srv/beta-live";
+        let old_b = "/srv/beta-old";
+        let stamped_a = format!("alpha/{}", &fleetd_infra::crypto::sha1_hex(live_a.as_bytes())[..8]);
+        let stamped_b = format!("beta/{}", &fleetd_infra::crypto::sha1_hex(live_b.as_bytes())[..8]);
+
+        let member = |seat: &str, role: &str| serde_json::json!({"seat": seat, "family": "claude", "role": role});
+        let team = |members: Vec<serde_json::Value>| serde_json::json!({"v": 1, "members": members});
+
+        fs::write(
+            root.join("registry.json"),
+            serde_json::json!({
+                "projects": {
+                    "alpha": {"path": live_a},
+                    "beta": {"path": live_b},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("registry-authored.json"),
+            serde_json::json!({
+                "projects": {
+                    "alpha": {"path": old_a, "team": team(vec![member("shared-seat", "lead"), member("old-only-seat", "builder")])},
+                    stamped_a: {"path": live_a, "team": team(vec![member("shared-seat", "lead"), member("live-only-seat", "builder"), member("both-seat", "reviewer")])},
+                    "beta": {"path": old_b, "team": team(vec![])},
+                    stamped_b: {"path": live_b, "team": team(vec![member("beta-seat", "lead"), member("both-seat", "builder")])},
+                    "unregistered": {"path": "/srv/gone", "team": team(vec![member("ghost-seat", "lead")])},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let got = super::team_projects(&root);
+        assert_eq!(got.get("shared-seat"), Some(&Some("alpha".to_owned())), "re-registered stamped key must not collide with stale bare key: {got:?}");
+        assert_eq!(got.get("live-only-seat"), Some(&Some("alpha".to_owned())), "stamped key must report project key, not key/hash: {got:?}");
+        assert_eq!(got.get("beta-seat"), Some(&Some("beta".to_owned())), "stamped key alone must report project key: {got:?}");
+        assert_eq!(got.get("old-only-seat"), None, "stale entry at old path must not assign a project: {got:?}");
+        assert_eq!(got.get("ghost-seat"), None, "unregistered authored entry must not assign a project: {got:?}");
+        assert_eq!(got.get("both-seat"), Some(&None), "seat on two live teams stays ambiguous (None): {got:?}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -37,8 +37,17 @@ fn every() -> Duration {
 impl Body for KeepPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(every());
+        let dropped = match fleetd_bones::clock::note_spent("positions_drop", || {
+            fleetd_chat::positionkeep::drop_unheld(&self.store, fleetd_chat::positionkeep::DROP_MIN_GAP_S)
+        }) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("fleetd chat-positions: read positions not dropped: {e}");
+                0
+            }
+        };
         match fleetd_bones::clock::note_spent("positions_keep", || self.keeper.keep(&self.store)) {
-            Ok(0) => Outcome::Unchanged,
+            Ok(0) if dropped == 0 => Outcome::Unchanged,
             Ok(_) => Outcome::Changed,
             Err(e) => Outcome::Failed(format!("positions not kept: {e}")),
         }

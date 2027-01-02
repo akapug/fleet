@@ -142,7 +142,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("moneyread.enabled", "true"),
     // Whose usage readings fleet takes (`meter_off`): ours, orca, none.
     ("usage.meters", r#""ours""#),
-    ("moneyread.interval_s", "1800"),
     ("vendorread.state_walls", "true"),
     ("vendorread.enabled", "true"),
     ("capacity.probe_interval_s", "300"),
@@ -153,8 +152,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("usageread.enabled", "true"),
     ("usageread.pace_windows", r#"["1h", "2h", "24h"]"#),
     ("usageread.keepalive_client", r#""claude""#),
-    // Off: an account no seat runs on reads unused and never breaks the alarm; on: every held account pages.
-    ("usageread.alarm_unused_accounts", "false"),
     ("stack.lead_seat", r#""""#),
     ("tasks.trunk_keeper.escalation_seat", r#""""#),
     ("capacity.native_history", r#""~/.cache/fleet/native-usage-history.jsonl""#),
@@ -886,7 +883,6 @@ fn planner_defaults_have_catalog_entries() {
     assert!(added.is_empty() && stale.is_empty(), "uncatalogued defaults: {added:?}; remove resolved exceptions: {stale:?}");
 }
 
-/// danger: false-green: planner SettingSpec defaults silently drifting from DEFAULTS table
 #[test]
 fn planner_specs_match_defaults_table() {
     for spec in fleetd_infra::settings_spec::planner::ALL {
@@ -994,7 +990,6 @@ mod hardening_w2_tests {
         assert!(res.is_err(), "ledger_rows must refuse symlinked ledger");
     }
 
-    /// danger: stuck: ledger_rows rescans the full 5 MB settings-changes.jsonl on every capacity-probe and publisher pass
     #[test]
     fn ledger_rows_incremental_cache_skips_reread_and_catches_append_rewrite_symlink() {
         use serde_json::json;

@@ -1,6 +1,6 @@
 //! Bounded background probes for `NodeRecord` and the `JobEngine` quarantine map.
 
-use crate::engine::{JobEngine, OUTSIDE_MEM_KEY};
+use crate::engine::{JobEngine, OUTSIDE_FREE_KEY, OUTSIDE_MEM_KEY};
 use crate::node_runner::{ssh_refused_at_handshake, NodeRunner, RUST_TARGET_SH, SshOutput};
 use crate::requirements::{self, BROWSER, HOST_FACT, INSTALLED_TARGETS_LIMIT, JOB_ASK_KINDS, LEAN_TOOLCHAIN, PROBE, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
 
@@ -454,6 +454,8 @@ pub struct RemoteAnswer {
     /// `clock S`: how many seconds the node's clock stands outside the time this probe took on the hub's; `None` unread.
     pub clock_off_s: Option<i64>,
     pub mem_avail_bytes: Option<u64>,
+    /// `mem_outside_kb`: what a program outside fab can take, free of the limit of fab's own slice that holds `mem_avail_kb`.
+    pub mem_outside_bytes: Option<u64>,
     /// A probe tried to read usable memory and failed, unlike a legacy reply without the tag.
     pub memory_unread: bool,
     /// `hot_disk_kb`: the node's hot disk as (size, available) bytes, `None` unread.
@@ -746,6 +748,8 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .and_then(|w| match w { [v] => v.parse::<u64>().ok(), _ => None })
                 .filter(|&kb| kb > 0)
                 .and_then(|kb| kb.checked_mul(1024));
+            let mem_outside_bytes = tagged(&tags, "mem_outside_kb")
+                .and_then(|w| match w.as_slice() { [v] => v.parse::<u64>().ok()?.checked_mul(1024), _ => None });
             let hot_words = tagged(&tags, "hot_disk_kb");
             let hot_disk_bytes = hot_words.as_deref()
                 .and_then(|w| match w { [s, a, ..] => Some((s.parse::<u64>().ok()?, a.parse::<u64>().ok()?)), _ => None })
@@ -765,7 +769,7 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .and_then(|w| w.get(3..)).map(|m| m.join(" ")).filter(|m| m.starts_with('/'));
             let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, host_io_bar);
             ProbeOutcome::Answered(RemoteAnswer {
-                boot_id: boot.to_owned(), load_1m, clock_off_s: clock_off(&tags, start, now_ms()), mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
+                boot_id: boot.to_owned(), load_1m, clock_off_s: clock_off(&tags, start, now_ms()), mem_avail_bytes, mem_outside_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
                 hot_disk_bytes, hot_disk_mount, io_next_job_pct: next_job_stall(&tags), work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
                 ram_slots_idle_bytes: idle_lines(&tags, "ram_slot_idle").map_or(0, |slots| slots.values().sum()),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
@@ -833,7 +837,6 @@ pub trait NodeProber: Send + Sync {
     fn probe(&self, host: &str, timeout: Duration) -> ProbeOutcome;
     /// `None` leaves independently registered inventory alone; a null field was not read, so its last reading stands, aged.
     fn rust_targets(&self, _host: &str, _timeout: Duration) -> Option<RustTargetInventory> { None }
-    /// Local Playwright browser builds under `node.browsers_dir`; `None` leaves registered proof alone.
     fn browsers(&self, _host: &str) -> Option<Vec<String>> { None }
     /// This computer's drive wear as engine::drive_wear asks it; `None` where the host is not this computer.
     fn drives(&self, _host: &str) -> Option<String> { None }
@@ -844,7 +847,7 @@ pub struct LocalHostProber {
     paths: SensorPaths, local_hosts: HashSet<String>,
     prev_stat: Mutex<HashMap<String, CpuStatSample>>,
     initial_delta_delay: Duration, host_io_bar: f64,
-    browsers_dir: Option<PathBuf>,
+    browsers_dirs: Vec<PathBuf>,
     inventory_script: String,
 }
 
@@ -855,16 +858,22 @@ impl LocalHostProber {
         if let Some(h) = cfg.local_executor_host.as_deref().filter(|s| !s.is_empty()) { hosts.insert(h.to_owned()); }
         if let Some(h) = cfg.effective_scheduler_host().filter(|s| !s.is_empty()) { hosts.insert(h.to_owned()); }
         if let Some(sys_host) = read_system_hostname(&paths.proc_root) { hosts.insert(sys_host); }
-        let browsers_dir = crate::node_runner::configured_browsers_dir(cfg).and_then(|d| resolve_local_browsers_dir(&d));
+        let browsers_dirs = crate::node_runner::configured_browsers_dir(cfg)
+            .map(|d| Self::browsers_dir_list(&d, cfg!(target_os = "macos")))
+            .unwrap_or_default();
         let caps = requirements::capability_probes_sh(cfg.extra.get(requirements::CAPABILITY_PROBES_SETTING), requirements::configured_userns_helper(&cfg.extra)).unwrap_or_default();
-        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), host_io_bar: cfg.host_io_pressure_max_pct, browsers_dir,
+        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), host_io_bar: cfg.host_io_pressure_max_pct, browsers_dirs,
             inventory_script: format!("{caps}\n{RUST_TARGET_SH}") }
     }
 
     pub fn with_paths(paths: SensorPaths, local_hosts: impl IntoIterator<Item = String>, initial_delta_delay: Duration) -> Self {
-        let browsers_dir = resolve_local_browsers_dir(crate::node_runner::DEFAULT_BROWSERS_DIR);
-        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, host_io_bar: DEFAULT_HOST_IO_BAR, browsers_dir,
+        let browsers_dirs = Self::browsers_dir_list(crate::node_runner::DEFAULT_BROWSERS_DIR, cfg!(target_os = "macos"));
+        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, host_io_bar: DEFAULT_HOST_IO_BAR, browsers_dirs,
             inventory_script: format!("{}\n{RUST_TARGET_SH}", requirements::capability_probes_sh(None, "").unwrap_or_default()) }
+    }
+
+    fn browsers_dir_list(dir: &str, darwin: bool) -> Vec<PathBuf> {
+        crate::node_runner::browsers_dirs(dir, darwin).into_iter().filter_map(|d| resolve_local_browsers_dir(&d)).collect()
     }
 
     /// Take a single direct local sensor reading for `host`.
@@ -925,8 +934,10 @@ impl NodeProber for LocalHostProber {
         })
     }
     fn browsers(&self, host: &str) -> Option<Vec<String>> {
-        if !self.handles(host) { return None; }
-        self.browsers_dir.as_deref().map(scan_browsers_dir)
+        if !self.handles(host) || self.browsers_dirs.is_empty() { return None; }
+        let mut found = BTreeSet::new();
+        for dir in &self.browsers_dirs { found.extend(scan_browsers_dir(dir)); }
+        Some(found.into_iter().collect())
     }
     fn drives(&self, host: &str) -> Option<String> {
         if !self.handles(host) { return None; }
@@ -1118,6 +1129,10 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             // Beside the free memory of the same answer, never an older one: a server that ended gave its part back there.
             if answer.outside_mem.is_empty() { node.extra.remove(OUTSIDE_MEM_KEY); }
             else { node.extra.insert(OUTSIDE_MEM_KEY.to_owned(), json!(answer.outside_mem)); }
+            match answer.mem_outside_bytes {
+                Some(mem) => { node.extra.insert(OUTSIDE_FREE_KEY.to_owned(), json!(mem)); }
+                None => { node.extra.remove(OUTSIDE_FREE_KEY); }
+            }
             if let Some(mem) = answer.mem_avail_bytes.filter(|&b| b > 0) {
                 node.memory_available_bytes = mem;
                 node.extra.remove(MEMORY_UNREAD_KEY);
@@ -3100,6 +3115,7 @@ mod remote_probe_tests {
             fs::write(nodes.join("has_memory"), format!("{memory}\n")).unwrap();
         };
         let cg = root.join("cg");
+        let outside = std::cell::Cell::new(None);
         let probe = || {
             let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab-build.slice\nDS=fab-docker.slice\n{}", crate::node_runner::PROBE_SH))
                 .env("FABD_PROC_ROOT", &proc).env("FABD_SYS_ROOT", root.join("sys")).env("FABD_CGROUP_ROOT", &cg)
@@ -3107,6 +3123,7 @@ mod remote_probe_tests {
             assert!(out.status.success(), "{out:?}");
             let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, 0.0) else { panic!() };
             assert_eq!(a.memory_unread, a.mem_avail_bytes.is_none(), "the probe must explicitly report failed reads");
+            outside.set(a.mem_outside_bytes.map(|b| b / 1024));
             a.mem_avail_bytes.map(|b| b / 1024)
         };
         let (avail, slow) = (361_165_128u64, 253_352_500 + 2_014_576 + 2_504_412 + 12);
@@ -3146,6 +3163,7 @@ mod remote_probe_tests {
         assert_eq!(probe(), Some(avail - slow), "NUMA is tighter");
         fs::write(user.join("memory.current"), "171798683648\n").unwrap();
         assert_eq!(probe(), Some(8), "user.slice alone, no login subtree yet");
+        assert_eq!(outside.get(), Some(8), "a limit above fab's slices holds a program beside them too");
         // A quiet build node at its ancestor cap can still have many GiB of cold file pages.
         let stat = user.join("memory.stat");
         fs::write(&stat, "file 65536\nshmem 8192\ninactive_file 32768\nfile_dirty 4096\nfile_writeback 2048\n").unwrap();
@@ -3165,8 +3183,10 @@ mod remote_probe_tests {
         fs::write(child.join("memory.current"), "8192\n").unwrap();
         fs::write(child.join("memory.stat"), "shmem 8192\n").unwrap();
         assert_eq!(probe(), Some(4), "intermediate high minus its own current");
+        assert_eq!(outside.get(), Some(4), "a slice above fab's own holds a program beside it too");
         fs::write(child.join("memory.high"), "11264\n").unwrap();
         assert_eq!(probe(), Some(3), "child high, no second shmem charge");
+        assert_eq!(outside.get(), Some(4), "fab's own slice holds no program outside it");
         fs::write(child.join("memory.max"), "8192\n").unwrap();
         assert_eq!(probe(), Some(1), "exhausted is a fresh reading");
         fs::write(child.join("memory.current"), "12288\n").unwrap();
@@ -3413,7 +3433,6 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a job asking what no probe measures waits for ever.
     /// Each is measured now, one line a kind; a box without it reads none, and a line that did not come is unknown.
     #[test]
     fn the_probe_measures_what_a_job_may_ask_of_its_login() {
@@ -3531,7 +3550,6 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: stuck: a box held out of work leaves no word of when or why.
     /// One line as a silence begins and one as it ends, none for the probes between, and totals a slower reader can difference.
     #[test]
     fn a_silence_is_said_as_it_begins_and_as_it_ends_and_counted_whole() {
@@ -3625,7 +3643,7 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: false-green: a box that lost its tools with its last boot still reads as holding them.
+    // danger: reached-people: a box that lost its tools with its last boot still reads as holding them.
     /// A box fabd holds the tool readings of says none of them again, and says them all once it runs another boot.
     #[test]
     fn a_box_says_its_tools_again_only_on_another_boot() {
@@ -3908,6 +3926,47 @@ mod remote_probe_tests {
         }).to_string()).unwrap();
         let err = crate::daemon::load_fab_config(&bad_dir, None, None).unwrap_err();
         assert!(err.to_string().contains("node.browsers_dir"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_host_prober_scans_each_browsers_dir_the_host_names() {
+        let dir = std::env::temp_dir().join(format!("fleetd-local-browsers-dirs-{}-{}", std::process::id(), now_ms()));
+        let first = dir.join("one/ms-playwright");
+        let second = dir.join("two/ms-playwright");
+        fs::create_dir_all(first.join("chromium_headless_shell-1217")).unwrap();
+        fs::create_dir_all(second.join("firefox-1495")).unwrap();
+        fs::create_dir_all(second.join("firefox-1495/nested")).unwrap();
+
+        // The Mac answer names both folders; each is scanned and the builds union, sorted and deduplicated.
+        let mut prober = LocalHostProber::with_paths(SensorPaths::default(), ["local".to_owned()], Duration::ZERO);
+        prober.browsers_dirs = vec![first.clone(), second.clone(), first.clone()];
+        assert_eq!(
+            prober.browsers("local"),
+            Some(vec!["chromium_headless_shell-1217".to_owned(), "firefox-1495".to_owned()])
+        );
+
+        // And the folders for_config names on a Mac: node.browsers_dir resolved under the home, the Library sibling
+        // beside it — a relative dir and an absolute one both keep their answer, and a Linux host names one folder.
+        let home = std::env::var_os("HOME").unwrap();
+        let mac = PathBuf::from(&home).join("Library/Caches/ms-playwright");
+        assert_eq!(
+            LocalHostProber::browsers_dir_list(".cache/ms-playwright", true),
+            vec![PathBuf::from(&home).join(".cache/ms-playwright"), mac.clone()]
+        );
+        assert_eq!(
+            LocalHostProber::browsers_dir_list("/srv/pw", true),
+            vec![PathBuf::from("/srv/pw"), mac.clone()]
+        );
+        assert_eq!(
+            LocalHostProber::browsers_dir_list("Library/Caches/ms-playwright", true),
+            vec![mac.clone()]
+        );
+        assert_eq!(
+            LocalHostProber::browsers_dir_list(".cache/ms-playwright", false),
+            vec![PathBuf::from(&home).join(".cache/ms-playwright")]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

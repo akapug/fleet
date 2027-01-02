@@ -169,30 +169,22 @@ impl Areas {
             None if last.is_some_and(|a| now_ms < a.at_ms.saturating_add(every_ms)) => return None,
             None => (self.owed(now_ms)?, Vec::new()),
         };
-        // One reader of one area, past those given: one reader alone is asked again, and then the round goes on.
-        // The round is the old body of `due`, unchanged: past every reader it resets `passed` to the last one asked and
-        // asks again, and with a single reader left it asks that reader alone.
-        let mut asked = |area: &Area, passed: &mut Vec<String>| -> Option<String> {
-            let mut seat = pick(area, passed);
-            if seat.is_none() {
-                *passed = passed.pop().into_iter().collect();
-                seat = pick(area, passed);
-            }
-            // One reader alone is asked again.
-            if seat.is_none() {
-                passed.clear();
-                seat = pick(area, passed);
-            }
-            seat
-        };
-        if let Some(seat) = asked(first, &mut passed) {
+        // Retry only when the exclusions shrink: keep the last reader out first, then allow even a lone reader.
+        let mut seat = pick(first, &passed);
+        if seat.is_none() && passed.len() > 1 {
+            passed = passed.pop().into_iter().collect();
+            seat = pick(first, &passed);
+        }
+        if seat.is_none() && !passed.is_empty() {
+            passed.clear();
+            seat = pick(first, &passed);
+        }
+        if let Some(seat) = seat {
             return Some(Ask { area: first.folder.clone(), seat, at_ms: now_ms, passed });
         }
-        // The one owed the most has nobody who may answer now: go on to the next that holds changes, owed by the most too.
-        let others: Vec<&Area> = self.owed_by_the_most(now_ms).into_iter().filter(|a| a.folder != first.folder).collect();
-        let mut passed = Vec::new();
-        let found = others.into_iter().find_map(|area| asked(area, &mut passed).map(|seat| (area, seat)));
-        found.map(|(area, seat)| Ask { area: area.folder.clone(), seat, at_ms: now_ms, passed })
+        self.owed_by_the_most(now_ms).into_iter().filter(|a| a.folder != first.folder).find_map(|area| {
+            pick(area, &[]).map(|seat| Ask { area: area.folder.clone(), seat, at_ms: now_ms, passed: Vec::new() })
+        })
     }
 
     /// The words of the question.

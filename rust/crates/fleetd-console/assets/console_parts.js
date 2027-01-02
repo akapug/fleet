@@ -36,11 +36,24 @@ function hold() {
     row.after(held);
   }
 }
-// The address of an agent's opened part (#at-NAME) opens its row, which scrolls there once it has the part.
 function named() {
   const name = location.hash.startsWith("#at-") && decodeURIComponent(location.hash.slice(4));
   const d = name && document.querySelector('.ag-list>details[data-seat="' + CSS.escape(name) + '"]');
   if (d) d.open = true;
+  if (!location.hash.startsWith("#g-")) return;
+  const at = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+  if (at) {
+    for (let fold = at.closest("details"); fold; fold = fold.parentElement?.closest("details")) fold.open = true;
+    mark(at);
+    at.scrollIntoView();
+  } else {
+    // The question stands in a part not yet asked for: open its fold, and parts() fetches it and scrolls there.
+    for (const fold of all("details:not([open])")) if (fold.querySelector(":scope>[data-opens]")) fold.open = true;
+  }
+}
+function mark(el) {
+  el.classList.add("gd-mark");
+  setTimeout(() => el.classList.remove("gd-mark"), 2500);
 }
 // He is at something in an opened part: an act's form, or the box with his words or his cursor in it.
 const busy = held => [...held.querySelectorAll("form")].some(f => f.id !== "write" || f.elements.text.value || f.elements.text === document.activeElement);
@@ -78,7 +91,7 @@ function parts() {
       settle();
       if (got.querySelector("form[data-seat]")) import("/console_box.js").then(() => document.dispatchEvent(new Event("fleet:back")));
       const at = location.hash && document.getElementById(location.hash.slice(1));
-      if (at && got.contains(at)) at.scrollIntoView();
+      if (at && got.contains(at)) { mark(at); at.scrollIntoView(); }
     }).catch(() => {
       wait?.firstChild.replaceWith("Not answered: ");
       if (row) held.dataset.opens = "";

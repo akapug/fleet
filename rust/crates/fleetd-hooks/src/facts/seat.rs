@@ -11,7 +11,7 @@ use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::time::{civil_from_days, days_from_civil, UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
 
-use super::{read_json_opt, LiveFactContext, LiveReader};
+use super::{LiveFactContext, LiveReader};
 
 /// The seat, session, compaction, directives, interrupts, beacon, clock, mood, owed-asks, chat-delivery, said-done and
 /// session-state readers, by fact name ([`super::live_reader`]).
@@ -173,7 +173,7 @@ fn seat_named(named: Option<&str>, environ: &std::collections::BTreeMap<String, 
 /// The seat a session's own record (`<state root>/sessions/<sid>.json`) names, as its start wrote it.
 pub(crate) fn session_record_seat(state_root: &std::path::Path, session: &str) -> Option<String> {
     Some(session)
-        .filter(|sid| crate::settle::lifecycle::safe_component(sid))
+        .filter(|sid| fleetd_infra::fs::plain_file_name(sid))
         .and_then(|sid| read_seat_record_cached(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
         .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
 }
@@ -436,7 +436,7 @@ fn read_spawn_roles(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     if let Some(arr) = ctx.settings.get("culture.roles").or_else(|| ctx.settings.get("spawn.roles")).and_then(Value::as_array) {
         return Ok(Value::Array(arr.iter().filter_map(|v| v.as_str().map(|s| Value::String(s.to_string()))).collect()));
     }
-    Ok(read_json_opt(&ctx.global_dir.join(".state/culture/roles.json")).ok().flatten().filter(Value::is_array).unwrap_or_else(|| json!([])))
+    Ok(json!([]))
 }
 
 const LIVE_SETTINGS_CACHE_MAX: usize = 128;
@@ -664,16 +664,17 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     };
     let base_parts = [head.as_str(), plain.as_str(), best.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let rows_block = match &caller_seat {
-        crate::powercompact::CallerSeat::Seat(Some(seat)) if !open_rows.is_empty() => {
+        crate::powercompact::CallerSeat::Seat(Some(seat)) if inject_on && carried.is_some() => {
+            let lanes = crate::powercompact::lanes::block(&ctx.global_dir, seat);
             if inline_cap == 0 {
-                fleetd_seats::openrows::p0_p1_block(&open_rows, seat)
+                crate::powercompact::lanes::beside_rows(&lanes, &open_rows, seat, 0)
             } else {
                 let sep = if base_parts.is_empty() { 0 } else { 2 };
                 let room = inline_cap.saturating_sub(beside + base_parts.len() + sep);
                 if room == 0 {
                     String::new()
                 } else {
-                    fleetd_seats::openrows::p0_p1_block_within(&open_rows, seat, room)
+                    crate::powercompact::lanes::beside_rows(&lanes, &open_rows, seat, room)
                 }
             }
         }
@@ -787,22 +788,11 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
 
 fn read_directives_scope_note(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let seat = resolved_seat(ctx);
-    if let Some(doc) = seat.as_deref().and_then(|s| read_seat_record_cached(&ctx.global_dir.join(".state/directives").join(format!("{s}.scope.json"))).ok().flatten()) {
-        return Ok((*doc).clone());
-    }
     Ok(super::ownerwords::directives_scope_note(ctx, seat.as_deref()))
 }
 
 fn read_directives_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let seat = resolved_seat(ctx);
-    if let Some(doc) = seat.as_deref().and_then(|s| read_seat_record_cached(&ctx.global_dir.join(".state/directives").join(format!("{s}.prompt.json"))).ok().flatten()) {
-        let mut out = Map::from_iter([
-            ("text".into(), Value::String(doc.get("text").and_then(Value::as_str).unwrap_or("").to_string())),
-            ("ids".into(), Value::Array(doc.get("ids").and_then(Value::as_array).cloned().unwrap_or_default())),
-        ]);
-        for k in ["teach", "bind"] { if let Some(b) = doc.get(k).and_then(Value::as_bool) { out.insert(k.into(), Value::Bool(b)); } }
-        return Ok(Value::Object(out));
-    }
     Ok(super::ownerwords::directives_prompt_lines(ctx, seat.as_deref()))
 }
 
@@ -1100,7 +1090,7 @@ fn session_state_path(ctx: &LiveFactContext, rule: &str) -> PathBuf {
 
 fn read_state_session(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let rule = args.as_str().filter(|s| !s.is_empty()).ok_or("state.session wants a rule id")?;
-    if !crate::settle::lifecycle::safe_component(rule) {
+    if !fleetd_infra::fs::plain_file_name(rule) {
         return Err("state.session rule id must be a single path segment".to_owned());
     }
     let held = read_seat_record_cached(&session_state_path(ctx, rule)).ok().flatten();

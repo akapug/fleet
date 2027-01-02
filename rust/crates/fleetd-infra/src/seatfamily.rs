@@ -28,9 +28,9 @@ pub fn shared_words(own: Option<&Value>) -> Value {
     over.map(Into::into).or_else(|| own.cloned()).unwrap_or(shipped)
 }
 
-/// Why an agent does not take somebody's question: true whether a person's plan pays for it or a server of the owner's own
-/// that he has not opened. What pays is not known here, so it is not said.
-pub const ONLY_ITS_OWNER: &str = "takes work only from its owner, who has not opened it to others";
+/// Why an agent does not take somebody's question, and the one place where its owner changes that. True whether a person's plan
+/// pays for it or a server of the owner's own that he has not opened: which of them is not known here, so both are said.
+pub const ONLY_ITS_OWNER: &str = "takes work only from its owner, because it may run on a personal plan or Fleet does not know its model; its owner can open it in Fleet's settings, under seat.shared_families";
 
 /// Only a registered billing family can share work. Validate the entire list, even after a match.
 pub fn serves_others(seat: &str, record: &Map<String, Value>, words: &Value) -> bool {

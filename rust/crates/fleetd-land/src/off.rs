@@ -1,16 +1,14 @@
-//! Engine-wide reasons live once in `_global/land/off.json` (`{"off": {...}}`), with a fallback to any project's
-//! `"off"` key. The file's reader (`fleetd_gates::land::stand`'s `Kept`) refuses no unknown key, so a file that still
-//! names `rooms.follow` or `rooms.prewarm` reads as before and never stops the engine.
+//! Optional settings of the landing engine's own files (`_global/land/PROJECT.json`), as the Landed UI reads them.
+//!
+//! A project says why it leaves a number off in its file's `"off"` key. The file's reader
+//! (`fleetd_gates::land::stand`'s `Kept`) refuses no unknown key, so a file that still names `rooms.follow` or
+//! `rooms.prewarm` reads as before and never stops the engine.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The file's key where a project says why each switch it leaves off is off: `{"off": {"behind.whole_ms": "TEXT"}}`.
 pub const OFF_KEY: &str = "off";
-
-/// Shared file under `_global/land/` holding engine-wide reasons once per switch instead of repeating them in every
-/// project file: `{"off": {...}}`.
-pub const SHARED_OFF_FILE: &str = "off.json";
 
 /// One optional setting of the engine's file that stands off, with its own doc line and any recorded reason (`why`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,9 +21,7 @@ pub struct OffNumber {
     pub why: Option<String>,
 }
 
-pub const SWITCHES: &[(&str, &str, &str)] = &[];
-
-/// Every optional setting of the engine's file (both numeric tuning parameters and real feature switches), kept for
+/// Every optional setting of the engine's file (numeric ms/count tuning parameters), kept for
 /// per-project display such as the Landed console view (`fleetd-console/src/land_flow.rs`).
 pub const NUMBERS: &[(&str, &str, &str)] = &[
     // behind.rs, the standing runner's Conf: numeric ms tuning parameters (absent or 0 = default behaviour).
@@ -102,25 +98,6 @@ pub fn reasons(doc: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// What a shared engine file (`_global/land/off.json`) says of each off switch: accepts either a flat object
-/// (`{"behind.whole_ms": "TEXT"}`) or one wrapped under `"off"` (`{"off": {...}}`). An unread or empty entry is
-/// ignored, never a refusal.
-pub fn shared_reasons(doc: &Value) -> BTreeMap<String, String> {
-    let mut out = reasons(doc);
-    let Some(map) = doc.as_object() else { return out };
-    for (name, why) in map {
-        if name == OFF_KEY {
-            continue;
-        }
-        let Some(why) = why.as_str() else { continue };
-        let why = why.trim();
-        if !why.is_empty() {
-            out.entry(name.clone()).or_insert_with(|| why.to_owned());
-        }
-    }
-    out
-}
-
 /// For one project's file, every optional number of the engine it leaves out or has at 0, each with its own doc
 /// line and what the project says of it being off. Pure: the file in, the names out, nothing read or written.
 pub fn off_numbers(doc: &Value) -> Vec<OffNumber> {
@@ -132,28 +109,6 @@ pub fn off_numbers(doc: &Value) -> Vec<OffNumber> {
             name: (*name).to_owned(),
             doc: doc_line,
             why: said.get(*name).cloned(),
-        })
-        .collect()
-}
-
-pub fn off_switches_across(docs: &[&Value], shared: Option<&Value>) -> Vec<OffNumber> {
-    if docs.is_empty() {
-        return Vec::new();
-    }
-    let shared_map = shared.map(shared_reasons).unwrap_or_default();
-    SWITCHES
-        .iter()
-        .filter(|(_, path, _)| docs.iter().all(|doc| is_off(value_at(doc, path))))
-        .map(|(name, _, doc_line)| {
-            let why = shared_map
-                .get(*name)
-                .cloned()
-                .or_else(|| docs.iter().find_map(|doc| reasons(doc).remove(*name)));
-            OffNumber {
-                name: (*name).to_owned(),
-                doc: doc_line,
-                why,
-            }
         })
         .collect()
 }
@@ -226,35 +181,4 @@ mod tests {
         assert!(kept.engine.is_object());
     }
 
-    #[test]
-    fn the_engine_names_no_default_off_switch_and_a_file_that_still_names_one_reads() {
-        let p1 = json!({"engine": {"behind": {"cores": 12}}, "door": {"check_ms": 60_000}});
-        let p2 = json!({"engine": {"behind": {"cores": 12}}, "rooms": {"runner": "rooms"}});
-        let p3 = json!({"engine": {"behind": {"cores": 12}}, "rooms": {"follow": {"lowest": 1, "highest": 2}, "prewarm": true}, "off": {"rooms.prewarm": "from project file"}});
-
-        // The engine's own feature switches are gone; numeric ms/count parameters are never switches either.
-        for retired in ["rooms.follow", "rooms.prewarm"] {
-            assert!(
-                !SWITCHES.iter().any(|(n, _, _)| *n == retired),
-                "{retired} is gone with the code that read it"
-            );
-        }
-        for numeric in ["behind.apart_ms", "behind.whole_ms", "door.checks_at_once", "door.together", "rooms.idle_ms"] {
-            assert!(
-                !SWITCHES.iter().any(|(n, _, _)| *n == numeric),
-                "{numeric} is a numeric tuning parameter, not a switch"
-            );
-        }
-
-        // No project list produces nothing, and no project names an engine switch.
-        assert!(off_switches_across(&[], None).is_empty());
-        assert!(off_switches_across(&[&p1], None).is_empty());
-        assert!(off_switches_across(&[&p1, &p2, &p3], None).is_empty());
-
-        // A shared off.json that still names a retired switch reads, and clears nothing that is not a switch.
-        let flat = json!({"rooms.follow": "pinned 1 room per box", "rooms.prewarm": "no idle burn"});
-        assert!(off_switches_across(&[&p1, &p2], Some(&flat)).is_empty());
-        let wrapped = json!({"off": {"rooms.follow": "wrapped reason", "rooms.prewarm": "  "}});
-        assert!(off_switches_across(&[&p1, &p2], Some(&wrapped)).is_empty());
-    }
 }

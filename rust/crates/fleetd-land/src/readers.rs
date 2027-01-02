@@ -79,11 +79,14 @@ struct Refusals {
 }
 
 impl Refusals {
-    fn stands(&self, c: &Change) -> bool {
-        self.since.iter().any(|(no, start)| {
+    fn standing<'a>(&'a self, c: &'a Change) -> impl Iterator<Item = &'a words::No> {
+        self.since.iter().rev().filter(|(no, start)| {
             counts(&no.by, &no.family, &c.author, &c.author_family)
                 && !takes_back(no, &c.author, &c.author_family, &self.later[*start..])
-        })
+        }).map(|(no, _)| no)
+    }
+    fn stands(&self, c: &Change) -> bool {
+        self.standing(c).next().is_some()
     }
 }
 
@@ -137,6 +140,11 @@ impl ReadSince {
     /// Those that go in now: when enough had read them, and the change.
     pub(crate) fn all(&self) -> impl Iterator<Item = (u64, &Change)> {
         self.changes.values().filter(|(_, refused, _)| *refused).filter_map(|(c, _, at)| Some(((*at)?, c)))
+    }
+
+    /// The newest no of another seat than `by` that holds this change.
+    pub(crate) fn no_of_another<'a>(&'a self, c: &'a Change, by: &str) -> Option<&'a words::No> {
+        self.nos.get(&c.tip)?.standing(c).find(|no| !is_same(&no.by, by))
     }
 
     /// Everybody who has read this commit, in the log's order.

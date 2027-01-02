@@ -2,7 +2,7 @@
 //! autofold + can-work + last-turn + code-mode + live children) enrichment over the single `SeatWalk` pass.
 
 use crate::backing::{
-    open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, read_tail_unheld, settled_dir_stamp,
+    open_read, read_cached_append_tail_bytes, read_json_document, read_tail_unheld, settled_dir_stamp,
     settled_file_stamp, whole_tail_lines, FileStamp, PageData, ReadError,
 };
 use crate::byte_cache::ByteCache;
@@ -108,18 +108,34 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(slice).lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
 }
 
-fn read_json_obj(path: &Path, max_bytes: u64) -> Result<Option<Map<String, Value>>, String> {
-    let bytes = match read_cached_bounded_bytes(path, max_bytes as usize) {
-        Ok(b) => b,
-        Err(ReadError::NotFound) => return Ok(None),
-        Err(ReadError::TooLarge) => return Err("exceeds byte bound".into()),
-        Err(e) => return Err(e.to_string()),
-    };
-    #[cfg(test)]
-    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "settings.json" || n == "settings.local.json") {
+/// The settings-file parse count the hot-path test holds: a parse is counted exactly when the
+/// shared reader got as far as parsing — a read that failed never reached it.
+#[cfg(test)]
+fn count_settings_parse(path: &Path, parsed: bool) {
+    if parsed
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "settings.json" || n == "settings.local.json")
+    {
         TEST_SETTINGS_JSON_PARSES.with(|c| c.set(c.get() + 1));
     }
-    match serde_json::from_slice::<Value>(&bytes) { Ok(Value::Object(map)) => Ok(Some(map)), Ok(_) => Err("expected JSON object".into()), Err(e) => Err(e.to_string()) }
+}
+
+#[cfg(not(test))]
+fn count_settings_parse(_path: &Path, _parsed: bool) {}
+
+fn read_json_obj(path: &Path, max_bytes: u64) -> Result<Option<Map<String, Value>>, String> {
+    let res = read_json_document(path, max_bytes as usize);
+    count_settings_parse(path, matches!(&res, Ok(_) | Err(ReadError::Shape(_))));
+    match res {
+        Ok((Value::Object(map), _)) => Ok(Some(map)),
+        Ok(_) => Err("expected JSON object".into()),
+        Err(ReadError::NotFound) => Ok(None),
+        Err(ReadError::TooLarge) => Err("exceeds byte bound".into()),
+        Err(ReadError::Shape(e)) => Err(e),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 type SeatMemo = (Option<i64>, Option<i64>, Option<i64>);
@@ -356,9 +372,11 @@ pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Pat
 }
 
 fn ask_dot(mood_dir: &Path, seat: &str, said_at: Option<f64>, elsewhere: bool, now: f64) -> Value {
-    // fail-open-allow: an ask mark that does not read is a cell that says no ask, never a wrong mood
-    let asks: Vec<f64> = fleetd_infra::fs::read_no_follow(&mood_dir.join("seat-mood").join(format!("{}.asked", seat.to_lowercase())), 1 << 20, false).ok()
-        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
+    // fail-open-allow: an ask mark that does not read is a cell that says no ask, never a wrong mood.
+    // read_bounded keeps read_no_follow's guarantees (no-follow open, regular file, same bound) and
+    // serves a settled mark from the filecache instead of re-reading it on every agents read.
+    let asks: Vec<f64> = fleetd_infra::filecache::read_bounded(&mood_dir.join("seat-mood").join(format!("{}.asked", seat.to_lowercase())), 1 << 20).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|mark| mark["asks"].as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|at| *at > said_at.unwrap_or(0.0)).collect()))
         .unwrap_or_default();
     match asks.last() {
@@ -1080,11 +1098,10 @@ fn read_cached_rules_file(
                         entry.file_len = new_file_len;
                         entry.mtime = fmtime;
                         trim_rules_entry(entry, floor);
+                        // Counted here: an entry that grew past the whole budget is gone after this call.
+                        fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
                         entry.approx_bytes(path)
                     });
-                    if let Some(entry) = guard.cache.get(path) {
-                        fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
-                    }
                     return;
                 }
                 if entry.dev == fdev && entry.ino == fino && entry.file_len >= new_file_len {
@@ -1921,7 +1938,6 @@ mod roster_hotspots_tests {
         dir
     }
 
-    /// danger: stuck: check_hook_paths and code_mode_set re-parse full settings.json DOMs on every seat per /seats build (~7 MiB/build).
     #[test]
     fn settings_summary_cache_avoids_reparsing_settled_settings_json_and_invalidates_on_edit() {
         let root = unique_tmp("settings-cache");
@@ -1996,7 +2012,7 @@ mod roster_hotspots_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: read_seen_beats scans all 5000+ chat_dir entries on every /seats build even when chat_dir holds zero .seen.* files.
+    /// danger: reached-people: read_seen_beats scans all 5000+ chat_dir entries on every /seats build even when chat_dir holds zero .seen.* files.
     #[test]
     fn read_seen_beats_caches_settled_chat_dir_and_tracks_new_and_updated_seen_files() {
         let root = unique_tmp("seen-cache");
@@ -2043,7 +2059,6 @@ mod roster_hotspots_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: enrich_roster called read_seats_memos twice (once inside enrich_team, once in enrich_roster) on every /seats build.
     #[test]
     fn enrich_roster_reads_seats_memos_once_per_build() {
         let root = unique_tmp("memos-once");
@@ -2369,11 +2384,11 @@ mod seat_check_tests {
         assert_eq!(dots[1]["dot"], "bad", "firing is the page's bad verdict: {dots:?}");
         let bad = doc["bad"].as_array().unwrap();
         assert_eq!(bad.len(), 1, "only the health dot is not green: {bad:?}");
-        assert_eq!(bad[0], json!(["stuck", "stuck", "bad", "looks stuck: seat health: sensor firing"]));
+        assert_eq!(bad[0], json!(["stuck", "stuck", "bad", "looks stuck: agent health: sensor firing"]));
         let mut empty = row;
         empty["dots"]["health"]["reading"] = json!("its credit is empty: the vendor refuses each request");
         let doc = seat_check_doc(&page_data(json!([empty])), "alpha");
-        assert_eq!(doc["bad"], json!([["credit", "credit", "bad", "its credit is empty: seat health: its credit is empty: the vendor refuses each request"]]));
+        assert_eq!(doc["bad"], json!([["credit", "credit", "bad", "its credit is empty: agent health: its credit is empty: the vendor refuses each request"]]));
     }
 
     #[test]
@@ -2467,7 +2482,6 @@ mod seat_check_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: scan_transcript_rules re-reads 1+4+16 MiB per active seat on every append, burning >1 MB/s real disk IO on fleetd-console-fill
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_transcript_rules_uses_incremental_append_delta_and_catches_compaction_and_rewrite() {
@@ -2540,7 +2554,6 @@ mod seat_check_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: check_rules_from_devin_talk re-walks unchanged/appended Devin SQLite chains on every /seats fill
     #[cfg(target_os = "linux")]
     #[test]
     fn check_rules_from_devin_talk_caches_unchanged_and_appended_sessions_and_invalidates_edits() {
@@ -2655,7 +2668,6 @@ mod seat_check_tests {
         out
     }
 
-    /// danger: stuck: scan_transcript_rules decodes 16 MiB tails of >4 MiB packed .jsonl.zst transcripts on every rule-set change, missing PACKED_TAIL_CACHE (4 MiB cap) and pinning 34+ MiB live inuse heap
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_transcript_rules_packed_zst_streams_without_reread_on_rule_change() {
@@ -2711,7 +2723,6 @@ mod seat_check_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: read_unanswered and read_moods pin raw 512 KiB JSONLs in FILE_CACHE and allocate+reparse every line on every /seats build
     #[cfg(target_os = "linux")]
     #[test]
     fn read_unanswered_and_moods_cache_parsed_without_pinning_file_cache_and_invalidate_on_edit() {
@@ -2778,7 +2789,37 @@ mod seat_check_tests {
     }
 
     #[cfg(target_os = "linux")]
-    // danger: stuck: adding one always-on rule busts (path, ids_hash) in TRANSCRIPT_RULES_CACHE for every live plain .jsonl seat, causing 21 MiB x 31 seats (~650 MiB) of triple-read transcript scans in seat-harness and /seats builds.
+    #[test]
+    fn ask_dot_reads_the_asked_mark_and_a_link_still_refuses() {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-ask-dot-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let marks = root.join("seat-mood");
+        fs::create_dir_all(&marks).unwrap();
+        let now = 1_798_200_000.0;
+        let asked = marks.join("seat-a.asked");
+        fs::write(&asked, json!({"asks": [now - 60.0, now - 30.0]}).to_string()).unwrap();
+        let dot = ask_dot(&root, "Seat-A", Some(now - 120.0), false, now);
+        assert_eq!(dot["verdict"], "partial");
+        assert_eq!(dot["reading"], "asked 2 times, no answer");
+        // A symlinked mark is refused exactly as read_no_follow refused it: the cell falls back to "not asked".
+        std::os::unix::fs::symlink(&asked, marks.join("seat-b.asked")).unwrap();
+        let dot = ask_dot(&root, "Seat-B", Some(now - 120.0), false, now);
+        assert_eq!(dot["verdict"], "ok");
+        assert_eq!(dot["reading"], "not asked since it last said");
+        // Once settled, the mark's bytes come from the filecache: warm reads pay a stat, not a read.
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let _ = ask_dot(&root, "Seat-A", Some(now - 120.0), false, now);
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..8 {
+            assert_eq!(ask_dot(&root, "Seat-A", Some(now - 120.0), false, now)["verdict"], "partial");
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert!(warm_rchar < 8 * 1024, "8 warm ask_dot calls read {warm_rchar} B (expected < 8 KiB)");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn scan_transcript_rules_plain_jsonl_reuses_ids_across_rule_changes_without_rereading() {
         use std::io::Write;
@@ -2896,6 +2937,56 @@ mod seat_check_tests {
         assert_eq!(warm.found, 1, "the answer is the same");
         assert!(!warm.after_compaction);
         assert_eq!(warm_read, 0, "the second build over the unchanged transcript read {warm_read} B, expected 0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_transcript_rules_over_a_live_unsettled_transcript_resumes_its_cursor_across_a_new_front() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-live-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (talk, state) = (root.join("talk"), root.join("state"));
+        fs::create_dir_all(&talk).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let path = talk.join("sess.jsonl");
+        let pad = "x".repeat(4000);
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "{}", json!({"type":"system","content":"PREMISE rule-a: keep clean"})).unwrap();
+        for _ in 0..1300 {
+            writeln!(f, "{}", json!({"type":"assistant","content":pad})).unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+        let flen = fs::metadata(&path).unwrap().len();
+        assert!(flen > 5 * 1024 * 1024, "the transcript must be large enough that a cold read shows");
+
+        let expected = vec!["rule-a".to_owned(), "rule-b".to_owned()];
+        // No settling clock here: the transcript is a live one, written a moment ago, so its settled stamp is None.
+        assert!(crate::backing::settled_file_stamp(&path).is_none(), "the fixture must stand inside the racy window");
+
+        let m0 = fleetd_infra::proc::thread_read_mark();
+        let cold = scan_transcript_rules_kept(&path, &expected, Some(&state)).unwrap();
+        let cold_read = fleetd_infra::proc::thread_read_delta(m0).unwrap();
+        assert_eq!(cold.found, 1);
+        assert!(cold_read > flen / 2, "a cold build must read most of the file, read {cold_read} B of {flen} B");
+
+        // The seat writes a turn: the transcript moves, so it stands inside the racy window again. A new front
+        // follows: the process's own caches go, and only the kept cursor can carry the append state across.
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"assistant","content":"a turn written while the page is open"})).unwrap();
+        drop(app);
+        evict_rules_path(&path);
+        let m1 = fleetd_infra::proc::thread_read_mark();
+        let next = scan_transcript_rules_kept(&path, &expected, Some(&state)).unwrap();
+        let next_read = fleetd_infra::proc::thread_read_delta(m1).unwrap();
+        assert_eq!(next.found, 1, "the answer is the same");
+        assert!(
+            next_read < 64 * 1024,
+            "a new front over a live transcript must read only the appended delta (< 64 KiB), read {next_read} B of {flen} B"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

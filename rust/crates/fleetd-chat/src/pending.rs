@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// The ask-close notice's sender (machine.py ASK_CLOSE).
 pub const ASK_CLOSE: &str = "ask-close";
 
+/// A DONE-UNCHECKED row older than this is counted in the head, not listed (one day); and the span a
+/// seen row's owed read is counted inside (`chat.read_ask_horizon_s`), shared with the inbox.
+const PENDING_DONE_HIDE_AFTER_S: i64 = 86_400;
+pub(crate) const READ_ASK_HORIZON_S: i64 = 21_600;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fault {
     pub kind: String,
@@ -625,16 +630,8 @@ impl AckMap {
         Self::default()
     }
 
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
-    }
-
-    pub fn contains_key(&self, rid: &str) -> bool {
-        self.rows.contains_key(rid)
     }
 
     pub fn get(&self, rid: &str) -> Option<AckTokens<'_>> {
@@ -1825,6 +1822,7 @@ impl Pending<'_> {
         let mut memo = ConsumeMemo::new(&rows);
         let empty_acks = AckMap::new();
         let mut prose = 0;
+        let mut baselined_hidden = 0usize;
         let mut items = Vec::new();
         let mut asked_of = Vec::new();
         let mut seen_rows = BTreeSet::new();
@@ -1952,7 +1950,12 @@ impl Pending<'_> {
                     &mut row_faults,
                 );
                 faults.extend(row_faults.iter().cloned());
-                if st == "acted" {
+                let waits = || waits_for_answer(m, std::slice::from_ref(&cf)) || read_ask_open(m, std::slice::from_ref(&cf), self.settings, now_f);
+                if st == "acted" || (st == "seen" && !waits()) {
+                    continue;
+                }
+                if st == "baselined" && !waits() {
+                    baselined_hidden += 1;
                     continue;
                 }
                 let why = (st == "unknown").then(|| match row_faults.first() {
@@ -1976,8 +1979,6 @@ impl Pending<'_> {
             }
         }
         crate::readop::filter_dm_faults(self.store, &mut faults, &auth.dm_lanes, &touched_rooms, auth.read_any_lane);
-        const PENDING_DONE_HIDE_AFTER_S: i64 = 86_400;
-        let hide = PENDING_DONE_HIDE_AFTER_S;
         let mut total_done = 0usize;
         let mut fresh_done: Vec<Item> = Vec::new();
         for owe in &closed {
@@ -1985,7 +1986,7 @@ impl Pending<'_> {
                 continue;
             }
             // Count ancient hidden ask-close notices from metadata without reading their row spans from disk.
-            if hide > 0 && owe.ts_epoch.is_some_and(|a| now_f - (a as f64) >= hide as f64) {
+            if owe.ts_epoch.is_some_and(|a| now_f - (a as f64) >= PENDING_DONE_HIDE_AFTER_S as f64) {
                 total_done += 1;
                 continue;
             }
@@ -2006,7 +2007,7 @@ impl Pending<'_> {
             let Some(c) = m.get("closes").and_then(Value::as_object) else { continue };
             total_done += 1;
             let at = epoch(m.get("ts"));
-            if hide > 0 && at.is_some_and(|a| now_f - (a as f64) >= hide as f64) {
+            if at.is_some_and(|a| now_f - (a as f64) >= PENDING_DONE_HIDE_AFTER_S as f64) {
                 continue;
             }
             fresh_done.push(Item {
@@ -2022,35 +2023,24 @@ impl Pending<'_> {
                 close: m.get("id").and_then(Value::as_str).map(str::to_string),
             });
         }
-        let now = now_f as i64;
         const OWED_ASK_AFTER_S: i64 = 1_800;
-        let after = OWED_ASK_AFTER_S;
         const OWED_ASK_SEEN_AFTER_S: i64 = 7_200;
-        let seen_after = OWED_ASK_SEEN_AFTER_S;
-        let zone = crate::askdue::zone(self.settings);
-        // Each recipient's newest hook edge, read once per page: the seat-activity half of "engaged".
+        let mut zone: Option<Arc<fleetd_infra::time::Zone>> = None;
         let mut work_edges: HashMap<String, Option<f64>> = HashMap::new();
         for (it, asked) in items.iter_mut().zip(asked_of) {
-            let at = epoch(it.ts.as_ref());
-            let is_asked = asked && at.is_some();
-            let engaged = it.state == "seen" && is_asked && at.is_some_and(|a| {
-                let key = canonical(&it.to).unwrap_or_else(|| it.to.to_lowercase());
-                work_edges
-                    .entry(key)
-                    .or_insert_with(|| roster::seat_work_edge(self.store, &it.to, now_f))
-                    .is_some_and(|e| e > a as f64)
-            });
-            let from = at.filter(|_| is_asked).map(|a| {
-                crate::askdue::owed_from_engaged(&it.text, a, after, seen_after, &zone, engaged) as f64
-            });
-            it.owed = from.is_some_and(|f| now_f >= f);
+            let Some(a) = epoch(it.ts.as_ref()).filter(|_| asked) else { continue };
+            let engaged = || it.state == "seen" && work_edges
+                .entry(canonical(&it.to).unwrap_or_else(|| it.to.to_lowercase()))
+                .or_insert_with(|| roster::seat_work_edge(self.store, &it.to, now_f))
+                .is_some_and(|e| e > a as f64);
+            it.owed = crate::askdue::is_owed_at_lazy(&it.text, a, now_f, OWED_ASK_AFTER_S, OWED_ASK_SEEN_AFTER_S,
+                || Arc::clone(zone.get_or_insert_with(|| crate::askdue::zone(self.settings))), engaged);
         }
         items.sort_by(|a, b| {
             let ka = (a.ts.is_none() || a.ts.as_ref().is_some_and(Value::is_null), a.ts.as_ref().map(crate::render::py_str).unwrap_or_default());
             let kb = (b.ts.is_none() || b.ts.as_ref().is_some_and(Value::is_null), b.ts.as_ref().map(crate::render::py_str).unwrap_or_default());
             ka.cmp(&kb)
         });
-        let _ = now;
         let tier = |s: &str| match s {
             "sent" | "seen" => 0,
             "baselined" | "unresolved" => 3,
@@ -2068,6 +2058,9 @@ impl Pending<'_> {
         }
         if done_hidden > 0 {
             counts.insert("done-unchecked".into(), total_done);
+        }
+        if baselined_hidden > 0 {
+            *counts.entry("baselined".into()).or_default() += baselined_hidden;
         }
         let owed = all.iter().filter(|it| it.owed).count();
         let total = all.len();
@@ -2235,7 +2228,6 @@ impl Pending<'_> {
             head += &format!(" ({owed} OWED: an [ACT] ask unanswered past its owed span, marked ●)");
         }
         if c("done-unchecked") > 0 {
-            const PENDING_DONE_HIDE_AFTER_S: i64 = 86_400;
             let hidden = if done_hidden > 0 { format!("; {done_hidden} older than {} not listed", fmt_age(PENDING_DONE_HIDE_AFTER_S)) } else { String::new() };
             head += &format!(", {} DONE-UNCHECKED (closed with evidence you have not checked{hidden})", c("done-unchecked"));
         }
@@ -2246,7 +2238,10 @@ impl Pending<'_> {
             head += &format!(", {prose} @word(s) no seat could carry not listed");
         }
         if c("baselined") > 0 {
-            head += &format!(", {} BASELINED (yours to repost)", c("baselined"));
+            let listed = items.iter().filter(|it| it.state == "baselined").count();
+            let unlisted = c("baselined").saturating_sub(listed);
+            let hidden = if unlisted > 0 { format!("; {unlisted} not listed") } else { String::new() };
+            head += &format!(", {} BASELINED (yours to repost{hidden})", c("baselined"));
         }
         if c("unknown") > 0 {
             head += &format!(", {} UNKNOWN (a read failed)", c("unknown"));
@@ -2476,6 +2471,10 @@ pub(crate) fn waits_for_answer(row: &Row, names: &[String]) -> bool {
 pub(crate) fn waits_for_read(row: &Row, names: &[String], asks: &dyn Fn(&str) -> bool) -> bool {
     let text = text_of(row);
     !says_no_reply(row) && names_seat(row, text, names) && asks_for_read(text, asks)
+}
+
+fn read_ask_open(row: &Row, names: &[String], settings: &Settings, now_f: f64) -> bool {
+    epoch(row.get("ts")).is_some_and(|at| (now_f - at as f64) < READ_ASK_HORIZON_S as f64) && waits_for_read(row, names, &|t: &str| crate::needs_act::asks(settings, t))
 }
 
 /// [`is_ask`], or an `[ASK]` that names one of `names` the same way: the asks the answer clock counts (reach.rs).
@@ -3061,7 +3060,7 @@ mod tests {
     /// A bare chat dir with catalog-default settings for tests that only need rows + a roster; callers
     /// build `Pending { store: &store, settings: &settings }` over the pair.
     fn pending_fixture(tag: &str) -> (std::path::PathBuf, ChatStore, Settings) {
-        let root = std::env::temp_dir().join(format!("pending-{tag}-{}", crate::cursor::now_ns()));
+        let root = std::env::temp_dir().join(format!("pending-{tag}-{}", fleetd_infra::time::unix_now_ns().unwrap()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("settings.json"), "{}").unwrap();
@@ -3148,11 +3147,129 @@ mod tests {
     }
 
     #[test]
+    fn a_seen_row_asking_nothing_is_no_item_and_a_seen_ask_stays() {
+        let (root, store, settings) = pending_fixture("seenplain");
+        let view = Pending { store: &store, settings: &settings };
+        let ts = fleetd_infra::time::strict_ts_epoch("2026-12-25T10:00:00Z").unwrap() as i64;
+        let ts_s = "2026-12-25T10:00:00Z";
+        let rows = [
+            json!({"id": "seenplain1", "from": "sender", "ts": ts_s,
+                   "text": "@seat-idle the deploy finished — nothing needed"}),
+            json!({"id": "seenask001", "from": "sender", "ts": ts_s,
+                   "text": "@seat-idle [ACT] answer me"}),
+            json!({"id": "seenread01", "from": "sender", "ts": ts_s,
+                   "text": "@seat-idle [READ FIRST] the land is in, sha f0c6e37 — read it"}),
+            json!({"id": "unseenpln1", "from": "sender", "ts": ts_s,
+                   "text": "@seat-unseen the deploy finished — nothing needed"}),
+        ];
+        crate::testkit::write_room_rows(&store, "room", &rows);
+        crate::testkit::write_roster(&store, json!({
+            "sender": {},
+            "seat-idle": {"last_seen": (ts + 300) as f64, "session": "sess-idle"},
+            "seat-unseen": {"last_seen": (ts - 100) as f64},
+        }));
+        crate::testkit::write_hook_edges(&store, "sess-idle", json!({"call-at": (ts - 1000) as f64}));
+
+        // +400 s: the seen ask is inside its 30-minute owed span, so it lists SEEN and not owed; the
+        // seen [READ FIRST] is inside the read-ask horizon, so the reader's owed read still lists.
+        let shown = view.pending_at("sender", None, ts as f64 + 400.0);
+        let state_of = |id: &str| shown.items.iter().find(|i| i.id == id).map(|i| i.state.as_str());
+        assert_eq!(state_of("seenplain1"), None,
+            "a seen row that asks nothing waits for nothing: {:?}", shown.items.iter().map(|i| (i.id.as_str(), i.state.as_str())).collect::<Vec<_>>());
+        assert_eq!(state_of("seenask001"), Some("seen"), "a seen [ACT] ask without an answer stays");
+        assert_eq!(state_of("seenread01"), Some("seen"), "a seen [READ FIRST] inside the read-ask horizon stays");
+        assert_eq!(state_of("unseenpln1"), Some("sent"), "a row not yet seen still lists");
+        assert_eq!(shown.total, 3);
+        assert_eq!(shown.counts.get("seen"), Some(&2));
+        assert_eq!(shown.counts.get("sent"), Some(&1));
+        assert_eq!(shown.owed, 0);
+
+        // +7 h: the read ask is past chat.read_ask_horizon_s, so the reader owes it no read and the
+        // row drops with the plain one; the seen [ACT] ask and the unseen row still list.
+        let shown = view.pending_at("sender", None, ts as f64 + 400.0 + 7.0 * 3600.0);
+        let state_of = |id: &str| shown.items.iter().find(|i| i.id == id).map(|i| i.state.as_str());
+        assert_eq!(state_of("seenread01"), None, "a seen read ask past the horizon waits for nothing");
+        assert_eq!(state_of("seenask001"), Some("seen"));
+        assert_eq!(state_of("unseenpln1"), Some("sent"));
+        assert_eq!(shown.total, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_baselined_row_that_asks_nothing_is_counted_not_listed_and_an_open_ask_stays() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (root, store, settings) = pending_fixture("baselined");
+        let view = Pending { store: &store, settings: &settings };
+        let ask_ts = "2026-12-20T10:00:00Z";
+        let rows = [
+            json!({"id": "baseplain1", "from": "sender", "ts": ask_ts,
+                   "text": "@seat-b the deploy finished — nothing needed"}),
+            json!({"id": "baseask001", "from": "sender", "ts": ask_ts,
+                   "text": "@seat-b [ACT] answer me"}),
+            json!({"id": "basenorep1", "from": "sender", "ts": ask_ts,
+                   "text": "@seat-b [ACT] noted for the record [NO REPLY]"}),
+            json!({"id": "baseans001", "from": "sender", "ts": ask_ts,
+                   "text": "@seat-c [ACT] answer me"}),
+            json!({"id": "baseclose1", "from": ASK_CLOSE, "ts": "2026-12-28T09:00:00Z",
+                   "text": "@sender closed baseans001",
+                   "closes": {"ask": "baseans001", "by": "seat-c", "evidence": "done"}}),
+        ];
+        crate::testkit::write_room_rows(&store, "room", &rows);
+        crate::testkit::write_roster(&store, json!({
+            "sender": {},
+            "seat-b": {},
+            "seat-c": {},
+        }));
+        // seat-c answered baseans001: the ack takes them out of the ask's owed set, so the ask
+        // itself is no item at all — only its fresh close notice remains, as DONE-UNCHECKED.
+        record(&store, "room", &Act {
+            seat: "seat-c",
+            keys: &["baseans001".to_string()],
+            state: "done",
+            session: None,
+            note: None,
+            evidence: None,
+        }).unwrap();
+        // Both readers' cursors base at the room's end: every row above reads BASELINED to them.
+        let rmeta = std::fs::metadata(store.room_path("room")).unwrap();
+        for seat in ["seat-b", "seat-c"] {
+            let cpath = store.state_path("cursor", &format!("room.cursor.{}", seat_key(seat)));
+            std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+            std::fs::write(&cpath, json!({
+                "v": 2, "dev": rmeta.dev(), "ino": rmeta.ino(),
+                "off": rmeta.len(), "base": rmeta.len(),
+            }).to_string()).unwrap();
+        }
+
+        let now = fleetd_infra::time::strict_ts_epoch("2026-12-28T10:00:00Z").unwrap() as f64;
+        let shown = view.pending_at("sender", None, now);
+        let state_of = |id: &str| shown.items.iter().find(|i| i.id == id).map(|i| i.state.as_str());
+        assert_eq!(state_of("baseplain1"), None,
+            "a baselined row that asks nothing is counted, not listed: {:?}",
+            shown.items.iter().map(|i| (i.id.as_str(), i.state.as_str())).collect::<Vec<_>>());
+        assert_eq!(state_of("basenorep1"), None, "a baselined ask that waits for no answer is counted, not listed");
+        assert_eq!(state_of("baseans001"), Some("done-unchecked"),
+            "a baselined ask its reader answered leaves the baselined count: the close notice is the DONE-UNCHECKED");
+        assert_eq!(state_of("baseask001"), Some("baselined"), "a baselined open ask its reader was never shown stays listed");
+        assert_eq!(shown.counts.get("baselined"), Some(&3), "two collapsed rows plus the one listed ask");
+        assert_eq!(shown.counts.get("done-unchecked"), Some(&1));
+        assert_eq!(shown.total, 2, "only the listed ask and the fresh close still await");
+        assert_eq!(shown.owed, 0);
+
+        let head = view.render("sender", true).into_iter().find(|l| l.contains("OUTBOUND:")).expect("an outbound head");
+        assert!(head.contains("3 BASELINED (yours to repost; 2 not listed)"), "{head}");
+        assert!(head.contains("1 DONE-UNCHECKED"), "{head}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn owed_pair_matches_owed_pairs_and_resolves_only_the_named_ask() {
         let root = std::env::temp_dir().join(format!(
             "chat-owed-pair-{}-{}",
             std::process::id(),
-            crate::cursor::now_ns()
+            fleetd_infra::time::unix_now_ns().unwrap()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let store = ChatStore::new(root.join("chat"), root.join("global"));
@@ -3334,7 +3451,7 @@ mod tests {
         let (got2, _, f2) = ack_map_state_in(&map_tails, &store, "parity");
         assert!(f2.is_none());
         assert_eq!(*got2, build_ack_map(&acts2));
-        assert!(got2.contains_key("r10"));
+        assert!(got2.get("r10").is_some());
 
         // Completing the line with newline + appending another row updates incrementally.
         content.push('\n');
@@ -3344,14 +3461,14 @@ mod tests {
         let (got3, _, f3) = ack_map_state_in(&map_tails, &store, "parity");
         assert!(f3.is_none());
         assert_eq!(*got3, build_ack_map(&acts3));
-        assert!(got3.contains_key("r11"));
+        assert!(got3.get("r11").is_some());
 
         // Truncation/replacement invalidates immediately.
         std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\",\"state\":\"done\"}\n").unwrap();
         let (got4, _, f4) = ack_map_state_in(&map_tails, &store, "parity");
         assert!(f4.is_none());
-        assert_eq!(got4.len(), 1);
-        assert!(got4.contains_key("fresh1"));
+        assert_eq!(got4.rows.len(), 1);
+        assert!(got4.get("fresh1").is_some());
 
         // Torn JSON fails closed.
         std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\"}\n{broken\n").unwrap();
@@ -3484,7 +3601,7 @@ mod tests {
     // danger: lost-data: an order withdrawn with the stand-in rows would be owed by nobody
     #[test]
     fn a_machines_rows_that_call_a_stand_in_are_withdrawn_and_no_others() {
-        let root = std::env::temp_dir().join(format!("g5-standin-rows-{}-{}", std::process::id(), crate::cursor::now_ns()));
+        let root = std::env::temp_dir().join(format!("g5-standin-rows-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap()));
         let chat = root.join("chat");
         std::fs::create_dir_all(&chat).unwrap();
         let store = ChatStore::new(&chat, &root);
@@ -3504,14 +3621,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: `Pending::owed_asks` (called every 60s per seat by `owed-by-refresh`, 0.78 MiB/s live)
     /// called `load_meta_row` on every historical baselined `[ACT]` and every recent `ASK_CLOSE` row before
     /// filtering by `consume_state_meta`.
     #[test]
     fn owed_asks_skips_loading_baselined_and_closed_rows_from_disk() {
         use std::io::Write;
         use std::os::unix::fs::MetadataExt;
-        let nanos = crate::cursor::now_ns();
+        let nanos = fleetd_infra::time::unix_now_ns().unwrap();
         let root = std::env::temp_dir().join(format!("g5-owed-asks-skip-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("global");

@@ -1,17 +1,22 @@
 
-use crate::record::{closed, s, Row};
+use crate::record::{closed, Record, s, Row};
 use crate::verbs::{flag, Say};
 use crate::{argv, Caller, Tasks};
 use serde_json::{Map, Value};
 
 /// The most lines one look prints.
 const LINES_MAX: usize = 60;
+/// The most threads past their date the one line of them names.
+const LATE_MAX: usize = 40;
 /// How far back a seat's first look reads.
 const FIRST_LOOK_S: f64 = 86_400.0;
 /// How long an ask a seat owes may stand before it is past its date: the half hour `fleet chat pending` gives an ask.
 const ASK_LATE_S: f64 = 1_800.0;
 /// The kind of the asks the seat sent: they stand below every other thread, and their line keeps its names.
 const ASKS_SENT: &str = "asks I sent";
+const ROWS_FOLLOWED: &str = "rows I follow";
+/// How long after the seat's last comment on a row of somebody else still counts as following it.
+const FOLLOW_WINDOW_S: f64 = 259_200.0;
 const USAGE: &str = "usage: fab task list --mine --moved [--since 30m|2h|1d|ISO-TIME]";
 
 /// One thread: a row, an ask, a helper or a timer.
@@ -35,6 +40,14 @@ fn cut(text: &str, max: usize) -> String {
     flat.chars().take(max.saturating_sub(3)).collect::<String>() + "..."
 }
 
+fn landing_words(word: &str, evidence: &str) -> Option<String> {
+    let (at, named) = evidence.split_once(" and its message names ")?;
+    let sha = at.split_once("commit ")?.1.split_whitespace().next()?;
+    let subject = named.split_once(": ")?.1.trim();
+    let revert = if at.ends_with("as a revert") { ", taken back" } else { "" };
+    (!subject.is_empty()).then(|| format!("{word} {}{revert}: {subject}", sha.get(..12).unwrap_or(sha)))
+}
+
 fn age(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     match s {
@@ -46,7 +59,8 @@ fn age(seconds: f64) -> String {
 }
 
 /// The page: the reads that failed, then the rows, then the seat's other threads, then the asks it sent; in each, those
-/// that moved after `since` (newest first) before those past their date. A count of the quiet ones ends it. `head` opens
+/// that moved after `since` (newest first). Those past their date with nothing new share one line, a name and an age each:
+/// they are the same from look to look. A count of the quiet ones ends it. `head` opens
 /// the first line. At most [`LINES_MAX`] lines; a cut says what it left out.
 /// Chat stamps whole seconds, so a chat thread compares against `since.floor()`: a fractional last look never drops a
 /// message arriving later in the same second.
@@ -60,19 +74,23 @@ pub fn words(head: &str, since: f64, now: f64, threads: &[Thread], unknown: &[St
         let next = cut(&t.next, if t.kind == ASKS_SENT { 400 } else { 90 });
         format!("{} | {} | {said} | {next}", cut(&t.name, 40), cut(&t.state, 24))
     };
-    let rank = |t: &Thread| match t.kind { "rows" => 0u8, ASKS_SENT => 2, _ => 1 };
-    // Each line with its place: the kind's rank, whether it only stands past its date, and when it moved.
-    let mut body: Vec<(u8, bool, f64, String)> = Vec::new();
+    let rank = |t: &Thread| match t.kind { "rows" => 0u8, ASKS_SENT => 2, ROWS_FOLLOWED => 3, _ => 1 };
+    // Each line with its place: the kind's rank, and when it moved.
+    let mut body: Vec<(u8, f64, String)> = Vec::new();
+    let mut late: Vec<(u8, String)> = Vec::new();
     let mut quiet: Vec<(&str, usize)> = Vec::new();
     for thread in threads {
         let past = thread.late.as_deref().map(|why| format!("; {why}")).unwrap_or_default();
         match news(thread) {
             Some((at, what, more)) => {
                 let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-                body.push((rank(thread), false, at, line(thread, format!("{} ago {}{more}{past}", age(now - at), cut(&what, 100)))));
+                body.push((rank(thread), at, line(thread, format!("{} ago {}{more}{past}", age(now - at), cut(&what, 100)))));
             }
             None => match &thread.late {
-                Some(why) => body.push((rank(thread), true, 0.0, line(thread, format!("nothing new; {why}")))),
+                Some(why) => {
+                    let whom = if thread.kind == ASKS_SENT { format!(", {}", cut(thread.next.split(';').next().unwrap_or_default(), 60)) } else { String::new() };
+                    late.push((rank(thread), format!("{} ({why}{whom})", cut(&thread.name, 40))));
+                }
                 None => match quiet.iter_mut().find(|(kind, _)| *kind == thread.kind) {
                     Some((_, n)) => *n += 1,
                     None => quiet.push((thread.kind, 1)),
@@ -80,19 +98,23 @@ pub fn words(head: &str, since: f64, now: f64, threads: &[Thread], unknown: &[St
             },
         }
     }
-    body.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.total_cmp(&a.2)));
-    let late_n = body.iter().filter(|(_, late, ..)| *late).count();
-    let (moved_n, quiet_n) = (body.len() - late_n, quiet.iter().map(|(_, n)| n).sum::<usize>());
+    body.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    late.sort_by_key(|(rank, _)| *rank);
+    let (moved_n, late_n, quiet_n) = (body.len(), late.len(), quiet.iter().map(|(_, n)| n).sum::<usize>());
     let mut out = vec![format!("{head}: {moved_n} moved, {late_n} more past their date, {quiet_n} quiet")];
     out.extend(unknown.iter().map(|u| format!("UNKNOWN: {}", cut(u, 200))));
-    let room = LINES_MAX.saturating_sub(out.len() + 1);
+    let room = LINES_MAX.saturating_sub(out.len() + 1 + usize::from(late_n > 0));
     let mut cut_off = None;
     if body.len() > room {
         let left = body.split_off(room.saturating_sub(1));
-        let late_out = left.iter().filter(|(_, late, ..)| *late).count();
-        cut_off = Some(format!("not listed, over {LINES_MAX} lines: {} moved, {late_out} past their date", left.len() - late_out));
+        cut_off = Some(format!("not listed, over {LINES_MAX} lines: {} moved", left.len()));
     }
     out.extend(body.into_iter().map(|(.., line)| line).chain(cut_off));
+    if late_n > 0 {
+        let more = if late_n > LATE_MAX { format!(", +{} more", late_n - LATE_MAX) } else { String::new() };
+        let named: Vec<String> = late.into_iter().take(LATE_MAX).map(|(_, name)| name).collect();
+        out.push(format!("past their date, nothing new: {}{more}", named.join(", ")));
+    }
     if quiet_n > 0 {
         let kinds = quiet.iter().map(|(kind, n)| format!("{n} {kind}")).collect::<Vec<_>>().join(", ");
         out.push(format!("quiet, not listed: {kinds}"));
@@ -106,14 +128,53 @@ fn ended_at(row: &Row) -> Option<f64> {
     crate::legacy::ended(row).or_else(|| crate::duetruth::closed_at(row))
 }
 
-/// One row of `seat` as a thread. `row` is whole: a slim closed row names no closer, no words and no comment.
-fn row_thread(row: &Row, seat: &str, now: f64) -> Thread {
+/// The ids of the closed rows of `rows` that live in one record (`native`), for the rehydration batch.
+fn slim_ids<'a>(rows: &[(&'a Row, bool)], native: bool) -> Vec<&'a str> {
+    rows.iter().filter(|(row, n)| *n == native && closed(row)).map(|(row, _)| s(row, "id")).collect()
+}
+
+/// The newest instant `seat` wrote on `row` — a comment of its own, an observation it left, a close it stamped — read
+/// from the stamps the row carries (the native record's `at`, a routed ledger's `ts`), or None when it wrote nothing on
+/// it that carries a time. The routed union folds no history, so this is what either record can say of a write.
+fn seat_last_write(row: &Row, seats: &fleetd_seats::record::SameSeats, seat: &str) -> Option<f64> {
+    let mut newest: Option<f64> = None;
+    let mut note = |by: &str, at: Option<f64>| {
+        if seats.same(by, seat) {
+            if let Some(at) = at {
+                newest = Some(newest.map_or(at, |had: f64| had.max(at)));
+            }
+        }
+    };
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        note(comment.get("by").and_then(Value::as_str).unwrap_or_default(), comment.get("at").or_else(|| comment.get("ts")).and_then(Value::as_f64));
+    }
+    if let Some(seen) = row.get("observed") {
+        note(seen.get("by").and_then(Value::as_str).unwrap_or_default(), seen.get("ts").and_then(Value::as_f64));
+    }
+    if let Some(closed) = row.get("closed") {
+        note(closed.get("by").and_then(Value::as_str).unwrap_or_default(), closed.get("at").and_then(Value::as_f64));
+    }
+    newest
+}
+
+fn follows(row: &Row, record: &Record, native: bool, seats: &fleetd_seats::record::SameSeats, seat: &str, now: f64) -> bool {
+    if native {
+        let id = s(row, "id");
+        if record.maker(id).is_some_and(|maker| seats.same(maker, seat)) {
+            return true;
+        }
+    }
+    seat_last_write(row, seats, seat).is_some_and(|at| now - at <= FOLLOW_WINDOW_S)
+}
+
+/// One row of `seat` as a thread.
+fn row_thread(row: &Row, seat: &str, now: f64, followed: bool, seats: &fleetd_seats::record::SameSeats) -> Thread {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
     let number = |v: Option<&Value>| v.and_then(Value::as_f64);
     let mut events = Vec::new();
     for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
         let by = text(comment.get("by"));
-        if by == seat { continue; }
+        if seats.same(by.as_str(), seat) { continue; }
         // The native record stamps a comment `at`, a routed ledger `ts`.
         if let Some(at) = number(comment.get("at")).or_else(|| number(comment.get("ts"))) {
             events.push((at, format!("{by}: {}", text(comment.get("text")))));
@@ -126,7 +187,8 @@ fn row_thread(row: &Row, seat: &str, now: f64) -> Thread {
             landed = if evidence.starts_with("[live ") { Some("live") } else if evidence.starts_with("trunk:") { Some("landed") } else { None };
         }
         if let Some(at) = number(seen.get("ts")) {
-            events.push((at, format!("seen by {}: {evidence}", text(seen.get("by")))));
+            let said = landed.and_then(|word| landing_words(word, &evidence));
+            events.push((at, said.unwrap_or_else(|| format!("seen by {}: {evidence}", text(seen.get("by"))))));
         }
     }
     let ended = closed(row);
@@ -144,18 +206,27 @@ fn row_thread(row: &Row, seat: &str, now: f64) -> Thread {
     let waits = s(row, "waits_for");
     let raw_state = match s(row, "state") { "" => s(row, "status"), st => st };
     let state = if ended { "closed" } else if let Some(word) = landed { word } else if !waits.is_empty() { "waiting" } else { raw_state };
-    let late = crate::paused::held_until(row).filter(|at| !ended && *at < now).map(|at| {
+    // A row that waits for a day ahead, or for something not there yet, is not late, whatever its old due says.
+    let waiting = crate::resident::offer::is_waiting(row, now).is_some();
+    let late = crate::paused::held_until(row).filter(|at| !ended && !waiting && *at < now).map(|at| {
         let clock = if number(row.get("due")).is_some() { "due" } else { "recheck due" };
         format!("{clock} {} ago", age(now - at))
     });
-    let next = if ended {
+    let next = if ended && followed {
+        format!("{}: closed, nothing next", s(row, "owner"))
+    } else if ended {
         "nobody".to_owned()
     } else if !waits.is_empty() {
         format!("waits: {waits}")
+    } else if followed {
+        format!("{}: {}", s(row, "owner"), s(row, "next"))
     } else {
         format!("me: {}", s(row, "next"))
     };
-    Thread { kind: "rows", name: s(row, "id").to_owned(), state: state.to_owned(), events, late, next }
+    // A followed row never reads past its date: it is somebody else's clock, and this page shows only what moved.
+    let late = if followed { None } else { late };
+    let kind = if followed { ROWS_FOLLOWED } else { "rows" };
+    Thread { kind, name: s(row, "id").to_owned(), state: state.to_owned(), events, late, next }
 }
 
 /// One ask the seat sent: one line, naming who it still waits on and then who answered.
@@ -270,19 +341,37 @@ fn row_threads(t: &Tasks, seat: &str, since: f64, now: f64) -> Result<Vec<Thread
     let seats = fleetd_seats::record::SameSeats::new(t.root(), &front);
     t.with_record(|record| {
         record.refresh()?;
-        let picked: Vec<(&Row, bool)> = crate::verbs::listed(record, &fold, true, |row| seats.same(s(row, "owner"), seat))
-            .into_iter()
-            .filter(|(row, native)| *native || !crate::legacy::continued(row))
-            .filter(|(row, _)| !closed(row) || ended_at(row).is_some_and(|at| at > since))
-            .collect();
+        // Own rows: the ones `fab task list --mine` shows. Followed rows are somebody else's that moved since `since`
+        // and that the seat follows. One listing, split by the seat's own name: a second listing would read the whole
+        // fold twice for a page that shows at most [`LINES_MAX`] lines.
+        let live = |row: &Row| !closed(row) || ended_at(row).is_some_and(|at| at > since);
+        let mut own: Vec<(&Row, bool)> = Vec::new();
+        let mut followed: Vec<(&Row, bool)> = Vec::new();
+        for (row, native) in crate::verbs::listed(record, &fold, true, |_| true) {
+            if crate::legacy::continued(row) && !native {
+                continue;
+            }
+            if !live(row) {
+                continue;
+            }
+            if seats.same(s(row, "owner"), seat) {
+                own.push((row, native));
+            } else {
+                followed.push((row, native));
+            }
+        }
         // Memory keeps a closed row slim in both records: it is read whole off its ledger line.
-        let slim = |native: bool| picked.iter().filter(|(row, n)| *n == native && closed(row)).map(|(row, _)| s(row, "id")).collect::<Vec<_>>();
-        let (native, routed) = (slim(true), slim(false));
+        let (native, routed) = (slim_ids(&own, true).into_iter().chain(slim_ids(&followed, true)).collect::<Vec<_>>(), slim_ids(&own, false).into_iter().chain(slim_ids(&followed, false)).collect::<Vec<_>>());
         let mut whole = std::collections::BTreeMap::new();
         for (ids, rows) in [(&native, record.full_batch(&native)?), (&routed, fold.full_batch(&routed)?)] {
             whole.extend(ids.iter().copied().zip(rows).filter_map(|(id, row)| Some((id, row?))));
         }
-        Ok(picked.iter().map(|(row, _)| row_thread(whole.get(s(row, "id")).unwrap_or(row), seat, now)).collect())
+        let mut threads = own.iter().map(|(row, _)| row_thread(whole.get(s(row, "id")).unwrap_or(row), seat, now, false, &seats)).collect::<Vec<_>>();
+        threads.extend(followed.iter().filter_map(|(row, native)| {
+            let row = whole.get(s(row, "id")).unwrap_or(row);
+            follows(row, record, *native, &seats, seat, now).then(|| row_thread(row, seat, now, true, &seats))
+        }));
+        Ok(threads)
     })
 }
 
@@ -396,9 +485,16 @@ mod tests {
             "since then: 2 moved, 1 more past their date, 1 quiet".to_owned(),
             "task/4 | open | 20s ago newest | me".to_owned(),
             "task/1 | open | 50s ago new word (+1 more) | me".to_owned(),
-            "task/3 | open | nothing new; due 1m ago | me".to_owned(),
+            "past their date, nothing new: task/3 (due 1m ago)".to_owned(),
             "quiet, not listed: 1 rows".to_owned(),
         ]);
+    }
+
+    #[test]
+    fn a_landing_says_what_landed() {
+        let line = "[live 88a8244aee] trunk: commit 88a8244aee20e8d59e89e0053c56fd99ed455604 reached origin/main and its message names task/9: fix(x): cured (task/9)";
+        assert_eq!(landing_words("live", line).as_deref(), Some("live 88a8244aee20: fix(x): cured (task/9)"));
+        assert_eq!(landing_words("landed", "trunk: commit 88a8244aee20 reached origin/main and its message names task/9"), None);
     }
 
     #[test]
@@ -407,7 +503,7 @@ mod tests {
         let said = words("h", 100.0, 200.0, &threads, &["chat (no store)".to_owned()]);
         assert_eq!(said.len(), LINES_MAX - 1, "{said:?}");
         assert_eq!(said[1], "UNKNOWN: chat (no store)");
-        assert_eq!(said.last().map(String::as_str), Some("not listed, over 60 lines: 24 moved, 0 past their date"));
+        assert_eq!(said.last().map(String::as_str), Some("not listed, over 60 lines: 24 moved"));
     }
 
     #[test]
@@ -426,6 +522,157 @@ mod tests {
         assert!(said.iter().any(|l| l.starts_with("task/post |")), "post-look task row missing: {said:?}");
         assert!(!said.iter().any(|l| l.starts_with("chat prior-in |")), "earlier-second chat should be quiet: {said:?}");
         assert!(!said.iter().any(|l| l.starts_with("task/pre |")), "pre-look task row should be quiet: {said:?}");
+    }
+
+    #[test]
+    fn a_followed_row_of_another_owner_shows_on_mine_moved() {
+        let root = std::env::temp_dir().join(format!("g5-moved-followed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats/other-seat")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::json!({"tasks.fab_home": root.join("fab")}).to_string(),
+        ).unwrap();
+        let now = crate::clock::now();
+        // Somebody else's row, filed by them, that I commented on yesterday and they moved today.
+        let row = serde_json::json!({
+            "id": "task/100", "kind": "task", "ev": "add", "state": "open", "priority": "P1",
+            "title": "other owner row", "owner": "other-seat", "by": "other-seat", "project": "proj",
+            "at": now - 10.0, "created": now - 86_400.0, "touched": now - 10.0, "due": now + 3600.0, "next": "finish it",
+            "comments": [
+                {"by": "me-seat", "text": "my word yesterday", "at": now - 86_400.0},
+                {"by": "other-seat", "text": "theirs today", "at": now - 10.0},
+            ],
+        });
+        let settings = crate::settings::Settings::load(&root).unwrap();
+        crate::record::Record::open(&root, settings)
+            .unwrap()
+            .locked(|r| r.publish(row.as_object().unwrap().clone(), crate::record::Expect::Absent))
+            .unwrap();
+        let tasks = Tasks::open(&root);
+        let caller = Caller { principal_id: "me-seat", name: Some("me-seat"), project_id: None, session_id: None };
+        let say = command(&tasks, &["--mine", "--moved", "--since", "1h"].map(String::from), &caller, true);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        let page = say.stdout();
+        assert!(page.contains("task/100"), "followed row missing from the page: {page}");
+        assert!(page.contains("other-seat:"), "followed row does not name its owner: {page}");
+        assert!(!page.contains("me: finish it"), "followed row still says me: {page}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_closed_followed_row_names_its_owner() {
+        let nowhere = std::path::Path::new("/nonexistent");
+        let seats = fleetd_seats::record::SameSeats::new(nowhere, nowhere);
+        let row = serde_json::json!({"id": "task/101", "state": "done", "owner": "other-seat",
+            "closed": {"by": "other-seat", "why": "done", "at": 100.0}});
+        let thread = row_thread(row.as_object().unwrap(), "me-seat", 200.0, true, &seats);
+        assert_eq!(thread.next, "other-seat: closed, nothing next");
+    }
+
+    #[test]
+    fn a_followed_rows_own_word_under_an_old_name_is_no_movement() {
+        let root = std::env::temp_dir().join(format!("g5-moved-followed-old-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats/other-seat")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::write(
+            root.join(".state/actors.json"),
+            r#"{"by_name":{"me-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}"#,
+        ).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::json!({"tasks.fab_home": root.join("fab")}).to_string(),
+        ).unwrap();
+        let now = crate::clock::now();
+        // Somebody else's row: my word on it under the name I carried then, and their word today.
+        let row = serde_json::json!({
+            "id": "task/101", "kind": "task", "ev": "add", "state": "open", "priority": "P1",
+            "title": "followed, old name", "owner": "other-seat", "by": "other-seat", "project": "proj",
+            "at": now - 10.0, "created": now - 86_400.0, "touched": now - 10.0, "due": now + 3600.0, "next": "finish it",
+            "comments": [
+                {"by": "me-seat", "text": "my word under my old name", "at": now - 5.0},
+                {"by": "other-seat", "text": "theirs today", "at": now - 10.0},
+            ],
+        });
+        let settings = crate::settings::Settings::load(&root).unwrap();
+        crate::record::Record::open(&root, settings)
+            .unwrap()
+            .locked(|r| r.publish(row.as_object().unwrap().clone(), crate::record::Expect::Absent))
+            .unwrap();
+        let tasks = Tasks::open(&root);
+        let caller = Caller { principal_id: "new-seat", name: Some("new-seat"), project_id: None, session_id: None };
+        let say = command(&tasks, &["--mine", "--moved", "--since", "1h"].map(String::from), &caller, true);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        let page = say.stdout();
+        assert!(page.contains("task/101"), "followed row missing from the page: {page}");
+        assert!(page.contains("other-seat: theirs today"), "the other seat's word is missing: {page}");
+        assert!(!page.contains("me-seat"), "my own word under my old name read as movement: {page}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_followed_row_stands_below_every_other_thread() {
+        let at = |second: f64, what: &str| vec![(second, what.to_owned())];
+        let kind = |name: &str, kind_name: &'static str| Thread {
+            kind: kind_name, name: name.into(), state: "open".into(), events: at(150.0, "new word"), late: None, next: "me".into(),
+        };
+        let threads = [
+            kind("task/1", "rows"),
+            kind("chat owed", "asks I owe"),
+            kind("helper 1", "helpers"),
+            kind("timer 1", "timers"),
+            kind("chat sent", ASKS_SENT),
+            kind("task/9", ROWS_FOLLOWED),
+        ];
+        let said = words("since then", 100.0, 200.0, &threads, &[]);
+        assert_eq!(said.last().map(String::as_str), Some("task/9 | open | 50s ago new word | me"), "{said:?}");
+        assert_eq!(&said[1..said.len() - 1], ["task/1 | open | 50s ago new word | me", "chat owed | open | 50s ago new word | me", "helper 1 | open | 50s ago new word | me", "timer 1 | open | 50s ago new word | me", "chat sent | open | 50s ago new word | me"], "{said:?}");
+    }
+
+    #[test]
+    fn a_stale_or_quiet_followed_row_is_not_listed() {
+        let root = std::env::temp_dir().join(format!("g5-moved-followed-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats/other-seat")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::json!({"tasks.fab_home": root.join("fab")}).to_string(),
+        ).unwrap();
+        let now = crate::clock::now();
+        // My comment on it is five days old: past the window, so I do not follow it.
+        let stale = serde_json::json!({
+            "id": "task/200", "kind": "task", "ev": "add", "state": "open", "priority": "P1",
+            "title": "stale followed", "owner": "other-seat", "by": "other-seat", "project": "proj",
+            "at": now - 10.0, "created": now - 86_400.0, "touched": now - 10.0, "due": now + 3600.0, "next": "finish it",
+            "comments": [{"by": "me-seat", "text": "my word five days ago", "at": now - 432_000.0}],
+        });
+        // I filed it, so I follow it; nothing moved since the last look, so it is quiet.
+        let quiet = serde_json::json!({
+            "id": "task/300", "kind": "task", "ev": "add", "state": "open", "priority": "P1",
+            "title": "quiet followed", "owner": "other-seat", "by": "me-seat", "project": "proj",
+            "at": now - 10_000.0, "created": now - 86_400.0, "touched": now - 10_000.0, "due": now + 3600.0, "next": "wait",
+        });
+        let settings = crate::settings::Settings::load(&root).unwrap();
+        let mut record = crate::record::Record::open(&root, settings).unwrap();
+        record
+            .locked(|r| r.publish(stale.as_object().unwrap().clone(), crate::record::Expect::Absent))
+            .unwrap();
+        record
+            .locked(|r| r.publish(quiet.as_object().unwrap().clone(), crate::record::Expect::Absent))
+            .unwrap();
+        let tasks = Tasks::open(&root);
+        let caller = Caller { principal_id: "me-seat", name: Some("me-seat"), project_id: None, session_id: None };
+        let say = command(&tasks, &["--mine", "--moved", "--since", "1h"].map(String::from), &caller, true);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        let page = say.stdout();
+        assert!(!page.contains("task/200"), "a row whose own comment is past the window is still shown: {page}");
+        assert!(!page.contains("task/300 |"), "a quiet followed row was listed, not counted: {page}");
+        assert!(page.contains("1 rows I follow"), "the quiet followed row was not counted: {page}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

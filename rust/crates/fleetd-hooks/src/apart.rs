@@ -385,9 +385,7 @@ struct Progress {
     read_bytes_total: u64,
 }
 
-fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
-    progress.lock().unwrap_or_else(|e| e.into_inner())
-}
+use fleetd_infra::heap::locked as lock;
 
 /// Worker-thread proxy for the caller's [`FactHost`] ([`Facts::Caller`]): forwards each fact read over the channel.
 struct Asking {

@@ -1509,7 +1509,6 @@ mod pending_tests {
         json!({"type": "user", "timestamp": "2026-12-24T01:00:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": fill.repeat(4000)}]}}).to_string() + "\n"
     }
 
-    /// danger: stuck: aftlog::read_turns re-reads the full 3 MiB transcript tail on every due Stop instead of only the appended delta
     #[test]
     fn read_turns_reads_only_appended_tail_delta_on_repeat_calls() {
         let dir = std::env::temp_dir().join(format!("aftlog-inc-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
@@ -1554,7 +1553,7 @@ mod pending_tests {
         assert_eq!(t3[0].text, "claim-009");
     }
 
-    /// danger: stuck: aftlog::produce reads 3 MiB of transcript even when there are no open owner asks
+    /// danger: reached-people: aftlog::produce reads 3 MiB of transcript even when there are no open owner asks
     #[test]
     fn produce_skips_transcript_read_when_no_open_asks() {
         let dir = std::env::temp_dir().join(format!("aftlog-noask-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
@@ -1572,7 +1571,6 @@ mod pending_tests {
         assert!(delta < 64 * 1024, "produce with empty asks must not read transcript (< 64 KiB, got {delta} B)");
     }
 
-    /// danger: stuck: aftlog::answers_for re-reads follow.jsonl (8 MiB) and every chat/dm lane per unmatched ask (up to 8x38 MiB per due Stop on hook-after-slow)
     #[test]
     fn answers_for_scans_chat_lanes_once_and_reads_only_deltas_on_repeat_calls() {
         let dir = std::env::temp_dir().join(format!(
@@ -1664,7 +1662,6 @@ mod pending_tests {
         assert_eq!(a4.len(), 2, "{a4:?}");
     }
 
-    /// danger: stuck: aftlog::produce runs answers_for on all open asks (up to 8) instead of only the asks cited in reading.items
     #[test]
     fn produce_checks_answers_only_for_asks_cited_in_reading() {
         let dir = std::env::temp_dir().join(format!(
@@ -1731,7 +1728,7 @@ mod pending_tests {
         );
     }
 
-    /// danger: stuck: aftlog::answers_for opens a fresh cold Tasks::open() per Stop on hook-after-slow (reading the 10 MiB task-union checkpoint + routed ledgers on every run, even when follow.jsonl already answered every ask)
+    /// danger: reached-people: aftlog::answers_for opens a fresh cold Tasks::open() per Stop on hook-after-slow (reading the 10 MiB task-union checkpoint + routed ledgers on every run, even when follow.jsonl already answered every ask)
     #[test]
     fn answers_for_skips_routed_when_follow_answers_and_reuses_resident_tasks() {
         let dir = std::env::temp_dir().join(format!(

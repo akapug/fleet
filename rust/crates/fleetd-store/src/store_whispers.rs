@@ -105,7 +105,6 @@ fn id_text(v: &Value) -> String {
 
 const HELD_MAX_FILES: usize = 256;
 const HELD_MAX_BYTES: usize = 16 << 20;
-const WHISPER_TAIL_HASH_BYTES: usize = 4096;
 const WHISPER_SEEK_GRAIN: u64 = 64 << 10;
 const WHISPER_SEEK_PROBE_CHUNK: usize = 16 << 10;
 const WHISPER_SEEK_STRIDES: [u64; 6] = [0, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 2 << 20];
@@ -213,16 +212,7 @@ fn meta_stamp(meta: &std::fs::Metadata) -> (fleetd_infra::filecache::FileStamp, 
 }
 
 fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
-    if end_offset == 0 {
-        return Ok(fleetd_infra::crypto::sha256(&[&[]]));
-    }
-    let tail_len = usize::try_from(end_offset.min(WHISPER_TAIL_HASH_BYTES as u64))
-        .unwrap_or(WHISPER_TAIL_HASH_BYTES);
-    let start = end_offset.saturating_sub(tail_len as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = [0u8; WHISPER_TAIL_HASH_BYTES];
-    file.read_exact(&mut buf[..tail_len])?;
-    Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
+    fleetd_infra::crypto::tail_sha256(file, end_offset)
 }
 
 /// Fast extractor for `"t": <unix_seconds>` on one JSONL fire-log line without full JSON parse.
@@ -1277,7 +1267,7 @@ mod tests {
         let path = dir.0.join("s3.jsonl");
         let now = now_f64();
         let line = |turn| format!("{}\n", json!({"t": now, "seat": "s3", "turn": turn, "fired": ["note"]}));
-        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(WHISPER_TAIL_HASH_BYTES)]}));
+        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(fleetd_infra::crypto::TAIL_HASH_BYTES)]}));
         std::fs::write(&path, format!("{}{boundary}", line(1))).unwrap();
         let (before, _) = read_log_measured(&dir.0, now - 3600.0, None);
         assert_eq!(before["s3"][0]["turn"], json!(1));
@@ -1297,7 +1287,7 @@ mod tests {
         let path = dir.0.join("s3.jsonl");
         let now = now_f64();
         let line = |turn| format!("{}\n", json!({"t": now, "seat": "s3", "turn": turn, "fired": ["note"]}));
-        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(WHISPER_TAIL_HASH_BYTES)]}));
+        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(fleetd_infra::crypto::TAIL_HASH_BYTES)]}));
         std::fs::write(&path, format!("{}{boundary}", line(1))).unwrap();
         let second = UNIX_EPOCH + std::time::Duration::from_secs(now as u64 - 100);
         let set_mtime = |ms| {

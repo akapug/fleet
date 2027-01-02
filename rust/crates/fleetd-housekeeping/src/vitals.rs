@@ -93,40 +93,9 @@ pub fn timestamp_age_s(text: &str, now_s: f64) -> Option<f64> {
     Some(now_s - ts.as_unix_f64())
 }
 
-#[cfg(target_os = "linux")]
 pub fn short_hostname() -> String {
-    let raw = fleetd_infra::fs::read_regular(Path::new("/proc/sys/kernel/hostname"))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
-    let host = raw.trim().split('.').next().unwrap_or("");
-    if host.is_empty() {
-        "localhost".to_string()
-    } else {
-        host.to_string()
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn short_hostname() -> String {
-    let raw = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .or_else(|_| std::process::Command::new("/bin/hostname").output())
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-        })
-        .unwrap_or_default();
-    let host = raw.trim().split('.').next().unwrap_or("");
-    if host.is_empty() {
-        "localhost".to_string()
-    } else {
-        host.to_string()
-    }
+    let host = fleetd_infra::hostname::machine_short_hostname_as_spelled();
+    if host.is_empty() { "localhost".to_string() } else { host }
 }
 
 pub fn which_bin(name: &str) -> Option<PathBuf> {
@@ -2424,7 +2393,7 @@ mod audit18_fail_open_state_tests {
         assert_eq!(after, "{corrupt-cores", "apply_cores must not overwrite corrupt fab-cores.json");
     }
 
-    /// danger: stuck: vitals-probe re-reads the 1.6 MB /usr/share/misc/pci.ids from disk uncached on every AMDGPU
+    /// danger: revert: vitals-probe re-reads the 1.6 MB /usr/share/misc/pci.ids from disk uncached on every AMDGPU
     /// card every 60s tick (6.42 MB/min = 0.107 MB/s resident read rate).
     #[cfg(target_os = "linux")]
     #[test]

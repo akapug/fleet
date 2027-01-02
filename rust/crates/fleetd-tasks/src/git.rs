@@ -15,6 +15,10 @@ pub(crate) fn has_git_bin_override() -> bool {
     GIT_BIN.with(|slot| slot.borrow().is_some())
 }
 
+pub(crate) fn git_bin() -> Option<PathBuf> {
+    GIT_BIN.with(|slot| slot.borrow().clone())
+}
+
 #[cfg(test)]
 pub(crate) fn thread_git_execs() -> usize {
     THREAD_GIT_EXECS.with(std::cell::Cell::get)
@@ -207,6 +211,26 @@ impl Git {
             None => format!("git {} | {} did not finish in {}s", producer.first().unwrap_or(&""), consumer.first().unwrap_or(&""), self.timeout.as_secs()),
         };
         Ran { code: got.code().unwrap_or(-1), out: got.out_text().trim().to_owned(), err: err.trim().to_owned() }
+    }
+
+    /// Spawn `git` and return raw stdout bytes without UTF-8 lossy conversion (for binary blobs and NUL-framed output).
+    #[track_caller]
+    pub(crate) fn call_bytes(&self, dir: &Path, args: &[&str], how: How) -> (i32, Vec<u8>, String) {
+        let mut cmd = command(dir, args, false, std::env::var_os("GIT_CONFIG_GLOBAL").as_deref());
+        if how.read { cmd.env("GIT_OPTIONAL_LOCKS", "0"); }
+        for name in how.unset { cmd.env_remove(name); }
+        for (name, value) in how.env { cmd.env(name, value); }
+        #[cfg(test)]
+        THREAD_GIT_EXECS.with(|c| c.set(c.get() + 1));
+        let got = match bounded(&mut cmd, how.stdin, self.timeout) {
+            Ok(got) => got,
+            Err(e) => return (-1, Vec::new(), format!("git did not run: {e}")),
+        };
+        let err = match got.code() {
+            Some(_) => got.err_text(),
+            None => format!("git {} did not finish in {}s", args.first().unwrap_or(&""), self.timeout.as_secs()),
+        };
+        (got.code().unwrap_or(-1), got.out, err.trim().to_owned())
     }
 
     #[track_caller]

@@ -1147,7 +1147,7 @@ mod tests {
         }
     }
 
-    /// danger: stuck: work.release (retire::retire) calls keepsakes -> outputs_in -> same_bytes 3x per call and trash_release::release/verify calls it 3x more, re-reading 6x of every .fab-artifacts binary (1,063 MiB in 9 live work.release calls)
+    /// danger: release: work.release (retire::retire) calls keepsakes -> outputs_in -> same_bytes 3x per call and trash_release::release/verify calls it 3x more, re-reading 6x of every .fab-artifacts binary (1,063 MiB in 9 live work.release calls)
     #[test]
     fn same_bytes_caches_settled_pairs_and_fast_paths_hardlinks_while_failing_closed() {
         let dir = std::env::temp_dir().join(format!(

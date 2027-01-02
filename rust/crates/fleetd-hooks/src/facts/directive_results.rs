@@ -53,6 +53,20 @@ struct HisAskEntry {
     state: String,
     task: String,
     ts: f64,
+    parts: Option<String>,
+}
+
+/// Same last-row view as ready results. A part without a task still keeps the order near the front.
+pub(super) fn open_order_parts(global_dir: &Path) -> HashMap<String, String> {
+    let mut parts = HashMap::new();
+    for ask in read_his_asks(global_dir).iter() {
+        let Some(index) = &ask.parts else { continue };
+        if matches!(ask.state.as_str(), "works" | "built" | "dropped" | "answered") { continue; }
+        for record in ask.records.iter().filter(|r| r.len() >= 8) {
+            parts.insert(record.clone(), index.clone());
+        }
+    }
+    parts
 }
 
 fn his_asks_cache() -> &'static Mutex<StatCache<PathBuf, Arc<Vec<HisAskEntry>>>> {
@@ -168,7 +182,10 @@ fn read_his_asks(global_dir: &Path) -> Arc<Vec<HisAskEntry>> {
             .and_then(epoch_of_val)
             .or_else(|| obj.get("at").and_then(epoch_of_val))
             .unwrap_or(0.0);
-        latest.insert(id.to_string(), HisAskEntry { records, state, task, ts });
+        let parts = obj.get("parts").and_then(Value::as_array).filter(|p| !p.is_empty())
+            .filter(|_| obj.get("same").and_then(Value::as_str).unwrap_or("").is_empty())
+            .map(|p| fleetd_infra::ownerwords::part_index(p));
+        latest.insert(id.to_string(), HisAskEntry { records, state, task, ts, parts });
     }
     let entries = Arc::new(latest.into_values().collect::<Vec<_>>());
     if stamp.settled() {

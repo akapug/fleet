@@ -1,0 +1,16 @@
+#!/bin/bash
+# Programs of a tree not released yet go into the image fleet-box: fab test --input FOLDER, with them in it under their names in a
+# release (static). The server alone answers an older client's calls in a way that client may not print. Without them nothing changes.
+# with-input [IMAGE]. The server for it, else it stands still at its start, looking for its source tree:
+#   scripts/trial-build [--fabd] [--client]   the folder of the fleetd it prints is that FOLDER
+set -eu
+in=${FAB_INPUT_DIR:-} image=${1:-fleet-box}
+[ -e "$in/fleetd" ] || [ -e "$in/fabd" ] || { [ -z "$in" ] || [ -n "$(ls -A "$in")" ] || { echo "--input is empty: the box would run the public release"; exit 1; }; exit 0; }
+# A client without its table says "unknown command" to what is new, and a walk looks at nothing.
+[ ! -e "$in/fleetc" ] || [ -e "$in/routes-client.json" ] || { echo "--input has fleetc and no routes-client.json: python3 -I scripts/routes-client go/kept-client/routes.json FOLDER/routes-client.json"; exit 1; }
+o=$(mktemp -d); mkdir "$o/new"
+for f in fleetd fabd fleetc fabc-client fabclient routes-client.json; do [ ! -e "$in/$f" ] || cp "$in/$f" "$o/new/"; done
+printf '%s\n' "FROM $image" 'USER root' 'COPY new /tmp/new' \
+  'RUN cd /tmp/new && for f in *; do find /opt/fleet -type f -name "$f" -exec cp -f "$f" {} \;; done; cd / && rm -r /tmp/new' 'USER agent' >"$o/Dockerfile"
+docker build --network none -t "$image" "$o" >/tmp/box-new.log 2>&1 || { tail -20 /tmp/box-new.log; exit 1; }
+echo "with the programs of --input: $(cd "$o/new" && sha256sum * | cut -c1-12,65- | tr '\n' ' ')"

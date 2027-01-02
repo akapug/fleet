@@ -4,13 +4,6 @@
 //! "active" for ever, because the ONE reader of began (`rowclock::began_cutoff`/`started`) had no writer behind
 //! it — its only consumer was `handoff.rs`, which refuses a handoff and moves nothing.
 //!
-//!   tick `not-whole`  every `tasks.not_whole.look_s`: duty 8's task rows; each open row a hour or more old that
-//!   the ONE whole judge (`Rules::not_ready_why`, the same one `verbs::add`'s door line reads)
-//!   still holds not whole is told to its owner (its filer while it has none) once per filing, with the same update command
-//!   the door printed; and each active row whose began no longer holds (`rowclock::began_cutoff`
-//!   over `runnext.began_stale_h`, judged by `rowclock::started`) is written back to open, the
-//!   reopen stamped and counted like every other append.
-//!
 //! ONCE PER FILING: the tell's key is the row and its filing (`bones/not-whole/<row>@<filed>`), the keyed delivery
 //! the other resident passes use; a row made whole stops being told, and a new filing is a new tell.
 //!
@@ -92,11 +85,9 @@ pub struct Stale {
     pub left: Vec<String>,
 }
 
-/// Each open row a `k.grace_s` or more old whose own words the whole judge still holds not whole.
-/// The judge is `Rules::not_ready_why`, the ONE reader `verbs::add`'s door line and the mover read; nothing new.
+/// Each open row a `k.grace_s` or more old that says no done criterion.
 pub fn not_whole_rows(
     rows: &BTreeMap<String, Arc<Map<String, Value>>>,
-    rules: &crate::resident::offer::Rules,
     k: &Knobs,
     now: f64,
 ) -> Vec<NotWhole> {
@@ -107,7 +98,8 @@ pub fn not_whole_rows(
         if !kind.is_empty() && kind != "task" { continue; }
         let filed = row.get("created").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(0.0);
         if filed <= 0.0 || now - filed < k.grace_s { continue; }
-        let Some(why) = rules.not_ready_why(row, now) else { continue };
+        if super::offer::has_done_criterion(row) { continue; }
+        let why = "it does not say what done is".to_owned();
         // Who may correct it (update.rs): its owner; the filer only while it has none.
         let who = |key: &str| row.get(key).and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty());
         let Some(seat) = who("owner").or_else(|| who("by")).map(str::to_owned) else { continue };
@@ -384,6 +376,7 @@ fn reopen_stale(root: &std::path::Path, s: &Stale) -> Result<bool, String> {
             let rev = next.get("rev").and_then(Value::as_u64).unwrap_or(0);
             next.insert("rev".into(), Value::from(rev + 1));
             next.insert("touched".into(), Value::from(at));
+            next.insert("reopen_at".into(), Value::from(at));
             r.publish(next, Expect::Row(&current))?;
             wrote = true;
             Ok((format!("reopened {}", s.id), true))
@@ -402,7 +395,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
     mount_row_watch(
         bones,
         TICK,
-        "each open task row an hour or more old the whole judge still holds not whole is told to its owner, or its filer while it has none, once per filing, and each active row whose began no longer holds (runnext.began_stale_h) reads open again",
+        "each open task row an hour or more old that says no done criterion is told to its owner, or its filer while it has none, once per filing, and each active row whose began no longer holds (runnext.began_stale_h) reads open again",
         k.look_s.min(FIRST_LOOK_S),
         move |root, now, told| {
             let k = Knobs::of(&values_arc(root));
@@ -411,8 +404,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
                 Ok(r) => r,
                 Err(why) => return (k.look_s, Outcome::Failed(format!("the task rows did not read ({why})"))),
             };
-            let rules = crate::resident::offer::Rules::of_root(root);
-            let whole = not_whole_rows(&rows, &rules, &k, now);
+            let whole = not_whole_rows(&rows, &k, now);
             let stale = match began_stale_rows(root, &rows, now) {
                 Ok(stale) => stale,
                 Err(why) => return (k.look_s, Outcome::Failed(format!("began did not read ({why})"))),
@@ -487,7 +479,6 @@ mod tests {
     fn a_bare_row_is_told_its_filer_once_an_hour_later_and_a_second_pass_tells_none() {
         let k = knobs();
         let global = global();
-        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
         let rows = map(vec![
             row("task/1", "open", 7200.0, None, "seat-a"),
             row("task/2", "open", 1800.0, None, "seat-a"),
@@ -495,7 +486,7 @@ mod tests {
             row("task/4", "closed", 7200.0, None, "seat-a"),
             row("task/5", "open", 7200.0, None, ""),
         ]);
-        let whole = not_whole_rows(&rows, &rules, &k, 1_000_000.0);
+        let whole = not_whole_rows(&rows, &k, 1_000_000.0);
         assert_eq!(whole.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["task/1", "task/5"], "an hour old and not whole, and no more");
         let (tell, said): (Tell, Said) = sink();
         let mut told = BTreeSet::new();
@@ -512,9 +503,25 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_a_criterion_that_only_waits_for_a_day_is_not_told_not_whole() {
+        let k = knobs();
+        let (_id, mut waiting_map) = row("task/11", "open", 7200.0, Some("it works"), "seat-a");
+        Arc::get_mut(&mut waiting_map).unwrap().insert("next".into(), json!("after 2027-01-03 land it"));
+        let waiting = map(vec![("task/11".to_owned(), waiting_map)]);
+        // The judge this pass reads before still calls it not whole, and with its own words for the date.
+        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
+        assert!(rules.not_ready_why(&waiting["task/11"], 1_000_000.0).unwrap().contains("waits for 2027-01-03"), "the date is what the old judge said");
+        assert!(not_whole_rows(&waiting, &k, 1_000_000.0).is_empty(), "a wait for a day is not a hole");
+        // A row without a criterion is told as today.
+        let told = map(vec![row("task/12", "open", 7200.0, None, "seat-a")]);
+        let whole = not_whole_rows(&told, &k, 1_000_000.0);
+        assert_eq!(whole.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["task/12"], "a row with no criterion is still told");
+        assert_eq!(whole[0].why, "it does not say what done is", "the door's own words");
+    }
+
+    #[test]
     fn three_rows_are_one_message_and_the_ask_closes_when_all_are_whole() {
         let global = global();
-        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
         let mut zero = knobs();
         zero.grace_s = 0.0;
         let rows = map(vec![
@@ -522,7 +529,7 @@ mod tests {
             row("task/2", "open", 7200.0, None, "seat-a"),
             row("task/3", "open", 7200.0, None, "seat-a"),
         ]);
-        let whole = not_whole_rows(&rows, &rules, &zero, 1_000_000.0);
+        let whole = not_whole_rows(&rows, &zero, 1_000_000.0);
         assert_eq!(whole.len(), 3, "three rows owed");
         let (tell, said): (Tell, Said) = sink();
         let mut told = BTreeSet::new();
@@ -556,7 +563,6 @@ mod tests {
 
     #[test]
     fn an_empty_told_closes_the_ask_sent_before_the_start_and_leaves_a_seat_that_still_ows() {
-        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
         let global = global();
         let mut zero = knobs();
         zero.grace_s = 0.0;
@@ -564,7 +570,7 @@ mod tests {
             row("task/1", "open", 7200.0, None, "seat-a"),
             row("task/2", "open", 7200.0, None, "seat-b"),
         ]);
-        let whole = not_whole_rows(&rows, &rules, &zero, 1_000_000.0);
+        let whole = not_whole_rows(&rows, &zero, 1_000_000.0);
         assert_eq!(whole.len(), 2, "both rows owed before the start");
         let (tell, _said): (Tell, Said) = sink();
         let (acked, asked): (super::super::liveseen::CloseAsks, std::sync::Arc<std::sync::Mutex<Vec<String>>>) = {
@@ -586,7 +592,7 @@ mod tests {
             row("task/1", "open", 7200.0, Some("it works"), "seat-a"),
             row("task/2", "open", 7200.0, None, "seat-b"),
         ]);
-        let whole = not_whole_rows(&whole_now, &rules, &zero, 1_000_000.0);
+        let whole = not_whole_rows(&whole_now, &zero, 1_000_000.0);
         assert_eq!(whole.len(), 1, "seat-b alone still owes");
         let mut told = BTreeSet::new();
         let (_sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
@@ -610,14 +616,13 @@ mod tests {
     // first pass tells three, not one.
     #[test]
     fn the_grace_is_the_hour_and_the_whole_judge_is_the_one_the_door_reads() {
-        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
         let rows = map(vec![
             row("task/1", "open", 7200.0, None, "seat-a"),
             row("task/2", "open", 1800.0, None, "seat-a"),
         ]);
-        assert_eq!(not_whole_rows(&rows, &rules, &knobs(), 1_000_000.0).len(), 1, "the half-hour-old row is not told yet");
+        assert_eq!(not_whole_rows(&rows, &knobs(), 1_000_000.0).len(), 1, "the half-hour-old row is not told yet");
         let mut zero = knobs();
         zero.grace_s = 0.0;
-        assert_eq!(not_whole_rows(&rows, &rules, &zero, 1_000_000.0).len(), 2, "at zero grace both are told");
+        assert_eq!(not_whole_rows(&rows, &zero, 1_000_000.0).len(), 2, "at zero grace both are told");
     }
 }

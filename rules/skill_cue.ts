@@ -18,12 +18,14 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "payload:session_id", "payload:cwd", "payload:agent_id", "payload:tool_response", "payload:error", "git.calls",
-    "setting:door.line_bytes", "registry.project", "caller.cwd", "skill.automatic", "door.said",
+    "registry.project", "caller.cwd", "skill.automatic", "door.said",
   ],
   effects: ["mark_scope_note"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
+const LINE_BYTES = 250;
+
 const MOMENTS: { readonly [moment: string]: string } = {
   failure: "a failing command or test",
   landed: "a push to main that just landed",
@@ -222,7 +224,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (scope !== host.fact("registry.project", callerCwd)) return ABSTAIN;
   if (!host.fact("skill.automatic", skill)) return ABSTAIN;
   const pointer = "[fleet skill] /" + skill + ": " + MOMENTS[moment] + ".";
-  const line = fit(pointer, pyInt(host.fact("setting", "door.line_bytes"), "door.line_bytes"));
+  const line = fit(pointer, LINE_BYTES);
   // `door_notes.say`: said once per context; spent by the effect once the answer has left.
   const steer = "door.skill." + slug(scope) + "." + skill;
   if (host.fact("door.said", { steer })) return ABSTAIN;

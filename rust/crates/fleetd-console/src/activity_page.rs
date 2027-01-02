@@ -768,7 +768,6 @@ mod tests {
         assert!(html.contains("not known whether it runs"), "the unconfirmed row is still unknown: {html}");
     }
 
-    /// danger: false-green: without this check, 97 half-hour buckets report 48.5 hours inside "last 48 h".
     #[test]
     fn seats_table_caps_hours_at_window_duration() {
         let mut doc = activity_doc();

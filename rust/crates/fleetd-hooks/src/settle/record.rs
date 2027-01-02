@@ -29,6 +29,8 @@ const LOG_MAX: u64 = 1024 * 1024;
 const HASH_WINDOW: usize = 8;
 /// `fleetd.seats.state.CALL_EDGES`: the counters' call-edge schema.
 const CALL_EDGES: i64 = 2;
+/// Shell parse depth for a tool call's commands.
+pub(crate) const SHELL_DEPTH: usize = 4;
 pub const APPLIED: &str = "fx-applied";
 /// How many marks [`APPLIED`] keeps.
 const APPLIED_WINDOW: usize = 8;
@@ -94,10 +96,9 @@ pub(super) fn field(map: &Map<String, Value>, key: &str) -> String {
     map.get(key).filter(|v| truthy(v)).map(py_str).unwrap_or_default()
 }
 
-/// `record._commands`: the local commands the shell reader sees, `judge.max_depth` deep.
-pub(super) fn commands(env: &Env<'_>, cmd: &str) -> Vec<shell::Command> {
-    let depth = env.setting("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
-    shell::read(cmd, None, &BTreeMap::new(), depth).commands.into_iter().filter(|c| c.origin != "remote").collect()
+/// `record._commands`: the local commands the shell reader sees, SHELL_DEPTH deep.
+pub(super) fn commands(_env: &Env<'_>, cmd: &str) -> Vec<shell::Command> {
+    shell::read(cmd, None, &BTreeMap::new(), SHELL_DEPTH).commands.into_iter().filter(|c| c.origin != "remote").collect()
 }
 
 pub(super) fn cached_commands<'a>(
@@ -745,8 +746,7 @@ pub(crate) fn is_readonly_bash(settings: &BTreeMap<String, Value>, cmd: &str) ->
     if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
         return false;
     }
-    let depth = settings.get("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
-    let parsed = shell::read(cmd, None, &BTreeMap::new(), depth);
+    let parsed = shell::read(cmd, None, &BTreeMap::new(), SHELL_DEPTH);
     if parsed.unread.is_some() || parsed.commands.is_empty() {
         return false;
     }
@@ -764,8 +764,7 @@ pub(crate) fn is_readonly_log_reader_bash(settings: &BTreeMap<String, Value>, cm
     if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
         return false;
     }
-    let depth = settings.get("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
-    let parsed = shell::read(cmd, None, &BTreeMap::new(), depth);
+    let parsed = shell::read(cmd, None, &BTreeMap::new(), SHELL_DEPTH);
     if parsed.unread.is_some() || parsed.commands.is_empty() {
         return false;
     }

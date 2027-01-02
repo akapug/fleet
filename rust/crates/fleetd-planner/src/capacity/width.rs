@@ -14,7 +14,7 @@ type Row = Map<String, Value>;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const EVENT: &str = "seat.width";
@@ -181,9 +181,7 @@ fn fold(s: &str) -> String {
     s.to_lowercase()
 }
 
-fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use fleetd_infra::heap::locked as hold;
 
 /// The union's rows by owner (casefold), and the umbrellas (rows an open row names through one of `capacity.width_umbrella_links`), walked once per union version.
 #[derive(Default)]
@@ -1491,12 +1489,6 @@ impl Sub {
     }
 }
 
-pub fn mount(bones: &Bones, width: &Arc<Width>) -> Result<(), String> {
-    mount_parts(bones, width, true)
-}
-
-/// Remedies, the projection and the two subscriptions. `own_tick` also mounts the producer on the idle-seat tick.
-/// The front passes false: duty 8's tick already runs `produce` for that id.
 pub fn mount_parts(bones: &Bones, width: &Arc<Width>, own_tick: bool) -> Result<(), String> {
     for kind in [Kind::Under, Kind::Owing] {
         let w = Arc::clone(width);

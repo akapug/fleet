@@ -13,7 +13,7 @@
 //! Lock hierarchy: `post_key_lock < project_lock(pid) < room_lock(room) < cursor::lock_room(room)`.
 
 mod keeper_move;
-pub use keeper_move::{Destination, MoveAction, MoveAuthorization, MoveInventory, MoveLook, MoveOutcome, MoveSite, SignedTakeIn};
+pub use keeper_move::{valid_move_route, Destination, MoveAction, MoveAuthorization, MoveInventory, MoveLook, MoveOutcome, MoveSite, SignedTakeIn};
 
 use crate::error::{ChatError, Result};
 use crate::render::Row;
@@ -489,8 +489,24 @@ fn registry() -> &'static Mutex<HashMap<(PathBuf, PathBuf, PathBuf), Arc<SharedR
 
 #[derive(Default)]
 struct ChangeTracker {
+    // A change of a Fleet's own entry voids its poll alone.
+    polls: HashMap<(String, String), MovePoll>,
     seq: u64,
     stamps: Option<Vec<(PathBuf, Option<FileStamp>)>>,
+}
+
+struct MovePoll {
+    can_return: bool,
+    peer: fleets::Fleet,
+    /// None: it asked without saying that it can follow.
+    machine: Option<String>,
+    at: std::time::Instant,
+    /// Unix seconds of `at`, for the words.
+    secs: i64,
+    /// The computer its entry named when a look first compared them.
+    seen: Option<Option<String>>,
+    /// Its entry was seen to differ since it asked.
+    void: bool,
 }
 
 type OwnerTellSink = Arc<dyn Fn(OwnerTell) + Send + Sync>;
@@ -507,7 +523,16 @@ pub struct SharedRooms {
 
 impl SharedHome for SharedRooms {
     fn move_word(&self, fleet: fleets::AdmittedFollower<'_>) -> std::result::Result<Option<Value>, String> {
-        self.signed_move(fleet.fleet()).map_err(|e| e.to_string())
+        let peer = fleet.fleet().clone();
+        let word = self.signed_move(&peer, &fleet).map_err(|e| e.to_string())?;
+        if fleet.returning.is_some() { return Ok(word); }
+        // Shared still holds the admission lock. Never acquire it under the tracker.
+        if peer.id != LOCAL_FLEET_ID && fleet.book == fleets::fleets_book_path(&self.store.global_dir) {
+            let key = (peer.project.clone(), peer.id.clone());
+            let mut tracker = self.change_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.polls.insert(key, MovePoll { peer, can_return: fleet.can_return, machine: fleet.machine, at: std::time::Instant::now(), secs: crate::readop::now_epoch(), seen: None, void: false });
+        }
+        Ok(word)
     }
     fn projects(&self) -> Vec<String> { self.projects() }
     fn rooms(&self, project: &str) -> Vec<String> { self.rooms_of(project) }
@@ -542,7 +567,42 @@ impl SharedHome for SharedRooms {
     }
 }
 
+// A healthy follower checks hourly. Allow ten minutes for scheduling and network delays.
+const POLL_LIFE: std::time::Duration = std::time::Duration::from_secs(70 * 60);
+
 impl SharedRooms {
+    /// Unknown includes old clients, limited grants and machines we cannot identify.
+    /// The final preflight already holds book -> project; do not relock either here.
+    /// -> each Fleet that is not ready, and the line that says what is so of it.
+    pub fn move_unready(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let root = &self.store.global_dir;
+        let book = fleets::fleets_book_path(root);
+        let stamp = || fs::symlink_metadata(&book).ok().map(|m| FileStamp::of(&m));
+        let before = stamp();
+        let admissions = fleets::move_peers(root, project).map_err(ChatError::InvalidInput)?;
+        if before != stamp() { return Err(ChatError::InvalidInput("admissions changed during move preflight".into())); }
+        let clock = crate::ownerclock::OwnerClock::of(&self.store.settings());
+        let mut tracker = self.change_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(admissions.into_iter().filter_map(|(peer, machine, full)| {
+            if peer.id == LOCAL_FLEET_ID { return None; }
+            let id = peer.id.clone();
+            let line = match tracker.polls.get_mut(&(project.to_owned(), id.clone())) {
+                None => format!("older Fleet, or one that has not asked yet: {id} (a newer one asks within the hour)"),
+                Some(poll) => {
+                    poll.void |= poll.peer != peer || poll.seen.replace(machine.clone()).is_some_and(|was| was != machine);
+                    match &poll.machine {
+                        None => format!("older Fleet: {id}"),
+                        Some(_) if poll.void || poll.at.elapsed() >= POLL_LIFE => format!("{id} has not asked since {}, it asks again within the hour", clock.when_epoch(poll.secs)),
+                        Some(asked) if machine.as_ref() != Some(asked) => format!("{id} asks from another computer than the one admitted here"),
+                        Some(_) if !full => format!("older Fleet: {id}"),
+                        Some(_) => return None,
+                    }
+                }
+            };
+            Some((id, line))
+        }).collect())
+    }
+
     /// Return the ONE process-wide `Arc<SharedRooms>` for `store`'s chat folder. Creates zero
     /// files and takes zero disk locks; `chat.shared_rooms` is read live on every call.
     pub fn for_store(store: &ChatStore) -> Arc<Self> {
@@ -760,7 +820,7 @@ impl SharedRooms {
         omit_deleted: bool,
     ) -> Arc<crate::rows::Checked> {
         let path = self.room_file(project, room);
-        let raw = crate::rows::read_checked_path(&self.store, &path);
+        let raw = crate::rows::read_checked_path_render(&self.store, &path);
         let mut parsed: Vec<Option<Entry>> = Vec::with_capacity(raw.rows.len());
         let mut looks: BTreeMap<u64, Look> = BTreeMap::new();
         for row in &raw.rows {
@@ -837,7 +897,7 @@ impl SharedRooms {
     /// Resolve a Fleet row id to its shared-room `Entry.id` (`e<n>-...`) for `Post::Message.reply_to`.
     fn resolve_parent_entry_id(&self, pid: &str, room: &str, reply_to: &str) -> Option<String> {
         if reply_to.starts_with('e') && reply_to.contains('-') { return Some(reply_to.to_owned()); }
-        let checked = crate::rows::read_checked_path(&self.store, &self.room_file(pid, room));
+        let checked = crate::rows::read_checked_path_render(&self.store, &self.room_file(pid, room));
         checked.rows.iter().rev().find_map(|row| {
             let rid = row.get("id").and_then(Value::as_str)?;
             if rid != reply_to { return None; }
@@ -1392,6 +1452,8 @@ impl SharedRooms {
         let state_changed = state_stamp != idx.state_stamp;
         if state_changed {
             idx.rest = state_doc.rest;
+            // Another process rewrote a file here. Device, inode and length may be the old ones again: a freed inode is soon reused.
+            if state_doc.blanked != idx.blanked { idx.reset_rows(); }
             (idx.project, idx.head, idx.floor, idx.looks, idx.read_up_to, idx.owner_tells, idx.owner_told, idx.blanked, idx.state_stamp) = (
                 state_doc.project,
                 state_doc.head,
@@ -1771,7 +1833,7 @@ fn scan_appended(file: &mut File, path: &Path, from: u64, to: u64, file_idx: u32
 const HOME_ID: &str = "fleet";
 
 /// Safe non-seat `from` label for unsigned door/remote rows so an outside caller named `"owner"`
-/// or `"fleet-demonc"` can never spoof a local seat to `fleet chat read` (contains `:`, forbidden in
+/// or `"fleet-demopc"` can never spoof a local seat to `fleet chat read` (contains `:`, forbidden in
 /// local seat tokens).
 fn door_row_from(entry: &Entry) -> String {
     match (&entry.origin.via, entry.origin.caller.as_deref()) {
@@ -1808,8 +1870,8 @@ pub(crate) struct Held {
     calls: Calls,
     /// Each agent's id and name.
     agents: Vec<(String, String)>,
-    /// The ids of the team and of its guests.
-    people: Vec<String>,
+    /// Team and guest ids, with the local name where the list knows one.
+    people: Vec<(String, String)>,
     /// What the owner is called here.
     owner: Vec<String>,
 }
@@ -1818,11 +1880,21 @@ impl Held {
     fn of(project: &Project, settings: &crate::settings::Settings) -> Held {
         let setup = &project.setup;
         let team = &setup.audience;
-        let people = team.owners.iter().chain(&team.members).chain(&team.viewers).chain(setup.guests.list.keys());
+        // The audience decides who is here. The list supplies names only for those ids, never extra recipients.
+        let names: HashMap<_, _> = Listed::standing(settings.lookup(people_list::KEY).as_ref()).into_iter().map(|one| (one.id, one.name)).collect();
+        let people: Vec<_> = team.owners.iter().chain(&team.members).chain(&team.viewers).chain(setup.guests.list.keys())
+            .map(|id| (id.clone(), names.get(id).unwrap_or(id).clone())).collect();
         let owner = crate::postop::owner_names(settings);
-        let mut calls = setup.calls();
+        // A visitor whose time is over hears nothing: its name calls who else bears it, and its own word is told back.
+        let now = now_ms();
+        let mut agents = setup.agents.list.clone();
+        agents.retain(|a| a.visit.as_ref().is_none_or(|v| now < v.until));
+        let mut calls = setup.calls_for(&agents);
         fleetd_room::leave_to_people(&mut calls, &owner);
-        Held { calls, agents: setup.agents.list.iter().map(|a| (a.id.clone(), a.name.clone())).collect(), people: people.cloned().collect(), owner }
+        for (id, name) in &people {
+            if id != name { fleetd_room::leave_to_people(&mut calls, std::slice::from_ref(name)); }
+        }
+        Held { calls, agents: agents.into_iter().map(|a| (a.id, a.name)).collect(), people, owner }
     }
 
     /// The names of `project` as they stand now, for the door to a post (`Poster::lead_addressee_refusal`); none while
@@ -1835,17 +1907,20 @@ impl Held {
     /// What to write after an @ for each of them.
     pub(crate) fn words(&self) -> Vec<String> {
         let agents = self.agents.iter().filter_map(|(id, name)| fleetd_room::call_word(&self.calls, id, name));
-        agents.map(str::to_owned).chain(self.people.iter().cloned()).map(|word| word.replace(' ', "-")).collect()
+        agents.chain(self.people.iter().map(|(_, name)| name.as_str())).map(|word| word.replace(' ', "-")).collect()
     }
 
     /// The id this word stands for: a person's before an agent's.
     pub(crate) fn stands_for(&self, word: &str) -> Option<String> {
         let asked = one_word(word);
-        if let Some(person) = self.people.iter().find(|id| one_word(id) == asked) {
-            return Some(person.clone());
+        if let Some((id, _)) = self.people.iter().find(|(id, _)| one_word(id) == asked) {
+            return Some(id.clone());
         }
         if self.owner.iter().any(|name| one_word(name) == asked) {
             return Some(OWNER.into());
+        }
+        if let Some((id, _)) = self.people.iter().find(|(_, name)| *name == asked) {
+            return Some(id.clone());
         }
         fleetd_room::called(&self.calls, &format!("@{word}")).pop()
     }
@@ -1859,7 +1934,7 @@ impl Held {
     /// words of a text; else they are ids already, where one stands so.
     fn mentions(&self, names: &[String], typed: bool) -> (Vec<String>, Vec<String>) {
         let (mut called, mut left) = (Vec::new(), Vec::new());
-        let is_id = |name: &String| self.people.contains(name) || self.agents.iter().any(|(id, _)| id == name);
+        let is_id = |name: &String| self.people.iter().chain(&self.agents).any(|(id, _)| id == name);
         for name in names {
             match if !typed && is_id(name) { Some(name.clone()) } else { self.stands_for(name) } {
                 None => left.push(name.clone()),
@@ -2011,6 +2086,77 @@ mod tests {
         fn set_shared(&self, pairs: &[&str]) { fs::write(self.0.join("settings.json"), json!({ SHARED_ROOMS_KEY: pairs }).to_string()).unwrap(); }
     }
     impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    /// danger: refusal: only the current admitted machine that polled for v1 can follow.
+    #[test]
+    fn move_readiness_requires_current_authenticated_poll() {
+        let scratch = Scratch::new("move-ready");
+        scratch.set_shared(&["alpha=acme", "beta=other"]);
+        let home = SharedRooms::open(&scratch.store()).unwrap();
+        let shared = fleets::Shared::new(home.clone(), &scratch.0);
+        let book = fleets::fleets_book_path(&scratch.0);
+        let machine = crypto::hex_encode(&crypto::ed25519_public_key(&[9; 32]));
+        let different = crypto::hex_encode(&crypto::ed25519_public_key(&[8; 32]));
+        let grant = |token: &[u8], key: &str| {
+            let entry = json!({"hash": crypto::sha256_hex(token), "machine": key});
+            let other = json!({"hash": crypto::sha256_hex(b"other"), "machine": key});
+            let bytes = json!({"peer":{"acme":entry,"other":other},"second":{"acme":other}}).to_string();
+            replace_atomic(&book, bytes.as_bytes(), ReplaceOptions { mode: 0o600 }).unwrap();
+        };
+        grant(b"first", &machine);
+        let peer = shared.fleet("first").unwrap().unwrap();
+        let poll = |header: &str| shared.move_poll(&peer, Some(header));
+        let ready = format!("1 {machine}");
+        let unknown = || assert_eq!(unready(&home, "acme"), ["peer", "second"]);
+        unknown();
+        shared.move_poll(&peer, None).unwrap();
+        poll(&format!("2 {machine}")).unwrap();
+        poll(&format!("1 {different}")).unwrap();
+        unknown();
+        assert!(poll(&ready).unwrap().is_none());
+        assert_eq!(unready(&home, "acme"), ["second"]);
+        assert_eq!(unready(&home, "other"), ["peer"]);
+        for poll in home.change_tracker.lock().unwrap().polls.values_mut() { poll.at -= POLL_LIFE; }
+        unknown();
+        poll(&ready).unwrap();
+        grant(b"first", &different);
+        unknown();
+        grant(b"first", &machine);
+        unknown();
+        poll(&ready).unwrap();
+        grant(b"next", &machine);
+        assert!(poll(&ready).is_err());
+        unknown();
+        fs::write(&book, b"broken").unwrap();
+        assert!(home.move_unready("acme").is_err());
+
+        // Over-voiding: one Fleet's change of the book voids only that Fleet's poll, not every Fleet's, and not the
+        // move for up to an hour.
+        {
+            let scratch = Scratch::new("move-ready-one");
+            scratch.set_shared(&["alpha=acme"]);
+            let home = SharedRooms::open(&scratch.store()).unwrap();
+            let shared = fleets::Shared::new(home.clone(), &scratch.0);
+            let machine = crypto::hex_encode(&crypto::ed25519_public_key(&[9; 32]));
+            let entry = |token: &[u8]| json!({"acme":{"hash": crypto::sha256_hex(token), "machine": machine}});
+            let book = |second: &[u8]| {
+                let bytes = json!({"peer": entry(b"first"), "second": entry(second)}).to_string();
+                replace_atomic(&fleets::fleets_book_path(&scratch.0), bytes.as_bytes(), ReplaceOptions { mode: 0o600 }).unwrap();
+            };
+            book(b"other");
+            for token in ["first", "other"] {
+                let fleet = shared.fleet(token).unwrap().unwrap();
+                shared.move_poll(&fleet, Some(&format!("1 {machine}"))).unwrap();
+            }
+            assert!(home.move_unready("acme").unwrap().is_empty());
+            book(b"next");
+            assert_eq!(unready(&home, "acme"), ["second"]);
+        }
+    }
+
+    fn unready(home: &SharedRooms, project: &str) -> Vec<String> {
+        home.move_unready(project).unwrap().into_iter().map(|(fleet, _)| fleet).collect()
+    }
 
     fn owner_says(room: &str, req_id: &str, post: Post) -> Request {
         Request {
@@ -2288,17 +2434,17 @@ mod tests {
         let (state, detail) = store.verify_row_value(&val, &store.load_keyring(), &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(state, crate::store::STATE_VERIFIED, "{detail:?}");
 
-        // Fault 6: remote door row from an outside Fleet agent named "fleet-demonc" stores non-seat `from`!
+        // Fault 6: remote door row from an outside Fleet agent named "fleet-demopc" stores non-seat `from`!
         let add_partner = Request {
             caller: fleets::owner("owner".into()),
-            op: Op::Setup(NewSetup { agents: Some(Part { version: now_ms() + 10, list: vec![Agent { id: "fleet-demonc".into(), name: "Remote Neon".into(), fleet_id: "partner".into(), runs_on: Some("partner".into()), paid_by: None, reads_answers: false, visit: None }] }), reason: Some("admit partner".into()), ..NewSetup::default() }),
+            op: Op::Setup(NewSetup { agents: Some(Part { version: now_ms() + 10, list: vec![Agent { id: "fleet-demopc".into(), name: "Remote Neon".into(), fleet_id: "partner".into(), runs_on: Some("partner".into()), paid_by: None, reads_answers: false, visit: None }] }), reason: Some("admit partner".into()), ..NewSetup::default() }),
             now: now_ms(),
             fresh: fresh_hex(8),
         };
         assert!(matches!(home.ask("acme", &add_partner).unwrap(), Reply::New(_)));
         let remote_post = Request {
             caller: Caller { id: "partner".into(), name: "partner".into(), sort: Sort::Fleet, by: By::Key, via: Via::Fleet, caller: Some("partner".into()), visit: None },
-            op: Op::Post { room: "alpha".into(), request_id: "rem-1".into(), post: Post::Message { body: "@alice hello from partner?".into(), mentions: Vec::new(), reply_to: None, thread: false, attachments: Vec::new(), meld: None, from: Speaker { work_id: None, agent_id: Some("fleet-demonc".into()) } }, mark: None },
+            op: Op::Post { room: "alpha".into(), request_id: "rem-1".into(), post: Post::Message { body: "@alice hello from partner?".into(), mentions: Vec::new(), reply_to: None, thread: false, attachments: Vec::new(), meld: None, from: Speaker { work_id: None, agent_id: Some("fleet-demopc".into()) } }, mark: None },
             now: now_ms(),
             fresh: fresh_hex(8),
         };
@@ -2311,8 +2457,8 @@ mod tests {
             fresh: fresh_hex(8),
         };
         assert!(matches!(home.ask("acme", &spoof_del).unwrap(), Reply::Said(Answer::No(Refusal::NotFound))));
-        let mut question = owner_post("alpha", "ask", "@fleet-demonc how many?");
-        if let Op::Post { post: Post::Message { mentions, .. }, .. } = &mut question.op { mentions.push("fleet-demonc".into()); }
+        let mut question = owner_post("alpha", "ask", "@fleet-demopc how many?");
+        if let Op::Post { post: Post::Message { mentions, .. }, .. } = &mut question.op { mentions.push("fleet-demopc".into()); }
         let Reply::New(asked) = home.ask("acme", &question).unwrap() else { panic!("expected question") };
         let [fleetd_room::WorkItem::Queued { id, .. }] = asked.adds.work.as_slice() else { panic!("expected queued work") };
         let take = Post::Work { work_id: id.clone(), state: fleetd_room::WorkState::Accepted, body: None, reply_to: None };
@@ -2332,11 +2478,11 @@ mod tests {
         read_req.insert("last".into(), json!(10));
         let ans = crate::readop::read_answer(&reader, &read_req, false).unwrap();
         let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(lines.iter().any(|line| line.contains("fleet-demonc took it")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("fleet-demopc took it")), "{lines:?}");
         let remote_line = lines.iter().find(|l| l.contains("hello from partner")).expect("remote line printed");
         eprintln!("shared_rooms remote door read line: {remote_line}");
-        assert!(remote_line.contains("fleet:partner/fleet-demonc"), "remote row must not spoof local seat: {remote_line}");
-        assert!(!crate::names::is_seat_token("fleet:partner/fleet-demonc"));
+        assert!(remote_line.contains("fleet:partner/fleet-demopc"), "remote row must not spoof local seat: {remote_line}");
+        assert!(!crate::names::is_seat_token("fleet:partner/fleet-demopc"));
 
         // Unnumbered terminated row in shared room still refuses!
         let mut f = OpenOptions::new().append(true).open(home.room_file("acme", "alpha")).unwrap();
@@ -2449,6 +2595,31 @@ mod tests {
         assert!(!home.post_signed_row("acme", "alpha", &object(serde_json::to_value(&signed).unwrap()), &alice).unwrap().2);
         assert_eq!((stands("word-one"), stands("word-signed")), (Vec::new(), Vec::new()));
         assert_eq!(other.ask("acme", &owner_post("alpha", "m3", "the next")).map(|told| matches!(told, Reply::New(entry) if entry.n == 10)).unwrap(), true);
+    }
+
+    /// danger: lost-data: a room does not open any more in a process that knew its file before words were taken out of it twice.
+    #[test]
+    fn a_file_rewritten_twice_under_its_old_inode_is_read_from_the_front() {
+        let scratch = Scratch::new("twice");
+        scratch.set_shared(&["alpha=acme"]);
+        let store = scratch.store();
+        let of_another_process = || SharedRooms { store: store.clone(), change: AtomicU64::new(0), change_tracker: Mutex::new(ChangeTracker::default()), indexes: Mutex::new(HashMap::new()), on_owner_tell: Mutex::new(None) };
+        let (home, other) = (of_another_process(), of_another_process());
+        let post = |request: Request| match home.ask("acme", &request).unwrap() { Reply::New(entry) => entry, told => panic!("{told:?}") };
+        let words = |home: &SharedRooms| {
+            let asked = Request { caller: fleets::owner("owner".into()), op: Op::Page { room: Some("alpha".into()), feed: false, page: Default::default() }, now: now_ms(), fresh: fresh_hex(8) };
+            match home.ask("acme", &asked).unwrap() { Reply::Said(Answer::Page(page)) => page.rows.into_iter().map(|row| row.said.body).collect::<Vec<_>>(), told => panic!("{told:?}") }
+        };
+        let gone = ["m1", "m2"].map(|id| post(owner_post("alpha", id, "taken away")).id);
+        assert_eq!(words(&other).len(), 2);
+        // ext4 gives a freed inode to the next new file, so the second rewrite has the first one's again. Held here, for any disk.
+        let (file, held) = (home.room_file("acme", "alpha"), scratch.0.join("held"));
+        fs::hard_link(&file, &held).unwrap();
+        for target in gone { post(owner_says("alpha", &format!("d-{target}"), Post::Delete { target, from: Speaker::default() })); }
+        for id in ["m3", "m4", "m5"] { post(owner_post("alpha", id, &"stands ".repeat(80))); }
+        fs::write(&held, fs::read(&file).unwrap()).unwrap();
+        fs::rename(&held, &file).unwrap();
+        assert_eq!(words(&other), words(&of_another_process()));
     }
 
     /// danger: login: a joined Fleet that said yes to this home's computer takes what another key, or nobody, signed.

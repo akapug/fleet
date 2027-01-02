@@ -299,7 +299,7 @@ mod tests {
                    "timestamp": "2026-12-10T00:00:03Z", "message": {"role": "user", "content": "second owner ask"}}),
         ];
         std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-        let knobs = fold::FoldKnobs { recipe: Some(RECIPE.to_owned()), ..fold::FoldKnobs::bound(650_000) };
+        let knobs = fold::FoldKnobs { recipe: Some(RECIPE.to_owned()), ..fold::FoldKnobs { bound: 650_000, ..Default::default() } };
         let inputs = crate::foldnotice::Inputs {
             src: String::new(), cut: String::new(), new_id: "new-fold".to_owned(), made_at: "2026-12-10T01:00:00Z".to_owned(),
             stats: Default::default(), walk: Value::Null, est: 0, real: 0, src_chars: 0, fold_chars: 0,
@@ -339,11 +339,14 @@ mod tests {
         let knobs = |recipe: Option<&str>| fold::FoldKnobs {
             recipe: recipe.map(str::to_owned),
             source_tail_bytes: tail,
-            ..fold::FoldKnobs::bound(650_000)
+            ..fold::FoldKnobs { bound: 650_000, ..Default::default() }
         };
         for (name, recipe) in [("legacy", None), ("fresh", Some(RECIPE))] {
             let made = crate::foldprocess::fold_source(&path, None, inputs(), "m", "2026-12-26T00:00:00Z", &knobs(recipe), false, None)
-                .unwrap_or_else(|e| panic!("{name} fold refused: {}", e.why()));
+                .unwrap_or_else(|e| match e {
+                    crate::foldprocess::Refused::Why(w) => panic!("{name} fold refused: {w}"),
+                    other => panic!("{name} fold refused unexpectedly: {other:?}"),
+                });
             let chars: i64 = made.records.iter().map(|d| fold::sent_chars(d) as i64).sum();
             let assistants = made
                 .records

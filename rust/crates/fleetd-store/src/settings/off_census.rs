@@ -112,32 +112,41 @@ pub struct CensusReading {
     /// Only an observed on value can discharge a page; absence from readiness is not evidence.
     pub live: Vec<(String, String, Option<String>)>,
     pub overdue: Vec<CensusRow>,
-    pub engine: Vec<EngineOff>,
+    pub asks: Vec<OffAsk>,
     pub source: String,
     pub tree: String,
 }
 
-/// One optional number of the landing engine's own file that a project leaves out or has at 0. `since` is the first
-/// look that saw it off, in epoch seconds; `why` is what the project's file says of it, `None` when it says nothing;
-/// `overdue` is true when it has stood off for [`ENGINE_OFF_OVERDUE_S`] or more with no reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineOff {
-    pub project: String,
+pub struct OffAsk {
+    pub product: String,
     pub key: String,
+    pub flip_row: String,
     pub since: i64,
-    pub why: Option<String>,
-    pub overdue: bool,
+    pub owner_press: bool,
+    pub kind: String,
 }
 
-pub const ENGINE_OFF_OVERDUE_S: f64 = 6.0 * 3600.0;
+pub const OFF_ASK_S: f64 = 6.0 * 3600.0;
 
-/// Judge each engine number's overdue: it stands overdue when it has been off [`ENGINE_OFF_OVERDUE_S`] or more and
-/// the project says nothing of it in its file. Pure: the readings in, the rows out with `overdue` set.
-pub fn judge_engine_off(mut rows: Vec<EngineOff>, now_s: f64) -> Vec<EngineOff> {
-    for row in &mut rows {
-        row.overdue = row.why.is_none() && (now_s - row.since as f64) >= ENGINE_OFF_OVERDUE_S;
-    }
+/// Judge which off keys stand past [`OFF_ASK_S`]: a key the front has seen off for six hours or more is asked about.
+/// Pure: the readings in, the rows out, nothing read or written.
+pub fn judge_off_asks(mut rows: Vec<OffAsk>, now_s: f64) -> Vec<OffAsk> {
+    rows.retain(|row| (now_s - row.since as f64) >= OFF_ASK_S);
     rows
+}
+
+pub fn owner_press(entry: &Value) -> bool {
+    if entry.get("off_class").and_then(Value::as_str) == Some("owner") {
+        return true;
+    }
+    let Some(because) = entry.get("off_because").and_then(Value::as_str) else { return false };
+    let because = because.to_ascii_lowercase();
+    const WORDS: [&str; 9] = [
+        "owner's word", "owner word", "his word", "his typed word", "owner's typed word", "owner's press", "his press",
+        "owner's own hand", "his own hand",
+    ];
+    WORDS.iter().any(|w| because.contains(w))
 }
 
 fn grandfathered_until(key: &str) -> Option<&'static str> {
@@ -335,6 +344,7 @@ pub fn evaluate_catalogs(
     let mut overdue = Vec::new();
     let mut readiness = Vec::new();
     let mut enabled = Vec::new();
+    let mut asks = Vec::new();
     for &(product, cat) in catalogs {
         for (key, entry) in &cat.keys {
             if !is_falsy(entry) {
@@ -403,6 +413,16 @@ pub fn evaluate_catalogs(
             } else if !matches!(off_class, "owner" | "site" | "superseded") {
                 record(None, ReadySince::Landing);
             }
+            if off == Some(true) && off_class == "deliberate" && valid_flip_row(flip_row) {
+                asks.push(OffAsk {
+                    product: product.to_owned(),
+                    key: key.clone(),
+                    flip_row: flip_row.to_owned(),
+                    since: now_s as i64,
+                    owner_press: owner_press(entry),
+                    kind: entry.get("type").and_then(Value::as_str).unwrap_or("").to_owned(),
+                });
+            }
             if site_host_value(entry) && until.is_empty() {
                 continue;
             }
@@ -430,7 +450,7 @@ pub fn evaluate_catalogs(
         readiness,
         live: enabled,
         overdue,
-        engine: Vec::new(),
+        asks,
         source: source.to_owned(),
         tree: tree.to_owned(),
     })
@@ -583,7 +603,6 @@ mod tests {
         assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, -1.0, "test", "a tree").is_err());
     }
 
-    // danger: false-green: the overdue switches go quiet on the box that builds fleet
     #[test]
     fn the_overdue_switches_are_the_debt_of_a_box_that_builds_fleet_alone() {
         let global = std::env::temp_dir().join(format!("off-census-whose-debt-{}", std::process::id()));
@@ -717,7 +736,6 @@ mod tests {
         );
     }
 
-    // danger: false-green: falsy-default SettingSpec or shipped catalog keys without not_a_switch or an off record silently raise settings debt overdue
     #[test]
     fn shipped_catalogs_have_no_unrecorded_default_off_switches() {
         let reading = evaluate_catalogs(

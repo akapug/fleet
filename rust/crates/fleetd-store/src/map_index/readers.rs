@@ -500,16 +500,15 @@ impl super::MapIndex {
             let g = relock(&self.commits.state);
             (g.held.clone(), g.why.clone(), g.as_of)
         };
-        let failed = why_map
+        let mut notes: Vec<String> = why_map
             .iter()
             .map(|(n, w)| format!("repo {n} UNKNOWN: {w}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+            .collect();
         if held.is_empty() {
-            if !failed.is_empty() {
+            if !notes.is_empty() {
                 return ReaderOutcome::Unready {
                     state: STATE_UNREADABLE,
-                    why: failed,
+                    why: notes.join("; "),
                 };
             }
             return ReaderOutcome::Ok {
@@ -522,6 +521,24 @@ impl super::MapIndex {
         }
         let floor = self.floor(terms);
         let (counts_opt, mut exact) = self.commits.words.counted(terms);
+        let mut capped_repos: Vec<&super::folds::RepoHeld> = held
+            .values()
+            .filter(|h| h.truncated && region.is_none_or(|reg| h.project.as_deref() == Some(reg)))
+            .collect();
+        capped_repos.sort_by(|a, b| a.name.cmp(&b.name));
+        for h in capped_repos {
+            exact = false;
+            let cap = h.window.1;
+            let note = match h.slots.iter().map(|(ts, _)| *ts).min() {
+                Some(oldest) => format!(
+                    "repo {} commits capped at {cap} (oldest indexed {}; older commits omitted)",
+                    h.name,
+                    format_ymd_utc(oldest)
+                ),
+                None => format!("repo {} commits capped at {cap} (older commits omitted)", h.name),
+            };
+            notes.push(note);
+        }
         let counts: HashMap<usize, usize> = match counts_opt {
             Some(c) => c,
             None => {
@@ -582,7 +599,7 @@ impl super::MapIndex {
             count: total,
             exact,
             as_of,
-            reason: if failed.is_empty() { None } else { Some(failed) },
+            reason: if notes.is_empty() { None } else { Some(notes.join("; ")) },
         }
     }
 

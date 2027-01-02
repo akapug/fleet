@@ -1812,19 +1812,19 @@ mod tests {
         assert_eq!(fs_settings.setting("seat.models_by_name"), crate::recipe::Lookup::Value(json!([])));
 
         fs::write(dir.join("settings.json"), "{bad").unwrap();
-        assert!(fs_settings.setting("seat.models_by_name").is_unreadable());
+        assert!(matches!(fs_settings.setting("seat.models_by_name"), crate::recipe::Lookup::Unreadable(_)));
 
         fs::write(dir.join("settings.json"), "[]").unwrap();
-        assert!(fs_settings.setting("seat.models_by_name").is_unreadable());
+        assert!(matches!(fs_settings.setting("seat.models_by_name"), crate::recipe::Lookup::Unreadable(_)));
 
         fs::write(dir.join("settings.json"), json!({"seat.models_by_name": 42}).to_string()).unwrap();
-        assert!(fs_settings.setting("seat.models_by_name").is_unreadable());
+        assert!(matches!(fs_settings.setting("seat.models_by_name"), crate::recipe::Lookup::Unreadable(_)));
 
         let target = dir.join("real.json");
         fs::write(&target, "{}").unwrap();
         fs::remove_file(dir.join("settings.json")).unwrap();
         std::os::unix::fs::symlink(&target, dir.join("settings.json")).unwrap();
-        assert!(fs_settings.setting("seat.models_by_name").is_unreadable());
+        assert!(matches!(fs_settings.setting("seat.models_by_name"), crate::recipe::Lookup::Unreadable(_)));
 
         let _ = fs::remove_dir_all(&dir);
     }

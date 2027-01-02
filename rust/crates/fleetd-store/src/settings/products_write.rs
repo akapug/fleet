@@ -595,7 +595,7 @@ impl Product {
                 return Err(WriteErr::Refused(why));
             }
             if !self.cat.is_project_scoped(canon) {
-                return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting")));
+                return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting: write it without --project")));
             }
         }
         admit(canon).map_err(WriteErr::AdmitDenied)?;
@@ -726,7 +726,7 @@ impl Product {
             None => None,
         };
         if opts.project.is_some() && !self.cat.is_project_scoped(canon) {
-            return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting")));
+            return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting: write it without --project")));
         }
         (admit.key)(canon).map_err(WriteErr::AdmitDenied)?;
 

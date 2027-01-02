@@ -32,12 +32,7 @@ pub struct Bars {
 
 /// Why the seat's session still works after its hook turn end at `ended`, or None when every signal holds still.
 /// `record` is the seat's record (config_home, session_pid and its identity, harness, proxy directory); `proc_root` is
-/// `/proc` (a test's fake tree).
-pub fn in_flight(global: &Path, proc_root: &Path, record: &Map<String, Value>, session: &str, ended: f64, now: f64, bars: Bars) -> Option<String> {
-    in_flight_with_counters(global, proc_root, record, session, ended, now, bars, None)
-}
-
-/// Same as [`in_flight`], reusing caller-loaded hook `counters` when already read so `hook_word`
+/// `/proc` (a test's fake tree). Reuses caller-loaded hook `counters` when already read so `hook_word`
 /// never reads and parses `counters.json` twice per idle seat.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn in_flight_with_counters(

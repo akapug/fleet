@@ -233,7 +233,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab work stash":                      serveWorkVerb("stash"),
 	"fab work gc":                         serveWorkVerb("gc"),
 	"fab work reap":                       serveWorkVerb("reap"),
-	"fab work repair-remote":              serveWorkVerb("repair-remote"),
 	"fab work":                            serveWorkBare,
 	"fab release":                         serveCLI("release"),
 	"fab release nightly status":          serveCLI("release", "nightly", "status"),
@@ -356,8 +355,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet handoff check":         serveCLI("handoff", "check"),
 	"fleet handoff recover":       serveCLI("handoff", "recover"),
 	"fleet now":                   serveCLI("now"),
-	"fleet now show":              serveCLI("now", "show"),
-	"fleet now capture":           serveCLI("now", "capture"),
 	"fleet now carry":             serveCLI("now", "carry"),
 	"fleet sessions":              serveCLI("sessions"),
 	"fleet sessions resume":       serveCLI("sessions", "resume"),
@@ -1133,9 +1130,6 @@ func runRouted(product string, args []string) {
 			followPin(release, table, product, args)
 			product = to
 		}
-		if product == "fleet" && len(args) > 2 && args[0] == "chat" && args[1] == "read" && rowID(args[2]) {
-			args = slices.Insert(slices.Clone(args), 2, "--id")
-		}
 	}
 	// A correction never runs its replacement or rewrites an existing alias. It adds only one teaching line, and only
 	// while the destination is registered in this actual release's route table. It is emitted BEFORE the retired-pointer
@@ -1778,8 +1772,11 @@ func serveChatWait(args []string, call routeCall) routeOutcome {
 	return servedBy(runChatWait)(args, call)
 }
 
+// Leave the front time to deliver the answer after its 15 s joined search budget.
+const joinedSearchPatience = 20 * time.Second
+
 // serveChatSearch serves `chat search [pattern] [--room R] [--seat S]
-// [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--no-discharge]`. Any other spelling (an
+// [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--meaning] [--no-discharge]`. Any other spelling (an
 // unknown flag, a flag with no value) is declined, and the front answers it with the usage.
 //
 // --until and --count are the daemon's: --until drops every row at or after that instant, and --count seat,day answers
@@ -1824,11 +1821,11 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 				return routeOutcome{}
 			}
 			limit = n
-		case "--full":
+		case "--full", "--meaning":
 			if joined {
 				return routeOutcome{}
 			}
-			fields["full"] = true
+			fields[strings.TrimPrefix(name, "--")] = true
 		case "--no-discharge":
 			// "Spend none of my rows": this search never discharges, so it already doesn't.
 			if joined {
@@ -1847,6 +1844,14 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 	} else if fields["room"] == nil && fields["seat"] == nil {
 		fmt.Fprintln(os.Stderr, "fleet chat search: no word to search for; give a pattern or use --room or --seat to list rows")
 		return routeOutcome{served: true, exit: 2}
+	}
+	// Only a qualified room with words can make a trip to another home. Use the
+	// parsed fields, not argv: a colon in the pattern does not opt into that trip.
+	room, _ := fields["room"].(string)
+	words, _ := fields["pattern"].(string)
+	if line, name, ok := strings.Cut(room, ":"); ok && strings.TrimSpace(line) != "" && strings.TrimSpace(name) != "" &&
+		strings.TrimSpace(words) != "" && fields["literal"] == nil && fields["seat"] == nil && fields["count"] == nil {
+		call.timeout = max(call.timeout, joinedSearchPatience)
 	}
 	resp, err := callOp(call.socket, "", call.timeout, proto.Request{Op: "chat.search", Fields: fields})
 	if err != nil {

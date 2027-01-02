@@ -216,11 +216,19 @@ pub fn publish(
                     None => format!("{}\n{all}", heard.older),
                 };
                 // The plugin shortens the long pastes of his older words (register.ts shortOldPastes), never of one still open.
-                let open: Vec<String> = crate::facts::ownerwords::shown_directives(global_dir, settings, now, seat, session);
+                let directives = crate::facts::ownerwords::shown_directives(global_dir, settings, now, seat, session);
                 let ids = super::render::CarryIds::of(&words);
-                let open: Vec<&str> = open.iter().map(|id| ids.shown(id)).collect();
+                let mut open = Vec::new();
+                let mut parts = String::new();
+                for (id, index) in &directives {
+                    let shown = ids.shown(id);
+                    open.push(shown);
+                    if !index.is_empty() {
+                        parts.push_str(&format!("Parts for {shown}: {index}\n"));
+                    }
+                }
                 let all = match (open.is_empty(), all.split_once(super::render::OWNER_HEAD)) {
-                    (false, Some((before, words))) => format!("{before}HIS OPEN DIRECTIVES among these words, by id: {}\n{}{words}", open.join(", "), super::render::OWNER_HEAD),
+                    (false, Some((before, words))) => format!("{before}HIS OPEN DIRECTIVES among these words, by id: {}\n{parts}{}{words}", open.join(", "), super::render::OWNER_HEAD),
                     _ => all,
                 };
                 let turn = HeadTurn::take();
@@ -229,10 +237,6 @@ pub fn publish(
                 match write_whole(&whole, &all) {
                     Ok(Some(wrote)) => {
                         out.wrote |= wrote;
-                        // An agent whose project is walled off sees its own part of the store alone.
-                        if let Some(part) = seat.map(|s| fleetd_seats::carry::boxed_dir(global_dir, s)).filter(|dir| dir.is_dir()) {
-                            let _ = write_whole(&part.join(whole.file_name().unwrap_or_default()), &all);
-                        }
                         super::lineage::note_heard(global_dir, session, seat, &heard);
                     }
                     // A staler cut than the one on disk, or one short of what it holds: nothing of it is written. A short

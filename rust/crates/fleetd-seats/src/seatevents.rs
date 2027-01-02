@@ -24,6 +24,7 @@ pub const PUSH_KIND: &str = "seat-stall";
 pub const STATE_NAME: &str = "seat-events.json";
 const V: u64 = 1;
 pub const KEEP_S: f64 = 7.0 * 86_400.0;
+pub const RESUME_S: f64 = 3600.0;
 
 /// One seat's state as the seat domain's one verdict reads it, with the facts this producer asks of it.
 #[derive(Clone, Debug, Default)]
@@ -72,6 +73,9 @@ pub trait Seams {
     fn tell_go_on(&self, _seat: &str) -> Result<bool, String> {
         Err("no pane host is bound on this front".into())
     }
+    fn resume(&self, _seat: &str) -> Result<bool, String> {
+        Err("no resume door is bound on this front".into())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +103,8 @@ pub struct Found {
     /// When a restart was asked for but never came back: its promise elapsed (TAKEN_BACK set) and the seat is still
     /// down. `None` when no restart was asked for, or when its promise still stands (then [`asked`] answers it).
     pub not_back: Option<String>,
+    /// The `saved` fact is exactly false (nothing saved to resume): the relaunch is a spawn, not a resume.
+    pub saved_false: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -111,6 +117,7 @@ pub struct Report {
     pub deaf: Vec<String>,
     pub disabled: Option<String>,
     pub freed: Vec<String>,
+    pub resumed: Vec<String>,
 }
 
 pub fn state_path(global_dir: &Path) -> PathBuf {
@@ -207,7 +214,7 @@ pub fn load(path: &Path) -> Map<String, Value> {
             m
         }
     };
-    for part in ["watching", "pushed", "down", "freed"] {
+    for part in ["watching", "pushed", "down", "freed", "resumed"] {
         if !doc.get(part).is_some_and(Value::is_object) {
             doc.insert(part.into(), json!({}));
         }
@@ -225,8 +232,9 @@ pub fn save(path: &Path, doc: &Map<String, Value>, now: f64) -> Result<(), Strin
     };
     let incidents = fresh(doc.get("incidents"), &|v| v.get("posted_at").and_then(num));
     let pushed = fresh(doc.get("pushed"), &|v| num(v));
+    let resumed = fresh(doc.get("resumed"), &|v| num(v));
     let clocks = |part: &str| -> Map<String, Value> { doc.get(part).and_then(Value::as_object).into_iter().flatten().filter(|(_, v)| num(v).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect() };
-    let out = json!({"v": V, "incidents": incidents, "pushed": pushed, "freed": clocks("freed"), "watching": clocks("watching"), "down": clocks("down")});
+    let out = json!({"v": V, "incidents": incidents, "pushed": pushed, "freed": clocks("freed"), "watching": clocks("watching"), "down": clocks("down"), "resumed": resumed});
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -295,7 +303,7 @@ impl<S: Seams> Owner<S> {
             let asked = (kind == crate::state::CRASHED).then(|| self.seams.restart_asked(&seat)).flatten();
             let not_back = asked.is_none().then(|| self.seams.restart_not_back(&seat)).flatten();
             let helper_titles = (kind == crate::state::CRASHED).then(|| self.seams.helper_titles(&seat)).flatten().unwrap_or_default();
-            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers, asked, not_back, helper_titles }, record));
+            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers, asked, not_back, helper_titles, saved_false: v.saved_false }, record));
         }
         watching.retain(|seat, _| deaf_now.contains(seat));
         down.retain(|episode, _| down_now.contains(episode));
@@ -322,10 +330,12 @@ impl<S: Seams> Owner<S> {
         let mut doc = load(&path);
         let watched_before = doc.get("watching").cloned().unwrap_or_else(|| json!({}));
         let down_before = doc.get("down").cloned().unwrap_or_else(|| json!({}));
+        let resumed_before = doc.get("resumed").cloned().unwrap_or_else(|| json!({}));
         let mut watching = doc.get("watching").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut down = doc.get("down").and_then(Value::as_object).cloned().unwrap_or_default();
         // The frees pressed, by incident key: a free is pressed once per incident, whether or not its row went in.
         let mut freed = doc.get("freed").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut resumed = doc.get("resumed").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut attempted = BTreeSet::new();
         let found = self.scan(now, cfg, &mut watching, &mut down);
         doc.insert("watching".into(), Value::Object(watching));
@@ -333,6 +343,34 @@ impl<S: Seams> Owner<S> {
         let mut report = Report::default();
         for f in &found {
             let key = incident_key(&f.seat, &f.since, &f.kind);
+            let mut resumed_here = false;
+            let mut resume_row: Option<String> = None;
+            let told = doc.get("incidents").and_then(|i| i.get(&key)).is_some();
+            if f.kind == crate::state::CRASHED && f.asked.is_none() && f.not_back.is_none() && !f.saved_false && f.lead.is_some() && !told {
+                let within_hour = resumed.get(&f.seat).and_then(Value::as_f64).is_some_and(|at| now - at < RESUME_S);
+                if !resumed.contains_key(&key) {
+                    // This incident has not been resumed before: run the resume once.
+                    if !within_hour && attempted.insert(format!("{}#resume", f.seat)) {
+                        resumed.insert(f.seat.clone(), json!(now));
+                        resumed.insert(key.clone(), json!(now));
+                        match self.seams.resume(&f.seat) {
+                            Ok(true) => {
+                                resumed_here = true;
+                                // The back stamp: this incident was brought back. A later pass that finds the seat
+                                // still Crashed on it says so once ([`RESUME_DOWN`]), under its own key.
+                                resumed.insert(format!("{key}#back"), json!(now));
+                                report.resumed.push(f.seat.clone());
+                            }
+                            Ok(false) => resume_row = Some(format!("the resume ran but {} is not back", f.seat)),
+                            Err(why) => resume_row = Some(format!("the resume did not run ({why})")),
+                        }
+                    } else if within_hour {
+                        // Crashed again within the hour of a resume: the resume did not cure it, so today's row goes out
+                        // with the words of the failure instead of running a second resume.
+                        resume_row = Some("the seat crashed again within the hour of its last resume".into());
+                    }
+                }
+            }
             let hung = f.kind == crate::state::STUCK && f.reason.contains(crate::gather::HUNG_REQUEST);
             let mut told = false;
             if hung && !freed.contains_key(&key) && attempted.insert(key.clone()) {
@@ -359,7 +397,12 @@ impl<S: Seams> Owner<S> {
             // A hung turn that was freed is never told as stuck, to its lead or to its owner: the relaunch a stuck row
             // offers is the wrong next step, and an owner who pressed it would relaunch a pane that is alive again.
             let freed_row = format!("SEAT FREED: {}'s turn was freed by the one Escape fleet pressed, told to go on, and its work is open again", f.seat);
-            let owner_row = if told { format!("@owner {freed_row}") } else { row_text(f, "owner") };
+            let fyi_row = if resumed_here {
+                Some(format!("@{} {}SEAT BACK: {} came back by itself; the resume fleet ran brought it up and its work is open again", f.lead.as_deref().unwrap_or("lead"), fleetd_infra::chat_lead::FYI_LEAD, f.seat))
+            } else {
+                None
+            };
+            let owner_row = if told { format!("@owner {freed_row}") } else if resumed_here { fyi_row.clone().unwrap_or_else(|| row_text(f, "owner")) } else { row_text(f, "owner") };
             let pushed = doc.get("pushed").and_then(|p| p.get(&key)).is_some();
             if OWNER_PAGED.contains(&f.kind.as_str()) && !pushed {
                 let title = if told { "seat freed" } else if f.kind == crate::state::STUCK && open_tool(&f.reason).is_some() { "seat arrested" } else if f.kind == crate::state::STUCK { "seat stuck" } else { "seat deaf in its turn" };
@@ -370,6 +413,31 @@ impl<S: Seams> Owner<S> {
                     report.paged.push(key.clone());
                 }
             }
+            if let Some(fyi) = &fyi_row {
+                if matches!(self.seams.post(&cfg.room, fyi, &key), Ok(true)) {
+                    if let Some(Value::Object(i)) = doc.get_mut("incidents") {
+                        i.insert(key.clone(), json!({"seat": f.seat, "since": f.since, "posted_at": now}));
+                    }
+                    report.posted.push(key.clone());
+                } else {
+                    report.owed.push(key.clone());
+                }
+                continue;
+            }
+            let down = format!("{key}#down");
+            let again = !resumed_here && resumed.contains_key(&format!("{key}#back")) && !resumed.contains_key(&down);
+            if again {
+                let lead = f.lead.as_deref().unwrap_or("lead");
+                let act = row_text(f, lead);
+                let (prefix, relaunch_tail) = act.rsplit_once("Relaunch: ").unwrap_or((act.as_str(), ""));
+                let row = format!("{prefix} {} was resumed but is still down. Relaunch: {relaunch_tail}", f.seat);
+                if matches!(self.seams.post(&cfg.room, &row, &down), Ok(true)) {
+                    resumed.insert(down, json!(now));
+                } else {
+                    report.owed.push(down);
+                    continue;
+                }
+            }
             if doc.get("incidents").and_then(|i| i.get(&key)).is_some() {
                 continue;
             }
@@ -377,7 +445,17 @@ impl<S: Seams> Owner<S> {
                 report.owed.push(key);
                 continue;
             };
-            let row = if told { format!("@{lead} {freed_row}") } else { row_text(f, lead) };
+            let row = if told {
+                format!("@{lead} {freed_row}")
+            } else if let Some(why) = resume_row {
+                // The resume did not run, ran but left the seat down, or was not run within the hour: today's [ACT]
+                // row with the words of the failure BEFORE the relaunch line, so the row still ends with the relaunch.
+                let act = row_text(f, lead);
+                let (prefix, relaunch_tail) = act.rsplit_once("Relaunch: ").unwrap_or((act.as_str(), ""));
+                format!("{prefix} {why}. Relaunch: {relaunch_tail}")
+            } else {
+                row_text(f, lead)
+            };
             if !matches!(self.seams.post(&cfg.room, &row, &key), Ok(true)) {
                 report.owed.push(key);
                 continue;
@@ -388,13 +466,14 @@ impl<S: Seams> Owner<S> {
             report.posted.push(key);
         }
         doc.insert("freed".into(), Value::Object(freed));
-        if !report.posted.is_empty() || !report.paged.is_empty() || !report.freed.is_empty() || doc.get("watching") != Some(&watched_before) || doc.get("down") != Some(&down_before) {
+        doc.insert("resumed".into(), Value::Object(resumed));
+        if !report.posted.is_empty() || !report.paged.is_empty() || !report.freed.is_empty() || !report.resumed.is_empty() || doc.get("watching") != Some(&watched_before) || doc.get("down") != Some(&down_before) || doc.get("resumed") != Some(&resumed_before) {
             save(&path, &doc, now)?;
         }
         self.passes += 1;
         for f in found {
             match f.kind.as_str() {
-                crate::state::CRASHED => report.crashed.push(f.seat),
+                crate::state::CRASHED if !report.resumed.contains(&f.seat) => report.crashed.push(f.seat),
                 crate::state::STUCK => report.stuck.push(f.seat),
                 _ => report.deaf.push(f.seat),
             }
@@ -427,10 +506,13 @@ mod tests {
         go_on: RefCell<Vec<String>>,
         /// The word tell_go_on answers; Ok(true) is the line typed, Ok(false) the box not empty.
         told: Result<bool, String>,
+        resumed: RefCell<Vec<String>>,
+        /// The word resume answers; Ok(true) is the seat back, Ok(false) attempted but not back, Err(why) a refusal.
+        resume: Result<bool, String>,
     }
 
     impl Default for Fake {
-        fn default() -> Self { Self { seats: BTreeMap::new(), lead: None, order: RefCell::new(None), posts: RefCell::new(Vec::new()), pushes: RefCell::new(Vec::new()), asked: BTreeMap::new(), not_back: BTreeMap::new(), titles: BTreeMap::new(), freed: RefCell::new(Vec::new()), free: Ok(true), go_on: RefCell::new(Vec::new()), told: Ok(true) } }
+        fn default() -> Self { Self { seats: BTreeMap::new(), lead: None, order: RefCell::new(None), posts: RefCell::new(Vec::new()), pushes: RefCell::new(Vec::new()), asked: BTreeMap::new(), not_back: BTreeMap::new(), titles: BTreeMap::new(), freed: RefCell::new(Vec::new()), free: Ok(true), go_on: RefCell::new(Vec::new()), told: Ok(true), resumed: RefCell::new(Vec::new()), resume: Ok(true) } }
     }
 
     impl Seams for &Fake {
@@ -447,6 +529,7 @@ mod tests {
         fn helper_titles(&self, seat: &str) -> Option<Vec<String>> { Some(self.titles.get(seat).cloned().unwrap_or_default()) }
         fn free(&self, seat: &str) -> Result<bool, String> { self.freed.borrow_mut().push(seat.into()); self.free.clone() }
         fn tell_go_on(&self, seat: &str) -> Result<bool, String> { self.go_on.borrow_mut().push(seat.into()); self.told.clone() }
+        fn resume(&self, seat: &str) -> Result<bool, String> { self.resumed.borrow_mut().push(seat.into()); self.resume.clone() }
     }
 
     fn dir() -> PathBuf {
@@ -459,7 +542,7 @@ mod tests {
     fn a_crash_is_posted_once_to_the_lead_and_an_unread_lead_leaves_it_owed() {
         let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
         let rec = json!({"project": "p", "ts": "2026-12-05T10:00:00Z"}).as_object().cloned().unwrap();
-        let mut fake = Fake { lead: None, ..Fake::default() };
+        let mut fake = Fake { lead: None, resume: Ok(false), ..Fake::default() };
         fake.seats.insert("s1".into(), (read, rec));
         let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
         let g = dir();
@@ -471,11 +554,38 @@ mod tests {
         assert_eq!(r.posted, vec!["s1@1970-01-01T00:16:40Z"]);
         let posts = fake.posts.borrow().clone();
         assert_eq!(posts[0].0, "seats");
-        assert_eq!(posts[0].1, "[ACT] @boss SEAT CRASHED: s1 is Crashed since 1970-01-01T00:16:40Z (its program is gone while it was expected to be awake). Relaunch: fleet seat resume s1");
+        assert!(posts[0].1.starts_with("[ACT] @boss SEAT CRASHED: s1"), "{:?}", posts[0]);
+        assert!(posts[0].1.contains("the resume ran but s1 is not back"), "{:?}", posts[0]);
         let r = Owner::new(&g, &fake).pass_once(1002.0, &cfg).unwrap();
         assert!(r.posted.is_empty() && r.crashed == vec!["s1"], "{r:?}");
         let off = Config { teammates: None, ..cfg };
         assert_eq!(Owner::new(&g, &fake).pass_once(1003.0, &off).unwrap().disabled.as_deref(), Some("alive.teammates is off"));
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_resumed_seat_that_is_still_down_gets_one_fyi_then_one_act() {
+        let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let fake = Fake { lead: Some("boss".into()), resume: Ok(true), ..Fake::default() };
+        let mut fake = Fake { seats: fake.seats, ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec));
+        fake.lead = Some("boss".into());
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
+        let g = dir();
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(r.resumed, vec!["s1".to_string()], "{r:?}");
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].1.contains("SEAT BACK: s1 came back by itself"), "{:?}", posts[0]);
+        // The seat is still Crashed on two later passes: one [ACT], then silence.
+        Owner::new(&g, &fake).pass_once(1001.0, &cfg).unwrap();
+        Owner::new(&g, &fake).pass_once(1002.0, &cfg).unwrap();
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[1].1.contains("s1 was resumed but is still down"), "{:?}", posts[1]);
+        assert!(posts[1].2.ends_with("#down"), "{:?}", posts[1]);
+        assert_eq!(*fake.resumed.borrow(), vec!["s1".to_string()], "{:?}", fake.resumed.borrow());
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -527,7 +637,7 @@ mod tests {
     fn a_crash_row_opens_with_act_and_names_the_helpers_and_a_restart_in_progress_says_nothing() {
         let read = SeatRead { state: "Crashed".into(), helpers: Some(2), saved_false: false, ..SeatRead::default() };
         let rec = json!({"project": "p"}).as_object().cloned().unwrap();
-        let mut fake = Fake { lead: Some("boss".into()), ..Fake::default() };
+        let mut fake = Fake { lead: Some("boss".into()), resume: Ok(false), ..Fake::default() };
         fake.seats.insert("s1".into(), (read, rec.clone()));
         fake.titles.insert("s1".into(), vec!["helper task/27815".into(), "helper task/24346".into()]);
         let cfg = Config { room: "seats".into(), deaf_turn_s: 1800.0, teammates: Some(true) };
@@ -589,7 +699,10 @@ mod tests {
         fake.seats.insert("s1".into(), (crashed, rec));
         let r = Owner::new(&g, &fake).pass_once(1900.0, &cfg).unwrap();
         assert_eq!(r.posted, vec!["s1@1970-01-01T00:31:40Z"], "a second crash is its own incident");
-        assert_eq!(fake.posts.borrow().len(), 2);
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        assert!(posts[1].1.contains("s1 was resumed but is still down"), "{:?}", posts[1]);
+        assert!(posts[1].2.ends_with("#down"), "{:?}", posts[1]);
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -599,7 +712,7 @@ mod tests {
     fn the_row_skips_the_dead_seat_and_a_dead_lead_and_is_owed_only_when_no_name_is_left() {
         let crashed = SeatRead { state: "Crashed".into(), ..SeatRead::default() };
         let rec = json!({"project": "p"}).as_object().cloned().unwrap();
-        let mut fake = Fake::default();
+        let mut fake = Fake { resume: Ok(false), ..Fake::default() };
         fake.seats.insert("lead1".into(), (crashed.clone(), rec.clone()));
         fake.seats.insert("w".into(), (crashed, rec));
         *fake.order.borrow_mut() = Some(vec!["lead1".into(), "integrator".into()]);
@@ -694,7 +807,7 @@ mod tests {
     #[test]
     fn no_row_advises_a_restart_while_helpers_of_the_seat_run() {
         for kind in [crate::state::STUCK, DEAF] {
-            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2), asked: None, not_back: None, helper_titles: Vec::new() };
+            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2), asked: None, not_back: None, helper_titles: Vec::new(), saved_false: false };
             let row = row_text(&f, "L");
             assert!(!row.contains("relaunch") && row.contains("2 helper(s) of it run") && row.contains("fleet seat where w"), "{row}");
             let unknown = Found { helpers: None, ..f };
@@ -705,12 +818,98 @@ mod tests {
 
     #[test]
     fn an_arrested_turn_names_the_one_thing_holding_it() {
-        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0), asked: None, not_back: None, helper_titles: Vec::new() };
+        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0), asked: None, not_back: None, helper_titles: Vec::new(), saved_false: false };
         assert_eq!(row_text(&f, "L"), "@L SEAT ARRESTED: d has had one open tool call: shell");
         assert_eq!(incident_key("d", &json!(5.0), "Stuck"), "d@5.0#Stuck");
     }
-}
 
+    #[test]
+    fn a_crashed_seat_is_resumed_once_and_told_as_back_by_itself() {
+        let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), resume: Ok(true), ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec));
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) };
+        let g = dir();
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(r.resumed, vec!["s1"], "{r:?}");
+        assert!(r.crashed.is_empty(), "a resumed seat is not crashed: {r:?}");
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].1.starts_with("@boss FYI, nothing to do: SEAT BACK: s1 came back by itself"), "{:?}", posts[0]);
+        assert!(!posts[0].1.contains("[ACT]"), "the resume ran, so no [ACT] row: {:?}", posts[0]);
+        // A second look within the hour posts nothing: the resume ran once, the incident is spent.
+        let r = Owner::new(&g, &fake).pass_once(1300.0, &cfg).unwrap();
+        assert!(r.posted.is_empty(), "the same episode posts once: {r:?}");
+        assert_eq!(fake.resumed.borrow().len(), 1, "the resume ran once: {:?}", fake.resumed.borrow());
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_resume_that_did_not_run_posts_the_act_row_with_the_failure_words() {
+        let read = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), resume: Err("the register did not read".into()), ..Fake::default() };
+        fake.seats.insert("s1".into(), (read, rec));
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) };
+        let g = dir();
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert!(r.resumed.is_empty(), "a resume that did not run is not a seat back: {r:?}");
+        assert_eq!(r.crashed, vec!["s1"], "{r:?}");
+        let posts = fake.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].1.starts_with("[ACT] @boss SEAT CRASHED: s1"), "{:?}", posts[0]);
+        assert!(posts[0].1.contains("the resume did not run (the register did not read)"), "{:?}", posts[0]);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_seat_that_crashes_again_within_the_hour_is_not_resumed_a_second_time() {
+        let crashed = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p", "ts": "2026-12-30T10:00:00Z"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), resume: Ok(true), ..Fake::default() };
+        fake.seats.insert("s1".into(), (crashed.clone(), rec.clone()));
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) };
+        let g = dir();
+        // First crash: resumed, FYI row.
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(r.resumed, vec!["s1"], "{r:?}");
+        // The seat comes back, then dies again within the hour of the first resume (1000 + 1800 = 2800 < 3600).
+        fake.seats.insert("s1".into(), (SeatRead { state: "Listening".into(), ..SeatRead::default() }, rec.clone()));
+        Owner::new(&g, &fake).pass_once(1600.0, &cfg).unwrap();
+        fake.seats.insert("s1".into(), (crashed, rec));
+        let r = Owner::new(&g, &fake).pass_once(2200.0, &cfg).unwrap();
+        assert!(r.resumed.is_empty(), "a seat crashed within the hour is not resumed again: {r:?}");
+        assert_eq!(fake.resumed.borrow().len(), 1, "the resume ran once, not twice: {:?}", fake.resumed.borrow());
+        let posts = fake.posts.borrow().clone();
+        // Two rows: the first FYI, then the [ACT] row with the hour-gate words.
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[1].1.contains("the seat crashed again within the hour of its last resume"), "{:?}", posts[1]);
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_seat_that_crashes_again_past_the_hour_is_resumed_a_second_time() {
+        let crashed = SeatRead { state: "Crashed".into(), saved_false: false, ..SeatRead::default() };
+        let rec = json!({"project": "p", "ts": "2026-12-30T10:00:00Z"}).as_object().cloned().unwrap();
+        let mut fake = Fake { lead: Some("boss".into()), resume: Ok(true), ..Fake::default() };
+        fake.seats.insert("s1".into(), (crashed.clone(), rec.clone()));
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) };
+        let g = dir();
+        // First crash at 1000: resumed.
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(r.resumed, vec!["s1"], "{r:?}");
+        // The seat comes back, then dies again PAST the hour (1000 + 3601 = 4601).
+        fake.seats.insert("s1".into(), (SeatRead { state: "Listening".into(), ..SeatRead::default() }, rec.clone()));
+        Owner::new(&g, &fake).pass_once(1600.0, &cfg).unwrap();
+        fake.seats.insert("s1".into(), (crashed, rec));
+        let r = Owner::new(&g, &fake).pass_once(4601.0, &cfg).unwrap();
+        assert_eq!(r.resumed, vec!["s1"], "a seat crashed past the hour is resumed again: {r:?}");
+        assert_eq!(fake.resumed.borrow().len(), 2, "the resume ran twice: {:?}", fake.resumed.borrow());
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+}
 #[cfg(test)]
 mod hardening_w3_tests {
     use super::*;

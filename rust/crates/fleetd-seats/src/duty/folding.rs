@@ -192,7 +192,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let beacon_patterns: Vec<String> = crate::fold::BEACON_PATTERNS_DEFAULT.iter().map(|s| (*s).to_owned()).collect();
     let journal_dir = match crate::host::Settings::words(&settings, crate::fold::JOURNAL_DIRS_SETTING) {
         Ok(dirs) => dirs.into_iter().next().map_or_else(String::new, |d| {
-            crate::home::expand_tilde(&d, std::path::Path::new(&std::env::var("HOME").unwrap_or_default())).to_string_lossy().into_owned()
+            fleetd_infra::fs::configwrite::expand_path(&d, Some(std::path::Path::new(&std::env::var("HOME").unwrap_or_default()))).to_string_lossy().into_owned()
         }),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
     };

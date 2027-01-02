@@ -715,12 +715,12 @@ mod tests {
     #[test]
     fn parked_x_honors_waiting_holds_lane() {
         let s = Settings::empty();
-        assert_eq!(parked_x(&s, Some("fleet-demovc-qwen-2"), Some("qwen4")), 2.0);
-        assert_eq!(parked_x(&s, Some("fleet-demodc-devin"), Some("devin")), 2.0);
+        assert_eq!(parked_x(&s, Some("fleet-demoxc-qwen-2"), Some("qwen4")), 2.0);
+        assert_eq!(parked_x(&s, Some("fleet-demofc-devin"), Some("devin")), 2.0);
         let holds = Settings::from_doc(serde_json::Map::from_iter([
             ("subagent_cap.waiting_holds_lane".into(), json!(true)),
         ]));
-        assert_eq!(parked_x(&holds, Some("fleet-demovc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&holds, Some("fleet-demoxc-qwen-2"), Some("qwen4")), 1.0);
     }
 
 }

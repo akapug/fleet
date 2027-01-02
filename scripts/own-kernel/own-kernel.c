@@ -3,6 +3,8 @@
  * The machine gets the processors and memory this process may use (its cgroup), and it ends with this process.
  * CMD's output, exit status and signals pass through; ended by signal N, the status is 128+N as in a shell.
  * What CMD listens on stays in the machine (inside.patch, which build puts into libkrun); its calls out go as the job's.
+ * A network namespace made in the machine does NOT cut those calls: its kernel hands them out below the namespace, so under
+ *     bwrap --unshare-net the internet still answers. To test a network wall: -n, and what must not be reached runs in here too.
  * -n: no network but the guest's own loopback. -r: CMD is root of the guest; what it writes to the system folders is thrown away at the end.
  *     With -r two of this computer's mounts may show the same file numbers, and find -xdev crosses from one to the other.
  * Inside a machine of own-kernel, CMD already has its own kernel and there is no second one: it runs in place, and one line on

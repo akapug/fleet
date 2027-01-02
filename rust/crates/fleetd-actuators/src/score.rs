@@ -676,7 +676,7 @@ pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<
 
 /// The costs read again after `old`, or None when `old` still stands ([`crate::work_cost::pass`]).
 fn costs(sources: &crate::work_cost::Sources, global_dir: &Path, old: &Value, setting: Setting, now: f64) -> Option<Value> {
-    let live = crate::work_cost::Live { sources, global_dir, speeds: &old["speeds"] };
+    let live = crate::work_cost::Live { sources, global_dir };
     let dials = crate::work_cost::Dials::of(setting);
     crate::work_cost::pass(old, &dials, now, &mut |from, to| live.facts(&dials, from, to, now))
 }

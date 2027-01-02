@@ -1,0 +1,7 @@
+#!/bin/bash
+# the agent program pi. It needs a sign-in, a key, or a model server that speaks its language
+set -euo pipefail
+check() { pi --version 2>&1; }
+[ "${1:-}" != --check ] || { check; exit; }
+npm install -g --no-fund --no-audit @earendil-works/pi-coding-agent
+check

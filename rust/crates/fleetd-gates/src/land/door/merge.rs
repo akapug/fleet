@@ -55,15 +55,6 @@ pub enum MergeOutcome {
     Refused(String),
 }
 
-impl MergeOutcome {
-    pub fn merged(&self) -> Option<&str> {
-        match self {
-            Self::Merged(content) => Some(content.as_str()),
-            Self::Pinned(_) | Self::Refused(_) => None,
-        }
-    }
-}
-
 /// Config-driven table mapping repo-relative paths to structured merge rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergePolicy {

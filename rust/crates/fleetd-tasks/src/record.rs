@@ -1,7 +1,7 @@
 
 use crate::fence::{self, Doc, Fence, Point};
 pub use crate::ledger::Row;
-use crate::ledger::{Fault, Ledger, Stand};
+use crate::ledger::{Fault, Ledger};
 use crate::settings::Settings;
 use fleetd_infra::intent::PRIORITIES;
 use fleetd_infra::crypto::Sha256Running;
@@ -10,7 +10,7 @@ use fleetd_infra::owner_wait::{self, Written};
 use fleetd_infra::peer::effective_uid as euid;
 use fleetd_infra::taskid::own_id;
 pub use fleetd_infra::taskid::{normalize_id, num_id, row_id};
-use fleetd_infra::checkpoint::{self, Cursor};
+use fleetd_infra::folds::{self, Keep};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -344,27 +344,15 @@ impl Fold {
     }
 }
 
-/// What a start goes on from instead of reading the record whole: the fold, where it stands in its ledger, and what it was
-/// made under. A row's folded words, owners and secrets are the ledger's own, so the file is as private as it is (0600).
-#[derive(Serialize, Deserialize)]
-struct Kept<F, S> {
-    code: String,
-    limits: Limits,
-    stand: S,
-    fold: F,
-}
-
 /// The digest of the program that folds a record: the whole text of each file with a part in it, and what it makes of
 /// [`SAMPLE`]. Another program's fold is not gone on from; the record is read whole. A file missing here shows at the next
-/// [`crate::union::Proof`], which folds the record again.
+/// [`folds::Proof`], which folds the record again.
 fn fold_code() -> &'static str {
     static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         fleetd_infra::crypto::digest_of_each([
-            include_str!("record.rs"), include_str!("handoff.rs"), include_str!("../../fleetd-infra/src/owner_wait.rs"),
-            include_str!("../../fleetd-infra/src/json.rs"), &sample_fold(),
-            // What a kept `Stand` is judged by (fleetd_infra::ledger), so its change names another file too.
-            include_str!("../../fleetd-infra/src/ledger.rs"), include_str!("../../fleetd-infra/src/fs/chain.rs"),
-            include_str!("../../fleetd-infra/src/crypto.rs"),
+            include_str!("record.rs"), include_str!("handoff.rs"), include_str!("../../fleetd-infra/src/owner_wait.rs"), &sample_fold(),
+            // What a kept fold and its place are judged by, so its change names another file too.
+            folds::code(),
         ])
     });
     &CODE
@@ -382,61 +370,18 @@ fn sample_fold() -> String {
 /// swept hand-off and its end, a placement, a report, a goal, both closes, rows no fold takes, and more history than fits.
 const SAMPLE: &str = include_str!("record_sample.jsonl");
 
-/// Where this program keeps the record's fold, beside the union's (`crate::union::checkpoint_path`). One file for
-/// each [`fold_code`]: the machine runs programs of several versions at once, and on one shared file each refused
-/// the others' fold, read the record whole and wrote over it in turn.
-pub(crate) fn checkpoint_path(root: &Path, ledger: &Path) -> PathBuf {
-    root.join(".state/folds").join(format!("{}-{}.ckpt", checkpoint_stem(ledger), &fold_code()[..12]))
-}
+/// Where this program keeps the record's fold, beside the union's (`crate::union::checkpoint_path`). A row's folded words,
+/// owners and secrets are the ledger's own, so the file is as private as it is (0600).
+pub(crate) fn checkpoint_path(root: &Path, ledger: &Path) -> PathBuf { folds::path(root, &checkpoint_stem(ledger), fold_code()) }
 
-fn checkpoint_stem(ledger: &Path) -> String {
-    let digest = fleetd_infra::crypto::sha256_hex(ledger.to_string_lossy().as_bytes());
-    format!("task-record-{}", &digest[..12])
-}
-
-/// How long the fold of a program nothing has saved for stays: a version still running saves its own far sooner.
-const OTHER_FOLD_KEPT: std::time::Duration = std::time::Duration::from_secs(86_400);
+fn checkpoint_stem(ledger: &Path) -> String { folds::stem("task-record", ledger) }
 
 /// How long a reader waits for the one that reads the record whole before it reads for itself (a whole read took 7 s).
 const WHOLE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Drop only stale versioned folds of this ledger. Never unlink a lock: even a waiter may have its inode open.
-pub(crate) fn sweep_other_folds(own: &Path, stem: &str) {
-    let prefix = format!("{stem}-");
-    let Some(entries) = own.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(code) = path.file_name().and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".ckpt")) else { continue };
-        if path == own || code.len() != 12 || !code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            continue;
-        }
-        let stale = || std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|age| age > OTHER_FOLD_KEPT);
-        if !stale() { continue; }
-        // Nonblocking exclusive on the existing turn only. A save may have replaced the file since the scan.
-        let Ok(_turn) = LockGuard::try_existing(&path.with_extension("lock")) else { continue };
-        if stale() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// The turn to read a ledger whole for `checkpoint`, held across programs, and whether it was waited for: no guard where
-/// no lock is had, and the reader reads anyway. A reader that waited and then finds nothing kept lets the turn go: the one
-/// before it could not save (an unread line, a fault), and readers in a queue would each only hold up the next.
+/// The turn to read the record or the union whole ([`folds::whole_read_turn`]).
 pub(crate) fn whole_read_turn(checkpoint: &Path) -> (Option<LockGuard>, bool) {
-    if checkpoint.parent().is_none_or(|dir| fleetd_infra::fs::create_private_dirs(dir).is_err()) { return (None, false); }
-    let lock = checkpoint.with_extension("lock");
-    match LockGuard::try_exclusive(&lock) {
-        Ok(turn) => (Some(turn), false),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            at(checkpoint, "waits");
-            let deadline = std::time::Instant::now() + WHOLE_READ_WAIT;
-            (LockGuard::exclusive_until(&lock, deadline, std::time::Duration::from_millis(50)).ok(), true)
-        }
-        Err(_) => (None, false),
-    }
+    folds::whole_read_turn(checkpoint, WHOLE_READ_WAIT, || at(checkpoint, "waits"))
 }
 
 /// Where a test watches a reader of one checkpoint go by: it `waits` for the turn, it `reads` the record whole.
@@ -450,29 +395,6 @@ fn at(_checkpoint: &Path, _step: &str) {
     {
         let watch = AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((_, seen)) = watch.filter(|(path, _)| path == _checkpoint) { seen(_step) }
-    }
-}
-
-/// A record's fold as [`Record::kept`] hands it out, to be written outside the record mutex.
-pub(crate) struct Keep {
-    ledger: PathBuf,
-    path: PathBuf,
-    cursor: Cursor,
-    payload: Vec<u8>,
-    at: (u64, u64),
-}
-
-impl Keep {
-    /// An independent save never waits for a reader or sweep. On contention leave the offset due for retry.
-    pub(crate) fn write(&self) -> Result<usize, String> {
-        let turn = LockGuard::try_exclusive(&self.path.with_extension("lock")).map_err(|e| format!("checkpoint turn: {e}"))?;
-        self.write_in_turn(&turn)
-    }
-
-    fn write_in_turn(&self, _turn: &LockGuard) -> Result<usize, String> {
-        let written = checkpoint::save(&self.path, "fleetd-tasks", std::slice::from_ref(&self.cursor), &self.payload)?;
-        sweep_other_folds(&self.path, &checkpoint_stem(&self.ledger));
-        Ok(written)
     }
 }
 
@@ -573,13 +495,10 @@ impl Record {
     }
 
     fn standing(root: &Path, path: &Path, settings: &Settings) -> Result<Record, String> {
-        let kept = checkpoint::load(&checkpoint_path(root, path))?;
-        let doc: Kept<Fold, Stand> = fleetd_infra::json::decode(&kept.payload).map_err(|e| format!("another shape: {e}"))?;
-        if doc.code != fold_code() { return Err("another program folded it".into()); }
-        if doc.limits != Self::limits_of(settings) { return Err("the history bounds changed".into()); }
-        let ledger = Ledger::open_standing(path.to_path_buf(), settings.ledger, doc.stand)?;
+        let (stand, fold) = folds::load::<Limits, Fold>(&checkpoint_path(root, path), fold_code(), &Self::limits_of(settings))?;
+        let ledger = Ledger::open_standing(path.to_path_buf(), settings.ledger, stand)?;
         let whole_s = ledger.whole().map_or(0.0, |w| w.took_s);
-        Self::over(root, path, settings.clone(), ledger, doc.fold, Ok(whole_s))
+        Self::over(root, path, settings.clone(), ledger, fold, Ok(whole_s))
     }
 
     fn limits_of(settings: &Settings) -> Limits { (settings.record_history_max_rows, settings.record_history_max_bytes) }
@@ -594,15 +513,10 @@ impl Record {
         // A record that never grew to one checkpoint's worth is read whole faster than one is kept.
         if self.ledger.offset() < self.settings.follow_fold_checkpoint_tail_bytes { return None; }
         self.refresh().ok()?;
-        let stand = self.ledger.stand().filter(|_| self.fold.unread == 0)?;
-        let path = self.ledger.path();
-        let cursor = Cursor {
-            path: path.to_string_lossy().into_owned(), identity: meta_id(path)?.to_vec(),
-            offset: stand.offset(), sha256: Some(self.ledger.digest_hex()),
-        };
-        let at = (stand.offset(), stand.whole().at);
-        let doc = Kept { code: fold_code().into(), limits: self.limits(), stand, fold: &self.fold };
-        Some(Keep { ledger: path.to_path_buf(), path: checkpoint_path(&self.root, path), cursor, payload: fleetd_infra::json::encode(&doc).ok()?, at })
+        if self.fold.unread > 0 { return None; }
+        let (path, stem) = (checkpoint_path(&self.root, self.ledger.path()), checkpoint_stem(self.ledger.path()));
+        let limits = self.limits();
+        Keep::of(&mut self.ledger, "fleetd-tasks", path, stem, fold_code(), limits, &self.fold)
     }
 
     /// Whether a fold of this record is on disk, as far as this one knows.
@@ -615,11 +529,11 @@ impl Record {
     }
 
     /// The ledger to read whole again beside this reader, once its last whole read is `limit` old.
-    pub(crate) fn aged(&self, limit: std::time::Duration) -> Option<crate::union::Proof> { crate::union::Proof::of(&self.ledger, limit) }
+    pub(crate) fn aged(&self, limit: std::time::Duration) -> Option<folds::Proof> { folds::Proof::of(&self.ledger, limit) }
 
     /// Read and fold it whole again with no lock held, then judge the record of `slot` by it: its proof is new, or, for one
     /// that does not prove or folds to other rows, it is let go. -> whether it was.
-    pub(crate) fn prove(slot: &std::sync::Mutex<Option<Record>>, proof: &crate::union::Proof, settings: &Settings) -> Result<bool, String> {
+    pub(crate) fn prove(slot: &std::sync::Mutex<Option<Record>>, proof: &folds::Proof, settings: &Settings) -> Result<bool, String> {
         let (mut fold, limits) = (Fold::default(), Self::limits_of(settings));
         let mut take = |row: Option<Row>, offset, size| fold.take(row, offset, size, limits);
         let again = proof.again(settings.ledger, &mut take)?;
@@ -632,7 +546,7 @@ impl Record {
                 record.ledger.proved_again(proof.key, whole);
                 return Ok(false);
             }
-            proof.say(crate::union::OTHER_FOLD);
+            proof.say(folds::OTHER_FOLD);
         }
         *held = None;
         Ok(true)
@@ -788,10 +702,20 @@ impl Record {
     }
 
     fn read_slots(&self, id: &str, slots: &[HistorySlot]) -> Result<Vec<Row>, String> {
+        Ok(self.read_whole(id, slots)?.iter().map(history_row).collect())
+    }
+
+    fn read_whole(&self, id: &str, slots: &[HistorySlot]) -> Result<Vec<Row>, String> {
         let spans: Vec<(u64, u32)> = slots.iter().map(|slot| (slot.offset, slot.len)).collect();
-        let rows = crate::ledger::rows_at(self.ledger.path(), &spans, id)
-            .map_err(|why| format!("{id}: history short ({} rows indexed): {why}", slots.len()))?;
-        Ok(rows.iter().map(history_row).collect())
+        crate::ledger::rows_at(self.ledger.path(), &spans, id)
+            .map_err(|why| format!("{id}: history short ({} rows indexed): {why}", slots.len()))
+    }
+
+    /// Every version of a record as it was written, oldest first. Err as [`Self::history`].
+    pub(crate) fn versions(&self, id: &str) -> Result<Vec<Row>, String> {
+        if self.fold.history_evicted.contains(id) { return Err(self.history_evicted_err(id)); }
+        let slots: Vec<HistorySlot> = self.fold.history.get(id).into_iter().flatten().copied().collect();
+        self.read_whole(id, &slots)
     }
 
     /// The record's history, oldest first, read on demand by byte offset from the ledger. Err: the id's
@@ -1325,15 +1249,15 @@ mod tests {
         let stem = checkpoint_stem(live.path());
         let other = keep.path.with_file_name(format!("{stem}-0123456789ab.ckpt"));
         let lock = other.with_extension("lock");
-        let old = std::time::SystemTime::now() - OTHER_FOLD_KEPT - std::time::Duration::from_secs(10);
+        let old = std::time::SystemTime::now() - folds::OTHER_FOLD_KEPT - std::time::Duration::from_secs(10);
         std::fs::File::create(&other).unwrap().set_modified(old).unwrap();
         let turn = LockGuard::try_exclusive(&lock).unwrap();
-        sweep_other_folds(&keep.path, &checkpoint_stem(live.path()));
+        folds::sweep_others(&keep.path, &checkpoint_stem(live.path()));
         assert!(other.exists() && turn.names(&lock).unwrap(), "sweep broke another writer's turn");
         assert!(LockGuard::try_exclusive(&lock).is_err());
         std::fs::write(&other, b"new fold").unwrap();
         drop(turn);
-        sweep_other_folds(&keep.path, &checkpoint_stem(live.path()));
+        folds::sweep_others(&keep.path, &checkpoint_stem(live.path()));
         assert_eq!(std::fs::read(&other).unwrap(), b"new fold");
         std::fs::File::open(&other).unwrap().set_modified(old).unwrap();
         let lookalike = keep.path.with_file_name(format!("{stem}-my-notes.ckpt"));
@@ -1362,8 +1286,17 @@ mod tests {
 
         // Every other hand, boot, age, bound or file is a whole read, and says why.
         let keep = stood.kept(true).unwrap();
-        let doc: Value = serde_json::from_slice(&keep.payload).unwrap();
-        let write = |doc: &Value| checkpoint::save(&ckpt, "t", &[], &serde_json::to_vec(doc).unwrap()).unwrap();
+        let end = keep.payload.iter().position(|b| *b == b'\n').unwrap();
+        let doc: Value = serde_json::from_slice(&keep.payload[..end]).unwrap();
+        let rows: Value = serde_json::from_slice(&keep.payload[end + 1..]).unwrap();
+        let save = |bytes: &[u8]| { fleetd_infra::checkpoint::save(&ckpt, "t", &[], bytes).unwrap(); };
+        // The two parts as they are given, and as their writer binds them.
+        let raw = |doc: &Value, rows: &Value| save(format!("{doc}\n{rows}").as_bytes());
+        let limits = Record::limits_of(&st);
+        let write = |doc: &Value, rows: &Value| match serde_json::from_value::<crate::ledger::Stand>(doc["stand"].clone()) {
+            Ok(stand) => save(&folds::payload(doc["code"].as_str().unwrap(), limits, stand, rows).unwrap()),
+            Err(_) => raw(doc, rows),
+        };
         for (at, value, why) in [
             ("/code", serde_json::json!("x"), "another program folded"), ("/stand/code", serde_json::json!("x"), "another program text"),
             ("/stand/boot", serde_json::json!("x"), "started again"), ("/stand/whole/at", serde_json::json!(1), "too old"),
@@ -1372,21 +1305,26 @@ mod tests {
         ] {
             let mut doc = doc.clone();
             *doc.pointer_mut(at).unwrap() = value;
-            write(&doc);
+            write(&doc, &rows);
             let got = open(&st).unwrap();
             assert!(got.stood.as_ref().is_err_and(|e| e.contains(why)), "{at}: {:?}", got.stood);
             assert_eq!(fold(&got), fold(&stood), "{at}");
         }
-        write(&doc);
+        // danger: lost-data: a place that proves, with rows that were not written down with it.
+        let mut others = rows.clone();
+        others["records"]["task/20"]["state"] = "done".into();
+        raw(&doc, &others);
+        assert!(open(&st).unwrap().stood.is_err_and(|e| e.contains("not those that were kept")));
+        write(&doc, &rows);
         assert!(open(&st).unwrap().stood.is_ok());
-        let rows = std::mem::replace(&mut st.record_history_max_rows, 3);
+        let max_rows = std::mem::replace(&mut st.record_history_max_rows, 3);
         assert!(open(&st).unwrap().stood.is_err_and(|e| e.contains("bounds")));
-        st.record_history_max_rows = rows;
+        st.record_history_max_rows = max_rows;
 
         // One byte of a row rewritten in place, the size as it was: the kept fold is not served over it, and the proof that
         // runs beside a reader finds it too.
         let path = stood.path().to_path_buf();
-        let proof = crate::union::Proof::of(&stood.ledger, std::time::Duration::ZERO).unwrap();
+        let proof = folds::Proof::of(&stood.ledger, std::time::Duration::ZERO).unwrap();
         let again = || Ledger::prove_again(&proof.path, st.ledger, proof.offset, &proof.digest, proof.key).unwrap();
         assert!(again().is_some());
         // Beside the work: a record whose proof is old is proved again and stays; one that no longer proves is let go with
@@ -1395,14 +1333,14 @@ mod tests {
         old.ledger.stand_for = std::time::Duration::from_millis(2);
         let folds = crate::Folds::default();
         let held = || folds.record.lock().unwrap().as_ref().map(|r| r.stood.is_ok());
-        write(&doc);
+        write(&doc, &rows);
         folds.with_record(&dir, st.clone(), |_| Ok(())).unwrap();
         folds.prove_aged(&dir, &old);
         assert!(held() == Some(true) && ckpt.exists());
         // A fold that says other than the program makes of the same rows, whatever the digest of its text says, is let go too.
-        let mut other = doc.clone();
-        other["fold"]["claimed_at"]["task/none"] = serde_json::json!(1.5);
-        write(&other);
+        let mut other = rows.clone();
+        other["claimed_at"]["task/none"] = serde_json::json!(1.5);
+        write(&doc, &other);
         *folds.record.lock().unwrap() = None;
         folds.with_record(&dir, st.clone(), |r| { assert!(r.stood.is_ok(), "{:?}", r.stood); Ok(()) }).unwrap();
         folds.prove_aged(&dir, &old);
@@ -1414,7 +1352,7 @@ mod tests {
         assert!(again().is_none());
         folds.prove_aged(&dir, &old);
         assert!(held().is_none() && !ckpt.exists());
-        write(&doc);
+        write(&doc, &rows);
         assert!(open(&st).is_err(), "a changed record is UNKNOWN, never the kept one");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1438,7 +1376,7 @@ mod tests {
         // Another version's fold, where the one shared file stood.
         let digest = fleetd_infra::crypto::sha256_hex(writer.path().to_string_lossy().as_bytes());
         let shared = dir.join(".state/folds").join(format!("task-record-{}.ckpt", &digest[..12]));
-        let another_version = || checkpoint::save(&shared, "t", &[], br#"{"code":"x","limits":[0,0],"stand":null,"fold":null}"#).unwrap();
+        let another_version = || fleetd_infra::checkpoint::save(&shared, "t", &[], br#"{"code":"x","limits":[0,0],"stand":null,"fold":null}"#).unwrap();
         another_version();
         drop(writer);
 

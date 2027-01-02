@@ -80,15 +80,16 @@ pub fn display_note(row: &Row) -> String {
 /// his, and an answer finds it by the row.
 pub(crate) fn way_back(row: &Row) -> Option<String> {
     let lane = row.get("foreign")?.get("channel")?.as_str()?;
-    // Such a row opens a turn whose fence reads the text of `fleet chat reply` in quotes alone (fleetd-hooks outside_turn.rs).
-    crate::store::is_person_lane(lane).then(|| answer_him(&field(row, "id", "ID"), false))
+    crate::store::is_person_lane(lane).then(|| answer_him(&field(row, "id", "ID")))
 }
 
-/// The command that answers row `id`, for the line that shows it. `any_words`: in the form that also takes an apostrophe.
-pub(crate) fn answer_him(id: &str, any_words: bool) -> String {
-    let id = launder(id);
-    if any_words { return format!("answer him with this command, your text on the next lines, EOF alone on the last: fleet chat reply {id} <<'EOF'"); }
-    format!("answer him with fleet chat reply {id} 'your answer'")
+/// Use the same literal reply header in the delivery, inbox and reminder.
+pub(crate) fn reply_header(id: &str) -> String {
+    format!("fleet chat reply {} <<'EOF'", launder(id))
+}
+
+pub(crate) fn answer_him(id: &str) -> String {
+    format!("answer him with this command, your text on the next lines, EOF alone on the last: {}", reply_header(id))
 }
 
 /// read.py foreign_note.
@@ -124,7 +125,7 @@ pub fn shared_note(row: &Row) -> String {
 pub const SHARED_NOTE: &str = " [in #";
 
 pub fn shown(settings: &Settings, row: &Row) -> String {
-    if !crate::members::let_in(settings, row) { return quoted(&crate::members::as_guest(row)); }
+    let row = &*crate::members::as_it_stands(settings, row);
     let text = quoted(row);
     // What the line of rooms writes under a member's question itself: here his words stand alone in the row, for people read it too.
     let calls = row.get("to").and_then(Value::as_array).is_some_and(|to| !to.is_empty());
@@ -509,36 +510,15 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     let n = idx.and_then(|i| i.replies.get(&tkey(m)).copied()).unwrap_or(0);
     let thread = if n > 0 { format!(" \u{21a9}{n}") } else { String::new() };
     let (own_name, own_text) = own.unzip();
-    let text = body.map(str::to_owned).or(own_text).unwrap_or_else(|| shown(&v.store.settings(), m));
-    let text = if text.is_empty() {
-        // Check if this is a Work/Accepted row with no body.
-        if let Some(rc) = m.get("rc").and_then(Value::as_object) {
-            if let Some(said) = rc.get("said").and_then(Value::as_object) {
-                let kind = said.get("kind").and_then(Value::as_str).unwrap_or("");
-                let state = said.get("state").and_then(Value::as_str).unwrap_or("");
-                if kind == "work" && state == "accepted" {
-                    // Print "taken by {actor.name}" like the console page does.
-                    if let Some(actor) = rc.get("actor").and_then(Value::as_object) {
-                        if let Some(name) = actor.get("name").and_then(Value::as_str) {
-                            format!("taken by {name}")
-                        } else {
-                            "taken".to_string()
-                        }
-                    } else {
-                        "taken".to_string()
-                    }
-                } else {
-                    text
-                }
-            } else {
-                text
-            }
-        } else {
-            text
+    let mut text = body.map(str::to_owned).or(own_text).unwrap_or_else(|| shown(&v.store.settings(), m));
+    if text.is_empty() {
+        if let Some(rc) = m.get("rc").filter(|rc| rc["said"]["kind"] == "work" && rc["said"]["state"] == "accepted") {
+            text = match rc["actor"]["name"].as_str() {
+                Some(name) => format!("taken by {name}"),
+                None => "taken".into(),
+            };
         }
-    } else {
-        text
-    };
+    }
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
     let base_from = helper_sender_label(m).or(own_name).unwrap_or_else(|| dsan_field(m, "from", "?"));
@@ -806,7 +786,7 @@ pub fn cut_line(
     Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&(body + &tail))), partial: true }
 }
 
-pub const SHORT_CHARS: usize = 160;
+pub const SHORT_CHARS: usize = 500;
 
 /// parts/short.py line: one message row folded onto one line and cut at SHORT_CHARS, or None when the row is no message or
 /// fits there, so it prints as a full read prints it. The cut line is Partial: no read delivers it.
@@ -857,7 +837,7 @@ pub fn live_room_state(store: &ChatStore, room: &str, rows_known: bool) -> (&'st
     if rows_known {
         return ("has", String::new());
     }
-    let got = crate::rows::read_checked(store, &slug(room));
+    let got = crate::rows::read_checked_render(store, &slug(room));
     if !got.rows.is_empty() {
         return ("has", String::new());
     }
@@ -1027,6 +1007,12 @@ mod tests {
         let v = Verifier::new(&store);
         // fmt() on the real row: the sentence stands under the name, not an empty line.
         let line = fmt(&row, &v, None, None);
+        assert_eq!(fmt(&row, &v, None, Some("preview")), line.replace("taken by guest-agent", "preview"));
+        let mut unnamed = row.clone();
+        unnamed.get_mut("rc").unwrap()["actor"]["name"] = Value::Null;
+        assert_eq!(fmt(&unnamed, &v, None, None), line.replace("taken by guest-agent", "taken"));
+        unnamed.get_mut("rc").unwrap()["said"]["state"] = Value::Null;
+        assert_eq!(fmt(&unnamed, &v, None, None), line.replace("taken by guest-agent", ""));
         std::fs::remove_dir_all(&dir).ok();
         assert!(line.contains("taken by guest-agent"), "fmt printed: {line}");
         assert!(!line.trim_end().ends_with(':'), "fmt printed an empty line under the name: {line}");

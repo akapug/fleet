@@ -642,7 +642,6 @@ fn measured_76_missing_measured_76_has_no_numeric_escape_across_ledger_reload() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// danger: stuck: a seat took the plan's count for its own, ran one helper of its ten and queued ready work for hours.
 #[test]
 fn a_seat_whose_own_word_stands_is_not_told_the_plans_lanes_as_its_own() {
     let root = scratch("t15438-width");

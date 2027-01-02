@@ -1721,7 +1721,12 @@ where
             };
             let newest = match crate::upgrades::observed_release(global, settings, dep, &get) {
                 Ok(Some(newest)) => newest,
-                Ok(None) => return refuse(format!("the row of {name} names no release source")),
+                // The program was found one step above: its row names no place to ask for a newer release, so there is
+                // nothing to fetch. Answer where it is and end well, rather than refuse a computer that has it.
+                Ok(None) => {
+                    let said = format!("{name} is installed at {}; its row names no place for newer releases, so there is nothing to fetch: use it", found.command.display());
+                    return CommandOutput::ok(said, json!({"name": name, "end": "nothing", "why": "its row names no place for newer releases"}));
+                }
                 Err(why) => return refuse(format!("the newest release of {name} is UNKNOWN: {why}")),
             };
             engine.unread(dep, None);

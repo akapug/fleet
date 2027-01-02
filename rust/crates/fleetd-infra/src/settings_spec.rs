@@ -52,15 +52,6 @@ pub enum SpecScope {
     Project,
 }
 
-impl SpecScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::Project => "project",
-        }
-    }
-}
-
 /// Type, bounds/choices, and shipped default for one setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpecKind {

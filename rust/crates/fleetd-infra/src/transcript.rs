@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Error, ErrorKind, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -412,7 +412,8 @@ fn tail_cache() -> &'static Mutex<TailCache> {
     })
 }
 
-fn tail_stat_ns(secs: i64, nsec: i64) -> Option<i64> {
+/// Seconds and nanoseconds to nanoseconds, or None on overflow.
+pub fn tail_stat_ns(secs: i64, nsec: i64) -> Option<i64> {
     secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
@@ -550,6 +551,72 @@ pub fn read_warm_suffix_with(
     idle: Option<Duration>,
 ) -> Option<TailRead> {
     read_warm(path, None, budget, verify_len, idle)
+}
+
+/// A `[start..end)` span of an append-only transcript the shared warm tail window vouches for: `gap()` bytes `[start..start+gap)` still to read from the file itself, then `warm()`'s bytes covering `[start+gap..end)`.
+pub struct WarmSpan {
+    tail: TailRead,
+    gap: u64,
+    lo: usize,
+    hi: usize,
+}
+
+impl WarmSpan {
+    /// Bytes `[start..start+gap)` the caller still reads itself (0 when the warm window reaches `start`).
+    pub fn gap(&self) -> u64 {
+        self.gap
+    }
+
+    /// The warm bytes for `[start + gap .. end)` — a subslice of the cache's window, no copy.
+    pub fn warm(&self) -> &[u8] {
+        &self.tail.as_slice()[self.lo..self.hi]
+    }
+}
+
+pub fn span_read<'a, R: Read + ?Sized>(file: &'a mut R, length: u64, span: Option<&'a WarmSpan>) -> impl Read + 'a {
+    let (read_len, warm) = match span {
+        Some(w) => (w.gap(), w.warm()),
+        None => (length, &[][..]),
+    };
+    (&mut *file).take(read_len).chain(Cursor::new(warm))
+}
+
+/// The warm half of [`read_warm_suffix_with`]'s window clipped to `[start..end)` of the file `id` names
+/// (dev, inode — the same check every tail reader makes). A read-only check: it holds the widest budget so
+/// touching it never evicts entries other callers parked under a larger one, and it prunes only at the
+/// shared idle default every infra reader falls back to. None when no warm window reaches the span —
+/// the caller then reads the file itself, exactly as before.
+pub fn warm_span(path: &Path, id: (u64, u64), start: u64, end: u64) -> Option<WarmSpan> {
+    if start >= end {
+        return None;
+    }
+    let tail = read_warm_suffix_with(
+        path,
+        MAX_HOLD_BYTES,
+        DEFAULT_VERIFY_BYTES,
+        Some(crate::filecache::DEFAULT_IDLE_TTL),
+    )?;
+    if (tail.dev, tail.ino) != id || tail.size < end || tail.file_start >= end {
+        return None;
+    }
+    let fs = tail.file_start;
+    let (gap, lo, hi) = if fs <= start {
+        (0u64, start - fs, end - fs)
+    } else {
+        (fs - start, 0u64, end - fs)
+    };
+    let (Ok(lo), Ok(hi)) = (usize::try_from(lo), usize::try_from(hi)) else {
+        return None;
+    };
+    if hi > tail.as_slice().len() {
+        return None;
+    }
+    Some(WarmSpan {
+        tail,
+        gap,
+        lo,
+        hi,
+    })
 }
 
 enum TailSource {
@@ -2464,7 +2531,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// danger: stuck: served_model re-reads 256 KiB per active seat on every transcript append across capacity-board and seat-facts, burning MB/s on active Claude sessions
     #[cfg(target_os = "linux")]
     #[test]
     fn served_model_appends_read_only_delta_and_drop_aged_out_models() {
@@ -2568,6 +2634,36 @@ mod tests {
         std::fs::write(&plain, vec![b'b'; 128 * 1024]).unwrap();
         let r2 = read_tail_with(&plain, 65_536, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, idle).unwrap();
         assert_eq!(r2.bytes.capacity(), 65_536);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn warm_span_covers_the_asked_span_from_the_warm_window() {
+        let (home, plain, _) = project("warm-span");
+        let body = rows(4_000);
+        std::fs::write(&plain, &body).unwrap();
+        let size = std::fs::metadata(&plain).unwrap().len();
+        let meta = std::fs::metadata(&plain).unwrap();
+        let id = (meta.dev(), meta.ino());
+        // Nothing warm yet: the caller reads the file itself.
+        assert!(warm_span(&plain, id, 0, size).is_none());
+        // Another reader holds the last 128 KiB.
+        read_tail_with(&plain, 128 << 10, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, None).unwrap();
+        let fs = size - (128 << 10);
+        // A span inside the window: no gap, warm bytes are the file's own.
+        let (start, end) = (size - 40_000, size - 1_000);
+        let span = warm_span(&plain, id, start, end).expect("span inside the window");
+        assert_eq!(span.gap(), 0);
+        assert_eq!(span.warm(), &body[start as usize..end as usize]);
+        // A span reaching before the window: the file's own `[start..fs)` is the gap, warm covers `[fs..end)`.
+        let start2 = fs - 10_000;
+        let span2 = warm_span(&plain, id, start2, end).expect("span past the window's start");
+        assert_eq!(span2.gap(), fs - start2);
+        assert_eq!(span2.warm(), &body[fs as usize..end as usize]);
+        // Past the window's end or the file's end, or another file's id: None.
+        assert!(warm_span(&plain, id, end, size + 1).is_none());
+        assert!(warm_span(&plain, (id.0, id.1 + 1), start, end).is_none());
+        assert!(warm_span(&plain, id, size, size).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

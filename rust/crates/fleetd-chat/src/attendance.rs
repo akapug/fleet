@@ -420,7 +420,6 @@ impl Attendance {
         self.write(&rows).is_ok()
     }
 
-    pub fn path(&self) -> std::path::PathBuf { self.store.chat_dir.join(".roster.json") }
 }
 
 /// Python's `str()` of a JSON number (`1800000000.0`, `5`).

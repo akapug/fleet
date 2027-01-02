@@ -110,7 +110,7 @@ pub struct Ctx<'a> {
     pub left: &'a dyn Fn() -> Result<BTreeSet<String>, String>,
     pub roster: &'a dyn Roster,
     /// The caller's longest jobs since a time: `(id, seconds, node)` (crate::seatwords::longest_seat_jobs).
-    pub longest_jobs: &'a dyn Fn(&str, f64) -> Vec<(String, f64, String)>,
+    pub longest_jobs: &'a dyn Fn(&str, f64) -> Option<Vec<(String, f64, String)>>,
     pub now: f64,
 }
 
@@ -374,13 +374,20 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
 /// How far back a complaint of a slow build looks for the job it means.
 const SLOW_JOB_LOOKBACK_S: f64 = 7200.0;
 
+const SLOW_JOB_MIN_S: f64 = 120.0;
+
 /// A `pain:slow-build` blocker that names no job gets the seat's longest ones of the last two hours, as many as the line holds.
-fn name_the_jobs(blocker: &mut String, jobs: impl FnOnce() -> Vec<(String, f64, String)>) {
+fn name_the_jobs(blocker: &mut String, jobs: impl FnOnce() -> Option<Vec<(String, f64, String)>>) {
     if !pains_of(blocker).iter().any(|p| p == "slow-build") || blocker.contains("job_") {
         return;
     }
+    // Jobs that did not read prove nothing: the words stay as they were said.
+    let Some(jobs) = jobs() else { return };
     let mut held = false;
-    for (id, secs, node) in jobs() {
+    for (id, secs, node) in jobs {
+        if secs < SLOW_JOB_MIN_S {
+            continue;
+        }
         let one = format!("{}{id} {:.0} min on {node}", if held { ", " } else { " (fab: " }, secs / 60.0);
         if blocker.chars().count() + one.chars().count() + 1 > LINE_MAX {
             break;
@@ -390,6 +397,15 @@ fn name_the_jobs(blocker: &mut String, jobs: impl FnOnce() -> Vec<(String, f64, 
     }
     if held {
         blocker.push(')');
+    } else {
+        // The tag goes, the words stay: a tag rings the keeper of slow builds, and here is none.
+        let words = |w: &str| if w.to_ascii_lowercase().contains("pain:slow-build") { "slow build".to_owned() } else { w.to_owned() };
+        *blocker = blocker.split_whitespace().map(words).collect::<Vec<_>>().join(" ");
+        // Keep the line's length limit: the fallback is added only while it fits, as the job names above do.
+        let none = " (fab: no job of yours over 2 min in the last 2 h)";
+        if blocker.chars().count() + none.chars().count() <= LINE_MAX {
+            blocker.push_str(none);
+        }
     }
 }
 
@@ -1414,7 +1430,6 @@ mod hardening_w2_tests {
         assert!(why.contains("2 names") && why.contains("-samefile") && !why.contains("retry the check-in"), "{why}");
     }
 
-    /// danger: false-green: a failed check-in file read cached as no reading hides an agent's check-in until the file changes
     #[test]
     fn rollup_caches_warm_history_and_seat_reads_and_invalidates_on_checkin() {
         let dir = std::env::temp_dir().join(format!("g5-mood-cache-{}", std::process::id()));

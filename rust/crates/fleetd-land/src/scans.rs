@@ -8,7 +8,7 @@
 use crate::kinds::{Answer, Check, Oid, Place, Proof};
 use crate::log::{Entry, Event, LandedRef};
 use crate::words::{self, PastScan};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// One that nobody asked about within this long of its landing row is not asked any more: before this look was here pushes
 /// came whose own tree has no such command yet. It is counted on the page.
@@ -16,6 +16,9 @@ const YOUNG_MS: u64 = 86_400_000;
 /// A red stands on the page for this long. The room has had its row, and nothing says when a key was changed.
 const RED_MS: u64 = 7 * 86_400_000;
 const NAMED_SINCE_MS: u64 = 1_798_696_800_000;
+
+/// So many of the newest passed looks are remembered until their commit lands. One forgotten is only asked again.
+const PASSED: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
@@ -34,6 +37,8 @@ pub struct Scans {
     begun: bool,
     /// By the row of its landing.
     past: BTreeMap<u64, (u64, LandedRef, bool, Said)>,
+    /// Commits whose look passed at their own place before their landing row: the door looked at the very commit that went in.
+    passed: VecDeque<Oid>,
 }
 
 impl Scans {
@@ -47,12 +52,24 @@ impl Scans {
                         && l.undoes.is_none()
                         && l.looked_at.is_none()
                         && l.waited.iter().any(|w| w.on == crate::kinds::WaitedOn::Swap);
-                    if came_past || swapped {
+                    if (came_past || swapped) && !self.passed.contains(&l.place.commit) {
                         self.past.extend(LandedRef::from_entry(e).map(|l| (e.seq, (e.at_ms, l, swapped, Said::Nothing))));
                     }
                 }
                 Event::Answered(p) if p.check == Check::Secrets => {
-                    let Some(said) = self.said(&p.place.commit) else { continue };
+                    let Some(said) = self.said(&p.place.commit) else {
+                        // The newest answer counts: a red after a pass takes the pass away.
+                        if p.answer == Answer::Failed {
+                            self.passed.retain(|c| *c != p.place.commit);
+                        }
+                        if p.answer == Answer::Passed {
+                            self.passed.push_back(p.place.commit.clone());
+                            if self.passed.len() > PASSED {
+                                self.passed.pop_front();
+                            }
+                        }
+                        continue;
+                    };
                     *said = match (&p.answer, &*said) {
                         (Answer::Passed, _) => Said::Clean,
                         (Answer::Failed, _) => Said::Red(e.at_ms, Box::new(p.clone()), None),
@@ -133,7 +150,7 @@ const PATHS: usize = 6;
 pub fn found(place: &Place, author: &str, paths: &[String], printed: Option<&str>, job: String) -> PastScan {
     let named: Vec<String> = paths.iter().filter(|p| printed.is_some_and(|text| names(text, p))).cloned().collect();
     let (files, sure) = if named.is_empty() { (paths, false) } else { (&named[..], true) };
-    PastScan { commit: place.commit.clone(), author: author.to_owned(), files: files.iter().take(PATHS).cloned().collect(), more: files.len().saturating_sub(PATHS), sure, job }
+    PastScan { commit: place.commit.clone(), author: author.to_owned(), files: files.iter().take(PATHS).cloned().collect(), more: files.len().saturating_sub(PATHS), sure, job, legs: printed.and_then(words::legs).unwrap_or_default() }
 }
 
 /// Whether the text names this path, and not a longer one that holds it.
@@ -169,7 +186,7 @@ mod tests {
         Place { commit: oid(c), tree: oid(c), parent: oid('f') }
     }
 
-    /// danger: false-green: a push past the door that nobody has looked at, or that gave no answer, reads as clean on the page
+    /// danger: reached-people: a push past the door that nobody has looked at, or that gave no answer, reads as clean on the page
     #[test]
     fn a_push_past_the_door_stays_on_the_page_until_its_look_has_passed() {
 
@@ -266,6 +283,10 @@ mod tests {
         check("a swap with no look beside a push past the door", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None), landed('c', oid('c').as_str(), vec![], None, None)], 2_000, true, "cb", &["put on a newer main after its scan"], &[]);
         // A swap whose look ran at the place it names: not owed.
         check("a swap that names where its look ran", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, Some('b'))], 2_000, true, "", &[], &["put on a newer main"]);
+        // A swap whose look had passed on the very commit that went in: not owed, whatever else it waited for.
+        check("a swap whose own commit had passed before it landed", vec![base.clone(), said('b', Answer::Passed), landed('b', "lane/x", vec![swap()], None, None)], 2_000, true, "", &[], &["put on a newer main"]);
+        // A swap whose own commit was red before it landed is no pass.
+        check("a swap whose own commit was red before", vec![base.clone(), said('b', Answer::Failed), landed('b', "lane/x", vec![swap()], None, None)], 2_000, true, "b", &["put on a newer main after its scan"], &[]);
         // A swap with no look at all: owed, and said in its own words.
         check("a swap with no look", vec![base.clone(), landed('b', "lane/x", vec![swap()], None, None)], 2_000, true, "b", &["put on a newer main after its scan"], &["came past the door"]);
         // A log in which no landing has named where its look ran: those from before the engines wrote that down are not owed, the first after it is.
@@ -288,5 +309,9 @@ mod tests {
         assert_eq!(files("in x/keys/a.env, and in web/bb").files, ["x/keys/a.env"]);
         assert_eq!(files("2 added lines look like a key").files, paths);
         assert!(!files("2 added lines look like a key").sure && files("+++ b/web/b").sure);
+        // "A key" is said of the leak scan, of a mix with it and of words nobody knows; not where only other legs refused.
+        for (printed, key) in [("failed checks: danger-tests", false), ("failed checks: danger-tests leak", true), ("failed checks: leak", true), ("who knows", true)] {
+            assert_eq!(files(printed).line().contains("A KEY MAY BE ON MAIN"), key, "{printed}");
+        }
     }
 }

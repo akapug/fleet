@@ -19,6 +19,7 @@ use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Mount};
 use fleetd_bones::seat_passes::ReserveParkState;
 use fleetd_bones::Bones;
+use fleetd_infra::transcript::tail_stat_ns as stat_ns;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -274,10 +275,6 @@ static MODES_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, ModesEntry>>> = OnceLock::n
 
 fn modes_cache() -> &'static Mutex<BTreeMap<PathBuf, ModesEntry>> {
     MODES_CACHE.get_or_init(Default::default)
-}
-
-fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
 fn is_settled(mtime_ns: Option<i64>, ctime_ns: Option<i64>) -> bool {

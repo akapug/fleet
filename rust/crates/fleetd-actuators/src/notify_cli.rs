@@ -1215,7 +1215,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    // danger: false-green: a filer believes a message went out when `notify.phone` is none and a topic is still set
+    // danger: reached-people: a filer believes a message went out when `notify.phone` is none and a topic is still set
     #[test]
     fn with_no_phone_chosen_the_sender_is_told_and_nothing_is_sent() {
         let global = std::env::temp_dir().join(format!("phone-none-{}", std::process::id()));
@@ -1232,7 +1232,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    // danger: false-green: a set topic that fails reads as not set up, and nobody learns the phone missed the page
+    // danger: reached-people: a set topic that fails reads as not set up, and nobody learns the phone missed the page
     #[test]
     fn a_push_with_no_way_to_reach_a_person_leaves_one_row_saying_so() {
         let global = std::env::temp_dir().join(format!("phone-unset-{}", std::process::id()));

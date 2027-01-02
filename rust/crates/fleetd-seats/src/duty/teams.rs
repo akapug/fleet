@@ -51,13 +51,6 @@ pub fn wish_of_seat(global: &Path, seat: &str) -> Option<String> {
     wish_of_record(global, &crate::carryoptin::record_of(None, global, seat)?)
 }
 
-/// [`wish_of_seat`], only where the wish was written after `since` (the owner's standing notice).
-pub fn wish_of_seat_after(global: &Path, seat: &str, since: i64) -> Option<String> {
-    let team = team_of_record(global, &crate::carryoptin::record_of(None, global, seat)?).ok().flatten()?;
-    team.wish().filter(|(_, _, at)| *at > since)?;
-    crate::team::wish_line(global, &team)
-}
-
 fn led_by(team: &crate::team::Team, seat: &str) -> bool {
     team.lead().is_some_and(|lead| lead.eq_ignore_ascii_case(seat))
 }

@@ -53,15 +53,15 @@ ring 0.17.14: Apache-2.0 AND ISC -> Apache-2.0 AND ISC
 rquickjs-sys 0.14.0: MIT -> MIT
 rusqlite 0.32.1: MIT -> MIT
 rustc_version 0.4.1: MIT OR Apache-2.0 -> MIT
-rustls 0.23.41: Apache-2.0 OR ISC OR MIT -> MIT
+rustls 0.23.46: Apache-2.0 OR ISC OR MIT -> MIT
 rustls-pki-types 1.14.1: MIT OR Apache-2.0 -> MIT
-rustls-webpki 0.103.13: ISC -> ISC
-ruzstd 0.8.3: MIT -> MIT
+rustls-webpki 0.103.16: ISC -> ISC
+ruzstd 0.9.1: MIT -> MIT
 semver 1.0.28: MIT OR Apache-2.0 -> MIT
 serde 1.0.228: MIT OR Apache-2.0 -> MIT
 serde_core 1.0.228: MIT OR Apache-2.0 -> MIT
 serde_derive 1.0.228: MIT OR Apache-2.0 -> MIT
-serde_json 1.0.154: MIT OR Apache-2.0 -> MIT
+serde_json 1.0.157: MIT OR Apache-2.0 -> MIT
 serde_spanned 0.6.9: MIT OR Apache-2.0 -> MIT
 sha2 0.10.9: MIT OR Apache-2.0 -> MIT
 sha3 0.10.9: MIT OR Apache-2.0 -> MIT
@@ -112,7 +112,7 @@ semver 1.0.28 (MIT)
 serde 1.0.228 (MIT)
 serde_core 1.0.228 (MIT)
 serde_derive 1.0.228 (MIT)
-serde_json 1.0.154 (MIT)
+serde_json 1.0.157 (MIT)
 syn 2.0.118 (MIT)
 unicode-ident 1.0.27 (MIT)
 wasi 0.11.1+wasi-snapshot-preview1 (MIT)
@@ -1816,7 +1816,7 @@ DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------
 
-rustls 0.23.41 (MIT)
+rustls 0.23.46 (MIT)
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -1876,7 +1876,7 @@ DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------
 
-rustls-webpki 0.103.13 (ISC)
+rustls-webpki 0.103.16 (ISC)
 
 Except as otherwise noted, this project is licensed under the following
 (ISC-style) terms:
@@ -1900,7 +1900,7 @@ third-party/chromium/LICENSE.
 
 ------------------------------------------------------------------------
 
-ruzstd 0.8.3 (MIT)
+ruzstd 0.9.1 (MIT)
 
 MIT License
 

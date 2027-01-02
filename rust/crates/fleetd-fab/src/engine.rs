@@ -46,7 +46,7 @@ mod admission_terms;
 mod booked_memory;
 mod booking_loan;
 mod fixed_booking;
-pub(crate) use booked_memory::OUTSIDE_MEM_KEY;
+pub(crate) use booked_memory::{OUTSIDE_FREE_KEY, OUTSIDE_MEM_KEY};
 pub(crate) use fixed_booking::{live_fixed_booking_cpus, shut_cpus, BOOK_HOLDS_KEY};
 mod idle_cap;
 pub(crate) mod idle_claims;
@@ -2232,6 +2232,7 @@ struct RunningChild {
     child: LocalProcess,
     pgid: u32,
     job_cgroup: Option<PathBuf>,
+    user_scope: bool,
     log_path: PathBuf,
     job_dir: PathBuf,
     scratch_dir: PathBuf,
@@ -2285,16 +2286,17 @@ fn cgroup_cpu_usec(cgroup: &Path) -> Option<u64> {
     Some(usec)
 }
 
+fn cgroup_member_pids(cg: &Path) -> Option<Vec<u32>> {
+    // fail-open-allow: a tearing-down cgroup's cgroup.procs may vanish mid-snapshot; fall back to /proc scan.
+    let text = fs::read_to_string(cg.join("cgroup.procs")).ok()?;
+    let mut pids: Vec<u32> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    Some(pids)
+}
+
 fn pgid_member_pids(pgid: u32, cgroup: Option<&Path>) -> Vec<u32> {
-    if let Some(cg) = cgroup {
-        // fail-open-allow: a tearing-down cgroup's cgroup.procs may vanish mid-snapshot; fall back to /proc scan.
-        if let Ok(text) = fs::read_to_string(cg.join("cgroup.procs")) {
-            let mut pids: Vec<u32> = text.split_whitespace().filter_map(|w| w.parse::<u32>().ok()).collect();
-            pids.sort_unstable();
-            pids.dedup();
-            return pids;
-        }
-    }
+    if let Some(pids) = cgroup.and_then(cgroup_member_pids) { return pids; }
     let mut pids = Vec::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
@@ -2317,12 +2319,20 @@ fn pgid_member_pids(pgid: u32, cgroup: Option<&Path>) -> Vec<u32> {
     pids
 }
 
-/// The attempt's CPU microseconds and whether they are its scope's whole-life cgroup counter (else its live process tree's).
-fn process_tree_cpu_usec(pgid: u32, cgroup: Option<&Path>) -> Option<(u64, bool)> {
-    if let Some(cg) = cgroup {
-        if let Some(usec) = cgroup_cpu_usec(cg) { return Some((usec, true)); }
+fn process_tree_pids(pgid: u32) -> Vec<u32> {
+    // A wrapper such as timeout may start a new group. Follow its workers too,
+    // counting each live PID once even when it also belongs to the original group.
+    let mut pids = pgid_member_pids(pgid, None);
+    let mut seen: BTreeSet<_> = pids.iter().copied().collect();
+    let mut next = 0;
+    while let Some(&pid) = pids.get(next) {
+        next += 1;
+        pids.extend(fleetd_infra::proc::direct_children(Path::new("/proc"), pid).into_iter().filter(|kid| seen.insert(*kid)));
     }
-    let pids = pgid_member_pids(pgid, None);
+    pids
+}
+
+fn process_tree_cpu_usec(pids: &[u32]) -> Option<u64> {
     let mut total_ticks = 0u64;
     let mut any = false;
     for pid in pids {
@@ -2339,7 +2349,7 @@ fn process_tree_cpu_usec(pgid: u32, cgroup: Option<&Path>) -> Option<(u64, bool)
             }
         }
     }
-    any.then(|| (total_ticks.saturating_mul((1_000_000.0 / PROC_TICKS_PER_S) as u64), false))
+    any.then(|| total_ticks.saturating_mul((1_000_000.0 / PROC_TICKS_PER_S) as u64))
 }
 
 /// What a job that serves until it is stopped writes to $FAB_JOB_SCRATCH/expect in place of minutes: the silence watch lets
@@ -3145,7 +3155,6 @@ impl LocalProcessExecutor {
                     oom: None, incremental: false, cargo: None, view: None,
                     pids_max: Some(node_runner::PidsMaxHit { limit: tasks_max, events }),
                     target_ram_full: None,
-                    hot_quota: None,
                     checkout_wrote_bytes: None,
                     fold_wrote_bytes: None,
                 });
@@ -3258,7 +3267,7 @@ impl Executor for LocalProcessExecutor {
         cmd.env_clear();
         for key in &self.env_allowlist {
             if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
+                cmd.env(key, if key == "PATH" { crate::programs::with_home_bins(val, std::env::var_os("HOME")) } else { val });
             }
         }
         if req.command.len() > 1 {
@@ -3456,6 +3465,7 @@ impl Executor for LocalProcessExecutor {
                     child: LocalProcess::Child(child),
                     pgid,
                     job_cgroup: job_cgroup.clone(),
+                    user_scope: keep.is_some(),
                     log_path: log_path.clone(),
                     job_dir: job_dir.clone(),
                     scratch_dir: scratch_dir.clone(),
@@ -3507,7 +3517,7 @@ impl Executor for LocalProcessExecutor {
         let cores = self.recovering.lock().map_err(|_| FabError::internal("executor lock poisoned"))?.remove(key)
             .unwrap_or_else(|| CoreReservation { pool: self.reserved_cores.clone(), cores: Vec::new() });
         self.active.lock().map_err(|_| FabError::internal("executor lock poisoned"))?.insert(key.clone(), RunningChild {
-            child: LocalProcess::Adopted(scope), pgid, job_cgroup: None, log_path: log_path.clone(), job_dir,
+            child: LocalProcess::Adopted(scope), pgid, job_cgroup: None, user_scope: true, log_path: log_path.clone(), job_dir,
             scratch_dir, cancelled: false, cores: req.cores,
         });
         confirmed();
@@ -3648,16 +3658,28 @@ impl Executor for LocalProcessExecutor {
         if self.launching.lock().is_ok_and(|l| l.contains_key(attempt_id)) {
             return AttemptSight::Launching;
         }
-        let Some((pgid, cg, log_path, scratch_dir)) = self.active.lock().ok().and_then(|guard| {
-            guard.get(attempt_id).map(|rc| (rc.pgid, rc.job_cgroup.clone(), rc.log_path.clone(), rc.scratch_dir.clone()))
+        let Some((pgid, cg, user_scope, log_path, scratch_dir)) = self.active.lock().ok().and_then(|guard| {
+            guard.get(attempt_id).map(|rc| (rc.pgid, rc.job_cgroup.clone(), rc.user_scope, rc.log_path.clone(), rc.scratch_dir.clone()))
         }) else { return AttemptSight::Unread };
         let log_bytes = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        let Some((cpu_usec, cpu_scope)) = process_tree_cpu_usec(pgid, cg.as_deref()) else { return AttemptSight::Unread };
+        // The manager owns this scope. Use it only for observation, never for control or diagnostics.
+        let scope = if user_scope { local_scope::cpu_dir(attempt_id) } else { None };
+        let group = cg.as_deref().or(scope.as_deref());
+        // Share one descendant snapshot when either scope file is missing. Do not
+        // walk /proc at all when both the CPU counter and membership are available.
+        let tree = std::cell::LazyCell::new(|| process_tree_pids(pgid));
+        let scope_cpu = group.and_then(cgroup_cpu_usec);
+        let cpu_scope = scope_cpu.is_some();
+        let Some(cpu_usec) = scope_cpu.or_else(|| process_tree_cpu_usec(&tree)) else { return AttemptSight::Unread };
         let expect = read_expect(&scratch_dir);
         let expect_min = expect.as_deref().and_then(|w| w.parse::<u64>().ok()).filter(|&m| m >= 1);
         let unmetered = if scratch_dir.join(crate::node_runner::DOCKER_WITNESS).exists() { vec!["docker".to_owned()] } else { Vec::new() };
-        let waiting_on = if expect.as_deref() == Some(EXPECT_SERVICE) { Some(EXPECT_SERVICE) }
-            else if waits_on_anothers_lock(&pgid_member_pids(pgid, cg.as_deref())) { Some("file-lock") } else { None };
+        let waiting_on = if expect.as_deref() == Some(EXPECT_SERVICE) {
+            Some(EXPECT_SERVICE)
+        } else {
+            let members = group.and_then(cgroup_member_pids).filter(|p| !p.is_empty());
+            waits_on_anothers_lock(members.as_deref().unwrap_or_else(|| &tree)).then_some("file-lock")
+        };
         AttemptSight::Seen(AttemptObservation { log_bytes, cpu_usec, cpu_scope, box_cpu_usec: None, box_written_bytes: BTreeMap::new(), expect_min, waiting_on: waiting_on.map(str::to_owned), unmetered, disk: None, write_io: None, tmp_bytes: None, mem_bytes: None, wrote: None })
     }
 
@@ -5719,6 +5741,49 @@ impl JobEngine {
             else { "Ask for one of these, or drop the requirement if the job does not need it. If you just installed it, ask again in a few seconds: the nodes are asked now." };
         let words = format!("{what}, so this job could never start: {}. {way}{}", held.join("; "), if said.is_empty() { String::new() } else { format!(" {said}") });
         Some((words, json!({ "requirement": nowhere.unwrap_or(first), "held": held, "said": said })))
+    }
+
+    fn keep_off_here_without_the_tool(&self, req: &mut SubmitRequest) -> Result<(), FabError> {
+        let Some(tool) = crate::programs::tool_not_here(&req.command, req.env.get("PATH").map(String::as_str), req.workdir.as_deref()) else { return Ok(()) };
+        let mut guard = self.lock_store()?;
+        let (here, other): (Vec<_>, Vec<_>) = self.takes_nodes(guard.snapshot(), req).filter(|n| !req.exclude_hosts.contains(&n.host))
+            .map(|n| (Self::node_is_local_cfg(&self.config, n), n.host.clone())).partition(|(local, _)| *local);
+        if here.is_empty() { return Ok(()); }
+        if other.is_empty() {
+            // `fab init-local` makes this computer the default executor, so a lent one counts only once the job names its kind.
+            let hard = req.pin_host.is_some() && self.pin_hard(req.strict, &req.extra);
+            let named = req.extra.get("executor").and_then(Value::as_str).is_some_and(|e| !e.is_empty());
+            let rust = matches!(tool, "cargo" | "rustc");
+            let mut reasons = Vec::new();
+            let takes = !hard && !named && guard.snapshot().nodes.values().any(|n| {
+                if n.executor.as_deref() != Some(crate::lent::EXECUTOR) || !Self::node_auto_place(n)
+                    || Self::node_is_local_cfg(&self.config, n) || req.exclude_hosts.contains(&n.host) { return false; }
+                let Some(row) = self.config.node_contact.lent(&n.host) else { return false };
+                if let Some(why) = crate::lent::refusal(&row, Some(&req.project),
+                    || rust && n.extra.contains_key(crate::probe::TOOLS_READ) && crate::lent::no_rust(n)) {
+                    reasons.push(why);
+                } else if n.status != NodeStatus::Online {
+                    reasons.push(format!("{} is {}", n.host, Self::status_word(n)));
+                } else { return true; }
+                false
+            });
+            if !takes {
+                let why = reasons.join("; ");
+                guard.snapshot_mut().nodes.values_mut().for_each(crate::probe::ask_tools_again);
+                let why = if why.is_empty() { why } else { format!(" ({why})") };
+                return Err(FabError::new(ErrorCode::PlacementUnsatisfiable, format!("{tool} is not on this computer, and no other computer takes this job{why}. Install {tool} here and ask again, or lend a computer that has it: fab node add --help")));
+            };
+            req.extra.insert("executor".to_owned(), json!(crate::lent::EXECUTOR));
+        }
+        drop(guard);
+        // takes_nodes gave a hard pin no other candidate. Only drop a preference we ourselves now exclude.
+        if req.pin_host.as_ref().is_some_and(|pin| here.iter().any(|(_, host)| host == pin)) {
+            req.pin_host = None;
+            req.strict = false;
+            req.extra.remove("strict_reason");
+        }
+        req.exclude_hosts.extend(here.into_iter().map(|(_, host)| host));
+        Ok(())
     }
 
     /// The nodes whose inventory judges this ask's requirements: a hard pin's node alone, else every node that takes unpinned
@@ -9457,18 +9522,20 @@ impl JobEngine {
         Some(grant_release::claim_decision(&state, readings, now_s, &policy))
     }
 
-    /// Run one full live scheduler tick: elastic grant-release round followed by queued dispatch.
-    pub fn tick(&self) -> Result<Value, FabError> {
-        let now_s = now_ms() as f64 / 1000.0;
-        Ok(json!({ "grant_moves": self.run_grant_release_round(now_s, now_s)?.len(), "dispatched": self.dispatch_queued()? }))
-    }
-
     /// The ceiling (DEFAULT_UNASKED_MAX_CORES) of a submit that names neither a least nor a most and is not p0. None: the ask
     /// takes the default most, because it named cores, is p0, or the ceiling stands at that default or above. A pin to this
     /// computer beside other boxes takes the lower `local_bound`, p0 too.
     fn unasked_ceiling(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> Option<u32> {
         if req.min_cores.is_some() || req.max_cores.is_some() { return None; }
         if let Some(local) = self.local_bound(snap, req) { return Some(local.cores); }
+        // On a shared four-thread local box leave the second slot usable. Bound the job itself
+        // so later grant rounds cannot grow it back over the other half. Never cap a remote job.
+        if let Some(jobs) = self.live_setting(snap, crate::this_computer::SETTING)
+            .and_then(|v| crate::this_computer::parse(v).ok().flatten()).and_then(|c| c.jobs)
+            .filter(|j| j.threads == 4 && j.at_once >= 2 && self.is_local_only_installation(snap, req))
+        {
+            return Some((jobs.threads / 2).min(self.config.default_max_cores));
+        }
         if crate::priority_class(&req.priority).is_ok_and(|p| p == "p0") { return None; }
         let ceiling = crate::DEFAULT_UNASKED_MAX_CORES;
         (ceiling < self.config.default_max_cores).then_some(ceiling)
@@ -9766,17 +9833,6 @@ impl JobEngine {
         }
         let spill = ScratchVolume::target_of_attempt(job, Some(&attempt_id));
         if spill.is_some() { env.insert(node_runner::INTERNAL_SCRATCH_VOLUME_ENV.to_owned(), node_runner::SCRATCH_VOLUME_OVERFLOW.to_owned()); }
-        let hot_quota_mode = crate::hot_quota::mode_for_host(self.live_setting(snap, crate::hot_quota::MODES_SETTING), &host);
-        if hot_quota_mode != crate::hot_quota::QuotaMode::Off && spill.is_none() {
-            let claim_bytes = job.scratch_bytes.max(scratch_ask);
-            let headroom = crate::hot_quota::headroom_gb(self.live_setting(snap, crate::hot_quota::HEADROOM_GB_SETTING));
-            let limit = crate::hot_quota::limit_bytes(claim_bytes, headroom);
-            let gid = snap.attempts.get(&attempt_id).and_then(Self::reserved_quota_gid)
-                .unwrap_or_else(|| Self::next_quota_gid(snap, &host, &attempt_id));
-            if let Some(word) = crate::hot_quota::hub_word(hot_quota_mode, gid, limit, claim_bytes) {
-                env.insert(crate::hot_quota::ENV.to_owned(), word);
-            }
-        }
         let cargo_target = match (CargoTarget::for_job(job), spill) {
             (CargoTarget::Warm { .. }, Some(SpillTarget::Cold)) => CargoTarget::Room,
             (target, _) => target,
@@ -9903,20 +9959,6 @@ impl JobEngine {
         }).cloned().collect()
     }
 
-    const QUOTA_GID: &str = "hot_quota_gid";
-
-    fn reserved_quota_gid(attempt: &AttemptRecord) -> Option<u32> {
-        let gid = u32::try_from(attempt.extra.get(Self::QUOTA_GID)?.as_u64()?).ok()?;
-        (crate::hot_quota::GID_MIN..=crate::hot_quota::GID_MAX).contains(&gid).then_some(gid)
-    }
-
-    fn next_quota_gid(snap: &StoreSnapshot, host: &str, attempt_id: &str) -> u32 {
-        let used = snap.attempts.values()
-            .filter(|a| a.host == host && !a.state.is_terminal() && a.attempt_id != attempt_id)
-            .filter_map(Self::reserved_quota_gid).collect();
-        crate::hot_quota::pick_gid(attempt_id, &used)
-    }
-
     /// Populate placement provenance on a new attempt record (`project`, `placement_calm`, and
     /// `contention: { node, node_boot_id, executor, attempt_id }`) so `job.get` exposes custody
     /// provenance from placement time even if the node later reboots.
@@ -9935,11 +9977,6 @@ impl JobEngine {
             .collect();
         // The attempt grant can shrink; the dispatch ceiling must survive it and daemon restarts.
         extra.insert("placed_cores".to_owned(), json!(placed_cores));
-        // Reserve the actual choice under the placement lock. Rehashing loses a collision's displacement.
-        let mode = crate::hot_quota::mode_for_host(self.live_setting(snap, crate::hot_quota::MODES_SETTING), host);
-        if mode != crate::hot_quota::QuotaMode::Off {
-            extra.insert(Self::QUOTA_GID.into(), json!(Self::next_quota_gid(snap, host, attempt_id)));
-        }
         let node_rec = snap.nodes.get(host);
         if let Some(busy) = node_rec.and_then(|n| Self::busy_per_thread(&self.config, n, now_ms())) {
             extra.insert(START_BUSY_KEY.to_owned(), json!(busy));
@@ -10010,6 +10047,7 @@ impl JobEngine {
         req.env.remove("FAB_KEY");
         validate_artifact_selectors(&req.artifacts)?;
         self.bind_to_booking(actor, &mut req)?;
+        self.keep_off_here_without_the_tool(&mut req)?;
         // A strict pin its node could never start, a missing/excluded/mismatched pin, an empty eligible pool,
         // or a core ask above every eligible node is refused here, not queued to wait forever.
         let (min_cores, max_cores, unasked, clamped_note, local_note, never) = {
@@ -11066,10 +11104,7 @@ impl JobEngine {
                             && guard.snapshot().jobs.get(&exec_req.job_id).is_some_and(|j| j.extra.get("kind").and_then(Value::as_str).is_none_or(|k| k == "TEST"));
                         let own_oom = terminal.as_ref().is_some_and(Self::job_memory_limit);
                         let pids_max_hit = terminal_read.as_ref().and_then(|r| r.pids_max.clone());
-                        let quota_reading = terminal.as_ref().and_then(|r| r.hot_quota.as_ref());
-                        let quota_end = quota_reading.filter(|_| output.exit_code != 0 && !output.cancelled && !output.overrun)
-                            .and_then(|q| q.edquot_reason(&exec_req.host));
-                        let requeued = !own_oom && quota_end.is_none() && ((output.cancelled && Self::try_yield_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
+                        let requeued = !own_oom && ((output.cancelled && Self::try_yield_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
                             || (pids_max_hit.is_none() && (
                                 (!output.cancelled && !output.overrun
                                     && target_ram_full && (output.exit_code != 0 || invalid_test)
@@ -11127,7 +11162,6 @@ impl JobEngine {
                                 .flatten().and_then(|v| v.get("from")).and_then(Value::as_str);
                             let own_end = Self::oom_own_end(guard.snapshot(), &exec_req)
                                 .or_else(|| Self::pids_max_own_end(guard.snapshot(), &exec_req))
-                                .or(quota_end)
                                 .or_else(|| lacks_tool_prior_host.as_ref().map(|prev| format!(
                                     "lacks_tool on two nodes ({prev} and {}, exit {effective_exit}): the command failed on both, so the end is its own",
                                     exec_req.host
@@ -13532,8 +13566,10 @@ impl JobEngine {
                     let planned = at_ms.is_some() || other.is_planned_at(ts);
                     if planned || prio <= other.prio() || other.is_fixed() {
                         let mut probe = booking.clone();
-                        while let Some((taken, _)) = beside.refusal(&probe, guard.snapshot().nodes.get(host), ts) {
-                            (probe.created_ms, probe.expires_ms) = (taken.expires_ms, taken.expires_ms.saturating_add(ttl_ms));
+                        while let Some((taken, _)) = guard.snapshot().bookings.refusal(&probe, guard.snapshot().nodes.get(host), ts) {
+                            // `--at` takes whole seconds; round up so the advertised moment is actually free at second granularity.
+                            let next = taken.expires_ms.div_ceil(1000).saturating_mul(1000);
+                            (probe.created_ms, probe.expires_ms) = (next, next.saturating_add(ttl_ms));
                         }
                         let when = |ms: u64| fleetd_infra::time::epoch_ts((ms / 1000) as i64);
                         return Err(FabError::conflict(format!("HELD: {host} is already booked by {} from {} until {} (prio={}): {why}{}. It is next free for {hours}h from {}",
@@ -13706,7 +13742,7 @@ impl JobEngine {
                 let mut guard = self.lock_store()?;
                 let mut candidates: Vec<(NodeBooking, bool)> = Vec::new();
                 candidates.extend(guard.snapshot().bookings.on(host).iter().filter(|b| b.stands(ts)).map(|b| (b.clone(), false)));
-                candidates.extend(guard.snapshot().displaced_bookings.live_on(host, ts).map(|b| (b.clone(), true)));
+                candidates.extend(guard.snapshot().displaced_bookings.on(host).iter().filter(|b| b.stands(ts)).map(|b| (b.clone(), true)));
                 if candidates.is_empty() {
                     return Err(FabError::not_found(format!("fab book {host} end: not booked")));
                 }
@@ -13787,10 +13823,10 @@ impl JobEngine {
         waiting.sort_by_key(|b| (std::cmp::Reverse(b.prio()), b.created_ms));
         let mut moved = false;
         for b in waiting {
-            let live = b.is_live_at(now);
-            if live && snapshot.bookings.refusal(&b, snapshot.nodes.get(host), now).is_some() { continue; }
+            let stands = b.stands(now);
+            if stands && snapshot.bookings.refusal(&b, snapshot.nodes.get(host), now).is_some() { continue; }
             snapshot.displaced_bookings.remove(host, &b.key());
-            if live { snapshot.bookings.add(b); }
+            if stands { snapshot.bookings.add(b); }
             else { Self::record_booking_end(snapshot, host, &b, "fabd/book_round", "its booked hours ran out while another record held the node", "displaced_expired", now); }
             moved = true;
         }
@@ -14377,7 +14413,7 @@ pub(super) mod active_job_index_tests {
         assert_eq!(old.stops.load(Ordering::SeqCst), 1);
     }
 
-    // danger: stuck: a job whose old run was stopped waits for ever, since no round takes up an UNKNOWN one.
+    // danger: reached-people: a job whose old run was stopped waits for ever, since no round takes up an UNKNOWN one.
     #[test]
     fn an_unknown_job_whose_old_run_was_stopped_waits_in_the_queue_for_room() {
         let old = OldRun { answers: AtomicBool::new(true), ..OldRun::default() };
@@ -14813,38 +14849,95 @@ pub(super) mod active_job_index_tests {
         assert_eq!(reason(boot + 3_600_000), None, "a follower present keeps it whatever the clock says");
     }
 
-    // danger: refusal: re-hashing a displaced GID lets the next job request a live lease.
     #[test]
-    fn hot_quota_reserves_the_displaced_gid_until_the_attempt_ends() {
-        let mut snap = StoreSnapshot::new("dom", 1, "inst".into());
-        snap.nodes.insert("node-a".into(), make_node("node-a", 4));
-        snap.settings.insert(crate::hot_quota::MODES_SETTING.into(), json!(["node-a=enforce"]));
-        let store: SharedStore = Arc::new(Mutex::new(Box::new(MemStore::new(snap.clone(), Arc::new(AtomicBool::new(false))))));
-        let engine = JobEngine::new(test_config("quota-gid"), store, Arc::new(NoopExecutor));
-        let job = make_job("a", "app", "actor", JobState::Running, Some("node-a"), 1);
-        let gid = |snap: &StoreSnapshot, id: &str| {
-            let req = engine.execution_request(snap, &job, id.into(), "node-a".into(), 1, None, LinkBounds::default());
-            req.env[crate::hot_quota::ENV].split_whitespace().nth(1).unwrap().parse::<u32>().unwrap()
+    fn a_job_whose_tool_this_computer_lacks_goes_to_a_lent_one_and_is_refused_with_none() {
+        let ask = |command: &str| -> crate::engine::SubmitRequest { serde_json::from_value(json!({ "project": "app", "repo": "core",
+            "command": [command, "test"], "env": { "PATH": "/nowhere", "HOME": "/nowhere" } })).unwrap() };
+        let engine = |lent: bool| {
+            let mut snap = StoreSnapshot::new("dom", 1, "inst".to_owned());
+            snap.audit_head_hash = ZERO_HASH.to_owned();
+            snap.nodes.insert("local".into(), make_node("local", 4));
+            if lent {
+                let mut far = make_node("lent", 4);
+                far.executor = Some("nodes".to_owned());
+                snap.nodes.insert("lent".into(), far);
+            }
+            let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::new(AtomicBool::new(false))))));
+            (JobEngine::new(test_config("tool-not-here"), store.clone(), Arc::new(NoopExecutor)), store)
         };
-        // The first pair hash to the same GID; the third hashes to the second's actual lease.
-        let mut leases = std::collections::HashSet::new();
-        for id in ["att_458", "att_872", "att_291"] {
-            let extra = engine.attempt_extra(&snap, &job, "node-a", id, 1, None);
-            snap.attempts.insert(id.into(), AttemptRecord {
-                attempt_id: id.into(), job_id: job.job_id.clone(), attempt_num: 1, host: "node-a".into(), cores: 1,
-                state: JobState::Running, exit_code: None, reason: None, log_path: None, started_ms: 1, finished_ms: None, extra,
-            });
-            let picked = gid(&snap, id);
-            assert!(leases.insert(picked), "{id} requested live gid {picked}");
+        let (with, store) = engine(true);
+        for (command, off) in [("cargo", vec!["local".to_owned()]), ("true", Vec::new())] {
+            let out = with.submit_job("alice", ask(command)).expect(command);
+            assert_eq!(store.lock().unwrap().snapshot().jobs[out["job"].as_str().unwrap()].exclude_hosts, off, "{command}");
         }
-        let displaced = gid(&snap, "att_872");
-        snap.attempts.get_mut("att_458").unwrap().state = JobState::Succeeded;
-        assert_eq!(gid(&snap, "att_872"), displaced, "adoption must reuse the assigned gid");
+        let mut pinned = ask("cargo");
+        pinned.pin_host = Some("local".into());
+        pinned.strict = true;
+        assert!(with.submit_job("alice", pinned.clone()).unwrap_err().message.contains("cargo is not on this computer"));
+        pinned.strict = false;
+        let out = with.submit_job("alice", pinned).unwrap();
+        let saved = store.lock().unwrap().snapshot().jobs[out["job"].as_str().unwrap()].clone();
+        assert!(saved.pin_host.is_none());
+        assert_eq!(saved.exclude_hosts, ["local"]);
+        let refused = engine(false).0.submit_job("alice", ask("cargo")).unwrap_err();
+        assert!(refused.message.contains("cargo is not on this computer") && refused.message.contains("fab node add"), "{}", refused.message);
+
+        // As `fab init-local` and `fab node add` leave it: this computer is the default executor, the lent one has its own.
+        for (projects, rust, goes) in [(["app"], Some(true), true), (["app"], None, true), (["app"], Some(false), false), (["other"], Some(true), false)] {
+            let mut snap = StoreSnapshot::new("dom", 1, "inst".to_owned());
+            snap.audit_head_hash = ZERO_HASH.to_owned();
+            snap.nodes.insert("local".into(), make_node("local", 4));
+            // An unrelated executor must neither win over the lender nor bypass a refusal.
+            let mut other = make_node("another", 4);
+            other.executor = Some("other-pool".to_owned());
+            snap.nodes.insert(other.host.clone(), other);
+            let mut far = make_node("lent", 4);
+            far.executor = Some(crate::lent::EXECUTOR.to_owned());
+            if let Some(has) = rust {
+                far.extra.insert("capabilities".into(), json!({ "rust_toolchain_target": if has { vec!["stable+x86_64-unknown-linux-gnu"] } else { vec![] } }));
+                far.extra.insert(crate::probe::TOOLS_READ.into(), json!({ "at_ms": now_ms(), "boot": "b" }));
+            }
+            snap.nodes.insert("lent".into(), far);
+            let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::new(AtomicBool::new(false))))));
+            let mut config = test_config("tool-lent-default");
+            config.extra.insert("executors".into(), json!({ "local": { "driver": "local-process" } }));
+            config.extra.insert("default_executor".into(), json!("local"));
+            let row: crate::lent::Lent = serde_json::from_value(json!({ "name": "lent", "user": "u", "address": "192.0.2.7", "port": 22, "root": "/r", "tag": "t",
+                "projects": projects, "cores": 4, "ram_gb": 64, "disk_free_gb": 50, "tailnet": false, "by": "alice", "joined_ms": 1, "busy_ms": 1 })).unwrap();
+            let engine = JobEngine::new(config, store.clone(), Arc::new(NoopExecutor));
+            let mut request = ask("cargo");
+            if goes {
+                request.pin_host = Some("local".into());
+                assert!(engine.keep_off_here_without_the_tool(&mut request.clone()).is_err(), "no loan record");
+                let mut leaving = row.clone();
+                leaving.leaving = Some(crate::lent::Leaving { since_ms: 1, why: "done".into(), now: false });
+                engine.config.node_contact.learn_lent([("lent".to_owned(), (leaving, Vec::new()))].into());
+                assert!(engine.keep_off_here_without_the_tool(&mut request.clone()).unwrap_err().message.contains("leaving"));
+            }
+            engine.config.node_contact.learn_lent([("lent".to_owned(), (row, Vec::new()))].into());
+            if goes {
+                let status = |s| store.lock().unwrap().snapshot_mut().nodes.get_mut("lent").unwrap().status = s;
+                status(NodeStatus::Sleeping);
+                assert!(engine.keep_off_here_without_the_tool(&mut request.clone()).is_err());
+                status(NodeStatus::Online);
+            }
+            let case = format!("{projects:?} rust {rust:?}");
+            match engine.submit_job("alice", request) {
+                Ok(out) => {
+                    assert!(goes, "{case}: {out}");
+                    let job = store.lock().unwrap().snapshot().jobs[out["job"].as_str().unwrap()].clone();
+                    assert!(job.pin_host.is_none(), "{case}: a soft local pin must not survive exclusion");
+                    assert_eq!((job.exclude_hosts, job.extra["executor"].clone()), (vec!["local".to_owned()], json!("lent")), "{case}");
+                    assert!(job.assigned_host.as_deref().is_none_or(|h| h == "lent"), "{case}: {:?}", job.assigned_host);
+                }
+                Err(e) => assert!(!goes && e.message.contains(if projects == ["app"] { "has no Rust toolchain" } else { "joined for other only" }), "{case}: {}", e.message),
+            }
+        }
     }
 
     /// Submitter-supplied `FAB_KEY` must be stripped across submit parsing, submit_job, and execution_request
     /// (including non-sandbox/local paths and pre-existing persisted job records).
-    // danger: false-green: a submitter-supplied FAB_KEY steers a job onto another repo's mirror or spare-checkout bucket.
+    // danger: secret: a submitter-supplied FAB_KEY steers a job onto another repo's mirror or spare-checkout bucket.
     #[test]
     fn submitter_fab_key_is_stripped_across_submit_and_execution_request() {
         let parsed = crate::server::RpcDispatcher::parse_submit_request(&json!({

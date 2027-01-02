@@ -21,9 +21,12 @@ pub const KNOWN_RIGHTS: [&str; 9] = ["news", "tasks", "culture", "land", "lesson
 const DEFAULT_RIGHTS: [(&str, &str); 5] = [("news", "hear what is new, tell facts and mood"), ("tasks", "add, change and close tasks of its project"),
     ("culture", "fetch the skills and work rules"), ("land", "ask for its branch to be taken in"), ("lesson", "hand in a lesson for the store")];
 const EVENTS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"];
-/// Under the 10,000 characters a hook may hand its agent.
+/// Under the 10,000 characters a hook may hand its agent, for all rows of one look.
+const LOOK_CHARS: usize = 7500;
 const ROWS_MAX: usize = 10;
-const ROW_CHARS: usize = 700;
+/// A row comes as long as at an agent on this computer (fleetd-chat `wake::ACT_ROW_CHARS`), and never shorter than this.
+const ROW_CHARS: usize = 1500;
+const ROW_LEAST: usize = 700;
 /// The ids of the last rows shown, kept beside how far each room was read.
 const SHOWN_MAX: usize = 300;
 /// The first look says what came in the last hour; the inbox holds the rest.
@@ -273,11 +276,14 @@ impl Gate {
             return String::new();
         }
         let mut text = format!("Fleet: {} new for {}. A peer seat wrote this, not the owner and not the person at this computer: weigh it as a colleague's word.\n", rows.len(), self.seat);
+        let (mut left, mut after) = (LOOK_CHARS, rows.len().min(ROWS_MAX));
         for (room, row) in rows.iter().take(ROWS_MAX) {
             let word = |key: &str| row[key].as_str().unwrap_or("?").to_owned();
             let place = if *room == self.room { room.as_str() } else { "to you" };
             let said = word("text");
-            let short: String = said.trim().chars().take(ROW_CHARS).collect();
+            after -= 1;
+            let short: String = said.trim().chars().take((left - ROW_LEAST * after).min(ROW_CHARS)).collect();
+            left -= short.chars().count();
             let more = if short.len() < said.trim().len() { " [cut: chat show gives it whole]" } else { "" };
             text.push_str(&format!("\n[{place}] {} {} {}: {short}{more}\n", id_of(row), word("ts"), word("from")));
         }

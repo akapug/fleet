@@ -106,38 +106,8 @@ pub const LAN_NAME_SUFFIX: &str = ".local";
 /// Public MagicDNS suffix only, built as in fleetd-release's export::scrub::has_tailnet_hit.
 pub const TAILNET_NAME_SUFFIX: &str = concat!(".ts", ".net");
 
-/// This machine's short host name as one DNS label: the kernel's node name up to its first dot, lowercased, every
-/// character outside `[a-z0-9-]` dropped. Empty when the name cannot be read.
-pub fn machine_short_hostname() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        ["/proc/sys/kernel/hostname", "/etc/hostname"].into_iter()
-            .find_map(|path| String::from_utf8(fleetd_infra::fs::read_regular(path.as_ref()).ok()?).ok())
-            .map_or_else(String::new, |raw| short_label(&raw))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let raw = std::process::Command::new("/bin/hostname")
-            .output()
-            .or_else(|_| std::process::Command::new("hostname").output())
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()));
-        raw.map_or_else(String::new, |raw| short_label(&raw))
-    }
-}
-
-fn short_label(raw: &str) -> String {
-    let first = raw.trim().split('.').next().unwrap_or("");
-    let label: String = first
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-        .collect();
-    label.trim_matches('-').to_owned()
-}
+/// This machine's short host name as one DNS label: the kernel's node name up to its first dot, lowercased, every character outside `[a-z0-9-]` dropped.
+pub use fleetd_infra::hostname::machine_short_hostname;
 
 /// Expand a name template's `{hostname}` with `hostname` (made one DNS label, `host` when nothing is left), trimmed
 /// and lowercased. An empty template stays empty: that name is off.
@@ -146,7 +116,7 @@ pub fn expand_name(template: &str, hostname: &str) -> String {
     if template.is_empty() {
         return String::new();
     }
-    let mut label = short_label(hostname);
+    let mut label = fleetd_infra::hostname::short_label(hostname);
     if label.is_empty() {
         label = "host".to_owned();
     }
@@ -942,7 +912,7 @@ mod tests {
         assert_eq!(expanded, format!("fleet-{host}.localhost"));
         assert_eq!(validate_name("console.host_name", &expanded, HOST_NAME_SUFFIX), Ok(()));
 
-        assert_eq!(short_label("Dev-MacBook.example\n"), "dev-macbook");
+        assert_eq!(fleetd_infra::hostname::short_label("Dev-MacBook.example\n"), "dev-macbook");
         assert_eq!(
             expand_name(DEFAULT_HOST_NAME, "Dev-MacBook.example\n"),
             "fleet-dev-macbook.localhost"

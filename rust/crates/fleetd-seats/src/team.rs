@@ -355,7 +355,7 @@ pub fn team_in(doc: &Map<String, Value>, key: &str, rec_path: &str, policy: &Pol
 /// Project `key`'s authored team at its registered location; Err when it is not registered or does not read.
 pub fn team_of(global: &Path, key: &str, policy: &Policy) -> Result<Option<Team>, String> {
     let projects = registered(global)?;
-    let rec = projects.get(key).ok_or_else(|| format!("project {key} is not registered"))?;
+    let rec = projects.get(key).ok_or_else(|| format!("project {key} is not registered; `fleet projects list` names them"))?;
     let rec_path = rec.get("path").and_then(Value::as_str).unwrap_or("");
     team_at(global, key, rec_path, policy)
 }
@@ -368,7 +368,7 @@ pub fn lead(global: &Path, key: &str, policy: &Policy) -> Result<Option<String>,
 /// validate (so callers on homes with no registry or authored team never read `<global>/settings.json`).
 pub(crate) fn lead_lazy(global: &Path, key: &str, policy: impl FnOnce() -> Result<Policy, String>) -> Result<Option<String>, String> {
     let projects = registered(global)?;
-    let rec = projects.get(key).ok_or_else(|| format!("project {key} is not registered"))?;
+    let rec = projects.get(key).ok_or_else(|| format!("project {key} is not registered; `fleet projects list` names them"))?;
     let rec_path = rec.get("path").and_then(Value::as_str).unwrap_or("");
     let Some(doc) = authored_doc_shared(global)? else { return Ok(None) };
     let authored = doc.get("projects").and_then(Value::as_object).ok_or("the authored registry's projects are not a mapping")?;

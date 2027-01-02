@@ -1,0 +1,14 @@
+#!/bin/bash
+# grok: the agent program of x.ai, put in by its own installer; a person signs in later inside the box, this never does
+set -euo pipefail
+check() { grok --version; }
+[ "${1:-}" != --check ] || { check; exit; }
+# The maker has two installers for the same source under two numbers (2.0.31 is the public 1.0.122). This one refuses a
+# download that does not match its checksum, and has builds for arm64. Everything it puts down is under its $HOME, so
+# HOME=/opt/grok keeps the program in the image and out of the box's home, which is a volume.
+s=$(mktemp /tmp/box-tool.XXXXXX)
+curl --proto '=https' --tlsv1.2 -fsSL https://x.ai/cli/unified/install.sh -o "$s"
+HOME=/opt/grok GROK_HOME=/opt/grok/.grok bash "$s"
+rm "$s"
+ln -sf /opt/grok/.grok/bin/grok /usr/local/bin/grok
+check

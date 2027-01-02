@@ -74,179 +74,6 @@ func buildArtifactsTar(t *testing.T, files map[string]string, failed map[string]
 	return buf.Bytes()
 }
 
-func TestWave2PlainStatusCLI(t *testing.T) {
-	rootDir := filepath.Join(t.TempDir(), "client-root")
-	var mu sync.Mutex
-	var reqs []map[string]any
-	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		mu.Lock()
-		reqs = append(reqs, req)
-		mu.Unlock()
-		if req["op"] != "status.read" {
-			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": fmt.Sprint(req["op"])}, true
-		}
-		if jobID := fabd.Str(req["job"]); jobID != "" {
-			return map[string]any{
-				"ok": true,
-				"job": map[string]any{
-					"job_id":    jobID,
-					"state":     "SUCCEEDED",
-					"exit_code": 0,
-				},
-			}, true
-		}
-		return map[string]any{
-			"ok":    true,
-			"now":   1796800000,
-			"scope": "all",
-			"executors": []any{
-				map[string]any{
-					"name": "nodes",
-					"nodes": []any{
-						map[string]any{
-							"node": "n001",
-							"finished": map[string]any{
-								"total":     3,
-								"limit":     1,
-								"truncated": true,
-								"by_exit":   map[string]any{"0": 2, "1": 1},
-							},
-							"rows": []any{
-								map[string]any{"job_id": "job_000000000000000000000001", "exit_code": 0, "state": "SUCCEEDED"},
-							},
-							"inflight": []any{
-								map[string]any{
-									"job_id":         "job_000000000000000000000002",
-									"state":          "RUNNING",
-									"phase":          "exec",
-									"submitted_by":   "fleet/neon",
-									"age_s":          12,
-									"grant":          4,
-									"cpu_millicores": 8000,
-								},
-							},
-						},
-					},
-				},
-			},
-			"queued": []any{
-				map[string]any{
-					"seq":            7,
-					"job_id":         "job_000000000000000000000003",
-					"kind":           "TEST",
-					"cpu_millicores": 4000,
-					"waited_s":       9,
-					"reason":         "pool busy",
-					"submitted_by":   "fleet/neon",
-				},
-			},
-		}, true
-	})
-
-	// 1. Plain `fab status` renders nodes, finished rollup, inflight, and queue.
-	code, stdout, stderr := captureRun([]string{"status", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("plain status: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	for _, want := range []string{
-		"== n001 ==",
-		"finished: 3 runs (exit=0:2, exit=1:1), --history for every row",
-		"job_000000000000000000000001 exit=0",
-		"IN FLIGHT (priority / phase / reason):",
-		"job_000000000000000000000002 exec",
-		"4/8 cores",
-		"QUEUED",
-		"job_000000000000000000000003 TEST 4 cores waited 9s",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("plain status output lacks %q:\n%s", want, stdout)
-		}
-	}
-
-	// 2. `fab status --json --limit 0 --live --project sample` sends exact status.read fields and emits JSON object.
-	code, stdout, stderr = captureRun([]string{"status", "--json", "--limit", "0", "--live", "--project", "sample", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("status --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &doc); err != nil {
-		t.Fatalf("status --json invalid JSON: %v (%q)", err, stdout)
-	}
-	if fabd.NumInt(doc["v"]) != 1 || fabd.Str(doc["scope"]) != "all" {
-		t.Fatalf("status --json doc = %#v", doc)
-	}
-	mu.Lock()
-	last := reqs[len(reqs)-1]
-	mu.Unlock()
-	if last["project"] != "sample" || last["live"] != true || last["history"] != false {
-		t.Fatalf("status --json req = %#v", last)
-	}
-	if lim, ok := fabd.NumIntOK(last["limit"]); !ok || lim != 0 {
-		t.Fatalf("status --limit 0 sent limit=%v (ok=%v)", last["limit"], ok)
-	}
-
-	// 3. Bare `--limit` sends limit="default", and `--history` sends history=true.
-	code, _, stderr = captureRun([]string{"status", "--limit", "--json", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("status bare --limit: code=%d stderr=%q", code, stderr)
-	}
-	mu.Lock()
-	last = reqs[len(reqs)-1]
-	mu.Unlock()
-	if last["limit"] != "default" {
-		t.Fatalf("bare --limit sent limit=%#v, want default", last["limit"])
-	}
-
-	code, _, stderr = captureRun([]string{"status", "--history", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("status --history: code=%d stderr=%q", code, stderr)
-	}
-	mu.Lock()
-	last = reqs[len(reqs)-1]
-	mu.Unlock()
-	if last["history"] != true {
-		t.Fatalf("--history sent history=%#v, want true", last["history"])
-	}
-
-	// 4. Single-job machine read via `HOST JOB` and `--job J`.
-	code, stdout, stderr = captureRun([]string{"status", "--client-root", rootDir, "n001", "job_0123456789abcdef01234567"})
-	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "job_0123456789abcdef01234567 exit=0" {
-		t.Fatalf("status HOST JOB: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	mu.Lock()
-	last = reqs[len(reqs)-1]
-	mu.Unlock()
-	if last["host"] != "n001" || last["job"] != "job_0123456789abcdef01234567" {
-		t.Fatalf("status HOST JOB req = %#v", last)
-	}
-
-	code, stdout, stderr = captureRun([]string{"status", "--client-root", rootDir, "--job", "job_fedcba9876543210fedcba98"})
-	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "job_fedcba9876543210fedcba98 exit=0" {
-		t.Fatalf("status --job: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-
-	// 5. Bad flag combinations refuse before contacting fabd.
-	mu.Lock()
-	before := len(reqs)
-	mu.Unlock()
-	for _, bad := range [][]string{
-		{"status", "--history", "--limit", "5", "--client-root", rootDir},
-		{"status", "--limit", "-1", "--client-root", rootDir},
-		{"status", "--limit", "many", "--client-root", rootDir},
-	} {
-		c, _, errOut := captureRun(bad)
-		if c == 0 || errOut == "" {
-			t.Fatalf("bad status %v: code=%d stderr=%q", bad, c, errOut)
-		}
-	}
-	mu.Lock()
-	after := len(reqs)
-	mu.Unlock()
-	if after != before {
-		t.Fatalf("bad status flags reached fabd (%d extra RPCs)", after-before)
-	}
-}
-
 func TestWave2JobTopAndArtifactsCLI(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	artDir := artifactBase(t)
@@ -315,14 +142,7 @@ func TestWave2JobTopAndArtifactsCLI(t *testing.T) {
 		t.Fatalf("extracted artifact out.txt = (%q, %v)", string(raw), err)
 	}
 
-	// 3. Top-level `fab artifacts HOST JOB` alias works identically.
-	code, _, stderr = captureRun([]string{"artifacts", "--client-root", rootDir, "n001", "job_art_alias"})
-	wantAliasDest := filepath.Join(artDir, "job_art_alias")
-	if code != 0 || !strings.Contains(stderr, "fab: artifacts in "+wantAliasDest) {
-		t.Fatalf("artifacts alias: code=%d stderr=%q", code, stderr)
-	}
-
-	// 4. Missing artifact exits with fabd.ExitArtifact (97).
+	// 3. Missing artifact exits with fabd.ExitArtifact (97).
 	code, _, stderr = captureRun([]string{"job", "artifacts", "--client-root", rootDir, "job_art_missing"})
 	if code != fabd.ExitArtifact {
 		t.Fatalf("job artifacts missing: code=%d want %d; stderr=%q", code, fabd.ExitArtifact, stderr)
@@ -749,7 +569,7 @@ func TestJobCancelCarriesCallerAttributionAndReason(t *testing.T) {
 	}
 }
 
-func TestWave2KillAndGCCLI(t *testing.T) {
+func TestWave2GCCLI(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	var mu sync.Mutex
 	var reqs []map[string]any
@@ -758,8 +578,6 @@ func TestWave2KillAndGCCLI(t *testing.T) {
 		reqs = append(reqs, req)
 		mu.Unlock()
 		switch req["op"] {
-		case "job.cancel":
-			return map[string]any{"ok": true, "state": "CANCEL_REQUESTED"}, true
 		case "node.gc":
 			ec := 0
 			if fabd.Str(req["host"]) == "flaky" {
@@ -771,46 +589,21 @@ func TestWave2KillAndGCCLI(t *testing.T) {
 		}
 	})
 
-	// 1. `fab kill JOB_ID` and `fab kill HOST JOB_ID`.
-	code, stdout, stderr := captureRun([]string{"kill", "--client-root", rootDir, "job_kill_1"})
-	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "CANCEL_REQUESTED" {
-		t.Fatalf("kill JOB: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	code, _, stderr = captureRun([]string{"kill", "--client-root", rootDir, "--reason", "stop now", "n001", "job_kill_2"})
-	if code == 0 || !strings.Contains(stderr, "--reason") {
-		t.Fatalf("kill HOST JOB --reason: code=%d stderr=%q, want a refusal naming --reason", code, stderr)
-	}
-	mu.Lock()
-	if len(reqs) != 1 {
-		t.Fatalf("kill HOST JOB --reason sent %d calls, want none", len(reqs))
-	}
-	mu.Unlock()
-	code, stdout, stderr = captureRun([]string{"kill", "--client-root", rootDir, "n001", "job_kill_2"})
-	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "CANCEL_REQUESTED" {
-		t.Fatalf("kill HOST JOB: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	mu.Lock()
-	last := reqs[len(reqs)-1]
-	mu.Unlock()
-	if last["op"] != "job.cancel" || last["job"] != "job_kill_2" || last["reason"] != nil {
-		t.Fatalf("kill HOST JOB req = %#v", last)
-	}
-
-	// 2. `fab gc HOST [DAYS]` with `FAB_GC_DRY=1`.
+	// 1. `fab gc HOST [DAYS]` with `FAB_GC_DRY=1`.
 	t.Setenv("FAB_GC_DRY", "1")
-	code, stdout, stderr = captureRun([]string{"gc", "--client-root", rootDir, "n003", "7", "--own-connection"})
+	code, stdout, stderr := captureRun([]string{"gc", "--client-root", rootDir, "n003", "7", "--own-connection"})
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "freed 42B") {
 		t.Fatalf("gc dry: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	mu.Lock()
-	last = reqs[len(reqs)-1]
+	last := reqs[len(reqs)-1]
 	mu.Unlock()
 	if last["op"] != "node.gc" || last["host"] != "n003" || last["node"] != "n003" ||
 		last["dry"] != true || fabd.NumInt(last["days"]) != 7 || last["own_connection"] != nil {
 		t.Fatalf("gc dry req = %#v", last)
 	}
 
-	// 3. `fab gc` propagates server exit_code and refuses bad days.
+	// 2. `fab gc` propagates server exit_code and refuses bad days.
 	t.Setenv("FAB_GC_DRY", "")
 	code, stdout, stderr = captureRun([]string{"gc", "--client-root", rootDir, "flaky"})
 	if code != 4 || !strings.Contains(stdout, "== fab gc ==") {
@@ -819,104 +612,6 @@ func TestWave2KillAndGCCLI(t *testing.T) {
 	code, _, stderr = captureRun([]string{"gc", "--client-root", rootDir, "n003", "-2"})
 	if code == 0 || stderr == "" {
 		t.Fatalf("gc negative days: code=%d stderr=%q", code, stderr)
-	}
-}
-
-func TestWave2NodesHumanTableAndJSON(t *testing.T) {
-	const availableBytes int64 = (64 << 30) + (1 << 29) + 1
-	rootDir := filepath.Join(t.TempDir(), "client-root")
-	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		if req["op"] != "node.list" {
-			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
-		}
-		return map[string]any{
-			"ok": true,
-			"nodes": []any{
-				map[string]any{
-					"node":                   "n001",
-					"up":                     true,
-					"threads":                32,
-					"load":                   1.5,
-					"memory_available_bytes": availableBytes,
-					"disk_free_mb":           204800,
-					"scratch_free_mb":        102400,
-					"hot":                    map[string]any{"mount": "/work", "state": "ok"},
-					"jobs":                   2,
-					"hold":                   map[string]any{"reason": "book: eval"},
-					"roles":                  []any{"build", "gpu"},
-					"browsers":               []any{"chromium-1234"},
-					"capabilities":           map[string]any{"sandbox": []any{"bwrap"}},
-					"volumes": []any{
-						map[string]any{"name": "models", "mode": "ro", "path": "/mnt/models", "state": "ok"},
-					},
-				},
-				map[string]any{
-					"node":                   "n002",
-					"up":                     false,
-					"probe_state":            "LATE",
-					"probe_pending_reason":   "probe running",
-					"stale_s":                45,
-					"jobs":                   0,
-					"memory_available_bytes": nil,
-					"mem_free_mb":            8192,
-				},
-				map[string]any{"node": "n003", "up": true, "memory_available_bytes": 0, "mem_free_mb": 8192, "capabilities": map[string]any{"sandbox": []any{}}},
-				map[string]any{"node": "n004", "up": true, "mem_free_mb": 8192},
-			},
-		}, true
-	})
-
-	// 1. Plain `fab nodes` renders the human table.
-	code, stdout, stderr := captureRun([]string{"nodes", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("plain nodes: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	if strings.HasPrefix(strings.TrimSpace(stdout), "[") {
-		t.Fatalf("plain nodes emitted JSON instead of human table:\n%s", stdout)
-	}
-	for _, want := range []string{
-		"NODE", "UP", "THREADS", "LOAD", "MEM-GB", "DISK-GB", "HOT-ON", "TMP-GB", "JOBS", "HOLD", "ROLES",
-		"n001", "yes", "32", "200", "/work", "100", "HELD(book: eval)", "build,gpu",
-		"n001 browsers: chromium-1234",
-		"n001 volumes: models ro /mnt/models",
-		"n002", "LATE", "probe running; last observation age=45s",
-		"n003 lays no shared folder",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("plain nodes output lacks %q:\n%s", want, stdout)
-		}
-	}
-	if strings.Count(stdout, "lays no shared folder") != 1 {
-		t.Fatalf("only the node that read none says it:\n%s", stdout)
-	}
-	wantMem := map[string]string{"n001": "65", "n002": "-", "n003": "-", "n004": "8"}
-	for _, line := range strings.Split(stdout, "\n") {
-		cells := strings.Fields(line)
-		if len(cells) < 5 || strings.HasPrefix(line, " ") {
-			continue
-		}
-		if want, ok := wantMem[cells[0]]; ok {
-			if cells[4] != want {
-				t.Errorf("%s MEM-GB = %s, want %s", cells[0], cells[4], want)
-			}
-			delete(wantMem, cells[0])
-		}
-	}
-	if len(wantMem) != 0 {
-		t.Fatalf("plain nodes output missing rows %v:\n%s", wantMem, stdout)
-	}
-
-	// 2. `fab nodes --json` still emits a JSON array and does not add a legacy alias.
-	code, stdout, stderr = captureRun([]string{"nodes", "--json", "--client-root", rootDir})
-	if code != 0 || stderr != "" {
-		t.Fatalf("nodes --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-	var arr []map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &arr); err != nil || len(arr) != 4 {
-		t.Fatalf("nodes --json = %q (err=%v)", stdout, err)
-	}
-	if string(arr[0]["memory_available_bytes"]) != fmt.Sprint(availableBytes) || arr[0]["mem_free_mb"] != nil {
-		t.Fatalf("nodes --json did not preserve the exact byte field without a legacy alias: %s", stdout)
 	}
 }
 
@@ -998,13 +693,11 @@ func TestWave2ComputeRouteMaintGCBookKill(t *testing.T) {
 		}
 	}
 
-	// Help asks succeed with exit 0 and usage on stdout for every new verb.
+	// Help asks succeed with exit 0 and usage on stdout for every verb this client answers.
 	for _, args := range [][]string{
 		{"book", "--help"},
 		{"maint", "--help"},
-		{"kill", "--help"},
 		{"gc", "--help"},
-		{"artifacts", "--help"},
 		{"job", "top", "--help"},
 		{"job", "artifacts", "--help"},
 	} {

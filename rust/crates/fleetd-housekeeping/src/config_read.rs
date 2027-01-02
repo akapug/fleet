@@ -22,18 +22,8 @@ pub struct Got {
 }
 
 /// Walk the registered repos and check each one's shared `.git/config`. `post` sends a line to a room; `apply` persists
-/// the doc and posts — a dry look checks but writes and tells nothing.
-pub fn run(
-    global: &Path,
-    fab_global: &Path,
-    settings: &crate::settings::Settings,
-    apply: bool,
-    post: &dyn Fn(&str, &str) -> Result<(), String>,
-) -> Got {
-    run_with_prev(global, fab_global, settings, apply, None, post)
-}
-
-/// Same as [`run`], deduplicating alerts once per `(path, line)` episode against the prior pass's `config_read` doc.
+/// the doc and posts — a dry look checks but writes and tells nothing. Deduplicates alerts once per `(path, line)`
+/// episode against the prior pass's `config_read` doc (`prev`: None for a first pass).
 pub fn run_with_prev(
     global: &Path,
     fab_global: &Path,

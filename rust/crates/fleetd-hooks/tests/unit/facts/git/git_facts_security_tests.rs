@@ -546,7 +546,6 @@ fn branch_config_warm_uses_git_config_cache_not_rereading_disk() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// danger: stuck: live fleetd-front spawns git config/remote on every attribution check in fleet because
 /// load_settled_simple_configs declines whenever extensions.worktreeConfig=true or config is unsettled.
 #[test]
 fn worktree_config_ext_remote_and_push_target_no_spawn() {
@@ -591,7 +590,6 @@ fn worktree_config_ext_remote_and_push_target_no_spawn() {
     let _ = fs::remove_dir_all(&top);
 }
 
-/// danger: stuck: unsettled .git/config re-reads 600+ KiB once per rung inside the same hook call
 #[cfg(target_os = "linux")]
 #[test]
 fn unsettled_git_config_is_read_once_within_one_hook_call_and_invalidates_on_edit() {
@@ -643,7 +641,6 @@ fn unsettled_git_config_is_read_once_within_one_hook_call_and_invalidates_on_edi
     let _ = fs::remove_dir_all(&top);
 }
 
-/// danger: stuck: GIT_CONFIG_CACHE_MAX_ENTRIES=64 evicts hot 697 KiB repo configs while 80% of its 8 MiB byte cap sits unused
 #[cfg(target_os = "linux")]
 #[test]
 fn git_config_cache_holds_over_64_small_configs_within_byte_cap() {
@@ -688,7 +685,7 @@ fn git_config_cache_holds_over_64_small_configs_within_byte_cap() {
     );
 }
 
-/// danger: stuck: file-write and shared-checkout re-read .git, commondir, and HEAD uncached on every hook call
+/// danger: revert: file-write and shared-checkout re-read .git, commondir, and HEAD uncached on every hook call
 #[cfg(target_os = "linux")]
 #[test]
 fn git_metadata_facts_cache_settled_worktree_files_with_zero_rchar() {

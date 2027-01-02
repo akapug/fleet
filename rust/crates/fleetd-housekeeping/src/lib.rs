@@ -26,6 +26,7 @@ pub mod gc_disk;
 pub mod gc_loop;
 pub mod gc_packs;
 pub mod gc_keep;
+pub mod gc_lanes;
 pub mod gc_plan;
 pub mod gc_retain;
 pub mod gc_rooms;
@@ -782,7 +783,7 @@ mod tierguard_tick_tests {
         Arc::new(|_key: &str| None)
     }
 
-    /// danger: stuck: tierguard_tick constructed a brand-new Guard on every 5s tick, discarding Guard::clean and re-reading /proc/<pid>/environ for every scope every 5s
+    /// danger: lost-data: tierguard_tick constructed a brand-new Guard on every 5s tick, discarding Guard::clean and re-reading /proc/<pid>/environ for every scope every 5s
     #[test]
     fn tierguard_tick_reuses_clean_cache_across_ticks_without_rereading_environ() {
         let dir = std::env::temp_dir().join(format!(

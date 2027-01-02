@@ -2,8 +2,23 @@ package main
 
 import (
 	"os"
+	"slices"
 	"testing"
 )
+
+func TestForeignPostOwner(t *testing.T) {
+	want := []string{"--foreign-service", "bridge", "--foreign-channel", "inbox",
+		"--foreign-author", "remote-author", "--foreign-id", "message-42", "--foreign-owner", "  MiXeD  Case "}
+	got := chatScan(append(slices.Clone(want), "--stdin"), chatPostValueFlags, false)
+	if !got.stdin || !slices.Equal(got.rest, want) || !chatNoText(got.rest, "post") {
+		t.Fatalf("owner must remain one metadata value: stdin=%v args=%q", got.stdin, got.rest)
+	}
+	body := []string{"message", "--foreign-owner", "--stdin"}
+	got = chatScan(slices.Clone(body), chatPostValueFlags, false)
+	if got.stdin || !slices.Equal(got.rest, body) || chatNoText(got.rest, "post") {
+		t.Fatalf("literal body changed: stdin=%v args=%q", got.stdin, got.rest)
+	}
+}
 
 func TestForeignPostReadsImplicitPipeBody(t *testing.T) {
 	foreign := []string{"--foreign-service", "bridge", "--foreign-channel", "inbox",

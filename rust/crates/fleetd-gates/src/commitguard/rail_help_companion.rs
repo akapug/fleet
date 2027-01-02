@@ -1,4 +1,5 @@
 
+use super::git::staged::Index;
 use super::git::{self, batch_step, BatchStep, Repo};
 use fleetd_infra::crypto::sha256_hex;
 use serde_json::Value;
@@ -22,12 +23,7 @@ type Findings = Vec<(String, String)>;
 type Blobs<'a> = BTreeMap<&'a str, &'a str>;
 
 pub(super) fn run_staged(repo: &Repo, err: &mut dyn Write) -> i32 {
-    let mut repo = repo.original_objects();
-    repo.env.extend([
-        ("GIT_NO_LAZY_FETCH".into(), "1".into()),
-        ("GIT_ALLOW_PROTOCOL".into(), String::new()),
-    ]);
-    report(inspect(&repo), err)
+    report(inspect(&Index::open(repo)), err)
 }
 
 fn report(result: Result<Findings, String>, err: &mut dyn Write) -> i32 {
@@ -53,66 +49,38 @@ fn report(result: Result<Findings, String>, err: &mut dyn Write) -> i32 {
     1
 }
 
-fn read(
-    repo: &Repo,
-    args: &[&str],
-    input: Option<&[u8]>,
-    cap: usize,
-    why: &str,
-) -> Result<Vec<u8>, String> {
-    let mut argv = vec![
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "--literal-pathspecs",
-    ];
-    argv.extend_from_slice(args);
-    let out = repo.git_read(&argv, input, &[], cap);
-    // A capped child can still exit zero with just a prefix of its output.
-    if !out.ok() || out.out.len() >= cap || out.err.len() >= cap {
-        return Err(why.into());
-    }
-    Ok(out.out)
-}
-
-fn records(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
-    if !bytes.is_empty() && !bytes.ends_with(b"\0") {
-        return Err(INDEX_ERROR.into());
-    }
-    Ok(String::from_utf8_lossy(bytes))
-}
-
 fn verb<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     let name = path.strip_prefix(dir)?.strip_suffix(".txt")?;
     (!name.contains('/')).then_some(name)
 }
 
-fn inspect(repo: &Repo) -> Result<Findings, String> {
+fn inspect(index: &Index) -> Result<Findings, String> {
     // No rename folding: both a deleted verb and its replacement owe companions.
-    let paths = read(
-        repo,
-        &[
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "--",
-            FAB,
-            FLEET,
-        ],
-        None,
-        INDEX_CAP,
-        INDEX_ERROR,
-    )?;
+    let paths = index
+        .read(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--",
+                FAB,
+                FLEET,
+            ],
+            None,
+            &[],
+            INDEX_CAP,
+        )
+        .ok_or(INDEX_ERROR)?;
+    // A cut listing is not a shorter one: the shared record rule refuses it.
+    let _ = Index::records(&paths).ok_or(INDEX_ERROR)?;
     let mut fab = Vec::new();
     let mut fleet = Vec::new();
-    let paths = records(&paths)?;
+    let paths = String::from_utf8_lossy(&paths);
     for path in paths.split_terminator('\0') {
         if let Some(name) = verb(path, FAB) {
             fab.push((path, name));
@@ -125,23 +93,24 @@ fn inspect(repo: &Repo) -> Result<Findings, String> {
     }
     // Fixed directory pathspecs keep argv bounded even for a bulk edit. Only
     // entries actually needed below participate in the stage and blob checks.
-    let mut args = vec!["ls-files", "--stage", "--full-name", "-z", "--"];
+    let mut specs = Vec::new();
     let mut need = BTreeSet::new();
     if !fab.is_empty() {
-        args.extend([FAB, SNAPSHOT, SPEC, RATCHET]);
+        specs.extend([FAB, SNAPSHOT, SPEC, RATCHET]);
         need.extend([SNAPSHOT, SPEC, RATCHET]);
         need.extend(fab.iter().map(|(path, _)| *path));
     }
     if !fleet.is_empty() {
-        args.extend([FLEET, GOLDENS]);
+        specs.extend([FLEET, GOLDENS]);
         for (path, golden) in &fleet {
             need.extend([*path, golden.as_str()]);
         }
     }
-    let index = read(repo, &args, None, INDEX_CAP, INDEX_ERROR)?;
+    let index_rows = index.entries(&specs, &[], INDEX_CAP).ok_or(INDEX_ERROR)?;
+    let _ = Index::records(&index_rows).ok_or(INDEX_ERROR)?;
     let mut held = BTreeMap::new();
-    let index = records(&index)?;
-    for row in index.split_terminator('\0') {
+    let index_rows = String::from_utf8_lossy(&index_rows);
+    for row in index_rows.split_terminator('\0') {
         let (meta, path) = row.split_once('\t').ok_or(INDEX_ERROR)?;
         if !need.contains(path) {
             continue;
@@ -163,13 +132,9 @@ fn inspect(repo: &Repo) -> Result<Findings, String> {
         return Ok(Vec::new());
     }
     let input: String = held.values().map(|oid| format!("{oid}\n")).collect();
-    let batch = read(
-        repo,
-        &["cat-file", "--batch"],
-        Some(input.as_bytes()),
-        BATCH_CAP,
-        BLOB_ERROR,
-    )?;
+    let batch = index
+        .read(&["cat-file", "--batch"], Some(input.as_bytes()), &[], BATCH_CAP)
+        .ok_or(BLOB_ERROR)?;
     let blobs = parse_batch(held, &batch)?;
     let mut found = Vec::new();
     if let Some(snapshot) = blobs.get(SNAPSHOT) {
@@ -177,7 +142,7 @@ fn inspect(repo: &Repo) -> Result<Findings, String> {
             &fab,
             snapshot,
             &blobs,
-            repo.root.join(FORMATTER).is_file(),
+            index.repo().root.join(FORMATTER).is_file(),
             &mut found,
         )?;
     }
@@ -707,8 +672,8 @@ mod tests {
         let msg = f.check(0);
         assert!(msg.starts_with("[fab help-companion] WARNING: "));
         assert!(msg.ends_with(" -- the staged help-companion check was NOT taken\n"));
-        assert!(read(&f.0, &["ls-files", "-z"], None, 4, INDEX_ERROR).is_err());
-        assert!(records(b"fab/help/demo.txt").is_err());
+        assert!(Index::open(&f.0).read(&["ls-files", "-z"], None, &[], 4).is_none());
+        assert!(Index::records(b"fab/help/demo.txt").is_none());
         let held = BTreeMap::from([(PAGE, "oid")]);
         for frame in [
             "oid missing\n",

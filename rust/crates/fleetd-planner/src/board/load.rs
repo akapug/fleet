@@ -238,7 +238,7 @@ pub(crate) fn load_verdict_ready(running: Option<i64>, available: Option<i64>, h
         } else if more.is_some() { format!("; room for {room} more rows") } else { String::new() };
         let rows = if waiting != 1 { "rows wait" } else { "row waits" };
         match startable {
-            Some(0) => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free; nothing to start by hand: {}; nothing is blocked{basis}{tail}",
+            Some(0) => return ("OK".into(), format!("0 could start now with {available} subagent{} free, nothing to start by hand; {waiting} held {rows}: {}; nothing is blocked{basis}{tail}",
                                                   s(available), held_why.said()), None),
             Some(n) => {
                 let raw = if tail.contains("could start now") { String::new() } else { format!("{waiting} held {rows} with ") };

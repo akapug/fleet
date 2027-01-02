@@ -47,10 +47,10 @@ pub(super) struct DeadPartsGate {
 /// So often a shared folder that did not follow is asked at every pass, and from then on once in FOLDER_AGAIN_S.
 const FOLDER_EAGER: u32 = 3;
 const FOLDER_AGAIN_S: f64 = 60.0;
-/// So long main may fail to be fetched into a shared folder before the project's room hears it.
+/// So long main may fail to be fetched into a shared folder, or a git lock may stand there, before the project's room hears it.
 const FOLDER_TOLD_AFTER_S: f64 = 300.0;
 /// So many letters of a change's own commit messages go with its files to a check.
-const OWN_WORDS: usize = 20_000;
+const OWN_WORDS: usize = 100_000;
 
 /// Stat stamp of `repo`'s `.git/config` when `.git` is a direct directory (zero file reads on steady state).
 fn direct_git_config_stamp(repo: &Path) -> Option<(fleetd_infra::filecache::FileStamp, bool)> {
@@ -643,6 +643,12 @@ impl LandDuty {
     /// The answer of the process that stands for this project, to the order of the one whose key is proved here. None: no
     /// process of its own, and the change is worked on in this one.
     fn handed(&self, project: &Project, call: &Call<'_>, ask: impl FnOnce() -> Asks) -> Option<Result<(bool, Vec<String>), Fault>> {
+        self.handed_wait(project, ask, waits(call), None)
+    }
+
+    /// [handed] waited `wait` at most; an order whose answer is not there by then is answered `taken` (done) when one is
+    /// named: it stands, and its answer reaches the one who asked by itself ([stand::untaken]).
+    fn handed_wait(&self, project: &Project, ask: impl FnOnce() -> Asks, wait: Duration, taken: Option<String>) -> Option<Result<(bool, Vec<String>), Fault>> {
         let home = self.fleet_home();
         // A project that lands alone by its own settings never goes to a standing engine.
         if !stand::takes_orders(home, &project.name) || alone::is(project) {
@@ -651,7 +657,10 @@ impl LandDuty {
         let Some(seal) = &self.seal else {
             return Some(Err(Fault("this front holds no key to sign an order with".into())));
         };
-        Some(stand::hand_over(home, &project.name, ask(), &**seal, waits(call)))
+        Some(match taken {
+            Some(taken) => stand::hand_over_taken(home, &project.name, ask(), &**seal, wait, taken),
+            None => stand::hand_over(home, &project.name, ask(), &**seal, wait),
+        })
     }
 
     /// Tells the project's room each answer that nobody waits for any more.
@@ -908,8 +917,12 @@ impl LandDuty {
         let root = self.facts(|facts| right::checkout(name, facts))?;
         let (kind, at, said, failed) = match shared_ff::follow(home, &root, &named.trunk, &named.url) {
             Ok(None) => return Ok(true),
+            // A lock is some git at work there, and goes by itself: only one that stays is for a person.
+            Ok(Some((_, line))) if line.contains("index.lock") && now() - *behind.failing_since_s.get_or_insert_with(now) < FOLDER_TOLD_AFTER_S => return Ok(false),
             Ok(Some((at, line))) => {
-                behind.failing_since_s = None;
+                if !line.contains("index.lock") {
+                    behind.failing_since_s = None;
+                }
                 ("folder-behind", at, format!("the shared folder stays behind main: {line}. Clear that there; it then moves by itself."), None)
             }
             Err(why) => {
@@ -956,6 +969,10 @@ impl LandDuty {
             [flag, why @ ..] if *flag == "--not-mine" && area.is_none() => (true, why),
             said => (false, said),
         };
+        let (retract, said) = match said {
+            [flag, why @ ..] if *flag == "--retract" && area.is_none() => (true, why),
+            said => (false, said),
+        };
         let (no, hand_opt, claim_hand, said) = match said {
             [flag, hflag, seat, why @ ..] if *flag == "--no" && *hflag == "--hand" && area.is_none() => (true, Some(*seat), false, why),
             [hflag, seat, flag, why @ ..] if *hflag == "--hand" && *flag == "--no" && area.is_none() => (true, Some(*seat), false, why),
@@ -965,8 +982,9 @@ impl LandDuty {
         };
         if tip.starts_with("--")
             || not_live && !no
-            || cured.is_some() && (no || claim_hand || not_mine)
-            || not_mine && (no || claim_hand)
+            || cured.is_some() && (no || claim_hand || not_mine || retract)
+            || not_mine && (no || claim_hand || retract)
+            || retract && (no || claim_hand || not_mine)
             || hand_opt.is_some_and(|s| s.is_empty() || s.starts_with('-') || s.chars().any(char::is_whitespace))
             || area.into_iter().chain(said.iter().copied()).any(|w| w.starts_with("--"))
         {
@@ -979,6 +997,9 @@ impl LandDuty {
         if not_mine && !why.chars().any(char::is_alphanumeric) {
             return CliAnswer::refuse(2, "fleet land read: --not-mine needs WHY in words".into());
         }
+        if retract && !why.chars().any(char::is_alphanumeric) {
+            return CliAnswer::refuse(2, "fleet land read: --retract needs WHY in words".into());
+        }
         if matches!(why.trim(), "WORDS" | "WHY") {
             return CliAnswer::refuse(2, format!("fleet land read: {} stands for your own words. Next: the same line, with FILE:LINE and what you saw there in its place", why.trim()));
         }
@@ -989,7 +1010,9 @@ impl LandDuty {
             let asks = || {
                 let (_, project) = self.next_project(To::Read(Readers::Fleet), &folder, call, caller)?;
                 let by = call.caller_text("name").unwrap_or("");
-                self.unread_fix(&project.name, by, tip, cure, &why, call)
+                // `why` is one already-joined string whose words held no `--` (refused above), so it goes as the
+                // reason's one word, as it always has.
+                self.unread_fix(&project.name, by, tip, cure, &[why.as_str()], call)
             };
             return answer("read", asks());
         }
@@ -1054,6 +1077,22 @@ impl LandDuty {
                 }
                 return Ok((done, lines));
             }
+            if retract {
+                let (done, mut lines) = match self.handed(&project, call, || Asks::Retract { project: project.name.clone(), tip: (*tip).clone(), by: by.to_owned(), why: why.clone() }) {
+                    Some(answered) => answered?,
+                    None => {
+                        let (lines, held) = self.desk.retract(&project, tip, by, &why, &|seat| self.family(seat, call, caller), &Clock)?;
+                        (held, lines)
+                    }
+                };
+                if done {
+                    post("--retract", "retract", &mut lines);
+                    if let Some(room) = lines.last().and_then(|l| l.strip_prefix("said in ")) {
+                        let _ = self.close_reads(room, by, tip);
+                    }
+                }
+                return Ok((done, lines));
+            }
             let file = fleetd_land::unread::names_file(&said.iter().map(|w| w.as_str()).collect::<Vec<&str>>().join(" "));
             let why = why.chars().any(char::is_alphanumeric).then_some(why);
             let opened = match area {
@@ -1080,7 +1119,7 @@ impl LandDuty {
                 let room = self.room(&entry.lane).map_err(|why| why.to_owned());
                 let told: Result<String, String> = match &room {
                     Err(why) => Err(why.clone()),
-                    Ok(room) if file => self.tell_read(&entry.lane, row.trim_end()).map(|_| room.clone()),
+                    Ok(room) if file && area.is_some() => self.tell_read(&entry.lane, row.trim_end()).map(|_| room.clone()),
                     Ok(room) => Ok(room.clone()),
                 };
                 if let Ok(room) = &told {
@@ -1088,7 +1127,7 @@ impl LandDuty {
                 }
                 lines.push(match told {
                     Err(why) => format!("the read counts, but no room was told: {why}"),
-                    Ok(room) if file => format!("said in {room}"),
+                    Ok(room) if file && area.is_some() => format!("said in {room}"),
                     Ok(room) => format!("recorded in the landing log; the read asks of {tip} in {room} closed"),
                 });
                 if area.is_none() && !file {
@@ -1163,7 +1202,7 @@ impl LandDuty {
             };
             match words.as_slice() {
                 ["fix", change, commit, why @ ..] => {
-                    let (done, mut lines) = self.unread_fix(&project.name, by, change, commit, &why.join(" "), call)?;
+                    let (done, mut lines) = self.unread_fix(&project.name, by, change, commit, why, call)?;
                     if done {
                         post(&mut lines);
                     }
@@ -1183,9 +1222,10 @@ impl LandDuty {
         answer("unread", asks())
     }
 
-    fn unread_fix(&self, project: &str, by: &str, change: &str, cure: &str, why: &str, call: &Call<'_>) -> Result<(bool, Vec<String>), Fault> {
+    fn unread_fix(&self, project: &str, by: &str, change: &str, cure: &str, why: &[&str], call: &Call<'_>) -> Result<(bool, Vec<String>), Fault> {
         let seal = self.seal.as_ref().ok_or_else(|| Fault("this front holds no key to sign an order with".into()))?;
-        let (done, mut lines) = stand::unread_signed(self.fleet_home(), project, by, &["fix", change, cure, why], &**seal, waits(call))?;
+        let words = ["fix", change, cure].into_iter().chain(why.iter().copied()).collect::<Vec<_>>();
+        let (done, mut lines) = stand::unread_signed(self.fleet_home(), project, by, &words, &**seal, waits(call))?;
         if done {
             if let Some(holds) = &self.holds {
                 match holds(&fleetd_release::release_follow_rows::Ask { bad: Some(change), cure: Some(cure), actor: by, ..Default::default() }) {
@@ -1305,7 +1345,8 @@ impl LandDuty {
             let _leaves = alone::Leaves(&self.desk, &project);
             let by = Named::try_from(call.caller_text("name").unwrap_or("").to_owned()).map_err(Fault)?;
             let ask = || Asks::undo(desk::Undo { project: project.name.clone(), name: (*name).to_owned(), by: by.as_str().to_owned(), why: why.clone(), owner: is_owner, asker }, read_first);
-            if let Some(said) = self.handed(&project, call, ask) {
+            let (wait, taken) = if is_owner || read_first { (waits(call), None) } else { (waits(call).min(UNDO_WAIT), Some(words::say_undo_taken(name))) };
+            if let Some(said) = self.handed_wait(&project, ask, wait, taken) {
                 return said;
             }
             // What was judged is what goes out: its commit, and not what has the name by then.
@@ -1556,6 +1597,8 @@ fn answer_rc(word: &str, got: Result<(i32, Vec<String>), Fault>) -> CliAnswer {
 fn waits(call: &Call<'_>) -> Duration {
     call.left().saturating_sub(Duration::from_secs(2))
 }
+
+const UNDO_WAIT: Duration = Duration::from_secs(8);
 
 fn cwd<'a>(call: &Call<'a>) -> Option<&'a Path> {
     call.request.get("cwd").and_then(Value::as_str).map(Path::new).filter(|c| c.is_absolute())
@@ -2227,9 +2270,9 @@ impl ByFab {
     fn same_commit(&self, place: &Place) -> Option<String> {
         let who = ["AUTHOR", "COMMITTER"].map(|w| [(format!("GIT_{w}_NAME"), "land"), (format!("GIT_{w}_EMAIL"), "land@localhost"), (format!("GIT_{w}_DATE"), "1000000000 +0000")]);
         let env: Vec<(&str, &str)> = who.iter().flatten().map(|(k, v)| (k.as_str(), *v)).collect();
-        let own = git::run(&self.repo, &["log", "--no-merges", "--format=%B", place.commit.as_str(), "--not", place.parent.as_str()], GIT_BOUND, &[]);
+        let own = git::run(&self.repo, &["log", "--format=%H%x1f%P%x1f%B%x1e", place.commit.as_str(), "--not", place.parent.as_str()], GIT_BOUND, &[]);
         // fail-open-allow: without the words the files are still asked, and a check that wants a word refuses
-        let own: String = if own.ok() { own.out.chars().take(OWN_WORDS).collect() } else { String::new() };
+        let own: String = if own.ok() { said_by_the_change(&own.out, place.commit.as_str()).chars().take(OWN_WORDS).collect() } else { String::new() };
         let words = format!("to be checked\n\n{own}");
         let made = git::run(&self.repo, &["commit-tree", place.tree.as_str(), "-p", place.parent.as_str(), "-m", words.trim_end()], GIT_BOUND, &env);
         // fail-open-allow: without it the real commit is asked, as a job of its own
@@ -2341,6 +2384,21 @@ impl ByFab {
         }
         said
     }
+}
+
+/// What the commits of a change say, its own merges of main too: an author gives a reason there as well. Only the merge the
+/// engine itself made is left out, for its words are new each time and the asked commit has to stay the same one.
+fn said_by_the_change(log: &str, landing: &str) -> String {
+    let mut said = String::new();
+    for entry in log.split('\u{1e}') {
+        let mut parts = entry.trim_start().splitn(3, '\u{1f}');
+        let (Some(id), Some(parents), Some(words)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if id != landing || parents.split_whitespace().count() < 2 {
+            said.push_str(words.trim_end());
+            said.push_str("\n\n");
+        }
+    }
+    said
 }
 
 /// The job words without those that only say where and how soon it runs: they change no answer.
@@ -2637,7 +2695,7 @@ mod incremental_log_tests {
         assert_eq!(behind_line(&base, true, Some("proj".into()), landed_name_in(&through)).as_deref(), Some("its tests run behind it; if one turns red you hear it in proj"));
     }
 
-    /// danger: stuck: stack-fab calls stack_pace every 60s; settled unchanged registry.json must not be re-read and parsed on every tick.
+    /// danger: revert: stack-fab calls stack_pace every 60s; settled unchanged registry.json must not be re-read and parsed on every tick.
     #[cfg(target_os = "linux")]
     #[test]
     fn stack_pace_caches_settled_registry_lookup_and_invalidates_on_edit() {
@@ -2730,7 +2788,6 @@ mod incremental_log_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: `fleet land unread --in SHA` dumped the entire repository history via `git rev-list <target>`
     /// (~1.62 MiB/call on fleet) instead of checking just the few candidate OIDs through `revlist_cache::is_ancestor`.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2791,7 +2848,7 @@ mod incremental_log_tests {
         );
     }
 
-    /// danger: stuck: `tell_new_dead_parts` runs on every 5s LandTold tick; re-reading both ~54 KiB readings on every
+    /// danger: reached-people: `tell_new_dead_parts` runs on every 5s LandTold tick; re-reading both ~54 KiB readings on every
     /// unchanged tick wastes hub I/O instead of gating on settled `FileStamp`s with zero bytes read.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2840,6 +2897,14 @@ mod incremental_log_tests {
 #[cfg(test)]
 mod run_each_tests {
     use super::*;
+
+    #[test]
+    fn the_asked_commit_says_what_the_merges_of_a_change_say_but_not_the_landing() {
+        let log = "aa\u{1f}p q\u{1f}land lane/x\n\nLand-Record: {}\n\u{1e}\nbb\u{1f}p q\u{1f}Merge main\n\nDanger-Gone: t: why it went\n\u{1e}\ncc\u{1f}p\u{1f}fix\n\u{1e}\n";
+        assert_eq!(said_by_the_change(log, "aa"), "Merge main\n\nDanger-Gone: t: why it went\n\nfix\n\n");
+        // A squashed landing is its author's only commit: its words stay.
+        assert_eq!(said_by_the_change("aa\u{1f}p\u{1f}fix\n\u{1e}\n", "aa"), "fix\n\n");
+    }
 
     #[test]
     fn a_runner_that_panics_is_a_no_answer_for_one_ask_and_for_many() {

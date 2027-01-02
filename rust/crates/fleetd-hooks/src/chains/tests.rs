@@ -17,7 +17,7 @@ fn stop_ending_reads_live_settings_when_idle_act_toggled_off() {
     let dir = scratch_dir("stop-live-settings");
     let session = "sess-stop-live";
     let settings_path = dir.join("settings.json");
-    fs::write(&settings_path, json!({ "away.ending_mode": "headline" }).to_string()).unwrap();
+    fs::write(&settings_path, json!({ "away.ending_mode": "marker" }).to_string()).unwrap();
 
     let transcript = dir.join(format!("{session}.jsonl"));
     let wake = json!({
@@ -29,7 +29,7 @@ fn stop_ending_reads_live_settings_when_idle_act_toggled_off() {
     fs::write(&transcript, format!("{wake}\n")).unwrap();
 
     let mut cfg = crate::rulewall::chain(&dir);
-    cfg.settings = BTreeMap::from([("away.ending_mode".to_string(), json!("headline"))]);
+    cfg.settings = BTreeMap::from([("away.ending_mode".to_string(), json!("marker"))]);
     let host = ProductionRuleHost::from_parts(cfg, None, None, "test").expect("host");
 
     let stop_body = serde_json::to_vec(&json!({
@@ -50,7 +50,7 @@ fn stop_ending_reads_live_settings_when_idle_act_toggled_off() {
     let tmp = dir.join("settings.json.tmp");
     fs::write(
         &tmp,
-        json!({ "away.ending_mode": "headline", "away.ending_refuses_idle_act": false }).to_string(),
+        json!({ "away.ending_mode": "marker", "away.ending_refuses_idle_act": false }).to_string(),
     )
     .unwrap();
     fs::rename(&tmp, &settings_path).unwrap();

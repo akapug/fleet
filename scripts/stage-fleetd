@@ -350,7 +350,7 @@ else
     } >"$manifest.tmp" && chmod 0644 "$manifest.tmp" && mv -f -- "$manifest.tmp" "$manifest"
     printf 'stage-fleetd: artifact-manifest.json names commit %s\n' "$commit" >&2
 fi
-find "$dest" ! -type l -perm /022 -exec chmod go-w -- {} +
+find "$dest" ! -type l \( -perm -020 -o -perm -002 \) -exec chmod go-w -- {} +
 if [ "$mode" = "stage_activate" ]; then
     activate_current "$dest"
 fi

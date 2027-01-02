@@ -79,7 +79,7 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
         "noise" => spec(&[("--all", Switch), ("--json", Switch)], 0, NoTail),
         "whispers" => spec(&[("--hours", One), ("--json", Switch), ("--seat", One), ("--stats", Switch)], 0, NoTail),
         "coverage" => spec(&[("--json", Switch), ("--store", Switch)], 0, NoTail),
-        "revise" => spec(&[("--by-word", One), ("--drop", Switch), ("--record-existing", Switch), ("--seen-on", One), ("--type", One), ("--undo", Switch)], 1, Guarded),
+        "revise" => spec(&[("--about", One), ("--by-word", One), ("--drop", Switch), ("--proof", One), ("--record-existing", Switch), ("--seen-on", One), ("--type", One), ("--undo", Switch)], 1, Guarded),
         "confirm" => spec(&[("--by-word", One), ("--edit", Rest), ("--force-new", Switch), ("--rescope", Switch), ("--type", One)], 1, NoTail),
         "reject" => spec(&[("--type", One)], 1, Literal),
         "xrev-clear" => spec(&[("--by", One), ("--force-new", Switch), ("--type", One)], 1, NoTail),

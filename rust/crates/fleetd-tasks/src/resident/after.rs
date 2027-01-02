@@ -17,6 +17,7 @@
 //! it). A comment that says so ends nothing. A `live:` commit has ended when the live release holds it, the reading
 //! `liveseen` takes. A blocker nobody can read has not ended.
 
+use fleetd_chat::whereheis::{Reading, Where};
 use super::offer::RowMap;
 use super::{mount_row_watch_on, row_ended, tell_once, Rows, Tell};
 use fleetd_bones::clock::Outcome;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 pub const TICK: &str = "timer:kernel:tick:after-free";
 /// Seconds between two looks: a write that lifts a hold wakes the tick at once, so this only bounds `live:` and `at:` items.
 const LOOK_S: f64 = 60.0;
+const PAST_S: f64 = 3600.0;
 /// The event a stamp posts, its data the row's owner as `seat`.
 pub const FREED: &str = "task.freed";
 
@@ -76,8 +78,19 @@ pub struct Binds {
     pub rows: Rows,
     pub free: Free,
     pub end_block: EndBlock,
+    /// Says a [`TELL_HIM`] row's word (the word, the row) on the owner's phone; false where no way to it took the word.
+    pub phone: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     pub tell: Tell,
     pub state_root: Option<PathBuf>,
+    pub chat_dir: PathBuf,
+}
+
+pub const TELL_HIM: &str = "Tell him: ";
+
+/// What `row` tells the owner once its `--after` has ended, None for any other row.
+pub(crate) fn his_word(row: &Map<String, Value>) -> Option<&str> {
+    let word = row.get("title").and_then(Value::as_str)?.strip_prefix(TELL_HIM)?.trim();
+    (!word.is_empty() && !items_of(row).is_empty()).then_some(word)
 }
 
 /// The items `row` waits for, as written.
@@ -151,6 +164,14 @@ pub(crate) fn at_instant(item: &str) -> Option<f64> {
 
 pub(crate) const HIS_CALL: &str = "his:call";
 
+pub(crate) const HIS_BACK: &str = "his:back";
+pub(crate) const HIS_COMPUTER: &str = "his:computer";
+
+/// Whether `item`, one of the two above, has ended with him at `place`.
+fn he_is_there(item: &str, place: Where) -> bool {
+    place == Where::Computer || (item == HIS_BACK && place == Where::Phone)
+}
+
 /// The newest voice-call sheet of `state_root` that began at or after `stamp` (epoch seconds): its file name and the
 /// instant it began. A sheet of a test or a play never lands in the live folder (it runs on a server of its own state
 /// root), so every sheet here is a call of his; a name that is not a call sheet (`heard.jsonl`, `*.told`, `tone/`) is
@@ -179,11 +200,26 @@ fn call_after(state_root: &Path, stamp: f64) -> Option<(String, f64)> {
 }
 
 /// How `item` of a waiting row reads now, for `fab task show`.
-pub(crate) fn state_of(item: &str, repo: &str, row_of: &dyn Fn(&str) -> Option<Map<String, Value>>) -> String {
+pub(crate) fn state_of(item: &str, repo: &str, row_of: &dyn Fn(&str) -> Option<Map<String, Value>>, he: &dyn Fn() -> Reading) -> String {
+    if item == HIS_BACK || item == HIS_COMPUTER {
+        let read = he();
+        if he_is_there(item, read.place) {
+            return "ended".into();
+        }
+        let until = if item == HIS_BACK { "back" } else { "at his computer" };
+        let now = match read.place {
+            Where::Gone => "gone",
+            Where::Phone => "on the phone",
+            _ => "unknown",
+        };
+        return format!("waits until he is {until} ({now}: {})", read.why);
+    }
     if let Some(sha) = item.strip_prefix("live:") {
         let repo = Path::new(repo);
-        let out = !repo.as_os_str().is_empty() && crate::commitproof::trunk_tip(repo).is_some_and(|tip| crate::commitproof::taken_out(repo, sha, &tip));
-        return if out { "taken out of main".into() } else { "not live yet".into() };
+        let tip = crate::commitproof::trunk_tip(repo);
+        let out = tip.as_deref().is_some_and(|tip| crate::commitproof::taken_out(repo, sha, tip) == Some(true));
+        let unread = tip.as_deref().is_some_and(|tip| crate::commitproof::taken_out(repo, sha, tip).is_none());
+        return if out { "taken out of main".into() } else if unread { "its taken-out reading could not be made".into() } else { "not live yet".into() };
     }
     if let Some(stamp) = item.strip_prefix(&format!("{HIS_CALL}:")) {
         return match stamp.parse::<f64>() {
@@ -247,7 +283,23 @@ pub(crate) fn asked(
         let item = if let Some(stamp) = word.strip_prefix("at:") {
             let at = crate::clock::parse_stamp(stamp)
                 .ok_or_else(|| format!("--after {word}: want a stamp this reads, as 2026-12-27T09:00 or 2026-12-27"))?;
+            let now = crate::clock::now();
+            if at < now - PAST_S {
+                let mut ahead = crate::clock::year_ahead(at);
+                // The year ahead is named as the call that WORKS: a stamp years past stays past until the years
+                // catch up, so the years go on until the named moment is no longer more than an hour past.
+                while ahead < now - PAST_S {
+                    ahead = crate::clock::year_ahead(ahead);
+                }
+                return Err(format!(
+                    "--after {word} is already past ({}): the same day and hour in the year ahead is --after at:{}, as the call that works",
+                    crate::clock::iso(at),
+                    crate::clock::iso(ahead)
+                ));
+            }
             format!("at:{}", crate::clock::iso(at))
+        } else if word == HIS_BACK || word == HIS_COMPUTER {
+            word.to_owned()
         } else if word == HIS_CALL {
             format!("{HIS_CALL}:{}", crate::clock::now())
         } else if let Some(sha) = word.strip_prefix("live:") {
@@ -276,7 +328,7 @@ pub(crate) fn asked(
             }
             word.to_owned()
         } else {
-            return Err(format!("--after {word}: want a full row id (task/N), live:SHA, at:STAMP or his:call"));
+            return Err(format!("--after {word}: want a full row id (task/N), live:SHA, at:STAMP, his:call, his:back or his:computer"));
         };
         if !items.contains(&item) {
             items.push(item);
@@ -314,11 +366,12 @@ pub fn waiting(row: &Map<String, Value>) -> bool {
 /// The open rows that wait and whose items have all ended; `is_live` answers for a `live:` commit of a repository.
 #[cfg(test)]
 fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
-    freeable_in(rows, now, is_live, None, None)
+    freeable_in(rows, now, is_live, None, None, None)
 }
 
-fn freeable_in(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, global: Option<&Path>, state_root: Option<&Path>) -> Vec<String> {
+fn freeable_in(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, global: Option<&Path>, state_root: Option<&Path>, he: Option<&dyn Fn() -> Where>) -> Vec<String> {
     let mut out = Vec::new();
+    let place = std::cell::OnceCell::new();
     let calls = state_root.filter(|_| rows.values().any(|row| items_of(row).iter().any(|item| item.starts_with(&format!("{HIS_CALL}:")))));
     for (id, row) in rows {
         let items = items_of(row);
@@ -335,6 +388,7 @@ fn freeable_in(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, gl
                     calls.is_some_and(|root| call_after(root, stamp).is_some())
                 })
             }
+            None if *item == HIS_BACK || *item == HIS_COMPUTER => he.is_some_and(|read| he_is_there(item, *place.get_or_init(read))),
             None => rows.get(*item).is_some_and(|b| ended_in(b, global)),
         });
         if done {
@@ -438,27 +492,25 @@ pub(crate) fn is_live(global: &Path, repo: &str, sha: &str) -> bool {
         && fleetd_seats::duty::fabd_follows(global, Path::new(repo), sha).is_none()
 }
 
-/// The waiting rows' `live:` commits whose landing was taken out of main, by repository and commit. `seen` keeps each answer
-/// with the main tip it was read at, so a look asks git only when main has moved.
-fn out_of_main(rows: &RowMap, seen: &mut HashMap<(String, String), (String, bool)>) -> BTreeSet<(String, String)> {
+/// Whether the landing that brought each waiting row's `live:` commit was taken out of main, by repository and
+/// commit. The kept out-set is the keep: each ask reads the set built for `(repo, trunk tip)` once, so a look asks
+/// git only when main has moved or the set is new. `None` — a release whose set could not be built — is no answer
+/// that the commit stands, so the caller holds the row instead of telling it the change went live.
+fn out_of_main(rows: &RowMap) -> HashMap<(String, String), Option<bool>> {
     let mut asked = BTreeSet::new();
     for row in rows.values().filter(|r| !row_ended(r) && waiting(r)) {
         let Some(repo) = row.get("after_repo").and_then(Value::as_str).filter(|r| !r.is_empty()) else { continue };
         asked.extend(items_of(row).iter().filter_map(|i| i.strip_prefix("live:")).map(|sha| (repo.to_owned(), sha.to_owned())));
     }
-    seen.retain(|k, _| asked.contains(k));
     let mut tips: HashMap<String, Option<String>> = HashMap::new();
+    let mut answers: HashMap<(String, String), Option<bool>> = HashMap::new();
     asked.retain(|key| {
         let repo = Path::new(&key.0);
         let Some(tip) = tips.entry(key.0.clone()).or_insert_with(|| crate::commitproof::trunk_tip(repo)).clone() else { return false };
-        if let Some((_, out)) = seen.get(key).filter(|(at, _)| *at == tip) {
-            return *out;
-        }
-        let out = crate::commitproof::taken_out(repo, &key.1, &tip);
-        seen.insert(key.clone(), (tip, out));
-        out
+        answers.insert(key.clone(), crate::commitproof::taken_out(repo, &key.1, &tip));
+        true
     });
-    asked
+    answers
 }
 
 /// Writes on a freed `row` that somebody began it, once; false where there is nothing to write.
@@ -511,9 +563,9 @@ pub(crate) fn freed_line(rows: &RowMap, now: f64, because: &dyn Fn(&str, &Map<St
 /// Mount the tick.
 pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
     let global = global.to_path_buf();
-    let Binds { rows, free, end_block, tell, state_root } = binds;
+    let Binds { rows, free, end_block, phone, tell, state_root, chat_dir } = binds;
+    let he = fleetd_chat::store::resolve_chat_store(&global, Some((&chat_dir, state_root.as_deref().unwrap_or(&global))));
     let poster = bones.poster();
-    let mut seen = HashMap::new();
     mount_row_watch_on(
         bones,
         TICK,
@@ -526,9 +578,10 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
                 Err(why) => return (LOOK_S, Outcome::Failed(format!("the task rows did not read ({why})"))),
             };
             let live = |repo: &str, sha: &str| is_live(&global, repo, sha);
-            let out = out_of_main(&rows, &mut seen);
-            let gone = |repo: &str, sha: &str| out.contains(&(repo.to_owned(), sha.to_owned()));
-            let mut due = freeable_in(&rows, now, &|repo, sha| gone(repo, sha) || live(repo, sha), Some(&global), state_root.as_deref());
+            let out = out_of_main(&rows);
+            let gone = |repo: &str, sha: &str| out.get(&(repo.to_owned(), sha.to_owned())) == Some(&Some(true));
+            let standing = |repo: &str, sha: &str| out.get(&(repo.to_owned(), sha.to_owned())) == Some(&Some(false));
+            let mut due = freeable_in(&rows, now, &|repo, sha| gone(repo, sha) || (standing(repo, sha) && live(repo, sha)), Some(&global), state_root.as_deref(), Some(&|| fleetd_chat::whereheis::read(&he, now as i64).place));
             // All commits a row waited for that were taken out of main, and the words that say so.
             let undone = |id: &str| {
                 let row = rows.get(id).filter(|r| waiting(r))?;
@@ -577,6 +630,18 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
             failed.extend(woken.iter().filter(|seat| !seat.is_empty()).filter_map(wake));
             let fyi_failed: Vec<String> = due.iter().filter_map(|id| {
                 let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
+                // Freed by a commit that went out of main, it has not happened: its owner hears that, he hears nothing.
+                let him = rows.get(id).filter(|row| row.get("after_freed").is_none_or(Value::is_null)).and_then(|row| his_word(row)).filter(|_| undone(id).is_none());
+                if let Some(word) = him {
+                    if phone(word, id) {
+                        return None;
+                    }
+                    let text = format!("[ACT] {id} has happened and his phone could not be reached; tell him yourself: {word}");
+                    return match owner {
+                        "" => Some(format!("{id}: his phone could not be reached, and the row has no owner to tell him")),
+                        _ => tell_once(&tell, told, owner, &text, format!("tell-him/{id}"), id).err(),
+                    };
+                }
                 if owner.is_empty() {
                     return None;
                 }
@@ -671,6 +736,33 @@ mod tests {
         }));
         assert!(!waiting(freed_taken_out.get("task/10").unwrap()));
         assert!(freeable(&freed_taken_out, now, &|_, _| true).is_empty());
+    }
+
+    #[test]
+    fn a_past_stamp_is_refused_and_the_year_ahead_is_named_as_the_call_that_works() {
+        let row_of = |_: &str| None;
+        let no_sha = |_: &str| None;
+        let global = std::env::temp_dir();
+        let ask = |word: String| asked(None, &[word.as_str()], &row_of, &no_sha, &global, None);
+        let now = crate::clock::now();
+        let word = String::from("at:2000-01-02T16:05:00Z");
+        let why = ask(word.clone()).unwrap_err();
+        assert!(why.contains("--after at:2000-01-02T16:05:00Z is already past"), "{why}");
+        // The answer names a call that WORKS: the same day and hour, the years on until the moment is no longer
+        // more than an hour past.
+        let named = crate::clock::parse_stamp(why.split("ahead is --after at:").nth(1).and_then(|t| t.split(',').next()).unwrap()).unwrap();
+        assert!(named >= now - PAST_S, "the call named is still past: {why}");
+        let day_and_hour = |t: f64| {
+            let s = t.floor() as i64;
+            let (_, m, d) = fleetd_infra::time::civil_from_days(s.div_euclid(86_400));
+            (m, d, s.rem_euclid(86_400))
+        };
+        assert_eq!(day_and_hour(named), day_and_hour(crate::clock::parse_stamp(&word[3..]).unwrap()), "the day and hour are kept; only the years go on");
+        // A stamp up to an hour past is taken as now, and one ahead is kept as it was.
+        let recent = format!("at:{}", crate::clock::iso(now - 60.0));
+        assert_eq!(ask(recent.clone()).unwrap().0, [recent]);
+        let ahead = format!("at:{}", crate::clock::iso(now + 3600.0));
+        assert_eq!(ask(ahead.clone()).unwrap().0, [ahead]);
     }
 
     #[test]
@@ -848,13 +940,17 @@ mod tests {
         let held = rows(json!({"task/1": {"state": "open", "after": [format!("{HIS_CALL}:{stamp}")]} }));
 
         // No sheet at all: the row holds.
-        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)).is_empty(), "no call sheet holds the row");
+        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root), None).is_empty(), "no call sheet holds the row");
         // A sheet that began BEFORE the stamp does not free it.
         std::fs::write(calls.join("1799999000000.json"), "{}").unwrap();
-        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)).is_empty(), "a call before the stamp holds the row");
+        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root), None).is_empty(), "a call before the stamp holds the row");
         // A sheet that began AFTER the stamp frees it, and names the sheet.
         std::fs::write(calls.join("1800000500000.json"), "{}").unwrap();
-        assert_eq!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)), ["task/1"], "a call after the stamp frees the row");
+        assert_eq!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root), None), ["task/1"], "a call after the stamp frees the row");
+        let waits = rows(json!({"task/2": {"state": "open", "after": [HIS_BACK]}, "task/3": {"state": "open", "after": [HIS_COMPUTER]}}));
+        let freed = |place: Where| freeable_in(&waits, stamp, &none, None, None, Some(&|| place));
+        assert_eq!([freed(Where::Computer).len(), freed(Where::Phone).len(), freed(Where::Gone).len(), freed(Where::Unknown).len()], [2, 1, 0, 0]);
+        assert_eq!(freed(Where::Phone), ["task/2"]);
         assert_eq!(freed_call(held.get("task/1").unwrap(), Some(&root)), Some(("1800000500000.json".to_owned(), 1_800_000_500.0)));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -873,7 +969,7 @@ mod tests {
         let stamp = 1_800_000_000.0;
         let held = rows(json!({"task/1": {"state": "open", "after": [format!("{HIS_CALL}:{stamp}")]} }));
         assert!(
-            freeable_in(&held, stamp + 3600.0, &none, None, Some(&live)).is_empty(),
+            freeable_in(&held, stamp + 3600.0, &none, None, Some(&live), None).is_empty(),
             "a sheet on another state root is a call of a test and frees nothing"
         );
         let _ = std::fs::remove_dir_all(&live);

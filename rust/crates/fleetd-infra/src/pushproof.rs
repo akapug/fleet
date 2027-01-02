@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SHOWN_DAYS_DEFAULT: f64 = 14.0;
-pub const SHOWN_WAIT_DEFAULT: f64 = 60.0;
+pub const SHOWN_WAIT_DEFAULT: f64 = 300.0;
 /// The word of `notify.phone` under which the rail is chosen by kind.
 pub const PROVEN: &str = "proven";
 /// Kinds that never wait longer than this for "shown".

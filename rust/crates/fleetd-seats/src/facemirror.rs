@@ -1,6 +1,6 @@
 //! The second try of a face the agent service refused for now (crate::agentmint::Unsent::ForNow: no answer, a timeout, a
 //! server fault). The claim stands in fleet and says so once; the seat's record keeps the face
-//! (crate::agentmint::UNSENT_FIELD), and this pass sends it again every `agentmint.face_retry_s`. It speaks only when the
+//! (crate::agentmint::UNSENT_FIELD), and this pass sends it again every [FACE_RETRY_S]. It speaks only when the
 //! answer changed. A pass with nothing kept, or with `agentmint.face_mirror` off, asks the service nothing.
 //!
 //! A face the service answers for good is NOT kept here and not sent again (crate::agentmint::Unsent::ForGood): kaomoji_taken

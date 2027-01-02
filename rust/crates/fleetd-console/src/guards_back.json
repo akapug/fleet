@@ -1,0 +1,163 @@
+{
+  "day": "December 5",
+  "until": "2026-12-07T00:00:00Z",
+  "why": "That week agents were stopped 167 to 379 times a day; in the last week of December it was 1,425. The day is read from that count: you never named one.",
+  "apart": {
+    "guard": "foreign-turn",
+    "to": "note",
+    "says": "Also let agents go on as usual after a message from outside our team",
+    "opens": "somebody you let into a room could talk an agent into deleting files or sending our code out",
+    "then_week": 0,
+    "harm": ""
+  },
+  "rows": [
+    {
+      "guard": "hub-cost",
+      "to": "note",
+      "says": "run any command on the shared computer, also heavy ones; Fleet still says when one belongs on a build box",
+      "then_week": 98,
+      "harm": "12-14: a landing test started 600 to 750 programs a second here and broke a gate. 12-12: a debugger stalled 130 tool calls"
+    },
+    {
+      "guard": "row-guard",
+      "to": "note",
+      "says": "start a helper on a task that is on hold, closed or already being worked on",
+      "then_week": 0,
+      "harm": "double work, more than once; nothing lost"
+    },
+    {
+      "guard": "owing-stop",
+      "to": "note",
+      "says": "end their turn while they still owe somebody an answer",
+      "then_week": 0
+    },
+    {
+      "guard": "shared-checkout",
+      "to": "note",
+      "says": "switch, fetch and commit in the folder all agents share",
+      "then_week": 0,
+      "harm": "12-03: a shallow fetch there cut the history every lane stands on"
+    },
+    {
+      "guard": "file-write/home-write",
+      "to": "note",
+      "says": "write in an agent's home folder",
+      "then_week": 0
+    },
+    {
+      "guard": "stop-clean/stop-reply",
+      "to": "note",
+      "says": "end an answer in their own words, without a check of its style",
+      "then_week": 1
+    },
+    {
+      "guard": "hand-back",
+      "to": "note",
+      "says": "send you a question without a check first whether you answered it before (10 of its first 11 stops were wrong)",
+      "then_week": 0
+    },
+    {
+      "guard": "file-write",
+      "to": "note",
+      "says": "run a command when Fleet cannot tell beforehand which folder it writes in",
+      "then_week": 3
+    },
+    {
+      "guard": "file-write/shared-write",
+      "to": "note",
+      "says": "write files in the folder all agents share",
+      "then_week": 4
+    },
+    {
+      "guard": "restart-door",
+      "to": "note",
+      "says": "start a helper while the agent is about to restart; the helper can be lost",
+      "then_week": 0
+    },
+    {
+      "guard": "subagent-cap/agy-helper-list",
+      "to": "note",
+      "says": "let the agent type with the long helper list look at it",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/reach",
+      "to": "note",
+      "says": "save work that has unused code",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/danger-tests",
+      "to": "note",
+      "says": "save work that has a test without a stated purpose",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/product-names",
+      "to": "note",
+      "says": "save work that has our nicknames in the product",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/wallclock",
+      "to": "note",
+      "says": "save work that has a test that depends on the clock",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/fail-open-reads",
+      "to": "note",
+      "says": "save work that has an error that reads as success",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/outside-writers",
+      "to": "note",
+      "says": "save work that has a write into files of other programs",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/infra-only",
+      "to": "note",
+      "says": "save work that has low-level code outside its place",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/settings-readers",
+      "to": "note",
+      "says": "save work that has a setting nothing reads",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/unwired-tests",
+      "to": "note",
+      "says": "save work that has a test that never runs",
+      "then_week": 0,
+      "harm": "1494594ac5: a test file ran nothing and the suite was green"
+    },
+    {
+      "guard": "edit-checks/test-globals",
+      "to": "note",
+      "says": "save work that has tests that can disturb each other",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/duration-secs-f64",
+      "to": "note",
+      "says": "save work that has a risky time value",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/skip-vacuity",
+      "to": "note",
+      "says": "save work that has a test that skips itself",
+      "then_week": 0
+    },
+    {
+      "guard": "edit-checks/kept-lists",
+      "to": "note",
+      "says": "save work that has a list that can go stale",
+      "then_week": 0
+    }
+  ]
+}

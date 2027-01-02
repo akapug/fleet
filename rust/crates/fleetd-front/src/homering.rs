@@ -6,7 +6,7 @@
 use crate::residentpasses::Setting;
 use fleetd_actuators::notify_cli::{WebLeg, WebMessage};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_line::{shown_to, standing_cards, Curl, Join, Key, OwnHome, LOOK_KEY, SELF};
+use fleetd_line::{shown_to, standing_cards, Curl, Join, Key, OwnHome, SELF};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,9 +34,7 @@ impl HomeRing {
         };
         let words = self.setting.value("chat.join_rooms");
         let joins = words.as_array().into_iter().flatten().filter_map(|w| Join::read(w.as_str()?).ok());
-        let looks = self.setting.value(LOOK_KEY);
-        let looks: Vec<String> = looks.as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_owned)).collect();
-        let may = |join: &Join| self.own_home.is(join) || shown_to(&self.global, join, &looks);
+        let may = |join: &Join| self.own_home.is(join) || shown_to(&self.global, join, &self.own_home, None, &|key| self.setting.found_strict(key));
         joins.filter(|join| join.url != SELF && !not_there.contains(&join.url) && may(join)).collect()
     }
 }
@@ -59,6 +57,7 @@ impl WebLeg for HomeRing {
             let room = rooms.first().copied().filter(|_| rooms.len() == 1);
             let why = match (self.key)(&format!("room-line-{}", join.name)) {
                 Err(why) => format!("its key does not read: {why}"),
+                Ok(key) if !self.own_home.is(&join) && !shown_to(&self.global, &join, &self.own_home, Some(&key), &|k| self.setting.found_strict(k)) => continue,
                 Ok(key) => match (Curl { url: join.url.clone(), key }).ring(&request, &cards, room) {
                     (200, Some(1..)) => return Ok(()),
                     (200, _) => "it reached no device of his".into(),
@@ -78,4 +77,49 @@ impl WebLeg for HomeRing {
 
 pub fn bind(global: &Path, setting: Setting, key: Key, own_home: OwnHome) {
     fleetd_actuators::notify_cli::bind_home_leg(global, Arc::new(HomeRing { global: global.to_path_buf(), setting, key, own_home, not_there: Mutex::default() }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // danger: secret: a malformed chat.home_look must not fall back to [] and let HomeRing ring under a combined four grant.
+    #[test]
+    fn homering_fails_closed_when_home_look_is_malformed() {
+        let root = std::env::temp_dir().join(format!("homering-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join(".state/room-line");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("kite-club.json"),
+            json!({"home":"https://rooms.example.org","opens":["X","Kites"],"made_by":["Mia","0123456789abcdef"]}).to_string(),
+        ).unwrap();
+        let settings_path = root.join("settings.json");
+        let write_settings = |look: serde_json::Value| {
+            std::fs::write(
+                &settings_path,
+                json!({
+                    "chat.join_rooms": ["kite-club=https://rooms.example.org"],
+                    "chat.owner_writes_there": ["https://rooms.example.org person=Mia four"],
+                    "chat.home_look": look,
+                }).to_string(),
+            ).unwrap();
+        };
+        let make_ring = || {
+            let duty = Arc::new(fleetd_store::SettingsDuty::new(&root));
+            HomeRing {
+                global: root.clone(),
+                setting: Setting::from_duty(duty),
+                key: Arc::new(|_| Err("no key".into())),
+                own_home: OwnHome::default(),
+                not_there: Mutex::default(),
+            }
+        };
+        write_settings(json!([]));
+        assert!(make_ring().ready(), "valid empty home_look inherits four");
+        write_settings(json!("unreadable"));
+        assert!(!make_ring().ready(), "malformed home_look must fail closed and never inherit four");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

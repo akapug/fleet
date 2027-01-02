@@ -403,6 +403,7 @@ pub(crate) fn record_reopen_of_provisional(
     row.insert("reopened_wrong_end".into(), stamp);
     let prev = row.get("wrong_end_reopens").and_then(Value::as_u64).unwrap_or(0);
     row.insert("wrong_end_reopens".into(), json!(prev + 1));
+    row.insert("reopen_at".into(), json!(now));
     closer
 }
 

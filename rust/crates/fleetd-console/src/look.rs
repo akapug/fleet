@@ -482,6 +482,12 @@ pub(crate) fn moment_in(zone: &Zone, epoch: f64) -> String {
     format!("{}, {}", wall.date_word(), wall.clock())
 }
 
+/// "Sun Dec 20 2026"
+pub(crate) fn day_and_year(zone: &Zone, epoch: f64) -> String {
+    let wall = Wall::at(zone, epoch as i64);
+    format!("{} {}", wall.day(), wall.date.0)
+}
+
 /// A stretch of time on the owner's clock, "Dec 21, 6:30 PM to 7:00 PM", its second day named where it is another.
 pub(crate) fn stretch(from: i64, to: i64, zone: &Zone) -> String {
     let (a, b) = (Wall::at(zone, from), Wall::at(zone, to));

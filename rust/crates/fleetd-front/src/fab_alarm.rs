@@ -759,27 +759,8 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// This box's own name, up to its first dot.
-#[cfg(target_os = "linux")]
 pub(crate) fn hostname() -> String {
-    read_text(Path::new("/proc/sys/kernel/hostname")).unwrap_or_default().trim().split('.').next().unwrap_or("").to_owned()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn hostname() -> String {
-    let raw = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .or_else(|_| std::process::Command::new("/bin/hostname").output())
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-        })
-        .unwrap_or_default();
-    raw.trim().split('.').next().unwrap_or("").to_owned()
+    fleetd_infra::hostname::machine_short_hostname_as_spelled()
 }
 
 /// homeroots.fabd_admin_argv(homeroots.fabd(seat)): the fab client in fabd's domain-admin scope, where fabd runs.
@@ -2804,9 +2785,6 @@ impl Host for SystemHost {
     }
 }
 
-/// node_asleep.down_owner(host): why node-down-watch owns this node's outage (a down clock in its fresh state file),
-/// else "". NODE_ASLEEP_SETTINGS selects node-asleep.json. A blank down_watch_state falls back to
-/// $NODE_DOWN_WATCH_STATE, then ~/.local/state/node-down-watch. down_watch_fresh_s defaults to 900.
 pub fn down_owner(host: &str, now: f64) -> String {
     let settings_path = std::env::var("NODE_ASLEEP_SETTINGS").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| NODE_ASLEEP_DEFAULT.into());
     let conf: Value = read_text(&expanduser(&settings_path)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
@@ -2815,18 +2793,70 @@ pub fn down_owner(host: &str, now: f64) -> String {
         .unwrap_or_else(|| "~/.local/state/node-down-watch".into());
     let fresh_s = number(get(&conf, "down_watch_fresh_s")).unwrap_or(900.0);
     let path = expanduser(&dir).join("state.json");
-    let Ok(meta) = std::fs::metadata(&path) else { return String::new() };
-    let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
-    let Some(doc) = read_text(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return String::new() };
-    let rec = get(&doc, "down").and_then(|d| get(d, host));
-    let Some(since) = rec.filter(|r| r.is_object()).and_then(|r| number(get(r, "since"))) else { return String::new() };
-    let age = now - mtime;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+        if let Some(doc) = read_text(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            if let Some(why) = watch_owner(&doc, host, now - mtime, fresh_s) {
+                return why;
+            }
+        }
+    }
+    sleep_owner(&conf, host, now)
+}
+
+/// `(state.get(key) or {}).get(host)` of node_asleep.down_owner: Some(member) with the member possibly Null-read-away,
+/// None when the section is a truthy non-object (Python's AttributeError, which its `except` reads as no owner).
+fn watch_member<'a>(section: Option<&'a Value>, host: &str) -> Option<Option<&'a Value>> {
+    match section {
+        Some(x) if truthy(Some(x)) && !x.is_object() => None,
+        Some(x) if x.is_object() => Some(get(x, host).filter(|v| !v.is_null())),
+        _ => Some(None),
+    }
+}
+
+/// The state.json half of node_asleep.down_owner: the host's down clock, else its held entry (a falsy down reads as
+/// none, as Python's `or` does), while the file is fresh -> the why, else None.
+fn watch_owner(doc: &Value, host: &str, age: f64, fresh_s: f64) -> Option<String> {
+    let down = watch_member(get(doc, "down"), host)?;
+    let held = if down.is_some_and(|v| truthy(Some(v))) { None } else { watch_member(get(doc, "held"), host)? };
+    let (rec, held) = match (down, held) {
+        (Some(d), _) if truthy(Some(d)) => (d, false),
+        (_, Some(h)) => (h, true),
+        (Some(d), None) => (d, false),
+        (None, None) => return None,
+    };
+    if !rec.is_object() {
+        return None;
+    }
+    let since = number(get(rec, "since"))?;
     if !(0.0 <= age && age <= fresh_s) {
+        return None;
+    }
+    Some(format!("node-down-watch owns it: down {}since {}{} ({})", if held { "under a hold " } else { "" },
+        utc_minute(since), if truthy(get(rec, "pushed")) { ", owner paged" } else { "" },
+        cut(&or_text(get(rec, "reason"), "no reason"), 160)))
+}
+
+fn sleep_owner(conf: &Value, host: &str, now: f64) -> String {
+    if host.is_empty() || host.contains('/') || host.starts_with('.') {
         return String::new();
     }
-    let rec = rec.unwrap_or(&Value::Null);
-    format!("node-down-watch owns it: down since {}{} ({})", utc_minute(since),
-        if truthy(get(rec, "pushed")) { ", owner paged" } else { "" }, cut(&or_text(get(rec, "reason"), "no reason"), 160))
+    let raw = s_of(get(conf, "record_dir")).unwrap_or("${FAB_HOME:-~/.fab}/fab-asleep");
+    let fab = std::env::var("FAB_HOME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "~/.fab".into());
+    let path = expanduser(&raw.replace("${FAB_HOME:-~/.fab}", &fab)).join(host);
+    let Some(rec) = read_text(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return String::new() };
+    if !rec.is_object() {
+        return String::new();
+    }
+    let Some(since) = number(get(&rec, "since")) else { return String::new() };
+    // node_asleep.check: powered on past the wake grace and still silent is DARK, which pages.
+    let grace = number(get(conf, "wake_grace_s")).unwrap_or(900.0);
+    if number(get(&rec, "on_since")).is_some_and(|on| now - on >= grace) {
+        return String::new();
+    }
+    let by = s_of(get(&rec, "by")).unwrap_or("?");
+    let on = number(get(&rec, "on_since")).map(|t| format!(", power on since {}", utc_minute(t))).unwrap_or_default();
+    format!("node-asleep owns it: asleep since {}, by {}{}", utc_minute(since), by, on)
 }
 
 /// time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t)).
@@ -3049,6 +3079,17 @@ mod tests {
     }
 
     #[test]
+    fn a_node_powered_on_past_the_wake_grace_is_no_longer_owned_by_its_sleep_record() {
+        let dir = std::env::temp_dir().join(format!("fab-alarm-hung-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hung"), r#"{"since":1760000000,"by":"fabd","on_since":1760000100}"#).unwrap();
+        let conf = serde_json::json!({"record_dir": dir.to_str().unwrap(), "wake_grace_s": 900});
+        assert!(sleep_owner(&conf, "hung", 1_760_000_999.0).contains("power on since"), "still waking");
+        assert_eq!(sleep_owner(&conf, "hung", 1_760_001_000.0), "", "a hung boot must ring");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn node_asleep_settings_override_the_profile_fallback() {
         // Only children run inside the synthetic home. A stale marker alone must not skip either case.
         const CHILD_HOME: &str = "FLEETD_TEST_FAB_ALARM_HOME";
@@ -3057,8 +3098,18 @@ mod tests {
             assert_eq!(std::env::var_os("HOME"), Some(home));
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
             match std::env::var("NODE_ASLEEP_SETTINGS").unwrap().as_str() {
-                "" => assert!(down_owner("build1", now).starts_with("node-down-watch owns it:")),
-                "~/other.json" => assert!(down_owner("build1", now).is_empty()),
+                "" => {
+                    assert!(down_owner("build1", now).starts_with("node-down-watch owns it:"));
+                    assert!(down_owner("build2", now).contains("under a hold"), "a held node is owned too");
+                    assert!(!down_owner("sleepy", now).is_empty(), "a sleep record in record_dir is owned");
+                    assert!(down_owner("ghost", now).is_empty(), "dark with no record and no owner still rings");
+                    assert!(down_owner("slumber", now).is_empty(), "record_dir replaces the default dir");
+                }
+                "~/other.json" => {
+                    assert!(down_owner("build1", now).is_empty());
+                    assert!(down_owner("sleepy", now).is_empty());
+                    assert!(!down_owner("slumber", now).is_empty(), "the default record_dir stands without a settings file");
+                }
                 _ => panic!("unexpected alarm test case"),
             }
             return;
@@ -3069,9 +3120,15 @@ mod tests {
         let settings = home.join(NODE_ASLEEP_DEFAULT.strip_prefix("~/").unwrap());
         assert!(settings.starts_with(&home));
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(settings, r#"{"down_watch_state":"~/watch"}"#).unwrap();
+        std::fs::write(settings, r#"{"down_watch_state":"~/watch","record_dir":"~/asleep"}"#).unwrap();
         std::fs::create_dir(home.join("watch")).unwrap();
-        std::fs::write(home.join("watch/state.json"), r#"{"down":{"build1":{"since":1}}}"#).unwrap();
+        std::fs::write(home.join("watch/state.json"),
+            r#"{"down":{"build1":{"since":1}},"held":{"build2":{"since":2,"reason":"memory change"}}}"#).unwrap();
+        std::fs::create_dir(home.join("asleep")).unwrap();
+        std::fs::write(home.join("asleep/sleepy"), r#"{"since":1760000000,"by":"fabd","on_since":null}"#).unwrap();
+        let default_records = home.join(".fab/fab-asleep");
+        std::fs::create_dir_all(&default_records).unwrap();
+        std::fs::write(default_records.join("slumber"), r#"{"since":1760000000,"by":"operator","on_since":null}"#).unwrap();
 
         let path = std::any::type_name_of_val(&node_asleep_settings_override_the_profile_fallback);
         let (_, name) = path.split_once("::").unwrap();
@@ -3289,7 +3346,7 @@ mod tests {
         // The same queue with no warm slot of the repo there: quiet.
         assert!(run(None).iter().all(|(k, _)| !k.starts_with("disk-warm-refused:")), "{:?}", run(None));
 
-        // danger: false-green: fast-idle spent the last read on this waiter; don't miss disk-warm-refused:n1.
+        // danger: reached-people: fast-idle spent the last read on this waiter; don't miss disk-warm-refused:n1.
         let mut cap = cap;
         cap["nodes"][0]["core_speed"] = json!(2);
         cap["nodes"].as_array_mut().unwrap().push(json!({"host":"n2", "state":"UP", "core_speed":1, "running":{"claimed_cores":20}}));

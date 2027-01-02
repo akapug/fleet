@@ -1,5 +1,6 @@
 
 use fleetd_infra::fs::configwrite::expand_path;
+use fleetd_infra::fs::realpath_lossy as realpath;
 use fleetd_infra::time::{days_from_civil, parse_date, UtcTimestamp, Zone};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,11 +356,6 @@ fn config_of(argv: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-/// A path with its symlinks resolved where it exists, else as written (Python `os.path.realpath`).
-fn realpath(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 pub(crate) fn unit_patterns(templates: &[String]) -> Vec<String> {

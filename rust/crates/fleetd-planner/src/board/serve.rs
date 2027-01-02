@@ -212,7 +212,7 @@ pub(crate) fn serve_held(
         }
     };
     // A name the board does not know is said, never answered with a board that is silent about it.
-    let answer = |got: &Value, stale: Option<&Value>| match unknown_name(call.state_root, call.sources.chat_dir.as_deref(), got, &s_caller, want, seat.as_deref()) {
+    let answer = |got: &Value, stale: Option<&Value>| match unknown_name(call.state_root, call.sources.chat_dir.as_deref(), got, &s_caller, want, seat.as_deref(), call.now) {
         Some((code, why)) => crate::capverbs::refuse(1, code, format!("fleet capacity board: {why}"), json_out),
         None => emit_board(got, stale, &s_caller, json_out, call.caller.seat.as_deref(), seat.as_deref()),
     };
@@ -246,7 +246,7 @@ pub(crate) fn serve_held(
             }
         };
     };
-    match budget.run(shape, budget_s, fresh_s, now, compute) {
+    match budget.run(shape, budget_s, fresh_s, now, deadline, compute) {
         Bounded::Done(Ok(got)) => answer(&got, None),
         Bounded::Done(Err(why)) => {
             if want.is_none() && !all {
@@ -267,9 +267,10 @@ pub(crate) fn serve_held(
     }
 }
 
-/// Why `--project` or `--seat` names nothing this board can show: no such project, no such agent, or an agent of another
-/// project. None for a name the board answers, and where the roster does not read.
-fn unknown_name(root: &std::path::Path, chat: Option<&std::path::Path>, got: &Value, s: &Settings, want: Option<&str>, seat: Option<&str>) -> Option<(&'static str, String)> {
+/// Why `--project` or `--seat` names nothing this board can show: no such project, no such agent, an agent of another
+/// project, or an agent the roster knows but the board does not hold. None for a name the board answers, and where the
+/// roster does not read.
+fn unknown_name(root: &std::path::Path, chat: Option<&std::path::Path>, got: &Value, s: &Settings, want: Option<&str>, seat: Option<&str>, now: f64) -> Option<(&'static str, String)> {
     let mut resolver = ProjectResolver::new(root);
     let groups = got["projects"].as_object();
     if let Some(want) = want.filter(|_| got["unknown_project"] == true) {
@@ -283,7 +284,28 @@ fn unknown_name(root: &std::path::Path, chat: Option<&std::path::Path>, got: &Va
     if !roster.contains_key(seat) {
         return Some(("no_such_seat", format!("{seat}: no such agent. Next: fleet capacity board lists them")));
     }
-    let want = resolver.canonical(want?);
-    let theirs = fleetd_seats::carryoptin::record_of(Some(root), root, seat)?.get("project").and_then(Value::as_str).map(|p| resolver.canonical(p))?;
-    (theirs != want).then(|| ("seat_elsewhere", format!("{seat} is in project {theirs}, not {want}")))
+    // The roster knows this seat, but the board holds no group for it. Say what it is, never a silent board. An
+    // unreadable rest record HOLDS the seat (a rest may stand): it is never read as "not at work now".
+    let rest = fleetd_seats::lifecycle::read_rest(root, seat);
+    let word = match rest {
+        fleetd_seats::lifecycle::RestReading::Read(Some(rec)) if !fleetd_seats::wake::rest::over(&rec, now) => {
+            let since = fleetd_seats::wake::rest::epoch_ts(rec.at);
+            format!("{seat} is at rest since {since} and stands on no board. Next: fleet seat status {seat}")
+        }
+        fleetd_seats::lifecycle::RestReading::Unreadable(why) => {
+            format!("{seat} is at rest but its rest record did not read ({why}); it stands on no board. Next: fleet seat status {seat}")
+        }
+        _ => format!("{seat} is not at work now. Next: fleet seat status {seat}"),
+    };
+    match (want, fleetd_seats::carryoptin::record_of(Some(root), root, seat)) {
+        (None, _) => Some(("seat_not_shown", word)),
+        (Some(want), Some(rec)) => {
+            let theirs = rec.get("project").and_then(Value::as_str).map(|p| resolver.canonical(p));
+            match theirs {
+                Some(theirs) if theirs != want => Some(("seat_elsewhere", format!("{seat} is in project {theirs}, not {want}"))),
+                _ => Some(("seat_not_shown", word)),
+            }
+        }
+        (Some(_), None) => Some(("seat_not_shown", word)),
+    }
 }

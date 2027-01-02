@@ -286,7 +286,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// danger: stuck: uncached read_doc_with re-reads autoswitch.json on every planner-resident and capacity-board round
+    /// danger: revert: uncached read_doc_with re-reads autoswitch.json on every planner-resident and capacity-board round
     #[test]
     fn lane_cuts_with_caches_settled_autoswitch_state() {
         let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
@@ -313,7 +313,6 @@ use super::*;
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: Pass::set marking unchanged keys dirty rewrites autoswitch.json and wakes planner-resident
     #[test]
     fn pass_set_unchanged_value_does_not_dirty_or_rewrite_state_file() {
         use std::os::unix::fs::MetadataExt;
@@ -388,7 +387,6 @@ use super::*;
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: dry-run session_refusals re-reads the entire unread transcript delta since the last 5-minute flush on every call
     #[test]
     fn dry_run_session_refusals_caches_appended_delta_without_rereading() {
         use std::io::Write as _;
@@ -443,7 +441,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: autoswitch-pass streams every active main transcript twice per pass (session_refusals then helpers::tell cached_walled_notifs)
+    /// danger: reached-people: autoswitch-pass streams every active main transcript twice per pass (session_refusals then helpers::tell cached_walled_notifs)
     #[test]
     fn session_refusals_fuses_walled_notifs_delta_in_single_pass() {
         use std::io::Write as _;
@@ -493,7 +491,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: email_of reads 300 KiB .claude.json uncached up to 10 times per autoswitch pass
+    /// danger: revert: email_of reads 300 KiB .claude.json uncached up to 10 times per autoswitch pass
     #[test]
     fn email_of_caches_settled_claude_json() {
         let dir = std::env::temp_dir().join(format!("g5-asw-email-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
@@ -524,7 +522,6 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// danger: stuck: autoswitch-pass Belady-thrashes last_word and walled_notifs caches when more than 64 transcripts are active
     #[test]
     fn cached_last_word_and_walled_notifs_hold_over_64_transcripts_without_thrashing() {
         let dir = std::env::temp_dir().join(format!("g5-asw-lru72-{}", std::process::id()));
@@ -561,7 +558,6 @@ use super::*;
         assert!(delta < 64 * 1024, "second pass over 72 settled transcripts must not Belady-thrash (< 64 KiB), read {delta} B");
     }
 
-    /// danger: stuck: autoswitch-pass re-decompresses packed `.jsonl.zst` transcripts via `open_own` on every pass instead of caching settled packed summaries
     #[test]
     fn packed_transcript_refusals_and_walled_notifs_cache_without_re_decompressing() {
         let dir = std::env::temp_dir().join(format!(

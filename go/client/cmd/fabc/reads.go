@@ -114,7 +114,7 @@ func taskVerbSegment(verb string) string {
 func supportedReadVerb(domain, verb string) bool {
 	return domain == "task" && slices.Contains(taskVerbs, verb) ||
 		domain == "work" && (verb == "list" || verb == "claim" || verb == "release" || verb == "stash" || verb == "gc" ||
-			verb == "reap" || verb == "repair-remote")
+			verb == "reap")
 }
 
 // leaseTimeoutMS is the least a work lease verb waits: a claim cuts a room and a release proves landedness under the claims

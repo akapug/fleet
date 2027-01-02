@@ -1,12 +1,13 @@
 //! Door-store warm cache and non-spinning `retry_after` / `back_off` / `settle` state machine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use fleetd_infra::fs::plain_file_name as safe_bundle_name;
 use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::Value;
 
@@ -524,14 +525,6 @@ fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, std::io::Erro
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
-fn safe_bundle_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
-        return false;
-    }
-    let mut comps = Path::new(name).components();
-    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
-}
-
 fn read_manifest_generation(scope_dir: &Path, cfg: &DoorStoreConfig) -> Result<(u64, String), FillOutcome> {
     let manifest_path = scope_dir.join("manifest.json");
     let manifest = match read_json_bounded(&manifest_path, cfg.max_manifest_bytes) {
@@ -721,17 +714,6 @@ impl DoorStoreWarmService {
             }
             Err(_) => ScopeRead::Cold,
         }
-    }
-
-    /// Explicitly enqueue a scope fill (bypassing backoff if requested) and wake the warm thread.
-    pub fn enqueue_scope(&self, scope_dir: PathBuf, bypass_backoff: bool) -> bool {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let queued = guard.enqueue_scope(scope_dir, bypass_backoff);
-        if queued {
-            cvar.notify_one();
-        }
-        queued
     }
 
     /// Drain pending inotify events from a caller thread (e.g. concurrent hook call).
